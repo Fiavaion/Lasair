@@ -1710,6 +1710,14 @@ impl Engine {
         f(&mut self.registry, &mut self.library)
     }
 
+    /// Moves [`Self::revision`] after [`Self::extend`] changed operator
+    /// types (a hot reload), so views that cache something derived from
+    /// the operator list read it again. `extend` itself does not: the app
+    /// calls it every frame to poll for reloads.
+    pub fn operators_changed(&mut self) {
+        self.revision += 1;
+    }
+
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -1796,6 +1804,12 @@ impl Engine {
         };
         self.after_change(c.dirty);
         Ok(true)
+    }
+
+    /// Drops the redo steps: a new step in another history (the app's
+    /// timeline and mappings) discards them.
+    pub fn clear_redo(&mut self) {
+        self.history.clear_redo();
     }
 
     /// A counter bumped by every change to the network: each applied
@@ -2739,6 +2753,9 @@ impl Engine {
         self.geo_ops.clear();
         self.mat_ops.clear();
         self.dat_ops.clear();
+        // Node IDs start again in the new network: a fuser kept from the
+        // old one would be reused by whatever node gets its ID.
+        self.fusers.clear();
         self.sig.clear();
         self.mat.clear();
         self.dat.clear();

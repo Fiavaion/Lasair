@@ -21,6 +21,49 @@ compare ([chapter 11](11-collaboration.md)).
 
 Use **File, Save** (Cmd/Ctrl+S), **Save As** (Cmd/Ctrl+Shift+S), **Open Project** (Cmd/Ctrl+O)
 and **New Project** (Cmd/Ctrl+N). The app asks first before it replaces a project that has unsaved work.
+**File, Open Recent** lists the last 10 project folders you opened or saved. If you choose one
+that is no longer there, Lasair says it could not open it and drops it from the list. **Clear
+Recent** at the end of the list empties it.
+
+### Autosave and recovery
+
+While a project has unsaved changes, Lasair writes a copy of it every 30 seconds, in the
+same text format as a saved project. It never replaces your saved project:
+
+- a saved project's copy goes in `.cache/autosave/` inside the project folder (`.cache/` is
+  left out of Git);
+- an untitled project's copy goes in the `autosave` folder of your Lasair settings folder
+  (`%APPDATA%\Lasair` on Windows, `~/Library/Application Support/Lasair` on macOS).
+
+The copy is deleted when you save, when you choose **Discard changes**, and when you quit
+normally. If Lasair crashes, it stays. The next time you open that project (or start Lasair
+without a project, for untitled work), Lasair asks whether to recover the unsaved changes
+and shows when they were written:
+
+- **Recover** puts the changes back as unsaved changes in the same project. Check them, then
+  save to keep them.
+- **Discard** deletes the copy.
+
+Until you answer, Lasair does not autosave that project, so the copy is never written over.
+
+If the saved project changed after the copy was written (you pulled changes with Git, edited
+it on another computer, or ran a command on it), the question says so: "The project on disk
+has been changed since. Recover the older unsaved changes anyway?" Recovering and then saving
+would replace the newer work, so choose Recover only if the copy holds work you need.
+
+Recovered work is checked like any project you open: Python asks before it runs, files
+outside the project folder ask before they are written, and changed AI settings ask for
+approval in the AI Hosts window.
+
+If a copy cannot be read, or cannot be recovered, Lasair moves it aside so it is kept and
+nothing writes over it. The message names where it went, for example
+`.cache/autosave-unreadable-1` in the project folder, or `autosave/<session>-unreadable-1` in
+the settings folder. Look inside it or delete it yourself.
+
+If you open the same project in a second Lasair window, only the first window autosaves it.
+The second says that the project is open in another Lasair window and does not autosave.
+Projects that use Packs, kiosk mode and smoke runs do not autosave either. After **Remove app
+data** in the Storage window, untitled work is not autosaved until you restart Lasair.
 
 Two checks you can run on a project from a terminal:
 

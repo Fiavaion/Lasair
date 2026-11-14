@@ -293,7 +293,8 @@ X11 or Wayland come from the system. Build with `packaging/linux/build-appimage.
 ## Uninstalling
 
 Uninstalling removes everything Lasair installed for you (PRD A70): the AI Host packages,
-caches and logs, your settings (`ui.toml`, Learn progress, trusted Python operators), host tokens
+caches and logs, your settings (`ui.toml`, Learn progress, trusted Python operators, autosaved untitled
+projects), host tokens
 (`hosts.toml`) and cloud keys (`secrets.toml`). **Model files are the exception**: a reinstall,
 or other tools pointed at the model folder, may reuse them, so you choose whether to keep them in
 storage or remove them. Models that other tools manage themselves (Ollama's `~/.ollama`, the
@@ -355,7 +356,7 @@ What it removes, by platform:
 |---|---|---|---|
 | `packages` | `~/Library/Application Support/Lasair/ai-host` | `%LOCALAPPDATA%\Lasair\ai-host` | `~/.local/share/lasair/ai-host` |
 | `models` | `~/Library/Caches/Lasair/models`, `accepted.toml` | `%LOCALAPPDATA%\Lasair\models`, `accepted.toml` | `~/.cache/lasair/models`, `accepted.toml` |
-| `settings` | `hosts.toml`, `ai-approvals.toml`, `secrets.toml` beside `accepted.toml`; `ui.toml`, `learn.toml`, `allowed-python-ops.txt` in `~/Library/Application Support/Lasair` | the same beside `accepted.toml`; the rest in `%APPDATA%\Lasair` | the same beside `accepted.toml`; the rest in `~/.config/lasair` |
+| `settings` | `hosts.toml`, `ai-approvals.toml`, `secrets.toml` beside `accepted.toml`; `ui.toml`, `learn.toml`, `allowed-python-ops.txt`, `autosave/` in `~/Library/Application Support/Lasair` | the same beside `accepted.toml`; the rest in `%APPDATA%\Lasair` | the same beside `accepted.toml`; the rest in `~/.config/lasair` |
 | `cache` | none today (logs go to the terminal; a project's caches stay in its `.cache/`) | | |
 
 The folders around them are removed only when nothing else is left in them.

@@ -7,6 +7,8 @@
 //! the window. Mapped values are live values (A54): not edits, not saved.
 //! Saving stores what each mapping last wrote as its parameter's value
 //! ([`Control::stored_values`]), so a show reopens where it was left.
+//! Learning, editing and deleting a mapping are undo steps
+//! ([`MetaHistory`]); a drag or typing in one field is one step.
 
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, NodeId, Param};
@@ -16,6 +18,11 @@ use lsr_format::mappings::{Curve, Mode, Source, Target};
 use lsr_gpu::engine::Engine;
 use lsr_io::mapping::{self, MappingRuntime, Waker};
 use lsr_io::oscquery::{self, OscQueryServer, ServerOptions};
+
+use crate::meta_undo::{Gesture, MetaHistory};
+
+/// A change made in the Mappings window: its undo label and gesture.
+type Change = (&'static str, Option<Gesture>);
 
 /// What runs for the open project's mappings.
 pub struct Control {
@@ -58,8 +65,9 @@ impl Control {
         }
     }
 
-    /// Once per frame, before the cook: I/O to match the project, learn,
-    /// OSCQuery, and the latest mapped values as live values.
+    /// Once per frame, before the cook: I/O to match the project, learn
+    /// (an undo step in `history`), OSCQuery, and the latest mapped values
+    /// as live values.
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
@@ -67,6 +75,7 @@ impl Control {
         maps: &mut Mappings,
         name: &str,
         opened: u64,
+        history: &mut MetaHistory,
     ) {
         if !self.waker_set {
             let c = ctx.clone();
@@ -86,6 +95,7 @@ impl Control {
             self.rt.cancel_learn();
             self.fingerprint = None;
         }
+        history.follow(opened, maps);
         self.io(maps);
         self.oscquery(ctx, engine, maps, name);
         if self
@@ -95,6 +105,7 @@ impl Control {
             })
             .is_some()
         {
+            history.mappings_changed("Learn mapping", None, maps);
             self.open = true;
         }
         self.apply(engine, maps);
@@ -309,13 +320,23 @@ impl Control {
     }
 
     /// The Mappings window: settings, the list (edit, delete) and the
-    /// live input monitor.
-    pub fn window(&mut self, ctx: &egui::Context, engine: Option<&Engine>, maps: &mut Mappings) {
+    /// live input monitor. Each change is an undo step in `history`.
+    pub fn window(
+        &mut self,
+        ctx: &egui::Context,
+        engine: Option<&Engine>,
+        maps: &mut Mappings,
+        history: &mut MetaHistory,
+    ) {
         let mut open = self.open;
+        let mut change = None;
         egui::Window::new("Mappings")
             .open(&mut open)
             .default_size([620.0, 480.0])
-            .show(ctx, |ui| self.window_ui(ui, engine, maps));
+            .show(ctx, |ui| change = self.window_ui(ui, engine, maps));
+        if let Some((label, gesture)) = change {
+            history.mappings_changed(label, gesture, maps);
+        }
         self.open = open;
         if open {
             // The monitor updates as messages arrive.
@@ -323,8 +344,14 @@ impl Control {
         }
     }
 
-    fn window_ui(&mut self, ui: &mut Ui, engine: Option<&Engine>, maps: &mut Mappings) {
-        self.status_ui(ui, maps);
+    /// The window's contents; returns the change made this frame.
+    fn window_ui(
+        &mut self,
+        ui: &mut Ui,
+        engine: Option<&Engine>,
+        maps: &mut Mappings,
+    ) -> Option<Change> {
+        let mut change = self.status_ui(ui, maps);
         ui.separator();
         if let Some(t) = self.armed() {
             ui.horizontal(|ui| {
@@ -362,13 +389,21 @@ impl Control {
                             }
                         });
                         ui.horizontal(|ui| {
+                            let (curve, mode) = (m.curve, m.mode);
                             ui.weak("in");
-                            ui.add(egui::DragValue::new(&mut m.input[0]).speed(0.1));
-                            ui.add(egui::DragValue::new(&mut m.input[1]).speed(0.1));
+                            let mut range =
+                                ui.add(egui::DragValue::new(&mut m.input[0]).speed(0.1));
+                            range |= ui.add(egui::DragValue::new(&mut m.input[1]).speed(0.1));
                             ui.weak("out");
-                            ui.add(egui::DragValue::new(&mut m.output[0]).speed(0.01));
-                            ui.add(egui::DragValue::new(&mut m.output[1]).speed(0.01));
+                            range |= ui.add(egui::DragValue::new(&mut m.output[0]).speed(0.01));
+                            range |= ui.add(egui::DragValue::new(&mut m.output[1]).speed(0.01));
+                            if range.changed() {
+                                change = Some(("Edit mapping range", Some(("map range", m.id))));
+                            }
                             curve_ui(ui, m.id, &mut m.curve);
+                            if m.curve != curve {
+                                change = Some(("Edit mapping curve", Some(("map curve", m.id))));
+                            }
                             egui::ComboBox::from_id_salt(("lsr-map-mode", m.id))
                                 .selected_text(m.mode.name())
                                 .show_ui(ui, |ui| {
@@ -376,9 +411,18 @@ impl Control {
                                         ui.selectable_value(&mut m.mode, mode, mode.name());
                                     }
                                 });
-                            ui.checkbox(&mut m.pickup, "pick-up").on_hover_text(
-                                "Soft takeover: wait until the control reaches the value",
-                            );
+                            if m.mode != mode {
+                                change = Some(("Edit mapping mode", None));
+                            }
+                            if ui
+                                .checkbox(&mut m.pickup, "pick-up")
+                                .on_hover_text(
+                                    "Soft takeover: wait until the control reaches the value",
+                                )
+                                .changed()
+                            {
+                                change = Some(("Edit mapping pick-up", None));
+                            }
                         });
                     });
                     ui.separator();
@@ -386,15 +430,24 @@ impl Control {
             });
         if let Some(id) = remove {
             maps.remove(id);
+            change = Some(("Delete mapping", None));
         }
         ui.separator();
         self.monitor_ui(ui);
+        change
     }
 
-    fn status_ui(&mut self, ui: &mut Ui, maps: &mut Mappings) {
+    /// Ports, OSCQuery and MIDI inputs; returns the change made.
+    fn status_ui(&mut self, ui: &mut Ui, maps: &mut Mappings) -> Option<Change> {
+        let mut change = None;
         ui.horizontal(|ui| {
             ui.label("OSC port");
-            ui.add(egui::DragValue::new(&mut maps.osc.port).range(1..=65535));
+            if ui
+                .add(egui::DragValue::new(&mut maps.osc.port).range(1..=65535))
+                .changed()
+            {
+                change = Some(("OSC port", Some(("osc port", 0))));
+            }
             match &self.osc {
                 Some((_, Ok(p))) => ui.weak(format!("listening on {p}")),
                 Some((_, Err(e))) => ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e),
@@ -402,10 +455,20 @@ impl Control {
             };
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut maps.osc.oscquery, "OSCQuery")
-                .on_hover_text("Advertise every parameter over HTTP JSON and mDNS (_oscjson._tcp)");
+            if ui
+                .checkbox(&mut maps.osc.oscquery, "OSCQuery")
+                .on_hover_text("Advertise every parameter over HTTP JSON and mDNS (_oscjson._tcp)")
+                .changed()
+            {
+                change = Some(("OSCQuery", None));
+            }
             ui.label("HTTP port");
-            ui.add(egui::DragValue::new(&mut maps.osc.oscquery_port).range(1..=65535));
+            if ui
+                .add(egui::DragValue::new(&mut maps.osc.oscquery_port).range(1..=65535))
+                .changed()
+            {
+                change = Some(("OSCQuery port", Some(("oscquery port", 0))));
+            }
             if self.force_oscquery {
                 ui.weak("(on: --oscquery)");
             }
@@ -444,6 +507,7 @@ impl Control {
                 self.midi_open = true;
             }
         });
+        change
     }
 
     fn monitor_ui(&self, ui: &mut Ui) {

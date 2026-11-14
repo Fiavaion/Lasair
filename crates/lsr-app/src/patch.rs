@@ -193,6 +193,43 @@ pub fn search<'a>(registry: &'a Registry, query: &str) -> Vec<&'a OperatorSchema
     hits.into_iter().map(|(_, op)| op).collect()
 }
 
+/// The add-operator popup's matches, in [`search`] order. Matching
+/// lower-cases every operator, so it runs when the query or the operator
+/// list changes, not every frame the popup is open.
+#[derive(Debug)]
+struct SearchHits {
+    query: String,
+    /// The registry's address and size and the engine revision when matched.
+    key: (usize, usize, u64),
+    type_ids: Vec<String>,
+}
+
+/// The type IDs matching `query`, from `cache` while it is still current.
+fn cached_search<'c>(
+    cache: &'c mut Option<SearchHits>,
+    reg: &Registry,
+    revision: u64,
+    query: &str,
+) -> &'c [String] {
+    let key = (std::ptr::from_ref(reg) as usize, reg.len(), revision);
+    if !cache
+        .as_ref()
+        .is_some_and(|c| c.key == key && c.query == query)
+    {
+        *cache = None;
+    }
+    &cache
+        .get_or_insert_with(|| SearchHits {
+            query: query.to_owned(),
+            key,
+            type_ids: search(reg, query)
+                .into_iter()
+                .map(|op| op.type_id.clone())
+                .collect(),
+        })
+        .type_ids
+}
+
 #[derive(Debug)]
 enum Drag {
     Node {
@@ -274,6 +311,7 @@ struct Search {
     focus: bool,
     /// Opened with N on the focused canvas: focus returns there after.
     from_keyboard: bool,
+    hits: Option<SearchHits>,
 }
 
 #[derive(Debug, Default)]
@@ -498,7 +536,9 @@ impl PatchEditor {
                 }
             }
             let screen = Rect::from_min_size(to_screen(pos), size * zoom);
-            if !rect.intersects(screen) {
+            // The comment being dragged is never culled (as for nodes, D8).
+            let held = comment_drag.is_some_and(|(id, ..)| id == c.id);
+            if !held && !rect.intersects(screen) {
                 continue;
             }
             let selected = self.selected_comment == Some(c.id);
@@ -689,7 +729,7 @@ impl PatchEditor {
         }
 
         // Nodes and sockets.
-        let mut input_targets: Vec<(Pos2, NodeId, String, WireType)> = Vec::new();
+        let mut input_targets: Vec<(Pos2, NodeId, &str, WireType)> = Vec::new();
         for node in net.nodes() {
             let Some(schema) = reg.get(&node.type_id) else {
                 continue;
@@ -698,8 +738,10 @@ impl PatchEditor {
             let size = node_size(schema) * zoom;
             let screen = Rect::from_min_size(to_screen(pos), size);
             // Culling: off-screen nodes are neither drawn nor hit-tested
-            // (sockets reach SNAP beyond the node's edge).
-            if !rect.intersects(screen.expand(SNAP)) {
+            // (sockets reach SNAP beyond the node's edge). The node being
+            // dragged is never culled, or its drop would be lost (D8).
+            let held = matches!(&self.drag, Some(Drag::Node { id, .. }) if *id == node.id);
+            if !held && !rect.intersects(screen.expand(SNAP)) {
                 continue;
             }
             let resp = ui.interact(
@@ -782,7 +824,7 @@ impl PatchEditor {
                     input_targets.push((
                         to_screen(input_pos(pos, i)),
                         node.id,
-                        s.name.clone(),
+                        s.name.as_str(),
                         s.wire,
                     ));
                 }
@@ -858,7 +900,7 @@ impl PatchEditor {
 
             for (i, s) in schema.inputs.iter().enumerate() {
                 let c = to_screen(input_pos(pos, i));
-                input_targets.push((c, node.id, s.name.clone(), s.wire));
+                input_targets.push((c, node.id, s.name.as_str(), s.wire));
                 let hit = Rect::from_center_size(c, Vec2::splat(SNAP));
                 let sr = ui.interact(hit, Id::unique(("lsr-in", node.id.0, i)), Sense::CLICK);
                 if sr.secondary_clicked()
@@ -954,7 +996,7 @@ impl PatchEditor {
                     if let Some((_, to, input, _)) = target {
                         let wire = Wire::new(
                             Endpoint::new(*from, output.clone()),
-                            Endpoint::new(*to, input.clone()),
+                            Endpoint::new(*to, (*input).to_owned()),
                         );
                         pending.push(("connect".into(), vec![Edit::Connect { wire }]));
                     }
@@ -1048,6 +1090,7 @@ impl PatchEditor {
                 screen: p,
                 focus: true,
                 from_keyboard: false,
+                hits: None,
             });
         }
         if focused && self.search.is_none() && !typing {
@@ -1138,7 +1181,7 @@ impl PatchEditor {
         }
 
         let from_keyboard = self.search.as_ref().is_some_and(|s| s.from_keyboard);
-        let chosen = self.search_ui(ui, reg);
+        let chosen = self.search_ui(ui, reg, engine.revision());
         if from_keyboard && self.search.is_none() {
             ui.memory_mut(|m| m.request_focus(bg.id));
         }
@@ -1374,6 +1417,7 @@ impl PatchEditor {
                 screen: centre,
                 focus: true,
                 from_keyboard: true,
+                hits: None,
             });
         }
     }
@@ -1632,7 +1676,7 @@ impl PatchEditor {
     }
 
     /// The add-operator popup. Returns the chosen type and canvas position.
-    fn search_ui(&mut self, ui: &mut Ui, reg: &Registry) -> Option<(String, Pos2)> {
+    fn search_ui(&mut self, ui: &mut Ui, reg: &Registry, revision: u64) -> Option<(String, Pos2)> {
         let state = self.search.as_mut()?;
         let mut chosen = None;
         let mut close = false;
@@ -1649,11 +1693,11 @@ impl PatchEditor {
                         edit.request_focus();
                         state.focus = false;
                     }
-                    let hits = search(reg, &state.query);
+                    let hits = cached_search(&mut state.hits, reg, revision, &state.query);
                     if hits.is_empty() {
                         ui.weak("No matching operators");
                     }
-                    for op in hits.iter().take(12) {
+                    for op in hits.iter().filter_map(|t| reg.get(t)).take(12) {
                         let r = ui
                             .selectable_label(false, format!("{}  ·  {}", op.label, op.type_id))
                             .on_hover_text(&op.summary);
@@ -1662,9 +1706,9 @@ impl PatchEditor {
                         }
                     }
                     if ui.input(|i| i.key_pressed(Key::Enter))
-                        && let Some(op) = hits.first()
+                        && let Some(t) = hits.first()
                     {
-                        chosen = Some(op.type_id.clone());
+                        chosen = Some(t.clone());
                     }
                     if ui.input(|i| i.key_pressed(Key::Escape)) {
                         close = true;
@@ -1780,6 +1824,44 @@ mod tests {
         lsr_ops_sig::register(&mut reg);
         assert_eq!(search(&reg, "audio in")[0].type_id, "sig.audio_in");
         assert_eq!(search(&reg, "").len(), reg.len());
+    }
+
+    /// The popup matches once per query and operator list, with the same
+    /// results and order as matching every frame.
+    #[test]
+    fn search_results_are_kept_until_the_query_or_operators_change() {
+        let mut reg = Registry::default();
+        lsr_ops_img::register(&mut reg);
+        let ids = |reg: &Registry, q: &str| -> Vec<String> {
+            search(reg, q).iter().map(|o| o.type_id.clone()).collect()
+        };
+        let mut cache = None;
+        let first = cached_search(&mut cache, &reg, 1, "co").as_ptr();
+        assert_eq!(cached_search(&mut cache, &reg, 1, "co"), ids(&reg, "co"));
+        assert_eq!(
+            cached_search(&mut cache, &reg, 1, "co").as_ptr(),
+            first,
+            "not matched again"
+        );
+        assert_eq!(
+            cached_search(&mut cache, &reg, 1, "blur"),
+            ids(&reg, "blur")
+        );
+        // A network change (a project's own operators come with one).
+        assert_eq!(
+            cached_search(&mut cache, &reg, 2, "audio in"),
+            ids(&reg, "audio in")
+        );
+        // More operators under the same revision.
+        lsr_ops_sig::register(&mut reg);
+        assert_eq!(
+            cached_search(&mut cache, &reg, 2, "audio in"),
+            ids(&reg, "audio in")
+        );
+        assert_eq!(
+            cached_search(&mut cache, &reg, 2, "audio in")[0],
+            "sig.audio_in"
+        );
     }
 
     #[test]
@@ -2076,5 +2158,58 @@ mod tests {
         assert!(blocked[0].describe(engine.network()).contains("getpid"));
         assert!(lsr_py::allow::allows_expr(id, "brightness", own_src));
         lsr_py::allow::clear();
+    }
+
+    /// D8: a node dragged far past the canvas edge (so it would be culled)
+    /// keeps its drag, and the drop lands where the pointer let go.
+    #[test]
+    fn a_node_dragged_off_the_canvas_still_drops() {
+        let Some(mut engine) = crate::project::tests::engine() else {
+            return;
+        };
+        let id = engine.alloc_id();
+        let mut node = Node::new(id, "img.level", "level1");
+        node.pos = [100.0, 100.0];
+        engine.edit("add", [Edit::AddNode { node }]).unwrap();
+        let mut editor = PatchEditor::default();
+        let platform = PlatformInfo::host();
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| editor.ui(ui, &mut engine, &platform))
+                .textures_delta
+                .clear();
+        };
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Inside the node's header, whatever the panel margin.
+        let start = Pos2::new(170.0, 112.0);
+        let far = Pos2::new(-2500.0, 112.0);
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![button(start, true)]);
+        frame(vec![egui::Event::PointerMoved(
+            start + Vec2::new(-20.0, 0.0),
+        )]);
+        frame(vec![egui::Event::PointerMoved(far)]);
+        frame(vec![egui::Event::PointerMoved(far + Vec2::new(-10.0, 0.0))]);
+        let end = far + Vec2::new(-10.0, 0.0);
+        frame(vec![button(end, false)]);
+        frame(vec![]);
+        let pos = engine.network().node(id).unwrap().pos;
+        assert_eq!(
+            pos,
+            [100.0 + (end.x - start.x), 100.0],
+            "dropped where let go"
+        );
+        assert!(editor.drag.is_none(), "the drag ended");
     }
 }

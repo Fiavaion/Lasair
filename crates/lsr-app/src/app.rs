@@ -20,6 +20,15 @@ const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S)
 const SAVE_AS: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 
+/// A file shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileKey {
+    New,
+    Open,
+    Save,
+    SaveAs,
+}
+
 /// Flags shown in the Platform panel so the capability mechanism is visible
 /// before any flagged operator exists (PRD A7, A19).
 const SAMPLE_FLAGS: [&str; 7] = [
@@ -76,10 +85,18 @@ pub struct LasairApp {
     title: String,
     /// The user confirmed quitting with unsaved changes.
     quitting: bool,
+    /// A file shortcut pressed while a text field had focus, and the
+    /// frames to wait before it runs (see `shortcuts`).
+    deferred: Option<(FileKey, u8)>,
     /// UI scale and wire labels, per user (docs/accessibility.md).
     settings: crate::settings::UiSettings,
     /// View > Accessibility.
     accessibility: bool,
+    /// Autosave and crash recovery (off in smoke runs and kiosk mode).
+    autosave: crate::autosave::Autosave,
+    /// A recent project being opened, and `ProjectState::opened` before:
+    /// dropped from the list if it does not open because it is gone.
+    recent_open: Option<(std::path::PathBuf, u64)>,
 }
 
 /// Everything the tabs render, split from the dock so both can be borrowed.
@@ -104,6 +121,8 @@ struct Panels {
     /// MIDI/OSC mappings, learn and OSCQuery.
     control: crate::mappings::Control,
     timeline: crate::timeline::TimelinePanel,
+    /// Undo of the timeline and mappings, in one order with node edits.
+    meta_undo: crate::meta_undo::MetaHistory,
     /// Nodes cooked every frame besides the viewed one (reused).
     extra: Vec<NodeId>,
     /// Recording the viewed image to a movie (FR-S10).
@@ -201,6 +220,14 @@ impl LasairApp {
         // Nothing is allowed until a project's Python is.
         lsr_py::allow::clear();
         lsr_core::writes::clear();
+        // Nobody answers in a smoke run or a show: no autosave, no
+        // recovery. Started with no project, an untitled autosave left by
+        // a crash is offered.
+        let autosave = if smoke.is_some() || shell.kiosk || engine.is_none() {
+            crate::autosave::Autosave::off()
+        } else {
+            crate::autosave::Autosave::user(open.is_none())
+        };
         if let (Some(engine), Some(dir)) = (engine.as_mut(), open) {
             viewed = project.run(engine, Action::OpenDir(dir));
             if shell.allow_python && project.dir.is_some() {
@@ -258,6 +285,7 @@ impl LasairApp {
                 stage: Default::default(),
                 control: crate::mappings::Control::new(oscquery),
                 timeline: Default::default(),
+                meta_undo: Default::default(),
                 extra: Vec::new(),
                 record: Default::default(),
                 outputs: Default::default(),
@@ -273,8 +301,11 @@ impl LasairApp {
             project,
             title: String::new(),
             quitting: false,
+            deferred: None,
             settings,
             accessibility: false,
+            autosave,
+            recent_open: None,
         }
     }
 }
@@ -350,8 +381,9 @@ impl std::fmt::Debug for LasairApp {
 
 impl eframe::App for LasairApp {
     /// Never leave a cloud pod running (and billing) after the app quits,
-    /// and stop the AI Hosts.
+    /// and stop the AI Hosts. A clean quit leaves no autosave behind.
     fn on_exit(&mut self) {
+        self.autosave.finish();
         let sup = lsr_ai::supervisor::Supervisor::global();
         for (pod, e) in lsr_ai::cloud::runpod::stop_all(sup) {
             log::error!("could not stop the Runpod pod {pod}: {e}");
@@ -378,18 +410,16 @@ impl eframe::App for LasairApp {
         self.panels.ai_hosts.frame(ai, opened, &mut self.settings);
         self.python_frame(ui.ctx());
         self.writes_frame(ui.ctx());
+        self.autosave_frame(ui.ctx());
         self.kernels_frame();
         if !self.shell.kiosk {
             egui::Panel::top("menu_bar").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| self.file_menu(ui));
                     ui.menu_button("Edit", |ui| {
-                        let (undo, redo) = self.panels.engine.as_ref().map_or((None, None), |e| {
-                            (
-                                e.history().undo_label().map(str::to_owned),
-                                e.history().redo_label().map(str::to_owned),
-                            )
-                        });
+                        let p = &self.panels;
+                        let (undo, redo) = p.meta_undo.labels(p.engine.as_ref());
+                        let (undo, redo) = (undo.map(str::to_owned), redo.map(str::to_owned));
                         let u = ui.add_enabled(
                             undo.is_some(),
                             egui::Button::new(format!("Undo {}", undo.unwrap_or_default())),
@@ -398,12 +428,13 @@ impl eframe::App for LasairApp {
                             redo.is_some(),
                             egui::Button::new(format!("Redo {}", redo.unwrap_or_default())),
                         );
-                        if let Some(e) = &mut self.panels.engine {
+                        let p = &mut self.panels;
+                        if let Some(e) = &mut p.engine {
                             if u.clicked() {
-                                let _ = e.undo();
+                                p.meta_undo.undo(e, &mut self.project);
                             }
                             if r.clicked() {
-                                let _ = e.redo();
+                                p.meta_undo.redo(e, &mut self.project);
                             }
                         }
                     });
@@ -548,11 +579,21 @@ impl eframe::App for LasairApp {
         let p = &mut self.panels;
         if let Some(engine) = &mut p.engine {
             let (meta, opened) = (&mut self.project.meta, self.project.opened);
-            p.control
-                .frame(ui.ctx(), engine, &mut meta.mappings, &meta.name, opened);
+            p.control.frame(
+                ui.ctx(),
+                engine,
+                &mut meta.mappings,
+                &meta.name,
+                opened,
+                &mut p.meta_undo,
+            );
         }
-        p.control
-            .window(ui.ctx(), p.engine.as_ref(), &mut self.project.meta.mappings);
+        p.control.window(
+            ui.ctx(),
+            p.engine.as_ref(),
+            &mut self.project.meta.mappings,
+            &mut p.meta_undo,
+        );
         let meta = &mut self.project.meta;
         p.models.window(ui.ctx(), &mut meta.ai, &meta.models);
         p.ai_hosts
@@ -565,9 +606,16 @@ impl eframe::App for LasairApp {
         let merged = p.merge.window(ui.ctx(), p.engine.as_ref(), &self.project);
         if let (Some(merged), Some(engine)) = (merged, p.engine.as_mut()) {
             p.merge.status = Some(
-                match crate::merge::apply_to_open(engine, &mut self.project, merged) {
+                match crate::merge::apply_to_open(
+                    engine,
+                    &mut self.project,
+                    merged,
+                    &mut p.meta_undo,
+                ) {
                     Ok(()) => (
-                        "Merged into the open project (Edit > Undo reverts the patch).".into(),
+                        "Merged into the open project (Edit > Undo reverts the mappings and \
+                         timeline, then the patch)."
+                            .into(),
                         false,
                     ),
                     Err(e) => (e, true),
@@ -614,6 +662,36 @@ impl LasairApp {
         }
         if item(ui, "Open Project…", &OPEN) {
             self.request(Action::Open);
+        }
+        let mut pick = None;
+        let mut clear = false;
+        let recent = &self.settings.recent;
+        ui.add_enabled_ui(has_engine && !recent.is_empty(), |ui| {
+            ui.menu_button("Open Recent", |ui| {
+                for dir in recent {
+                    let name = dir
+                        .file_name()
+                        .map_or_else(|| dir.to_string_lossy(), |n| n.to_string_lossy());
+                    // No look at the disk while drawing: a folder that is
+                    // gone fails to open, and then leaves the list.
+                    if ui
+                        .button(name)
+                        .on_hover_text(dir.display().to_string())
+                        .clicked()
+                    {
+                        pick = Some(dir.clone());
+                    }
+                }
+                ui.separator();
+                clear = ui.button("Clear Recent").clicked();
+            });
+        });
+        if let Some(dir) = pick {
+            self.recent_open = Some((dir.clone(), self.project.opened));
+            self.request(Action::OpenDir(dir));
+        }
+        if clear {
+            self.settings.clear_recent();
         }
         ui.separator();
         if item(ui, "Save", &SAVE) {
@@ -705,6 +783,11 @@ impl LasairApp {
         if let Some(view) = self.project.poll(engine, |e| control.stored_values(e)) {
             self.show_loaded(Some(view));
         }
+        // An untitled project was saved first: now do what was asked.
+        if let Some(action) = self.project.take_after_save() {
+            self.finish(ctx, action);
+            return;
+        }
         let engine = self.panels.engine.as_mut().expect("checked above");
         let sovereign = self.panels.ai_hosts.sovereign(&self.project.meta.ai);
         let title = self.project.title(Some(engine), sovereign);
@@ -725,14 +808,15 @@ impl LasairApp {
             return;
         };
         let name = self.project.meta.name.clone();
-        let can_save = self.project.dir.is_some();
+        // An untitled project asks where to save first.
+        let titled = self.project.dir.is_some();
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("discard_changes")).show(ctx, |ui| {
             ui.heading("Unsaved changes");
             ui.label(format!("“{name}” has changes that are not saved."));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if can_save && ui.button("Save").clicked() {
+                if ui.button(if titled { "Save" } else { "Save…" }).clicked() {
                     choice = Some(true);
                 }
                 if ui.button("Discard changes").clicked() {
@@ -750,6 +834,12 @@ impl LasairApp {
             return;
         };
         if save {
+            if !titled {
+                // The folder dialog answers later: `action` waits for it.
+                self.project.confirm = None;
+                self.project.save_then(action);
+                return;
+            }
             self.save();
             if self
                 .project
@@ -761,6 +851,11 @@ impl LasairApp {
                 return;
             }
         }
+        self.finish(ctx, action);
+    }
+
+    /// Carries out `action` once unsaved changes are saved or given up.
+    fn finish(&mut self, ctx: &egui::Context, action: Action) {
         if action == Action::Quit {
             self.project.confirm = None;
             self.quitting = true;
@@ -802,6 +897,7 @@ impl LasairApp {
         let Some(reload) = engine.extend(|r, l| kernels.poll(r, l)) else {
             return;
         };
+        engine.operators_changed();
         let (edits, notes) = lsr_ops_pnt::project::stale_edits(engine.network(), engine.registry());
         let mut message = match reload.errors.first() {
             Some(e) => (e.to_string(), true),
@@ -823,6 +919,7 @@ impl LasairApp {
             // The watcher thread read the files; this applies them (no disk).
             && let Some(reload) = engine.extend(|r, l| python.poll(r, l))
         {
+            engine.operators_changed();
             let (edits, notes) = lsr_py::ops::stale_edits(engine.network(), engine.registry());
             let mut message = match reload.errors.first() {
                 Some(e) => (e.to_string(), true),
@@ -984,6 +1081,90 @@ impl LasairApp {
         self.project.write_ask = false;
     }
 
+    /// Autosave (`crate::autosave`), the recent projects, and the offer to
+    /// recover what a crash left unsaved. The autosave is written on a
+    /// worker thread: this only builds it. Recovered content goes through
+    /// the same Python, file-write and AI approvals as an opened project.
+    fn autosave_frame(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if let Some(dir) = self.autosave.track(&self.project, now) {
+            self.settings.add_recent(&dir);
+        }
+        // A recent project that did not open (once any "unsaved changes?"
+        // is answered): gone from the disk, so gone from the list. One
+        // look at the disk, after the open failed, never while drawing.
+        if self.project.confirm.is_none()
+            && let Some((dir, opened)) = self.recent_open.take()
+            && self.project.opened == opened
+            && !dir.exists()
+        {
+            self.settings.remove_recent(&dir);
+        }
+        let Some(engine) = &mut self.panels.engine else {
+            return;
+        };
+        self.autosave.poll(&mut self.project);
+        let control = &self.panels.control;
+        self.autosave
+            .tick(now, engine, &mut self.project, |e| control.stored_values(e));
+        if let Some(wake) = self.autosave.wake(now) {
+            ctx.request_repaint_after(wake);
+        }
+        // One question at a time: the others first.
+        let p = &self.project;
+        if p.python_ask || p.write_ask || p.confirm.is_some() {
+            return;
+        }
+        let Some(found) = &self.autosave.offer else {
+            return;
+        };
+        let name = match &found.source {
+            crate::autosave::Source::Project(_) => &p.meta.name,
+            crate::autosave::Source::Session(_) => &found.project.name,
+        };
+        let question = found.question(name);
+        let mut recover = None;
+        // Closing without an answer is not one: the dialog stays.
+        egui::Modal::new(egui::Id::unique("recover_autosave")).show(ctx, |ui| {
+            ui.heading("Recover unsaved changes?");
+            ui.label(question);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Recover").clicked() {
+                    recover = Some(true);
+                }
+                if ui.button("Discard").clicked() {
+                    recover = Some(false);
+                }
+            });
+        });
+        let Some(recover) = recover else { return };
+        let Some(found) = self.autosave.offer.take() else {
+            return;
+        };
+        let answer = if !recover {
+            crate::autosave::Answer::Discard
+        } else {
+            match self.project.recover(engine, found.project.clone()) {
+                Ok(view) => {
+                    self.autosave.answered(
+                        found,
+                        crate::autosave::Answer::Recovered,
+                        &self.project,
+                        now,
+                    );
+                    self.show_loaded(view);
+                    return;
+                }
+                Err(e) => {
+                    self.project.message = Some((format!("Could not recover: {e}"), true));
+                    crate::autosave::Answer::Keep
+                }
+            }
+        };
+        self.autosave.answered(found, answer, &self.project, now);
+    }
+
     /// The textport's parameter changes, applied here as undoable edits,
     /// and its output (docs/textport.md). Never waits for Python.
     fn textport_frame(&mut self, ctx: &egui::Context) {
@@ -1018,20 +1199,55 @@ impl LasairApp {
         if let Some(forward) = f6 {
             self.dock.focus_next_area(ui.ctx(), forward);
         }
-        // A focused text field keeps its own undo and Ctrl/Cmd keys; any
-        // other focused control (a button, the canvas) does not take them.
-        if self.panels.engine.is_none() || ui.ctx().text_edit_focused() {
+        if self.panels.engine.is_none() {
             return;
         }
-        // Longer shortcuts first: Cmd+Shift+S also matches Cmd+S.
-        if ui.input_mut(|i| i.consume_shortcut(&SAVE_AS)) {
-            self.project.save_as();
-        } else if ui.input_mut(|i| i.consume_shortcut(&SAVE)) {
-            self.save();
-        } else if ui.input_mut(|i| i.consume_shortcut(&OPEN)) {
-            self.request(Action::Open);
-        } else if ui.input_mut(|i| i.consume_shortcut(&NEW)) {
-            self.request(Action::New);
+        // The file shortcuts work wherever the focus is. Longer shortcuts
+        // first: Cmd+Shift+S also matches Cmd+S.
+        let pressed = ui.input_mut(|i| {
+            if i.consume_shortcut(&SAVE_AS) {
+                Some(FileKey::SaveAs)
+            } else if i.consume_shortcut(&SAVE) {
+                Some(FileKey::Save)
+            } else if i.consume_shortcut(&OPEN) {
+                Some(FileKey::Open)
+            } else if i.consume_shortcut(&NEW) {
+                Some(FileKey::New)
+            } else {
+                None
+            }
+        });
+        let typing = ui.ctx().text_edit_focused();
+        let run = match (pressed, self.deferred.take()) {
+            // A text field holds what was typed until it loses focus: take
+            // the focus away and act a frame later, so a save includes it.
+            (Some(key), _) if typing => {
+                if let Some(id) = ui.ctx().memory(|m| m.focused()) {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(id));
+                }
+                self.deferred = Some((key, 1));
+                ui.ctx().request_repaint();
+                None
+            }
+            (Some(key), _) | (None, Some((key, 0))) => Some(key),
+            (None, Some((key, frames))) => {
+                self.deferred = Some((key, frames - 1));
+                ui.ctx().request_repaint();
+                None
+            }
+            (None, None) => None,
+        };
+        match run {
+            Some(FileKey::SaveAs) => self.project.save_as(),
+            Some(FileKey::Save) => self.save(),
+            Some(FileKey::Open) => self.request(Action::Open),
+            Some(FileKey::New) => self.request(Action::New),
+            None => {}
+        }
+        // A focused text field keeps its own undo and redo keys; any other
+        // focused control (a button, the canvas) does not take them.
+        if typing {
+            return;
         }
         let Some(engine) = &mut self.panels.engine else {
             return;
@@ -1040,10 +1256,11 @@ impl LasairApp {
         let redo = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
         let redo_y = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
         // Check the longer shortcut first: Cmd+Shift+Z also matches Cmd+Z.
+        let history = &mut self.panels.meta_undo;
         if ui.input_mut(|i| i.consume_shortcut(&redo) || i.consume_shortcut(&redo_y)) {
-            let _ = engine.redo();
+            history.redo(engine, &mut self.project);
         } else if ui.input_mut(|i| i.consume_shortcut(&undo)) {
-            let _ = engine.undo();
+            history.undo(engine, &mut self.project);
         }
     }
 
@@ -1099,7 +1316,9 @@ impl LasairApp {
         let viewed = p.viewed;
         p.time = self.start.elapsed().as_secs_f64();
         let (tl, opened) = (&mut self.project.meta.timeline, self.project.opened);
-        p.timeline.frame(engine, tl, opened, p.time);
+        p.timeline
+            .frame(engine, tl, opened, p.time, &mut p.meta_undo);
+        p.meta_undo.end_frame(ctx, engine);
         let deck = p.stage.frame(engine, p.time);
         p.extra.clear();
         p.extra.extend(deck);

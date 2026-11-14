@@ -6,6 +6,12 @@
 //! `timeline.toml`, with the chased clock and the Stage mode). Its
 //! [`Player`] ticks once per frame before the cook and applies tracks as
 //! live values (`Engine::set_live`); stopping clears those it still owns.
+//!
+//! Each edit is an undo step ([`MetaHistory`]): the panel labels the change
+//! where it is made and records it when it writes the project; a drag or
+//! typing in one field carries a [`Gesture`], so it is one step. Undo,
+//! redo and Merge replace the project's timeline, and the panel then takes
+//! it back in.
 
 use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use lsr_core::graph::NodeId;
@@ -16,6 +22,8 @@ use lsr_io::timecode::Timecode;
 use lsr_timeline::{ChaseState, ClockSource, PlayState, Player};
 use serde_json::Value;
 
+use crate::meta_undo::{Gesture, MetaHistory};
+
 const GUTTER: f32 = 170.0;
 const RULER: f32 = 22.0;
 const LANE: f32 = 18.0;
@@ -25,14 +33,20 @@ const PLAYHEAD: Color32 = Color32::from_rgb(240, 90, 70);
 const MARKER: Color32 = Color32::from_rgb(240, 190, 70);
 const CUE: Color32 = Color32::from_rgb(90, 180, 240);
 
+/// An edit waiting to be written to the project: its undo label, and the
+/// gesture it belongs to.
+type Change = (&'static str, Option<Gesture>);
+
 /// The Timeline tab's state.
 #[derive(Debug)]
 pub struct TimelinePanel {
     doc: TimelineDoc,
     player: Option<Player>,
-    /// Bumped by every edit of `doc`; written to the project when it moves.
-    revision: u64,
-    written: u64,
+    /// The last edit of `doc` this frame; written to the project (and
+    /// recorded as an undo step) when set.
+    change: Option<Change>,
+    /// `MetaHistory::timeline_restored` last seen.
+    restored: u64,
     /// The project (`ProjectState::opened`) the document belongs to.
     opened: Option<u64>,
     /// Network shape the player was bound at (node count, ID sum).
@@ -56,8 +70,8 @@ impl Default for TimelinePanel {
         Self {
             doc: TimelineDoc::default(),
             player: None,
-            revision: 0,
-            written: 0,
+            change: None,
+            restored: 0,
             opened: None,
             bound: (0, 0),
             zoom: 40.0,
@@ -79,14 +93,15 @@ fn fingerprint(engine: &Engine) -> (usize, u64) {
 
 impl TimelinePanel {
     /// Once per frame, before the cook: follows project changes, writes
-    /// edits to the project's timeline, and ticks the player at local time
-    /// `now` (seconds).
+    /// edits to the project's timeline (each an undo step in `history`),
+    /// and ticks the player at local time `now` (seconds).
     pub fn frame(
         &mut self,
         engine: &mut Engine,
         project: &mut Option<TimelineDoc>,
         opened: u64,
         now: f64,
+        history: &mut MetaHistory,
     ) {
         if self.opened != Some(opened) {
             // Another project: its values go, its timeline comes in.
@@ -96,13 +111,24 @@ impl TimelinePanel {
             *self = Self {
                 doc: project.clone().unwrap_or_default(),
                 opened: Some(opened),
+                restored: history.timeline_restored(),
                 zoom: self.zoom,
                 ..Self::default()
             };
         }
-        if self.revision != self.written {
-            *project = Some(self.doc.clone());
-            self.written = self.revision;
+        if self.restored != history.timeline_restored() {
+            // Undo, redo or Merge replaced it: take it back in.
+            self.restored = history.timeline_restored();
+            self.doc = project.clone().unwrap_or_default();
+            self.change = None;
+            self.selected = None;
+            if let Some(p) = &mut self.player {
+                p.rebind(self.doc.clone(), engine);
+            }
+        }
+        if let Some((label, gesture)) = self.change.take() {
+            let before = project.replace(self.doc.clone());
+            history.timeline_changed(label, gesture, before, project);
             if let Some(p) = &mut self.player {
                 p.rebind(self.doc.clone(), engine);
             }
@@ -135,9 +161,11 @@ impl TimelinePanel {
             .is_some_and(|p| p.transport.state() == PlayState::Playing)
     }
 
-    fn edited(&mut self) {
+    /// `doc` was edited: put it in order, and write it to the project as
+    /// the undo step `label` (merging while `gesture` goes on).
+    fn edited(&mut self, label: &'static str, gesture: Option<Gesture>) {
         self.doc.canonicalize();
-        self.revision += 1;
+        self.change = Some((label, gesture));
     }
 
     fn time(&self) -> f64 {
@@ -220,10 +248,10 @@ impl TimelinePanel {
                 p.transport.looping = looping;
                 if looping && self.doc.loop_region.is_none() {
                     self.doc.loop_region = Some([0.0, self.doc.length.min(8.0)]);
-                    self.revision += 1;
+                    self.change = Some(("Loop", None));
                 } else if !looping {
                     self.doc.loop_region = None;
-                    self.revision += 1;
+                    self.change = Some(("Loop", None));
                 }
             }
             if let Some([a, b]) = &mut self.doc.loop_region {
@@ -240,7 +268,7 @@ impl TimelinePanel {
                         .suffix(" s"),
                 );
                 if ra.changed() || rb.changed() {
-                    self.revision += 1;
+                    self.change = Some(("Loop region", Some(("loop region", 0))));
                 }
             }
             ui.label("Length");
@@ -253,7 +281,7 @@ impl TimelinePanel {
                 )
                 .changed()
             {
-                self.revision += 1;
+                self.change = Some(("Timeline length", Some(("length", 0))));
             }
             ui.separator();
             // Stage mode and clock are saved in the document; the player
@@ -273,7 +301,7 @@ impl TimelinePanel {
                 });
             if follow != self.doc.follow_stage {
                 self.doc.follow_stage = follow;
-                self.revision += 1;
+                self.change = Some(("Stage mode", None));
             }
             ui.separator();
             // Clock: the local clock, or a Timecode In node (MTC or LTC).
@@ -318,7 +346,7 @@ impl TimelinePanel {
             {
                 let offset = self.doc.clock.map_or(0.0, |k| k.offset);
                 self.doc.clock = c.map(|node| TimecodeClock { node, offset });
-                self.revision += 1;
+                self.change = Some(("Timeline clock", None));
             }
             if p.transport.clock == ClockSource::Timecode
                 && let Some(clock) = &mut self.doc.clock
@@ -340,7 +368,7 @@ impl TimelinePanel {
                     .on_hover_text("Timeline time = timecode + offset")
                     .changed()
                 {
-                    self.revision += 1;
+                    self.change = Some(("Clock offset", Some(("clock offset", 0))));
                 }
             }
         });
@@ -393,7 +421,7 @@ impl TimelinePanel {
                         let fps = self.doc.fps;
                         let track = self.doc.track_mut(node.id, &param, comp);
                         let k = track.set_key(snap(t, fps), v);
-                        self.edited();
+                        self.edited("Add key", None);
                         let ti = self.doc.tracks.iter().position(|tr| {
                             tr.node == node.id && tr.param == param && tr.component == comp
                         });
@@ -416,7 +444,7 @@ impl TimelinePanel {
                     t: snap(t, self.doc.fps),
                     name: format!("Marker {id}"),
                 });
-                self.edited();
+                self.edited("Add marker", None);
             }
             for (label, at) in [("Cue", Some(snap(t, self.doc.fps))), ("Manual cue", None)] {
                 if ui
@@ -432,7 +460,7 @@ impl TimelinePanel {
                         when: None,
                         actions: Vec::new(),
                     });
-                    self.edited();
+                    self.edited("Add cue", None);
                     self.cue = self.doc.cues.iter().position(|c| c.id == id);
                 }
             }
@@ -771,20 +799,26 @@ impl TimelinePanel {
                 let at = keys.partition_point(|o| o.t < t);
                 keys.insert(at, k);
                 self.selected = Some((ti, at));
-                self.edited();
+                self.edited("Move key", Some(("move key", ti as u64)));
             }
         }
         if let Some((ti, ki, what)) = menu {
-            match what {
-                Some(i) => self.doc.tracks[ti].keys[ki].interp = i,
-                None => self.delete_key(ti, ki),
-            }
-            self.edited();
+            let label = match what {
+                Some(i) => {
+                    self.doc.tracks[ti].keys[ki].interp = i;
+                    "Key curve"
+                }
+                None => {
+                    self.delete_key(ti, ki);
+                    "Delete key"
+                }
+            };
+            self.edited(label, None);
         }
         if let Some(ti) = remove_track {
             self.doc.tracks.remove(ti);
             self.selected = None;
-            self.edited();
+            self.edited("Delete track", None);
         }
         let delete = bg.hovered()
             && !ui.ctx().egui_wants_keyboard_input()
@@ -792,7 +826,7 @@ impl TimelinePanel {
                 .input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace));
         if delete && let Some((ti, ki)) = self.selected {
             self.delete_key(ti, ki);
-            self.edited();
+            self.edited("Delete key", None);
         }
         // Clicking empty space in the track area scrubs there.
         if bg.clicked()
@@ -875,13 +909,13 @@ impl TimelinePanel {
             keys[ki] = edit;
             keys.sort_by(|a, b| a.t.total_cmp(&b.t));
             self.selected = keys.iter().position(|o| *o == edit).map(|i| (ti, i));
-            self.edited();
+            self.edited("Edit key", Some(("edit key", ti as u64)));
         }
     }
 
     fn cues_ui(&mut self, ui: &mut Ui, engine: &Engine, selected: Option<NodeId>) {
         let mut remove = None;
-        let mut changed = false;
+        let mut change: Option<Change> = None;
         let player = self.player.as_ref();
         for (i, c) in self.doc.cues.iter_mut().enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -906,9 +940,12 @@ impl TimelinePanel {
                 {
                     self.cue = if self.cue == Some(i) { None } else { Some(i) };
                 }
-                changed |= ui
+                if ui
                     .add(egui::TextEdit::singleline(&mut c.name).desired_width(110.0))
-                    .changed();
+                    .changed()
+                {
+                    change = Some(("Rename cue", Some(("cue name", c.id))));
+                }
                 let mut timed = c.t.is_some();
                 if ui
                     .checkbox(&mut timed, "at")
@@ -916,17 +953,19 @@ impl TimelinePanel {
                     .changed()
                 {
                     c.t = timed.then_some(0.0);
-                    changed = true;
+                    change = Some(("Cue time", None));
                 }
-                if let Some(t) = &mut c.t {
-                    changed |= ui
+                if let Some(t) = &mut c.t
+                    && ui
                         .add(
                             egui::DragValue::new(t)
                                 .speed(0.05)
                                 .range(0.0..=f64::MAX)
                                 .suffix(" s"),
                         )
-                        .changed();
+                        .changed()
+                {
+                    change = Some(("Cue time", Some(("cue time", c.id))));
                 }
                 let mut when = c.when.clone().unwrap_or_default();
                 let r = ui
@@ -938,7 +977,7 @@ impl TimelinePanel {
                     .on_hover_text("A condition in the native expression subset; empty: none");
                 if r.changed() {
                     c.when = (!when.trim().is_empty()).then_some(when);
-                    changed = true;
+                    change = Some(("Cue condition", Some(("cue when", c.id))));
                 }
                 if let Some(e) = player.and_then(|p| p.timeline().cue_error(i)) {
                     ui.colored_label(Color32::from_rgb(230, 80, 80), e);
@@ -956,10 +995,10 @@ impl TimelinePanel {
         if let Some(i) = remove {
             self.doc.cues.remove(i);
             self.cue = None;
-            changed = true;
+            change = Some(("Delete cue", None));
         }
-        if changed {
-            self.edited();
+        if let Some((label, gesture)) = change {
+            self.edited(label, gesture);
         }
         let Some(ci) = self.cue.filter(|c| *c < self.doc.cues.len()) else {
             if self.doc.cues.is_empty() {
@@ -1002,7 +1041,7 @@ impl TimelinePanel {
         }
         if let Some(ai) = remove_action {
             self.doc.cues[ci].actions.remove(ai);
-            self.edited();
+            self.edited("Delete cue action", None);
         }
         ui.horizontal_wrapped(|ui| {
             let pick = self.pick.clone().filter(|(_, c)| c.is_none());
@@ -1021,7 +1060,7 @@ impl TimelinePanel {
                     } else {
                         CueAction::Set { node, param, value }
                     });
-                    self.edited();
+                    self.edited("Add cue action", None);
                 }
             }
             ui.separator();
@@ -1049,14 +1088,14 @@ impl TimelinePanel {
                     Some(_) => {}
                     None => actions.push(CueAction::Launch { layers: vec![layer], slot }),
                 }
-                self.edited();
+                self.edited("Add cue action", None);
             }
         });
     }
 
     fn markers_ui(&mut self, ui: &mut Ui) {
         let mut remove = None;
-        let mut changed = false;
+        let mut change: Option<Change> = None;
         let mut jump = None;
         for (i, m) in self.doc.markers.iter_mut().enumerate() {
             ui.horizontal(|ui| {
@@ -1067,17 +1106,23 @@ impl TimelinePanel {
                 {
                     jump = Some(m.t);
                 }
-                changed |= ui
+                if ui
                     .add(egui::TextEdit::singleline(&mut m.name).desired_width(140.0))
-                    .changed();
-                changed |= ui
+                    .changed()
+                {
+                    change = Some(("Rename marker", Some(("marker name", m.id))));
+                }
+                if ui
                     .add(
                         egui::DragValue::new(&mut m.t)
                             .speed(0.05)
                             .range(0.0..=f64::MAX)
                             .suffix(" s"),
                     )
-                    .changed();
+                    .changed()
+                {
+                    change = Some(("Move marker", Some(("marker time", m.id))));
+                }
                 if ui
                     .small_button("Delete")
                     .on_hover_text("Delete marker")
@@ -1089,10 +1134,10 @@ impl TimelinePanel {
         }
         if let Some(i) = remove {
             self.doc.markers.remove(i);
-            changed = true;
+            change = Some(("Delete marker", None));
         }
-        if changed {
-            self.edited();
+        if let Some((label, gesture)) = change {
+            self.edited(label, gesture);
         }
         if let Some(t) = jump {
             self.seek(t);
@@ -1145,5 +1190,64 @@ mod tests {
         assert_eq!(clock(75.0), "1:15");
         assert_eq!(clock(2.5), "0:02.5");
         assert_eq!(snap(1.0 / 60.0 + 0.003, 60.0), 1.0 / 60.0);
+    }
+
+    /// Panel edits reach the project as undo steps (a drag as one); undo
+    /// and redo reach the panel, and undoing back to the saved state is
+    /// clean again.
+    #[test]
+    fn undo_reaches_the_panel() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Engine,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, 0.0, h);
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h);
+        assert_eq!(state.meta.timeline, None, "nothing written unedited");
+
+        panel
+            .doc
+            .track_mut(NodeId(7), "gain", None)
+            .set_key(1.0, 0.5);
+        panel.edited("Add key", None);
+        frame(&mut panel, &mut e, &mut state, &mut h);
+        assert!(state.dirty(&e));
+        let keyed = state.meta.timeline.clone();
+        for len in [20.0, 30.0, 40.0] {
+            panel.doc.length = len;
+            panel.change = Some(("Timeline length", Some(("length", 0))));
+            frame(&mut panel, &mut e, &mut state, &mut h);
+        }
+        h.seal();
+        assert_eq!(h.labels(Some(&e)).0, Some("Timeline length"));
+
+        assert!(h.undo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h);
+        assert_eq!(state.meta.timeline, keyed, "the drag in one step");
+        assert_eq!(Some(&panel.doc), keyed.as_ref(), "the panel follows");
+        assert!(h.undo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h);
+        assert!(panel.doc.tracks.is_empty());
+        assert!(!state.dirty(&e), "back to the saved state");
+
+        assert!(h.redo(&mut e, &mut state));
+        assert!(h.redo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h);
+        assert_eq!(panel.doc.length, 40.0);
+        assert_eq!(panel.doc.tracks.len(), 1);
+        // An edit after the restore builds on it.
+        panel.doc.tracks.clear();
+        panel.edited("Delete track", None);
+        frame(&mut panel, &mut e, &mut state, &mut h);
+        assert_eq!(state.meta.timeline.as_ref().unwrap().length, 40.0);
+        assert!(state.meta.timeline.as_ref().unwrap().tracks.is_empty());
     }
 }

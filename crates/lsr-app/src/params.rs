@@ -373,36 +373,38 @@ fn bind_widget(
             format!("{n}:{}", r.channel)
         }
     };
-    let mut options: Vec<ChannelRef> = Vec::new();
-    for n in net.nodes() {
-        let is_sig = engine
-            .registry()
-            .get(&n.type_id)
-            .is_some_and(|s| s.outputs.iter().any(|o| o.wire == WireType::Sig));
-        if !is_sig || n.id == node {
-            continue;
-        }
-        let channels = engine.channels(n.id).filter(|c| !c.is_empty());
-        // A vector can follow the whole node: channel i drives component i.
-        if vector || channels.is_none() {
-            options.push(ChannelRef {
-                node: n.id,
-                channel: String::new(),
-            });
-        }
-        if let Some(c) = channels {
-            options.extend(c.names().map(|ch| ChannelRef {
-                node: n.id,
-                channel: ch.to_owned(),
-            }));
-        }
-    }
     let mut chosen = current.cloned();
     let text = current.map_or_else(|| "bind…".to_owned(), label);
     egui::ComboBox::from_id_salt(("lsr-bind", node.0, &p.name))
         .selected_text(text)
         .width(110.0)
+        // Listed only while the menu is open: every SIG node's channels,
+        // for each parameter, would otherwise be gathered every frame.
         .show_ui(ui, |ui| {
+            let mut options: Vec<ChannelRef> = Vec::new();
+            for n in net.nodes() {
+                let is_sig = engine
+                    .registry()
+                    .get(&n.type_id)
+                    .is_some_and(|s| s.outputs.iter().any(|o| o.wire == WireType::Sig));
+                if !is_sig || n.id == node {
+                    continue;
+                }
+                let channels = engine.channels(n.id).filter(|c| !c.is_empty());
+                // A vector can follow the whole node: channel i drives component i.
+                if vector || channels.is_none() {
+                    options.push(ChannelRef {
+                        node: n.id,
+                        channel: String::new(),
+                    });
+                }
+                if let Some(c) = channels {
+                    options.extend(c.names().map(|ch| ChannelRef {
+                        node: n.id,
+                        channel: ch.to_owned(),
+                    }));
+                }
+            }
             ui.selectable_value(&mut chosen, None, "none");
             for o in &options {
                 ui.selectable_value(&mut chosen, Some(o.clone()), label(o));

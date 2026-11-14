@@ -73,6 +73,10 @@ pub struct ProjectState {
     pub meta: Project,
     /// The network as last opened or saved.
     saved: Network,
+    /// Whether the network differed from `saved` at an engine revision:
+    /// the comparison walks the whole network, so it runs once per change,
+    /// not once per frame. Cleared whenever `saved` is replaced.
+    net_dirty: std::cell::Cell<Option<(u64, bool)>>,
     /// The mappings as last opened or saved.
     saved_mappings: lsr_format::Mappings,
     /// The timeline as last opened or saved.
@@ -82,6 +86,10 @@ pub struct ProjectState {
     dialog: Option<Dialog>,
     /// An action waiting for "discard unsaved changes?".
     pub confirm: Option<Action>,
+    /// What to do once the Save As dialog of an untitled project has
+    /// saved it (the user chose Save when asked about unsaved changes).
+    /// Dropped when the dialog is cancelled or the save fails.
+    after_save: Option<Action>,
     /// The last result to show the user: (text, is an error).
     pub message: Option<(String, bool)>,
     /// The open project's Python operators (`ops/*.py`, docs/python-ops.md).
@@ -103,6 +111,9 @@ pub struct ProjectState {
     /// Counts projects opened or started; the textport starts afresh when
     /// it changes.
     pub opened: u64,
+    /// Counts successful saves of this project; autosave removes its copy
+    /// when it changes (`crate::autosave`).
+    pub saves: u64,
 }
 
 impl ProjectState {
@@ -125,11 +136,13 @@ impl ProjectState {
             dir: None,
             meta: Project::new("Untitled"),
             saved: net.clone(),
+            net_dirty: Default::default(),
             saved_mappings: Default::default(),
             saved_timeline: None,
             saved_ai: Default::default(),
             dialog: None,
             confirm: None,
+            after_save: None,
             message: None,
             python: None,
             python_ask: false,
@@ -139,11 +152,21 @@ impl ProjectState {
             comfy: None,
             comfy_import: None,
             opened: 0,
+            saves: 0,
         }
     }
 
     pub fn dirty(&self, engine: &Engine) -> bool {
-        *engine.network() != self.saved
+        let revision = engine.revision();
+        let network = match self.net_dirty.get() {
+            Some((at, dirty)) if at == revision => dirty,
+            _ => {
+                let dirty = *engine.network() != self.saved;
+                self.net_dirty.set(Some((revision, dirty)));
+                dirty
+            }
+        };
+        network
             || self.meta.mappings != self.saved_mappings
             || self.meta.timeline != self.saved_timeline
             || self.meta.ai != self.saved_ai.0
@@ -215,6 +238,7 @@ impl ProjectState {
                     comfy,
                 }) => {
                     self.saved = engine.network().clone();
+                    self.net_dirty.set(None);
                     self.message = Some((format!("Opened {}", dir.display()), false));
                     if let Some(e) = comfy.errors().first() {
                         self.message = Some((e.to_string(), true));
@@ -259,6 +283,26 @@ impl ProjectState {
         }
     }
 
+    /// Asks where to save and, once that save succeeds, hands `action`
+    /// back through [`Self::take_after_save`] (quit, new or open on an
+    /// untitled project with unsaved changes).
+    pub fn save_then(&mut self, action: Action) {
+        if self.dialog.is_none() {
+            self.save_as();
+            self.after_save = Some(action);
+        }
+    }
+
+    /// The action waiting for a save, once that save is done: `None`
+    /// while the dialog is open, and for good if it was cancelled or the
+    /// save failed.
+    pub fn take_after_save(&mut self) -> Option<Action> {
+        if self.dialog.is_some() {
+            return None;
+        }
+        self.after_save.take()
+    }
+
     /// Asks where to save, then saves there.
     pub fn save_as(&mut self) {
         if self.dialog.is_some() {
@@ -293,10 +337,12 @@ impl ProjectState {
                     return;
                 }
                 self.saved = engine.network().clone();
+                self.net_dirty.set(None);
                 self.saved_mappings = self.meta.mappings.clone();
                 self.saved_timeline = self.meta.timeline.clone();
                 self.saved_ai = (self.meta.ai.clone(), self.meta.models.clone());
                 self.dir = Some(dir.to_owned());
+                self.saves += 1;
                 self.message = Some((format!("Saved {}", dir.display()), false));
             }
             Err(e) => self.message = Some((e, true)),
@@ -389,7 +435,11 @@ impl ProjectState {
             Err(TryRecvError::Disconnected) => None,
         };
         self.dialog = None;
-        let path = picked?;
+        let Some(path) = picked else {
+            // Cancelled: whatever waited for this save does not happen.
+            self.after_save = None;
+            return None;
+        };
         if open {
             self.run(engine, Action::OpenDir(path))
         } else {
@@ -399,6 +449,17 @@ impl ProjectState {
             } else {
                 path.with_extension(lsr_format::EXTENSION)
             };
+            if !can_hold_project(&dir) {
+                self.after_save = None;
+                self.message = Some((
+                    format!(
+                        "{} already holds other files: choose a new name or an existing project",
+                        dir.display()
+                    ),
+                    true,
+                ));
+                return None;
+            }
             if self.dir.is_none() || self.meta.name == "Untitled" {
                 self.meta.name = dir
                     .file_stem()
@@ -411,6 +472,7 @@ impl ProjectState {
                 if !edits.is_empty()
                     && let Err(e) = engine.edit("Save As: absolute media paths", edits)
                 {
+                    self.after_save = None;
                     self.message = Some((e.to_string(), true));
                     return None;
                 }
@@ -418,12 +480,55 @@ impl ProjectState {
             }
             let store = store(engine);
             self.save_to(engine, &dir, store);
+            if self.dir.as_deref() != Some(dir.as_path()) || self.dirty(engine) {
+                // Not saved: stay in the project.
+                self.after_save = None;
+            }
             None
         }
     }
 }
 
 impl ProjectState {
+    /// Installs an autosave (`crate::autosave`): its network, mappings,
+    /// timeline, `[ai]`, models and resolution, as the open project's
+    /// unsaved changes. The project folder and the saved state stay as
+    /// they are, so Save writes to the same folder. Nothing is allowed by
+    /// this: Python not on the allow-list asks again, file writes stay
+    /// behind `lsr_core::writes`, and the AI Hosts panel sees `[ai]`
+    /// change as a project's settings, not the user's. Returns the node to
+    /// view.
+    pub(crate) fn recover(
+        &mut self,
+        engine: &mut Engine,
+        mut autosaved: Project,
+    ) -> Result<Option<NodeId>, String> {
+        let net = autosaved
+            .networks
+            .remove(lsr_format::MAIN)
+            .ok_or("the autosave has no main network")?;
+        engine.load(net).map_err(|e| e.to_string())?;
+        let [w, h] = autosaved.resolution;
+        engine.set_resolution(w, h);
+        if self.dir.is_none() {
+            self.meta.name = autosaved.name;
+            self.meta.description = autosaved.description;
+        }
+        self.meta.resolution = autosaved.resolution;
+        self.meta.mappings = autosaved.mappings;
+        self.meta.timeline = autosaved.timeline;
+        self.meta.ai = autosaved.ai;
+        self.meta.models = autosaved.models;
+        self.python_ask = must_ask(self.python.as_ref(), &blocked_python(engine));
+        // The panels take the recovered timeline and mappings afresh.
+        self.opened += 1;
+        self.message = Some((
+            "Recovered the unsaved changes: save to keep them".into(),
+            false,
+        ));
+        Ok(output_node(engine))
+    }
+
     /// Imports `file` into the project at `dir` on its own thread.
     fn start_comfy_import(&mut self, file: PathBuf, dir: PathBuf) {
         let (tx, rx) = channel();
@@ -625,11 +730,38 @@ pub fn open(engine: &mut Engine, dir: &Path) -> Result<Opened, String> {
     })
 }
 
+/// Whether a project may be saved to `dir`: it does not exist, is empty or
+/// is a project already. Saving removes network files that are not the
+/// project's, so it never goes into a folder of something else.
+fn can_hold_project(dir: &Path) -> bool {
+    match std::fs::read_dir(dir) {
+        Ok(mut entries) => dir.join("project.toml").is_file() || entries.next().is_none(),
+        Err(_) => true,
+    }
+}
+
 /// Saves `engine`'s network as the project at `dir`. Paths to files inside
 /// the folder are written relative to it, with `/`, so the project can be
 /// moved or opened on another OS.
 pub fn save(engine: &Engine, meta: &Project, dir: &Path, store: &[Edit]) -> Result<(), String> {
-    let mut net = portable_paths(engine, dir);
+    let project = snapshot(engine, meta, Some(dir), store)?;
+    lsr_format::save(dir, &project).map_err(|e| e.to_string())
+}
+
+/// The project a save of `engine` and `meta` writes, without writing it:
+/// paths relative to the project folder `dir` (kept as they are without
+/// one), and `store` applied to the copy only. Autosave writes it
+/// elsewhere on a worker thread.
+pub(crate) fn snapshot(
+    engine: &Engine,
+    meta: &Project,
+    dir: Option<&Path>,
+    store: &[Edit],
+) -> Result<Project, String> {
+    let mut net = match dir {
+        Some(dir) => portable_paths(engine, dir),
+        None => engine.network().clone(),
+    };
     for edit in store {
         net.apply(engine.registry(), edit.clone())
             .map_err(|e| format!("storing mapped values: {e}"))?;
@@ -638,7 +770,7 @@ pub fn save(engine: &Engine, meta: &Project, dir: &Path, store: &[Edit]) -> Resu
     project.resolution = [engine.config().width, engine.config().height];
     project.networks.clear();
     project.networks.insert(lsr_format::MAIN.to_owned(), net);
-    lsr_format::save(dir, &project).map_err(|e| e.to_string())
+    Ok(project)
 }
 
 /// Edits making relative path parameters absolute (against the current
@@ -729,6 +861,23 @@ pub(crate) mod tests {
     pub(crate) fn python_flag() -> std::sync::MutexGuard<'static, ()> {
         static FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
         FLAG.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_project_is_not_saved_into_a_folder_of_other_files() {
+        let base = std::env::temp_dir().join(format!("lsr-save-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(can_hold_project(&base.join("new.lasair")), "not there yet");
+        let empty = base.join("empty.lasair");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(can_hold_project(&empty));
+        let other = base.join("other.lasair");
+        std::fs::create_dir_all(other.join("networks")).unwrap();
+        std::fs::write(other.join("networks/notes.toml"), "mine").unwrap();
+        assert!(!can_hold_project(&other), "its files would be removed");
+        std::fs::write(other.join("project.toml"), "").unwrap();
+        assert!(can_hold_project(&other), "a project may be saved over");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -1156,5 +1305,58 @@ pub(crate) mod tests {
         assert!(!state.dirty(&e), "{:?}", state.message);
         assert!(lsr_format::load(&dir).unwrap().ai.commercial_safe_only);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Quit (or New, Open) on an untitled project with unsaved changes can
+    /// save first: the action goes ahead only once the save succeeded.
+    #[test]
+    fn an_untitled_project_saves_before_what_was_asked() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let base = std::env::temp_dir().join(format!("lsr-app-then-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mut state = ProjectState::untitled(e.network());
+        state.meta.ai.commercial_safe_only = true;
+        // What `save_then` sets up, with the folder dialog answered here.
+        let answer = |state: &mut ProjectState, picked: Option<PathBuf>| {
+            let (tx, rx) = channel();
+            tx.send(picked).unwrap();
+            state.dialog = Some(Dialog::SaveAs(rx));
+            state.after_save = Some(Action::Quit);
+        };
+        // Still open: nothing happens yet.
+        let (_tx, rx) = channel();
+        state.dialog = Some(Dialog::SaveAs(rx));
+        state.after_save = Some(Action::Quit);
+        state.poll(&mut e, |_| Vec::new());
+        assert_eq!(state.take_after_save(), None);
+        // Cancelled: the app does not quit.
+        answer(&mut state, None);
+        state.poll(&mut e, |_| Vec::new());
+        assert_eq!(state.take_after_save(), None);
+        assert!(state.dirty(&e));
+        // A folder that cannot take a project: not saved, no quit.
+        let taken = base.join("taken.lasair");
+        std::fs::create_dir_all(&taken).unwrap();
+        std::fs::write(taken.join("notes.txt"), "mine").unwrap();
+        answer(&mut state, Some(taken.clone()));
+        state.poll(&mut e, |_| Vec::new());
+        assert_eq!(state.take_after_save(), None);
+        assert!(
+            state.message.as_ref().is_some_and(|m| m.1),
+            "an error shows"
+        );
+        assert!(taken.join("notes.txt").exists() && !taken.join("project.toml").exists());
+        // Saved: the action comes back once.
+        let dir = base.join("show.lasair");
+        answer(&mut state, Some(dir.clone()));
+        state.poll(&mut e, |_| Vec::new());
+        assert!(!state.dirty(&e), "{:?}", state.message);
+        assert_eq!(state.take_after_save(), Some(Action::Quit));
+        assert_eq!(state.take_after_save(), None);
+        assert!(lsr_format::load(&dir).unwrap().ai.commercial_safe_only);
+        e.set_project_dir(None);
+        std::fs::remove_dir_all(&base).ok();
     }
 }

@@ -5,7 +5,8 @@
 //! and the panel polls for the result (rule 1). Conflicts are resolved
 //! through [`Session`], whose methods are what the buttons call; "Save
 //! merged" stays disabled until every conflict has a resolution. Merging
-//! into the open project applies the merged patch as one undo step.
+//! into the open project applies the merged patch as one undo step, and
+//! its mappings and timeline as another.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -178,11 +179,13 @@ impl Session {
 }
 
 /// Makes the open project the merged one: the patch as one undo step
-/// ("Merge"), the settings directly.
+/// ("Merge"), its mappings and timeline as a second one in `history`, the
+/// other settings directly.
 pub fn apply_to_open(
     engine: &mut Engine,
     state: &mut ProjectState,
     merged: Project,
+    history: &mut crate::meta_undo::MetaHistory,
 ) -> Result<(), String> {
     let net = merged
         .networks
@@ -201,8 +204,7 @@ pub fn apply_to_open(
     meta.name = merged.name;
     meta.description = merged.description;
     meta.resolution = merged.resolution;
-    meta.mappings = merged.mappings;
-    meta.timeline = merged.timeline;
+    history.replace("Merge", meta, merged.mappings, merged.timeline);
     meta.ai = merged.ai;
     meta.models = merged.models;
     Ok(())
@@ -735,7 +737,8 @@ params.gamma = 1.2
         let Saved::Apply(p) = s.save().unwrap() else {
             panic!("applies to the open project");
         };
-        apply_to_open(&mut engine, &mut state, *p).unwrap();
+        let mut history = crate::meta_undo::MetaHistory::default();
+        apply_to_open(&mut engine, &mut state, *p, &mut history).unwrap();
         let n = |e: &Engine, id| {
             e.network()
                 .node(lsr_core::graph::NodeId(id))
@@ -789,10 +792,17 @@ params.gamma = 1.2
         };
         // Their change elsewhere: ours stays allowed.
         let calm = with(&ours_src).replace("params.gamma = 1.2", "params.gamma = 1.4");
-        apply_to_open(&mut engine, &mut state, merged(&calm)).unwrap();
+        let mut history = crate::meta_undo::MetaHistory::default();
+        apply_to_open(&mut engine, &mut state, merged(&calm), &mut history).unwrap();
         assert!(crate::project::blocked_python(&engine).is_empty());
         // Their change to the expression's tail: blocked, listed in full.
-        apply_to_open(&mut engine, &mut state, merged(&with(&theirs_src))).unwrap();
+        apply_to_open(
+            &mut engine,
+            &mut state,
+            merged(&with(&theirs_src)),
+            &mut history,
+        )
+        .unwrap();
         let blocked = crate::project::blocked_python(&engine);
         assert_eq!(blocked.len(), 1);
         assert!(

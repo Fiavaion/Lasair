@@ -6,7 +6,7 @@
 //! | `packages` | AI Host extras ([`hostenv`])          | `~/Library/Application Support/Lasair/ai-host`; `%LOCALAPPDATA%\Lasair\ai-host`; `~/.local/share/lasair/ai-host` |
 //! | `models`   | model files and licence acceptances   | `~/Library/Caches/Lasair/{models,accepted.toml}`; `%LOCALAPPDATA%\Lasair\...`; `~/.cache/lasair/...` |
 //! | `settings` | host tokens, cloud keys               | `hosts.toml`, `secrets.toml` beside `accepted.toml`         |
-//! | `settings` | interface, Learn progress, trusted Python operators | `ui.toml`, `learn.toml`, `allowed-python-ops.txt` in `~/Library/Application Support/Lasair`; `%APPDATA%\Lasair`; `~/.config/lasair` |
+//! | `settings` | interface, Learn progress, trusted Python operators, autosaved untitled projects | `ui.toml`, `learn.toml`, `allowed-python-ops.txt`, `autosave/` in `~/Library/Application Support/Lasair`; `%APPDATA%\Lasair`; `~/.config/lasair` |
 //! | `cache`    | caches and logs                       | none today: logs go to stderr and caches stay in memory or in a project's `.cache/` |
 //!
 //! Only these paths are removed, never the folders around them unless they
@@ -119,12 +119,14 @@ pub struct Storage {
     pub config: Option<PathBuf>,
 }
 
-/// Files in the settings folder, as their owners name them
-/// (`lsr-app::settings`, `lsr-app::learn::progress`, `lsr-py::ops::trust`).
-const CONFIG_FILES: [(&str, &str); 3] = [
+/// Files and folders in the settings folder, as their owners name them
+/// (`lsr-app::settings`, `lsr-app::learn::progress`, `lsr-py::ops::trust`,
+/// `lsr-app::autosave`).
+const CONFIG_FILES: [(&str, &str); 4] = [
     ("ui.toml", "interface settings"),
     ("learn.toml", "Learn progress"),
     ("allowed-python-ops.txt", "trusted Python operators"),
+    ("autosave", "autosaved untitled projects"),
 ];
 
 impl Storage {
@@ -387,6 +389,11 @@ mod tests {
         write(&cache.join("hosts.toml"), 20);
         write(&cache.join("secrets.toml"), 30);
         write(&root.join("data/Lasair/ui.toml"), 40);
+        write(&root.join("data/Lasair/autosave/1-2-3/project.toml"), 50);
+        write(
+            &root.join("data/Lasair/autosave/1-2-3/networks/main.toml"),
+            9,
+        );
         write(&root.join("cache/ollama/model.gguf"), 5);
         s
     }
@@ -411,6 +418,7 @@ mod tests {
                 (Kind::Settings, "host tokens", 20),
                 (Kind::Settings, "cloud keys", 30),
                 (Kind::Settings, "interface settings", 40),
+                (Kind::Settings, "autosaved untitled projects", 59),
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -422,7 +430,7 @@ mod tests {
         let s = layout(&root);
         let r = s.remove_everything_but_models();
         assert!(r.failed.is_empty(), "{:?}", r.failed);
-        assert_eq!(r.freed(), 107 + 20 + 30 + 40);
+        assert_eq!(r.freed(), 107 + 20 + 30 + 40 + 59);
         assert_eq!(
             kinds(&s.list()),
             [

@@ -1,12 +1,15 @@
 //! Per-user interface settings (not in any project), kept in `ui.toml` in
-//! the app's config folder: the UI scale (Ctrl/Cmd +, -, 0) and whether
-//! wires carry their type as a label. See docs/accessibility.md.
+//! the app's config folder: the UI scale (Ctrl/Cmd +, -, 0), whether
+//! wires carry their type as a label (docs/accessibility.md), and the
+//! recent projects (File > Open Recent).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use toml_edit::{DocumentMut, value};
+use toml_edit::{Array, DocumentMut, value};
 
 const FILE: &str = "ui.toml";
+/// How many project folders File > Open Recent lists.
+pub const RECENT_MAX: usize = 10;
 /// The UI scale range, as egui's keyboard zoom allows.
 pub const MIN_SCALE: f32 = 0.2;
 pub const MAX_SCALE: f32 = 5.0;
@@ -28,6 +31,9 @@ pub struct UiSettings {
     /// The AI assist switch (PRD A70 b); `None` until the user sets it,
     /// which reads as on when AI Host extras are installed.
     pub ai_assist: Option<bool>,
+    /// Project folders opened or saved, most recent first, as absolute
+    /// paths without duplicates (at most [`RECENT_MAX`]).
+    pub recent: Vec<PathBuf>,
     /// Where they are kept; `None` keeps them in memory (tests, smoke runs).
     path: Option<PathBuf>,
 }
@@ -38,6 +44,7 @@ impl Default for UiSettings {
             scale: 1.0,
             wire_labels: false,
             ai_assist: None,
+            recent: Vec::new(),
             path: None,
         }
     }
@@ -62,6 +69,13 @@ impl UiSettings {
                     s.wire_labels = v;
                 }
                 s.ai_assist = doc.get("ai_assist").and_then(|v| v.as_bool());
+                let recent = doc.get("recent").and_then(|v| v.as_array());
+                for dir in recent.into_iter().flatten().filter_map(|v| v.as_str()) {
+                    let dir = PathBuf::from(dir);
+                    if s.recent.len() < RECENT_MAX && !s.recent.contains(&dir) {
+                        s.recent.push(dir);
+                    }
+                }
             }
             Err(e) => log::warn!("settings: {}: {e}; using the defaults", path.display()),
         }
@@ -80,6 +94,14 @@ impl UiSettings {
         doc["wire_labels"] = value(self.wire_labels);
         if let Some(on) = self.ai_assist {
             doc["ai_assist"] = value(on);
+        }
+        if !self.recent.is_empty() {
+            let dirs: Array = self
+                .recent
+                .iter()
+                .map(|d| d.to_string_lossy().into_owned())
+                .collect();
+            doc["recent"] = value(dirs);
         }
         doc.to_string()
     }
@@ -116,6 +138,38 @@ impl UiSettings {
         self.scale = zoom;
         self.save();
         true
+    }
+}
+
+impl UiSettings {
+    /// Puts the project folder `dir` first in the recent projects (as an
+    /// absolute path, once) and saves.
+    pub fn add_recent(&mut self, dir: &Path) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+        if self.recent.first() == Some(&dir) {
+            return;
+        }
+        self.recent.retain(|d| *d != dir);
+        self.recent.insert(0, dir);
+        self.recent.truncate(RECENT_MAX);
+        self.save();
+    }
+
+    /// Drops `dir` from the recent projects (a folder that is gone).
+    pub fn remove_recent(&mut self, dir: &Path) {
+        let before = self.recent.len();
+        self.recent.retain(|d| d != dir);
+        if self.recent.len() != before {
+            self.save();
+        }
+    }
+
+    /// Forgets the recent projects (File > Open Recent > Clear Recent).
+    pub fn clear_recent(&mut self) {
+        if !self.recent.is_empty() {
+            self.recent.clear();
+            self.save();
+        }
     }
 }
 
@@ -187,6 +241,44 @@ mod tests {
         assert_eq!(UiSettings::load(path.clone()).ai_assist, Some(true));
         std::fs::write(&path, "ai_assist = false\n").unwrap();
         assert_eq!(UiSettings::load(path.clone()).ai_assist, Some(false));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn recent_projects_are_newest_first_without_duplicates_and_round_trip() {
+        // In memory while the list is built (no writes on threads).
+        let mut s = UiSettings::default();
+        let root = std::env::temp_dir().join("lsr-recent");
+        for i in 0..12 {
+            s.add_recent(&root.join(format!("p{i}.lasair")));
+        }
+        assert_eq!(s.recent.len(), RECENT_MAX, "the oldest go");
+        assert_eq!(s.recent[0], root.join("p11.lasair"));
+        assert_eq!(s.recent[9], root.join("p2.lasair"));
+        // Opening one again moves it to the top, once.
+        s.add_recent(&root.join("p5.lasair"));
+        s.add_recent(&root.join(".").join("p5.lasair"));
+        assert_eq!(s.recent.len(), RECENT_MAX);
+        assert_eq!(s.recent[0], root.join("p5.lasair"));
+        assert_eq!(
+            s.recent.iter().filter(|d| d.ends_with("p5.lasair")).count(),
+            1
+        );
+        // A relative folder is kept as an absolute path.
+        s.add_recent(Path::new("relative.lasair"));
+        assert!(s.recent[0].is_absolute());
+        assert_eq!(s.recent.len(), RECENT_MAX);
+        let path = temp("recent");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, s.to_toml()).unwrap();
+        assert_eq!(UiSettings::load(path.clone()).recent, s.recent);
+        let gone = s.recent[3].clone();
+        s.remove_recent(&gone);
+        assert_eq!(s.recent.len(), RECENT_MAX - 1);
+        assert!(!s.recent.contains(&gone));
+        s.clear_recent();
+        assert!(s.recent.is_empty());
+        assert!(!s.to_toml().contains("recent"));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

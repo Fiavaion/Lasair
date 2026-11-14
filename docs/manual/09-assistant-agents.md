@@ -105,8 +105,15 @@ To add Lasair to Claude Code:
 claude mcp add lasair -- lasair serve /path/to/show.lasair --mcp-stdio --auto-accept
 ```
 
-The HTTP server listens on the loopback address only. Use `--no-save` to keep an agent's
-changes in memory only.
+The HTTP server listens on the loopback address only, and refuses requests from web pages, so a
+site you visit cannot reach it. Besides MCP (`POST /mcp`) it offers each tool at
+`POST /api/tools/<tool>` with the tool's arguments as JSON. `--http-token <token>` makes every
+HTTP request need that token. Use `--no-save` to keep an agent's changes in memory only, and
+press Ctrl-C to stop the server.
+
+OSC listens on this computer only by default. To take OSC from controllers on your network, add
+`--osc-bind 0.0.0.0`; Lasair then warns that any device on that network can set parameters
+(and, with `--auto-accept`, that their changes are applied and saved).
 
 **Safety.** Only run `--auto-accept` on projects you can afford to change, and keep a copy
 (or use Git, [chapter 11](11-collaboration.md)).

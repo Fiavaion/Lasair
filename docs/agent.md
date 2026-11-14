@@ -100,13 +100,38 @@ lasair serve show.lasair --http 127.0.0.1:7421       # POST /mcp, REST POST /api
 lasair serve show.lasair --osc 9000                  # /lsr/<node>/<param> <value>
 ```
 
-The project is cooked headless at 60 fps (outputs, sharing and DMX run as in the app). HTTP
-listens on loopback only. `--auto-accept` lets the agent accept its own changes; `--scope
-python.exec` grants Python; `--no-save` keeps changes in memory. A missing project folder is
-created empty. OSC (`--osc`, UDP from any host on the network, unauthenticated) is a session of its
-own with the `edit` scope only (plus `accept` with `--auto-accept`, which then applies each
-message at once; under Show Lock whitelisted moves apply at once anyway): it never has
-`python.exec`, whatever `--scope` grants the MCP session, so it cannot write Python.
+The project is cooked headless at 60 fps (outputs, sharing and DMX run as in the app).
+`--auto-accept` lets the agent accept its own changes; `--scope python.exec` grants Python;
+`--no-save` keeps changes in memory. A missing project folder is created empty. Ctrl-C stops
+the server and exits 0 (accepted changes are already saved).
+
+**HTTP** (`--http <addr>`) listens on loopback only: the address is checked before any socket
+opens, and `0.0.0.0` or a LAN address is refused. MCP clients `POST /mcp`; the REST route
+`POST /api/tools/<tool>` takes the tool's arguments as a JSON object and calls the same tool on
+the same session (scopes, staging, Show Lock), answering the `tools/call` result: 200, or 400
+for bad JSON or a tool error (missing arguments, a refusal), 404 for an unknown tool.
+
+```sh
+curl -s http://127.0.0.1:7421/api/tools/create_node -d '{"type": "img.noise", "name": "noise1"}'
+```
+
+Web pages cannot reach it: a request with an `Origin` header, or whose `Host` is not
+`localhost:<port>` or a loopback address (`127.0.0.1:<port>`, `[::1]:<port>`) with the
+listening port, is refused with 403 (this stops cross-site requests and DNS rebinding; MCP clients and curl send no
+Origin). `--http-token <token>` (or the `LSR_SERVE_TOKEN` environment variable) requires
+`Authorization: Bearer <token>` on every request (401 without it). Limits: 8 KiB per header
+line and 100 headers (431), a 16 MiB body (413), a `Content-Length` on every POST and no
+chunked bodies (411), 10 s idle per connection, 32 connections at once (503 beyond). Combining
+`--http` with `--auto-accept` or `--scope python.exec` prints a warning: any program on this
+machine that reaches the port gets those powers, so consider a token.
+
+**OSC** (`--osc <port>`, UDP, unauthenticated) listens on loopback unless `--osc-bind <ip>`
+names another address (`--osc-bind 0.0.0.0` for controllers on the LAN). A non-loopback bind
+prints a warning that any host on that network can set parameters; with `--auto-accept` the
+warning adds that those changes are applied and saved. OSC is a session of its own with the
+`edit` scope only (plus `accept` with `--auto-accept`, which then applies each message at once;
+under Show Lock whitelisted moves apply at once anyway): it never has `python.exec`, whatever
+`--scope` grants the MCP session, so it cannot write Python.
 
 ### Claude Code
 

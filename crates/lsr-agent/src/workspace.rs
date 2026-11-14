@@ -47,19 +47,20 @@ pub trait Workspace {
     fn project_dir(&self) -> Option<&Path> {
         None
     }
-    /// Called after the agent wrote project files (kernels): register the
-    /// project's operators again.
+    /// Whether accepted changes may write files into the project folder
+    /// (kernels). `false` where changes stay in memory (`serve --no-save`).
+    fn can_write_files(&self) -> bool {
+        true
+    }
+    /// Called after accepted kernel files were written into the project:
+    /// register the project's operators again.
     fn files_changed(&mut self) -> Result<(), String> {
         Ok(())
     }
-    /// Runs Python in the project's interpreter (scope `python.exec`).
     /// The project's Pack named `name`, so a Pack instance's parameters can
     /// be resolved to the inner ones they set.
     fn pack(&self, _name: &str) -> Option<&PackDef> {
         None
-    }
-    fn python_exec(&mut self, _code: &str) -> Result<String, String> {
-        Err("Python is not available in this workspace".into())
     }
 }
 

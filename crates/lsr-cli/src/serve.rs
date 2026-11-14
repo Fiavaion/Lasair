@@ -349,6 +349,12 @@ impl Workspace for ServeWorkspace {
         Some(&self.dir)
     }
 
+    /// `--no-save` keeps changes in memory, and reloading kernels reopens
+    /// the project from disk, so kernels cannot be written then.
+    fn can_write_files(&self) -> bool {
+        self.save
+    }
+
     fn files_changed(&mut self) -> Result<(), String> {
         // New kernel operators: open the project again (saving first so
         // nothing accepted is lost).
@@ -858,6 +864,32 @@ mod tests {
             ws.network().node_by_name("noise1").unwrap().params["scale"].value,
             json!(3.0)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--no-save` keeps changes in memory, so `write_kernel` (a file) is
+    /// refused at staging and nothing reaches the project folder.
+    #[test]
+    fn no_save_refuses_kernels() {
+        let Ok(gpu) = lsr_gpu::GpuContext::headless() else {
+            return;
+        };
+        drop(gpu);
+        let dir =
+            std::env::temp_dir().join(format!("lsr-serve-nosave-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ws = ServeWorkspace::open(&dir, false, false).unwrap();
+        let mut agent = Agent::new(Scope::defaults(), ShowLock::default());
+        let answer = agent.call(
+            &mut ws,
+            "write_kernel",
+            &json!({"name": "lift", "target": "points", "source": "@P.y += 1;\n"}),
+        );
+        let lsr_agent::Output::Error(why) = answer else {
+            panic!("expected a refusal, got {answer:?}");
+        };
+        assert!(why.contains("--no-save"), "{why}");
+        assert!(!dir.join("kernels/lift.atk").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

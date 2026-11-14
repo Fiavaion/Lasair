@@ -95,9 +95,10 @@ lasair serve show.lasair --osc 9000                  # /lsr/<node>/<param> <valu
 assistants, to use tools. Lasair's tools include `list_ops`, `get_schema`, `get_network`,
 `create_node`, `connect`, `set_param`, `review_changes`, `accept_changes`, `screenshot_viewer`,
 `write_kernel`, `stage_launch`, `stage_crossfader` and `cue`. Each tool needs a **scope**
-(`edit`, `accept`, `files`, `stage`, or `python.exec`). The agent's changes are staged and
-reviewed first, and the agent accepts its own changes only if you start the server with
-`--auto-accept`. `python_exec` exists only if you grant `--scope python.exec`.
+(`edit`, `accept`, `files`, `stage`, or `python.exec`). The agent's changes, a kernel file
+included, are staged and reviewed first, and the agent accepts its own changes only if you
+start the server with `--auto-accept`. With `--scope python.exec` the agent may also write
+Python into Script nodes and expressions; no tool runs Python directly.
 
 To add Lasair to Claude Code:
 

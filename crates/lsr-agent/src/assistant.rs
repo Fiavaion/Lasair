@@ -797,7 +797,7 @@ fn build_tools(
                 eprintln!("[{}] text: {}", run.steps, run.final_text);
             }
             // Built but never accepted: ask once to accept and check.
-            if !agent.staged().is_empty() && !nudged {
+            if agent.has_staged() && !nudged {
                 nudged = true;
                 messages.push(json!({"role": "user", "content": "Call accept_changes now, then fix any errors it reports."}));
                 continue;
@@ -882,7 +882,7 @@ fn build_tools(
     }
     // Whatever is still staged is applied for the record (the eval judges
     // the network the model left).
-    if !agent.staged().is_empty() && agent.scopes.contains(&crate::lock::Scope::Accept) {
+    if agent.has_staged() && agent.scopes.contains(&crate::lock::Scope::Accept) {
         match agent.accept(ws, "Assistant") {
             Ok(errors) => {
                 run.accepted = true;

@@ -2,10 +2,10 @@
 
 Lasair offers its patch to agents through **typed tools** (FR-G1). Any MCP client (Claude Code,
 other editors and agents), the in-app assistant and the command line all use the same tools and
-the same rules. There is no arbitrary code execution: `python_exec` exists only in a session the
-user granted `python.exec` (CLAUDE.md rule 9). The same scope is needed to write any other Python:
-an expression outside the native subset (a Python-tier expression, PRD A22: lists, strings,
-Python built-ins, …) or a Script node's `code`. Without it `set_param`, `create_node` and
+the same rules. There is no code-execution tool (CLAUDE.md rule 9): no tool runs Python on
+request. The `python.exec` scope, which the user grants per session, lets an agent *write* Python
+into the network (PRD A67): an expression outside the native subset (a Python-tier expression,
+PRD A22: lists, strings, Python built-ins, …) or a Script node's `code`. Without it `set_param`, `create_node` and
 `build_network` refuse them and say so, and `create_pack` refuses to promote a Script's `code`
 (which would let the instance's parameter write Python); native expressions
 (`0.5 + 0.5 * sin(time)`, `op('lfo1')['lfo']`) are always allowed. Even with the scope, Python an
@@ -24,16 +24,29 @@ session allows it as it is written (there is no dialog).
 | `review_changes`, `discard_changes` | the staged changes as a list; drop them | – |
 | `accept_changes` | apply the staged changes as **one undo step**, cook, return errors | `accept` |
 | `screenshot_viewer`, `run_bench` | a PNG of an image node; per-node cook times against their budgets | – |
-| `write_kernel` | write `kernels/<name>.atk` (becomes `kernel.<name>`); compile errors come back | `files` |
+| `write_kernel` | stage `kernels/<name>.atk` (source at most 64 KiB); written on accept, then it is `kernel.<name>`; compile errors come back | `files` |
 | `stage_list`, `stage_launch`, `stage_crossfader` | the Stage decks; launch a clip; move the crossfader | `stage` |
 | `cue` | an in-show cue: words to whitelisted parameter moves, quantised to the clock (see Cues) | `stage` |
-| `python_exec` | run Python in the project's interpreter | `python.exec` |
 
 **Staging (FR-G2).** Graph changes are made on a preview of the network. `review_changes` lists
 them; nothing reaches the show until they are accepted, by a person in the app, or by the agent
 itself only when the session has `accept` (`lasair serve --auto-accept`, `lasair agent`).
 A staged `create_pack` also carries the new Pack: a host accepting by hand takes both with
 `Agent::take_staged_with_packs` and applies them with `Workspace::apply_with_packs`, one undo step.
+`write_kernel` is staged the same way: the file is written into `kernels/` only by
+`Agent::accept` (before the graph edits, so they can use the new operator once it is
+registered), `review_changes` lists each staged kernel with its file, operator, the text it
+replaces and the new text, and `discard_changes` drops it. Because the operator does not exist
+until then, create nodes of a new kernel after accepting. Under Show Lock `write_kernel` is
+refused like any graph edit. A kernel file is judged like any file an operator writes (PRD
+A72): its path is followed through links and `..` when it is staged and again when it is
+accepted, and one that leads outside the project folder (a link at the file, or `kernels`
+itself a link) is refused before anything is read or written; a link that stays inside the
+project is written through (the file it leads to changes, the link stays). Only a regular
+file's text is shown as what it replaces. Several kernels are written all or none (temporary
+files beside them, then renamed). Under `serve --no-save` `write_kernel` is refused: kernels
+are files, and the session keeps its changes in memory. The in-app assistant has no `files` scope, so it cannot stage
+kernels.
 
 ## Show Lock (FR-G3)
 
@@ -101,7 +114,8 @@ lasair serve show.lasair --osc 9000                  # /lsr/<node>/<param> <valu
 ```
 
 The project is cooked headless at 60 fps (outputs, sharing and DMX run as in the app).
-`--auto-accept` lets the agent accept its own changes; `--scope python.exec` grants Python;
+`--auto-accept` lets the agent accept its own changes (kernel files included); `--scope
+python.exec` lets it write Python expressions and Script code;
 `--no-save` keeps changes in memory. A missing project folder is created empty. Ctrl-C stops
 the server and exits 0 (accepted changes are already saved).
 

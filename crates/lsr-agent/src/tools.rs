@@ -7,11 +7,15 @@
 //! agent itself only when the session has the `accept` scope (headless
 //! `serve --auto-accept`). Under Show Lock (FR-G3) graph edits are refused
 //! and only whitelisted parameters move, within their ranges, at once.
-//! There is no arbitrary code execution: `python_exec` exists only when
-//! the session has the `python.exec` scope (CLAUDE.md rule 9).
+//! There is no code-execution tool. The `python.exec` scope only lets a
+//! session write Python into the network (Python-tier expressions, Script
+//! code), which runs once it is allowed (CLAUDE.md rule 9, PRD A67).
+//! Kernel files are staged like graph changes and written on accept.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Endpoint, Network, Node, NodeId, Param, Wire};
@@ -25,6 +29,148 @@ use crate::workspace::Workspace;
 
 /// The Script DAT (`lsr_py::script::TYPE_ID`): its `code` is Python.
 const SCRIPT_TYPE: &str = "dat.script";
+
+/// The project folder `write_kernel` writes into.
+const KERNELS_DIR: &str = "kernels";
+
+/// The longest kernel source `write_kernel` takes, in bytes.
+pub const MAX_KERNEL_BYTES: usize = 64 * 1024;
+
+/// A kernel file `write_kernel` staged: written into the project's
+/// `kernels/` folder when the staged changes are accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedKernel {
+    /// The operator's name (`kernel.<name>`).
+    pub name: String,
+    /// `<name>.atk` or `<name>.pixels.atk`.
+    pub file: String,
+    pub source: String,
+    /// The file's text on disk when it was staged (`None`: a new file).
+    pub replaces: Option<String>,
+}
+
+impl StagedKernel {
+    fn note(&self) -> String {
+        let lines = |t: &str| t.lines().count();
+        match &self.replaces {
+            None => format!(
+                "write {KERNELS_DIR}/{} (new, {} lines) → kernel.{}",
+                self.file,
+                lines(&self.source),
+                self.name
+            ),
+            Some(old) => format!(
+                "write {KERNELS_DIR}/{} (replaces {} lines with {}) → kernel.{}",
+                self.file,
+                lines(old),
+                lines(&self.source),
+                self.name
+            ),
+        }
+    }
+}
+
+/// Why `write_kernel` is refused where accepted changes stay in memory.
+const NO_FILES: &str = "this session keeps changes in memory (`--no-save`), and kernels are \
+                        files in the project folder: run with saving on to write kernels";
+
+/// Where kernel `file` lands, judged as an operator's write is (PRD A72,
+/// [`lsr_core::writes::check`]): the file with every link and `..`
+/// followed, which must be inside the project's real folder and, if it
+/// exists, a regular file. Makes file system calls.
+fn kernel_target(ws: &dyn Workspace, file: &str) -> Result<PathBuf, String> {
+    let project = ws
+        .project_dir()
+        .ok_or("there is no project folder to write kernels into")?;
+    let named = project.join(KERNELS_DIR).join(file);
+    lsr_core::writes::check(Some(project), &named)?;
+    let target = lsr_core::writes::resolve(&named)
+        .ok_or_else(|| format!("{KERNELS_DIR}/{file}: its links never end"))?;
+    // Even where writes elsewhere are allowed, a kernel stays in the project.
+    let inside =
+        lsr_core::writes::resolve(project).is_some_and(|d| target != d && target.starts_with(&d));
+    if !inside {
+        return Err(format!(
+            "{KERNELS_DIR}/{file} leads outside the project folder (to {}); kernel files must be \
+             inside it",
+            target.display()
+        ));
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if !m.is_file() => Err(format!(
+            "{KERNELS_DIR}/{file} is not a regular file ({})",
+            target.display()
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{KERNELS_DIR}/{file}: {e}"))
+        }
+        _ => Ok(target),
+    }
+}
+
+/// The text of the kernel file at `target` (from [`kernel_target`]), read
+/// at most [`MAX_KERNEL_BYTES`] + 1 bytes; a note when it is longer.
+fn current_text(target: &Path) -> Result<Option<String>, String> {
+    let file = match std::fs::File::open(target) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", target.display())),
+    };
+    let mut text = Vec::new();
+    file.take(MAX_KERNEL_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
+    if text.len() > MAX_KERNEL_BYTES {
+        return Ok(Some(format!(
+            "(the file on disk is over {} KiB; not shown)",
+            MAX_KERNEL_BYTES / 1024
+        )));
+    }
+    Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+}
+
+/// Writes every kernel or none of them: each to a new temporary file
+/// beside its target, then all renamed into place. A failure before the
+/// renames removes the temporaries and leaves the kernel files as they were.
+fn write_kernels(ws: &dyn Workspace, kernels: &[StagedKernel]) -> Result<(), String> {
+    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut prepare = || -> Result<(), String> {
+        for k in kernels {
+            let target = kernel_target(ws, &k.file)?;
+            let dir = target
+                .parent()
+                .ok_or_else(|| format!("{}: no folder", target.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let tmp = dir.join(format!(".{}.{}.tmp", k.file, std::process::id()));
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            temps.push((tmp, target));
+            f.write_all(k.source.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| format!("{KERNELS_DIR}/{}: {e}", k.file))?;
+        }
+        Ok(())
+    };
+    let prepared = prepare();
+    if let Err(e) = prepared {
+        for (tmp, _) in &temps {
+            std::fs::remove_file(tmp).ok();
+        }
+        return Err(e);
+    }
+    for (i, (tmp, target)) in temps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, target) {
+            for (tmp, _) in &temps[i..] {
+                std::fs::remove_file(tmp).ok();
+            }
+            return Err(format!("{}: {e}", target.display()));
+        }
+    }
+    Ok(())
+}
 
 /// A tool as offered to a model: name, description, argument schema.
 #[derive(Debug, Clone)]
@@ -225,7 +371,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_kernel",
-            description: "Writes a Kernel DSL file into the project's `kernels/` folder (`<name>.atk` for points, `<name>.pixels.atk` for pixels); it becomes operator `kernel.<name>`. Returns compile errors, if any. See the Kernel DSL reference.",
+            description: "Stages a Kernel DSL file for the project's `kernels/` folder (`<name>.atk` for points, `<name>.pixels.atk` for pixels; source at most 64 KiB). It is written when the staged changes are accepted and then becomes operator `kernel.<name>`, so create nodes of a new kernel after accepting. Returns compile errors, if any. See the Kernel DSL reference.",
             schema: obj(
                 json!({
                     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
@@ -274,12 +420,6 @@ pub fn specs() -> Vec<ToolSpec> {
             ),
             scope: Some(Scope::Stage),
         },
-        ToolSpec {
-            name: "python_exec",
-            description: "Runs Python in the project's interpreter and returns what it printed. Only in sessions the user granted `python.exec`.",
-            schema: obj(json!({"code": {"type": "string"}}), &["code"]),
-            scope: Some(Scope::PythonExec),
-        },
     ]
 }
 
@@ -297,6 +437,8 @@ pub struct Agent {
     staged: Vec<Edit>,
     /// What each staged edit is, for review.
     notes: Vec<String>,
+    /// Kernel files to write on accept (`write_kernel`), one per operator.
+    staged_kernels: Vec<StagedKernel>,
     /// Cue moves waiting for their beat (FR-G5); [`Self::fire_cues`] applies them.
     pub cues: CueQueue,
 }
@@ -311,6 +453,7 @@ impl Agent {
             staged_packs: Vec::new(),
             staged: Vec::new(),
             notes: Vec::new(),
+            staged_kernels: Vec::new(),
             cues: CueQueue::default(),
         }
     }
@@ -332,19 +475,32 @@ impl Agent {
         &self.staged_packs
     }
 
+    /// Kernel files staged by `write_kernel`, written by [`Self::accept`].
+    pub fn staged_kernels(&self) -> &[StagedKernel] {
+        &self.staged_kernels
+    }
+
+    /// Whether anything is staged: graph edits or kernel files.
+    pub fn has_staged(&self) -> bool {
+        !self.staged.is_empty() || !self.staged_kernels.is_empty()
+    }
+
     /// The staged changes, taken (for a person accepting them in the app).
-    /// Staged Packs are dropped; use [`Self::take_staged_with_packs`] when
-    /// any may be staged.
+    /// Staged Packs and kernel files are dropped; use
+    /// [`Self::take_staged_with_packs`] when Packs may be staged, and
+    /// [`Self::accept`] when kernels may be.
     pub fn take_staged(&mut self) -> (Vec<Edit>, Vec<String>) {
         let (_, edits, notes) = self.take_staged_with_packs();
         (edits, notes)
     }
 
     /// The staged changes and the new Packs they use, taken: apply them with
-    /// [`Workspace::apply_with_packs`] as one undo step.
+    /// [`Workspace::apply_with_packs`] as one undo step. Staged kernel files
+    /// are dropped (only [`Self::accept`] writes them).
     pub fn take_staged_with_packs(&mut self) -> (Vec<PackDef>, Vec<Edit>, Vec<String>) {
         self.preview = None;
         self.preview_registry = None;
+        self.staged_kernels.clear();
         (
             std::mem::take(&mut self.staged_packs),
             std::mem::take(&mut self.staged),
@@ -525,10 +681,27 @@ impl Agent {
             }
             "set_param" => self.set_param(ws, a),
             "create_pack" => self.create_pack(ws, a),
-            "review_changes" => Ok(Output::Json(json!({
-                "staged": self.notes,
-                "count": self.staged.len(),
-            }))),
+            "review_changes" => {
+                let mut notes = self.notes.clone();
+                notes.extend(self.staged_kernels.iter().map(StagedKernel::note));
+                let kernels: Vec<Value> = self
+                    .staged_kernels
+                    .iter()
+                    .map(|k| {
+                        json!({
+                            "file": format!("{KERNELS_DIR}/{}", k.file),
+                            "operator": format!("kernel.{}", k.name),
+                            "replaces": k.replaces,
+                            "source": k.source,
+                        })
+                    })
+                    .collect();
+                Ok(Output::Json(json!({
+                    "staged": notes,
+                    "count": self.staged.len() + self.staged_kernels.len(),
+                    "kernels": kernels,
+                })))
+            }
             "accept_changes" => {
                 let label = s("label").unwrap_or("Agent changes").to_owned();
                 let errors = self.accept(ws, &label)?;
@@ -537,7 +710,7 @@ impl Agent {
                 ))
             }
             "discard_changes" => {
-                let n = self.staged.len();
+                let n = self.staged.len() + self.staged_kernels.len();
                 self.take_staged();
                 Ok(Output::Json(json!({"discarded": n})))
             }
@@ -585,6 +758,13 @@ impl Agent {
                 }
                 let pixels = need("target")? == "pixels";
                 let source = need("source")?;
+                if source.len() > MAX_KERNEL_BYTES {
+                    return Err(format!(
+                        "the kernel source is {} bytes; the limit is {} KiB",
+                        source.len(),
+                        MAX_KERNEL_BYTES / 1024
+                    ));
+                }
                 let target = if pixels {
                     lsr_kernel::Target::Pixels
                 } else {
@@ -594,23 +774,34 @@ impl Agent {
                     lsr_kernel::compile(source, &lsr_kernel::CompileOptions::new(target))
                 {
                     let list: Vec<String> = errs.iter().map(ToString::to_string).collect();
-                    return Ok(Output::Json(json!({"written": false, "errors": list})));
+                    return Ok(Output::Json(json!({"staged": false, "errors": list})));
                 }
-                let dir = ws
-                    .project_dir()
-                    .ok_or("there is no project folder to write kernels into")?
-                    .join("kernels");
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let file = dir.join(if pixels {
+                if !ws.can_write_files() {
+                    return Err(NO_FILES.into());
+                }
+                let file = if pixels {
                     format!("{kname}.pixels.atk")
                 } else {
                     format!("{kname}.atk")
-                });
-                std::fs::write(&file, source).map_err(|e| e.to_string())?;
-                ws.files_changed()?;
-                Ok(Output::Json(
-                    json!({"written": true, "operator": format!("kernel.{kname}")}),
-                ))
+                };
+                // Links are followed before anything is read: only a regular
+                // file inside the project is shown as the text replaced.
+                let replaces = current_text(&kernel_target(&*ws, &file)?)?;
+                // One staged file per operator: a later call replaces it.
+                self.staged_kernels.retain(|k| k.name != kname);
+                let kernel = StagedKernel {
+                    name: kname.to_owned(),
+                    file,
+                    source: source.to_owned(),
+                    replaces,
+                };
+                let note = kernel.note();
+                self.staged_kernels.push(kernel);
+                Ok(Output::Json(json!({
+                    "staged": true,
+                    "operator": format!("kernel.{kname}"),
+                    "change": note,
+                })))
             }
             "stage_list" => Ok(Output::Json(stage_json(ws))),
             "stage_launch" => {
@@ -662,10 +853,6 @@ impl Agent {
                 let mut out = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
                 out["queued"] = json!(queue && !plan.moves.is_empty());
                 Ok(Output::Json(out))
-            }
-            "python_exec" => {
-                let out = ws.python_exec(need("code")?)?;
-                Ok(Output::Json(json!({"output": out})))
             }
             other => Err(format!("unknown tool `{other}`")),
         }
@@ -1024,13 +1211,24 @@ impl Agent {
             .collect()
     }
 
-    /// Applies the staged changes as one undo step and cooks.
+    /// Writes the staged kernel files (all or none), then applies the
+    /// staged changes as one undo step, and cooks. If writing a kernel
+    /// fails, everything stays staged.
     pub fn accept(
         &mut self,
         ws: &mut dyn Workspace,
         label: &str,
     ) -> Result<Vec<(NodeId, String)>, String> {
         self.lock.check_graph_edit().map_err(|e| e.to_string())?;
+        if !self.staged_kernels.is_empty() {
+            if !ws.can_write_files() {
+                return Err(NO_FILES.into());
+            }
+            // Judged again: a link may have changed since staging.
+            write_kernels(&*ws, &self.staged_kernels)?;
+            ws.files_changed()?;
+            self.staged_kernels.clear();
+        }
         if self.staged.is_empty() {
             return Ok(ws.cook_errors());
         }

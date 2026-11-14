@@ -7,18 +7,28 @@
 //! allocating (CLAUDE.md rules 1 and 2). Dropping the handle stops the
 //! stream without waiting for it.
 //!
+//! When the stream fails (the device is unplugged), the stream's error
+//! callback wakes the thread, which drops the stream and opens the device
+//! again with back-off ([`Backoff`]) until it is back; [`AudioIn::error`]
+//! says why meanwhile and clears once it plays again.
+//!
 //! The device name [`TEST_TONE`] opens a built-in source instead of a
 //! device: a stereo 440 Hz sine (left) and 660 Hz sine (right) at 48 kHz,
 //! paced in real time. It serves tests, CI runners without audio hardware,
 //! and machines without a microphone.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
+
+use crate::reopen::{Backoff, ErrorSlot, Signal, keep_open};
+
+/// How often an open device thread wakes with nothing to do (stream
+/// errors and dropping the handle wake it at once).
+pub(crate) const IDLE: Duration = Duration::from_secs(60);
 
 /// Device name of the built-in test source.
 pub const TEST_TONE: &str = "test-tone";
@@ -105,86 +115,120 @@ pub struct Format {
     pub device: String,
 }
 
+/// An open stream: its format and the ring its samples arrive in.
+#[derive(Debug)]
+pub struct Opened {
+    pub format: Format,
+    /// Interleaved samples.
+    pub ring: Arc<Ring>,
+}
+
+/// The current stream, shared by the device thread and the handle. The
+/// lock is held only to swap or clone the `Arc`, never by the device
+/// callback.
 #[derive(Debug, Default)]
-struct Shared {
-    format: OnceLock<Format>,
-    ring: OnceLock<Arc<Ring>>,
-    error: OnceLock<String>,
+pub(crate) struct Current(Mutex<Option<Arc<Opened>>>);
+
+impl Current {
+    pub(crate) fn get(&self) -> Option<Arc<Opened>> {
+        self.0.lock().ok().and_then(|o| o.clone())
+    }
+
+    /// A ring for a stream in this format: the current one when the format
+    /// is unchanged (a reopened device carries on where it was), else a
+    /// new one holding `seconds` of audio.
+    pub(crate) fn ring_for(&self, rate: u32, channels: u16, seconds: f64) -> Arc<Ring> {
+        match self.get() {
+            Some(o) if o.format.rate == rate && o.format.channels == channels => o.ring.clone(),
+            _ => {
+                let capacity = (f64::from(rate) * seconds) as usize * usize::from(channels);
+                Arc::new(Ring::new(capacity))
+            }
+        }
+    }
+
+    pub(crate) fn set(&self, format: Format, ring: Arc<Ring>) {
+        if let Ok(mut o) = self.0.lock() {
+            *o = Some(Arc::new(Opened { format, ring }));
+        }
+    }
 }
 
 /// Handle to a capture running on its own thread.
 #[derive(Debug)]
 pub struct AudioIn {
-    shared: Arc<Shared>,
-    _stop: Sender<()>,
+    current: Arc<Current>,
+    error: Arc<ErrorSlot>,
+    signal: Arc<Signal>,
+}
+
+impl Drop for AudioIn {
+    fn drop(&mut self) {
+        self.signal.stop();
+    }
 }
 
 impl AudioIn {
     /// Starts capturing from `device` ("" for the system default, or
-    /// [`TEST_TONE`]). Never blocks; the format appears once the device is
-    /// open, or [`AudioIn::error`] reports why it could not open.
+    /// [`TEST_TONE`]). Never blocks; [`Self::opened`] appears once the
+    /// device is open, or [`Self::error`] reports why it is not.
     pub fn open(device: &str) -> Self {
-        let shared = Arc::new(Shared::default());
-        let (stop, stopped) = channel();
+        let current = Arc::new(Current::default());
+        let error = Arc::new(ErrorSlot::new("audio in"));
+        let signal = Arc::new(Signal::default());
         let device = device.to_owned();
-        let thread_shared = shared.clone();
+        let (c, e, s) = (current.clone(), error.clone(), signal.clone());
         let spawned = std::thread::Builder::new()
             .name("lsr-audio-in".into())
             .spawn(move || {
-                let result = if device == TEST_TONE {
-                    run_tone(&thread_shared, &stopped)
+                if device == TEST_TONE {
+                    run_tone(&c, &s);
                 } else {
-                    run_device(&device, &thread_shared, &stopped)
-                };
-                if let Err(e) = result {
-                    log::warn!("audio in: {e}");
-                    let _ = thread_shared.error.set(e);
+                    let backoff = Backoff::default();
+                    keep_open(
+                        &s,
+                        &e,
+                        backoff,
+                        IDLE,
+                        |s| open_device(&device, &c, s),
+                        |_| Ok(()),
+                    );
                 }
             });
         if let Err(e) = spawned {
-            let _ = shared.error.set(format!("cannot start audio thread: {e}"));
+            error.set(format!("cannot start audio thread: {e}"));
         }
         Self {
-            shared,
-            _stop: stop,
+            current,
+            error,
+            signal,
         }
     }
 
-    pub fn format(&self) -> Option<&Format> {
-        self.shared.format.get()
+    /// Why nothing is captured (no such device, the device went away);
+    /// `None` while capturing. Allocates only when there is an error.
+    pub fn error(&self) -> Option<String> {
+        self.error.get()
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.shared.error.get().map(String::as_str)
-    }
-
-    /// The interleaved sample ring, once the device is open.
-    pub fn ring(&self) -> Option<&Ring> {
-        self.shared.ring.get().map(Arc::as_ref)
+    /// The open stream's format and ring. After the device is reopened
+    /// with a different format this is a new stream with a new ring.
+    pub fn opened(&self) -> Option<Arc<Opened>> {
+        self.current.get()
     }
 }
 
-fn ring_for(shared: &Shared, rate: u32, channels: u16) -> Arc<Ring> {
-    let capacity = (f64::from(rate) * RING_SECONDS) as usize * usize::from(channels);
-    shared
-        .ring
-        .get_or_init(|| Arc::new(Ring::new(capacity)))
-        .clone()
-}
-
-/// Waits for the handle to drop, or for `timeout`. True when stopped.
-fn stopped_within(stop: &Receiver<()>, timeout: Duration) -> bool {
-    !matches!(stop.recv_timeout(timeout), Err(RecvTimeoutError::Timeout))
-}
-
-fn run_tone(shared: &Shared, stop: &Receiver<()>) -> Result<(), String> {
+fn run_tone(current: &Current, signal: &Signal) {
     const RATE: u32 = 48_000;
-    let ring = ring_for(shared, RATE, 2);
-    let _ = shared.format.set(Format {
-        rate: RATE,
-        channels: 2,
-        device: TEST_TONE.into(),
-    });
+    let ring = current.ring_for(RATE, 2, RING_SECONDS);
+    current.set(
+        Format {
+            rate: RATE,
+            channels: 2,
+            device: TEST_TONE.into(),
+        },
+        ring.clone(),
+    );
     let start = Instant::now();
     let mut frames: u64 = 0;
     loop {
@@ -197,13 +241,19 @@ fn run_tone(shared: &Shared, stop: &Receiver<()>) -> Result<(), String> {
             [l, r]
         }));
         frames = due.max(frames);
-        if stopped_within(stop, Duration::from_millis(5)) {
-            return Ok(());
+        if signal.sleep(Duration::from_millis(5)) {
+            return;
         }
     }
 }
 
-fn run_device(name: &str, shared: &Shared, stop: &Receiver<()>) -> Result<(), String> {
+/// Opens `name` and starts its stream; a stream error reports a fault to
+/// `signal`, which makes the device thread reopen it.
+fn open_device(
+    name: &str,
+    current: &Current,
+    signal: &Arc<Signal>,
+) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = if name.is_empty() {
         host.default_input_device()
@@ -219,35 +269,40 @@ fn run_device(name: &str, shared: &Shared, stop: &Receiver<()>) -> Result<(), St
         .map_err(|e| format!("{device}: {e}"))?;
     let config = supported.config();
     let format = supported.sample_format();
-    let ring = ring_for(shared, config.sample_rate, config.channels);
+    let ring = current.ring_for(config.sample_rate, config.channels, RING_SECONDS);
+    let callback_ring = ring.clone();
+    let faults = signal.clone();
     let stream = device
         .build_input_stream_raw(
             config,
             format,
+            // No locks and no allocation here: only the lock-free ring.
             move |data, _| match data.sample_format() {
-                SampleFormat::F32 => push_as::<f32>(data, &ring),
-                SampleFormat::F64 => push_as::<f64>(data, &ring),
-                SampleFormat::I16 => push_as::<i16>(data, &ring),
-                SampleFormat::I32 => push_as::<i32>(data, &ring),
-                SampleFormat::U16 => push_as::<u16>(data, &ring),
-                SampleFormat::I8 => push_as::<i8>(data, &ring),
-                SampleFormat::U8 => push_as::<u8>(data, &ring),
+                SampleFormat::F32 => push_as::<f32>(data, &callback_ring),
+                SampleFormat::F64 => push_as::<f64>(data, &callback_ring),
+                SampleFormat::I16 => push_as::<i16>(data, &callback_ring),
+                SampleFormat::I32 => push_as::<i32>(data, &callback_ring),
+                SampleFormat::U16 => push_as::<u16>(data, &callback_ring),
+                SampleFormat::I8 => push_as::<i8>(data, &callback_ring),
+                SampleFormat::U8 => push_as::<u8>(data, &callback_ring),
                 _ => {}
             },
-            |e| log::warn!("audio in stream: {e}"),
+            // The error callback (not the data callback) wakes the device
+            // thread, which drops this stream and opens the device again.
+            move |e| faults.fault(format!("audio input stream: {e}")),
             Some(Duration::from_secs(5)),
         )
         .map_err(|e| format!("{device}: {e}"))?;
     stream.play().map_err(|e| format!("{device}: {e}"))?;
-    let _ = shared.format.set(Format {
-        rate: supported.sample_rate(),
-        channels: supported.channels(),
-        device: device.to_string(),
-    });
-    // Keep the stream alive until the handle drops.
-    while !stopped_within(stop, Duration::from_secs(3600)) {}
-    drop(stream);
-    Ok(())
+    current.set(
+        Format {
+            rate: supported.sample_rate(),
+            channels: supported.channels(),
+            device: device.to_string(),
+        },
+        ring,
+    );
+    Ok(stream)
 }
 
 fn push_as<T>(data: &cpal::Data, ring: &Ring)
@@ -329,17 +384,17 @@ mod tests {
     fn test_tone_streams_in_real_time() {
         let input = AudioIn::open(TEST_TONE);
         let start = Instant::now();
-        while input.ring().is_none_or(|r| r.available() < 4800) {
+        while input.opened().is_none_or(|o| o.ring.available() < 4800) {
             assert!(
                 start.elapsed() < Duration::from_secs(5),
                 "tone never arrived"
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        let format = input.format().unwrap();
-        assert_eq!((format.rate, format.channels), (48_000, 2));
+        let opened = input.opened().unwrap();
+        assert_eq!((opened.format.rate, opened.format.channels), (48_000, 2));
         let mut buf = vec![0.0f32; 4800];
-        input.ring().unwrap().pop(&mut buf);
+        opened.ring.pop(&mut buf);
         let peak = buf.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((0.45..=0.5).contains(&peak), "peak {peak}");
         assert!(input.error().is_none());
@@ -357,6 +412,24 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(input.format().is_none());
+        assert!(input.opened().is_none());
+    }
+
+    #[test]
+    fn rings_are_kept_across_a_reopen_in_the_same_format() {
+        let current = Current::default();
+        let format = |rate, channels| Format {
+            rate,
+            channels,
+            device: "x".into(),
+        };
+        let ring = current.ring_for(48_000, 2, 0.1);
+        assert_eq!(ring.capacity(), 9600);
+        current.set(format(48_000, 2), ring.clone());
+        assert!(Arc::ptr_eq(&current.ring_for(48_000, 2, 0.1), &ring));
+        let other = current.ring_for(44_100, 1, 0.1);
+        assert!(!Arc::ptr_eq(&other, &ring));
+        current.set(format(44_100, 1), other);
+        assert_eq!(current.get().unwrap().format.rate, 44_100);
     }
 }

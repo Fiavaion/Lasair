@@ -45,12 +45,9 @@ impl SigOp for DmxOut {
                 Protocol::ArtNet
             };
             let port = (config.2 > 0).then_some(config.2 as u16);
-            self.sender = None;
-            self.config = Some(config.clone());
-            self.sender = Some(
-                DmxSender::new(protocol, &config.1, port, config.3 as u16)
-                    .map_err(|e| format!("DMX out: {e}"))?,
-            );
+            // Returns at once; the host is looked up on the sender's thread.
+            self.sender = Some(DmxSender::new(protocol, &config.1, port, config.3 as u16));
+            self.config = Some(config);
             self.slots.clear();
             self.slots.reserve(512);
         }
@@ -70,7 +67,10 @@ impl SigOp for DmxOut {
             self.slots[start + c] = (input.last(c).clamp(0.0, 1.0) * 255.0).round() as u8;
         }
         sender.publish(&self.slots);
-        Ok(())
+        match sender.error() {
+            Some(e) => Err(format!("DMX out: {e}")),
+            None => Ok(()),
+        }
     }
 }
 

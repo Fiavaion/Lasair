@@ -4,6 +4,7 @@
 use lsr_core::registry::ParamSchema;
 use lsr_gpu::engine::{SigCtx, SigOp};
 use lsr_io::osc::{OscReceiver, OscSender};
+use lsr_io::reopen::Backoff;
 
 use crate::Def;
 use crate::audio::{FFT_SIZES, FftWindow};
@@ -292,11 +293,25 @@ impl SigOp for OscIn {
     }
 }
 
+/// Looks up the destination (blocking on a name, so never on the cook).
+type Resolver = fn(&str, u16) -> std::io::Result<std::net::SocketAddr>;
+
 /// Sends input channels as OSC messages; passes the input through.
-#[derive(Default)]
 struct OscOut {
     tx: Option<OscSender>,
-    key: (String, i64, String),
+    /// (host, port, prefix) the sender was created with.
+    key: Option<(String, i64, String)>,
+    resolve: Resolver,
+}
+
+impl Default for OscOut {
+    fn default() -> Self {
+        Self {
+            tx: None,
+            key: None,
+            resolve: lsr_io::reopen::resolve,
+        }
+    }
 }
 
 impl SigOp for OscOut {
@@ -315,22 +330,34 @@ impl SigOp for OscOut {
             p.i64("port").clamp(1, 65_535),
             p.str("prefix"),
         );
-        if self.tx.is_none() || self.key.0 != host || self.key.1 != port || self.key.2 != prefix {
-            self.tx = None;
-            self.key = (host.to_owned(), port, prefix.to_owned());
-            self.tx = Some(
-                OscSender::new(host, port as u16, prefix)
-                    .map_err(|e| format!("cannot send to {host}:{port}: {e}"))?,
-            );
+        // Compared in place: steady-state cooks must not allocate (rule 2).
+        let same = self
+            .key
+            .as_ref()
+            .is_some_and(|(h, po, pr)| h == host && *po == port && pr == prefix);
+        if !same {
+            // Returns at once: the host is looked up on the sender's
+            // thread, which retries with back-off until it resolves.
+            let (resolve, name) = (self.resolve, host.to_owned());
+            self.tx = Some(OscSender::with_resolver(
+                move || resolve(&name, port as u16),
+                prefix,
+                Backoff::default(),
+            ));
+            self.key = Some((host.to_owned(), port, prefix.to_owned()));
         }
-        let Some(input) = ctx.inputs.get(0) else {
-            ctx.output.set_single(&[], &[]);
-            return Ok(());
-        };
         let tx = self.tx.as_ref().expect("created above");
-        tx.publish((0..input.len()).map(|c| (input.name(c), input.last(c))));
-        ctx.output.copy_from(input);
-        Ok(())
+        match ctx.inputs.get(0) {
+            Some(input) => {
+                tx.publish((0..input.len()).map(|c| (input.name(c), input.last(c))));
+                ctx.output.copy_from(input);
+            }
+            None => ctx.output.set_single(&[], &[]),
+        }
+        match tx.error() {
+            Some(e) => Err(format!("cannot send to {host}:{port}: {e}")),
+            None => Ok(()),
+        }
     }
 }
 
@@ -725,6 +752,68 @@ mod tests {
             "a sudden tone is an onset (flux {:?})",
             out.value("flux")
         );
+    }
+
+    /// Show reliability: a host name is looked up on the sender's thread,
+    /// never by the cook, and a failing lookup is retried with back-off,
+    /// not every frame.
+    #[test]
+    fn osc_out_never_resolves_on_the_cook_thread() {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ON_COOK: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static COOK: Cell<bool> = const { Cell::new(false) };
+        }
+        /// A lookup that takes as long as a slow DNS server, then fails.
+        fn slow(host: &str, _: u16) -> std::io::Result<std::net::SocketAddr> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            if COOK.with(Cell::get) {
+                ON_COOK.fetch_add(1, Ordering::SeqCst);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("cannot resolve {host}"),
+            ))
+        }
+        COOK.with(|c| c.set(true));
+        let mut h = H::new();
+        let id = h.node("osc_out", &[("host", json!("show-console.example"))]);
+        let mut tx = OscOut {
+            resolve: slow,
+            ..Default::default()
+        };
+        let mut out = Channels::default();
+        h.input(Channels::single(&["level"], &[0.5]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            let start = Instant::now();
+            let result = h.cook(&mut tx, id, &mut out, 0.01);
+            assert!(
+                start.elapsed() < Duration::from_millis(100),
+                "the cook waited {:?} for the lookup",
+                start.elapsed()
+            );
+            assert_eq!(out.value("level"), Some(0.5), "passes the input through");
+            if let Err(e) = result {
+                break e;
+            }
+            assert!(Instant::now() < deadline, "the failed lookup shows");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            error.contains("cannot resolve show-console.example"),
+            "{error}"
+        );
+        // Retries wait for the back-off (1 s first), not the next frame.
+        for _ in 0..50 {
+            let _ = h.cook(&mut tx, id, &mut out, 0.01);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(ON_COOK.load(Ordering::SeqCst), 0);
     }
 
     #[test]

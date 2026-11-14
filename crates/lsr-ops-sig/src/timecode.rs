@@ -76,9 +76,11 @@ impl SigOp for TimecodeIn {
         let now = ctx.time;
 
         if let Some(midi) = &self.midi {
+            // The port's thread reopens it after an unplug; until then
+            // this shows why no code arrives.
             if let Some(e) = midi.error() {
                 ctx.output.set_single(&[], &[]);
-                return Err(e.to_owned());
+                return Err(e);
             }
             midi.drain(&mut self.messages);
             let messages = std::mem::take(&mut self.messages);
@@ -114,9 +116,10 @@ impl SigOp for TimecodeIn {
         if let Some(audio) = &self.audio {
             if let Some(e) = audio.error() {
                 ctx.output.set_single(&[], &[]);
-                return Err(e.to_owned());
+                return Err(e);
             }
-            if let (Some(format), Some(ring)) = (audio.format(), audio.ring()) {
+            if let Some(opened) = audio.opened() {
+                let (format, ring) = (&opened.format, &opened.ring);
                 let stride = usize::from(format.channels.max(1));
                 let channel = (p.i64("audio_channel").max(1) as usize - 1).min(stride - 1);
                 let rate = format.rate as f32;

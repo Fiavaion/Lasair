@@ -7,13 +7,15 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rosc::{OscMessage, OscPacket, OscType};
+
+use crate::reopen::{Backoff, ErrorSlot, Lifecycle};
 
 /// How often I/O threads wake to check for shutdown.
 const POLL: Duration = Duration::from_millis(50);
@@ -157,38 +159,71 @@ struct Outbox {
     entries: Vec<(String, f32)>,
     len: usize,
     dirty: bool,
-    stop: bool,
+    life: Lifecycle,
+    target: Option<SocketAddr>,
+}
+
+fn life(out: &mut Outbox) -> &mut Lifecycle {
+    &mut out.life
 }
 
 /// Sends named values as OSC messages (`<prefix>/<name> <float>`).
+///
+/// Creating one never blocks: the sender's thread looks up the host and
+/// binds the socket, retrying with back-off ([`Backoff`]) while the name
+/// does not resolve; [`Self::error`] says why meanwhile.
 #[derive(Debug)]
 pub struct OscSender {
     shared: Arc<(Mutex<Outbox>, Condvar)>,
+    error: Arc<ErrorSlot>,
     thread: Option<JoinHandle<()>>,
-    target: SocketAddr,
 }
 
 impl OscSender {
-    pub fn new(host: &str, port: u16, prefix: &str) -> io::Result<Self> {
-        let target = (host, port).to_socket_addrs()?.next().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"))
-        })?;
-        let socket = UdpSocket::bind(crate::source_addr(target))?;
+    /// Sends to `host` (a name or an address) at `port`.
+    pub fn new(host: &str, port: u16, prefix: &str) -> Self {
+        let host = host.to_owned();
+        Self::with_resolver(
+            move || crate::reopen::resolve(&host, port),
+            prefix,
+            Backoff::default(),
+        )
+    }
+
+    /// Sends to the address `resolve` gives, called on the sender's thread
+    /// and again after each `backoff` wait until it works.
+    pub fn with_resolver(
+        mut resolve: impl FnMut() -> io::Result<SocketAddr> + Send + 'static,
+        prefix: &str,
+        backoff: Backoff,
+    ) -> Self {
         let shared = Arc::new((Mutex::new(Outbox::default()), Condvar::new()));
-        let sh = Arc::clone(&shared);
+        let error = Arc::new(ErrorSlot::new("OSC out"));
+        let (sh, err) = (Arc::clone(&shared), Arc::clone(&error));
         let prefix = prefix.trim_end_matches('/').to_owned();
-        let thread = std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("lsr-osc-out".into())
             .spawn(move || {
+                let Some((socket, target)) =
+                    crate::reopen::connect(&sh, life, &err, backoff, || {
+                        let target = resolve()?;
+                        Ok((UdpSocket::bind(crate::source_addr(target))?, target))
+                    })
+                else {
+                    return;
+                };
+                if let Ok(mut out) = sh.0.lock() {
+                    out.target = Some(target);
+                }
                 let mut batch: Vec<(String, f32)> = Vec::new();
                 loop {
                     {
                         let (lock, cv) = &*sh;
                         let mut out = lock.lock().expect("osc outbox");
-                        while !out.dirty && !out.stop {
+                        while !out.dirty && !out.life.stop {
                             out = cv.wait_timeout(out, POLL).expect("osc outbox").0;
                         }
-                        if out.stop {
+                        if out.life.stop {
                             return;
                         }
                         batch.clear();
@@ -210,20 +245,32 @@ impl OscSender {
                         }
                     }
                 }
-            })?;
-        Ok(Self {
+            });
+        let thread = spawned
+            .map_err(|e| error.set(format!("cannot start OSC thread: {e}")))
+            .ok();
+        Self {
             shared,
-            thread: Some(thread),
-            target,
-        })
+            error,
+            thread,
+        }
     }
 
-    pub fn target(&self) -> SocketAddr {
-        self.target
+    /// Where messages go, once the host has resolved.
+    pub fn target(&self) -> Option<SocketAddr> {
+        self.shared.0.lock().ok().and_then(|out| out.target)
+    }
+
+    /// Why nothing is being sent (the host does not resolve, the socket
+    /// cannot bind); `None` once sending. Allocates only when there is one.
+    pub fn error(&self) -> Option<String> {
+        self.error.get()
     }
 
     /// Queues the current values for sending. Reuses storage, so a steady
-    /// set of names does not allocate on the caller's thread.
+    /// set of names does not allocate on the caller's thread. Values queued
+    /// before the host resolves are replaced by later ones; the latest set
+    /// is sent once it does.
     pub fn publish<'a>(&self, values: impl IntoIterator<Item = (&'a str, f32)>) {
         let (lock, cv) = &*self.shared;
         let mut out = lock.lock().expect("osc outbox");
@@ -250,12 +297,7 @@ impl OscSender {
 
 impl Drop for OscSender {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.shared;
-        lock.lock().expect("osc outbox").stop = true;
-        cv.notify_one();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        crate::reopen::stop_worker(&self.shared, life, self.thread.take());
     }
 }
 
@@ -284,7 +326,7 @@ mod tests {
     #[test]
     fn sender_to_receiver_over_loopback() {
         let rx = OscReceiver::bind_loopback(0).unwrap();
-        let tx = OscSender::new("127.0.0.1", rx.port(), "/lsr/").unwrap();
+        let tx = OscSender::new("127.0.0.1", rx.port(), "/lsr/");
         tx.publish([("level", 0.25), ("beat", 3.0)]);
         assert!(
             wait_for(|| rx.with_values(|v| v.len() == 2)),
@@ -438,7 +480,71 @@ mod tests {
     fn dropping_stops_threads_promptly() {
         let start = Instant::now();
         drop(OscReceiver::bind_loopback(0).unwrap());
-        drop(OscSender::new("127.0.0.1", 9, "/x").unwrap());
+        drop(OscSender::new("127.0.0.1", 9, "/x"));
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The lookup fails twice, then works: the error shows meanwhile and
+    /// clears, only the latest values are sent, and the creating thread
+    /// never runs the lookup.
+    #[test]
+    fn unresolved_host_retries_with_backoff() {
+        use std::sync::atomic::AtomicUsize;
+        let rx = OscReceiver::bind_loopback(0).unwrap();
+        let port = rx.port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callers = Arc::new(Mutex::new(Vec::new()));
+        let (c, ids) = (calls.clone(), callers.clone());
+        let start = Instant::now();
+        let tx = OscSender::with_resolver(
+            move || {
+                ids.lock().unwrap().push(std::thread::current().id());
+                match c.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => Err(io::Error::new(io::ErrorKind::NotFound, "cannot resolve x")),
+                    _ => Ok(SocketAddr::from(([127, 0, 0, 1], port))),
+                }
+            },
+            "/lsr",
+            Backoff::new(Duration::from_millis(100), Duration::from_millis(100)),
+        );
+        // The caller-thread check below is the proof; this only catches a
+        // constructor that waits, with room for a busy machine.
+        assert!(start.elapsed() < Duration::from_secs(1), "returns at once");
+        tx.publish([("old", 1.0)]);
+        assert!(wait_for(|| tx.error().is_some()), "the failure shows");
+        assert_eq!(tx.error().as_deref(), Some("cannot resolve x"));
+        assert_eq!(tx.target(), None);
+        tx.publish([("level", 0.5)]);
+        assert!(wait_for(|| rx.with_values(|v| v.contains_key("lsr_level"))));
+        assert!(
+            rx.with_values(|v| !v.contains_key("lsr_old")),
+            "only the latest set"
+        );
+        assert_eq!(tx.error(), None, "the error clears");
+        assert_eq!(tx.target(), Some(SocketAddr::from(([127, 0, 0, 1], port))));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "waits between tries"
+        );
+        let me = std::thread::current().id();
+        assert!(callers.lock().unwrap().iter().all(|id| *id != me));
+    }
+
+    /// Dropping a sender whose lookup is still running does not wait for it.
+    #[test]
+    fn dropping_during_a_slow_lookup_does_not_wait() {
+        let tx = OscSender::with_resolver(
+            || {
+                std::thread::sleep(Duration::from_millis(500));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "slow"))
+            },
+            "/x",
+            Backoff::default(),
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let start = Instant::now();
+        drop(tx);
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 }

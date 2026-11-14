@@ -6,10 +6,22 @@
 //! channel, so sending never blocks the cook. Either can be created
 //! detached (no device) to inject or capture messages, for tests and
 //! virtual routing.
+//!
+//! A port that is missing, or goes away while open, is reopened by its
+//! thread with back-off ([`Backoff`]) once it is back; the thread checks
+//! the system's port list every [`PORT_CHECK`] to notice it has gone (the
+//! drivers give no other sign). `error()` says "not connected" meanwhile.
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use midir::MidiIO;
+
+use crate::reopen::{Backoff, ErrorSlot, Signal, keep_open};
+
+/// How often an open port's thread checks that the port still exists.
+pub const PORT_CHECK: Duration = Duration::from_secs(1);
 
 /// Microseconds on a process-wide monotonic clock. Real-time messages
 /// carry their arrival time on it, so the beat clock can extrapolate to
@@ -182,11 +194,27 @@ fn choose<'a>(names: impl Iterator<Item = &'a str>, wanted: &str) -> Option<usiz
         .map(|(i, _)| i)
 }
 
+/// Whether a port named `name` is in the system's list (blocks while the
+/// system enumerates; port threads only).
+fn present(io: &impl MidiIO, name: &str) -> bool {
+    io.ports()
+        .iter()
+        .any(|p| io.port_name(p).is_ok_and(|n| n == name))
+}
+
+/// What a port thread reports while its port cannot be opened.
+fn not_connected(kind: &str, device: &str) -> String {
+    if device.is_empty() {
+        format!("no MIDI {kind} connected")
+    } else {
+        format!("no MIDI {kind} matching {device:?} connected")
+    }
+}
+
 #[derive(Debug, Default)]
 struct InShared {
     queue: Mutex<Vec<Message>>,
-    port: OnceLock<String>,
-    error: OnceLock<String>,
+    port: Mutex<Option<String>>,
 }
 
 /// Most queued messages kept if the cook stalls (oldest are dropped).
@@ -207,41 +235,73 @@ impl InShared {
 #[derive(Debug)]
 pub struct MidiIn {
     shared: Arc<InShared>,
-    _stop: Option<Sender<()>>,
+    error: Arc<ErrorSlot>,
+    /// Stops the port's thread; `None` when detached.
+    signal: Option<Arc<Signal>>,
+}
+
+impl Drop for MidiIn {
+    fn drop(&mut self) {
+        if let Some(s) = &self.signal {
+            s.stop();
+        }
+    }
 }
 
 impl MidiIn {
     /// Opens the input whose name contains `device` ("" for the first).
-    /// Never blocks; see [`Self::port`] and [`Self::error`].
+    /// Never blocks; see [`Self::port`] and [`Self::error`]. The port's
+    /// thread reopens it when it comes back after an unplug.
     pub fn open(device: &str) -> Self {
         let shared = Arc::new(InShared::default());
-        let (stop, stopped) = channel::<()>();
-        let thread_shared = shared.clone();
+        let error = Arc::new(ErrorSlot::new("MIDI in"));
+        let signal = Arc::new(Signal::default());
         let device = device.to_owned();
+        let (sh, e, s) = (shared.clone(), error.clone(), signal.clone());
         let spawned = std::thread::Builder::new()
             .name("lsr-midi-in".into())
             .spawn(move || {
-                if let Err(e) = run_in(&device, &thread_shared, &stopped) {
-                    log::warn!("MIDI in: {e}");
-                    let _ = thread_shared.error.set(e);
-                }
+                let mut lister: Option<midir::MidiInput> = None;
+                keep_open(
+                    &s,
+                    &e,
+                    Backoff::default(),
+                    PORT_CHECK,
+                    |_| connect_in(&device, &sh),
+                    |(_, name)| {
+                        if lister.is_none() {
+                            lister = midir::MidiInput::new("Lasair").ok();
+                        }
+                        if lister.as_ref().is_none_or(|l| present(l, name)) {
+                            return Ok(());
+                        }
+                        if let Ok(mut p) = sh.port.lock() {
+                            *p = None;
+                        }
+                        Err(format!("MIDI input {name:?} not connected"))
+                    },
+                );
             });
         if let Err(e) = spawned {
-            let _ = shared.error.set(format!("cannot start MIDI thread: {e}"));
+            error.set(format!("cannot start MIDI thread: {e}"));
         }
         Self {
             shared,
-            _stop: Some(stop),
+            error,
+            signal: Some(signal),
         }
     }
 
     /// An input with no device; feed it with [`Self::push`].
     pub fn detached() -> Self {
         let shared = Arc::new(InShared::default());
-        let _ = shared.port.set("detached".into());
+        if let Ok(mut p) = shared.port.lock() {
+            *p = Some("detached".into());
+        }
         Self {
             shared,
-            _stop: None,
+            error: Arc::new(ErrorSlot::new("MIDI in")),
+            signal: None,
         }
     }
 
@@ -258,31 +318,34 @@ impl MidiIn {
         }
     }
 
-    pub fn port(&self) -> Option<&str> {
-        self.shared.port.get().map(String::as_str)
+    /// The open port's name; `None` while not connected.
+    pub fn port(&self) -> Option<String> {
+        self.shared.port.lock().ok().and_then(|p| p.clone())
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.shared.error.get().map(String::as_str)
+    /// Why no messages arrive (no such port, the port went away); `None`
+    /// while connected. Allocates only when there is an error.
+    pub fn error(&self) -> Option<String> {
+        self.error.get()
     }
 }
 
-fn run_in(device: &str, shared: &Arc<InShared>, stop: &Receiver<()>) -> Result<(), String> {
+/// Connects to the input matching `device`; the connection and the port's
+/// name. Dropping the connection closes the port.
+fn connect_in(
+    device: &str,
+    shared: &Arc<InShared>,
+) -> Result<(midir::MidiInputConnection<()>, String), String> {
     let input = midir::MidiInput::new("Lasair").map_err(|e| e.to_string())?;
     let ports = input.ports();
     let names: Vec<String> = ports
         .iter()
         .map(|p| input.port_name(p).unwrap_or_default())
         .collect();
-    let index = choose(names.iter().map(String::as_str), device).ok_or_else(|| {
-        if device.is_empty() {
-            "no MIDI input ports".to_owned()
-        } else {
-            format!("no MIDI input matching {device:?}")
-        }
-    })?;
+    let index = choose(names.iter().map(String::as_str), device)
+        .ok_or_else(|| not_connected("input", device))?;
     let callback_shared = shared.clone();
-    let _connection = input
+    let connection = input
         .connect(
             &ports[index],
             "lasair-in",
@@ -294,10 +357,11 @@ fn run_in(device: &str, shared: &Arc<InShared>, stop: &Receiver<()>) -> Result<(
             (),
         )
         .map_err(|e| e.to_string())?;
-    let _ = shared.port.set(names[index].clone());
-    // Keep the connection open until the handle drops.
-    let _ = stop.recv();
-    Ok(())
+    let name = names[index].clone();
+    if let Ok(mut p) = shared.port.lock() {
+        *p = Some(name.clone());
+    }
+    Ok((connection, name))
 }
 
 /// Most messages a detached output keeps until they are read.
@@ -326,12 +390,30 @@ impl Raw {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OutShared {
-    port: OnceLock<String>,
-    error: OnceLock<String>,
+    port: Mutex<Option<String>>,
+    error: ErrorSlot,
     /// Detached outputs record what they would have sent, and when.
     sent: Mutex<Vec<(Raw, Instant)>>,
+}
+
+impl Default for OutShared {
+    fn default() -> Self {
+        Self {
+            port: Mutex::default(),
+            error: ErrorSlot::new("MIDI out"),
+            sent: Mutex::default(),
+        }
+    }
+}
+
+impl OutShared {
+    fn set_port(&self, name: Option<String>) {
+        if let Ok(mut p) = self.port.lock() {
+            *p = name;
+        }
+    }
 }
 
 /// Where a [`MidiOut`]'s messages go; cloneable, so a timing thread (the
@@ -371,6 +453,8 @@ pub struct MidiOut {
 
 impl MidiOut {
     /// Opens the output whose name contains `device` ("" for the first).
+    /// Never blocks. The port's thread reopens it when it comes back after
+    /// an unplug; messages sent while it is not connected are dropped.
     pub fn open(device: &str) -> Self {
         let shared = Arc::new(OutShared::default());
         let (tx, rx) = channel::<Raw>();
@@ -379,13 +463,37 @@ impl MidiOut {
         let spawned = std::thread::Builder::new()
             .name("lsr-midi-out".into())
             .spawn(move || {
-                if let Err(e) = run_out(&device, &thread_shared, &rx) {
-                    log::warn!("MIDI out: {e}");
-                    let _ = thread_shared.error.set(e);
-                }
+                let sh = &thread_shared;
+                let mut lister: Option<midir::MidiOutput> = None;
+                serve_out(
+                    &rx,
+                    &sh.error,
+                    Backoff::default(),
+                    PORT_CHECK,
+                    || {
+                        let (connection, name) = connect_out(&device)?;
+                        sh.set_port(Some(name.clone()));
+                        Ok((connection, name))
+                    },
+                    |(connection, _), bytes| {
+                        if let Err(e) = connection.send(bytes) {
+                            log::warn!("MIDI out: {e}");
+                        }
+                    },
+                    |(_, name)| {
+                        if lister.is_none() {
+                            lister = midir::MidiOutput::new("Lasair").ok();
+                        }
+                        if lister.as_ref().is_none_or(|l| present(l, name)) {
+                            return Ok(());
+                        }
+                        sh.set_port(None);
+                        Err(format!("MIDI output {name:?} not connected"))
+                    },
+                );
             });
         if let Err(e) = spawned {
-            let _ = shared.error.set(format!("cannot start MIDI thread: {e}"));
+            shared.error.set(format!("cannot start MIDI thread: {e}"));
         }
         Self {
             handle: OutHandle {
@@ -398,7 +506,7 @@ impl MidiOut {
     /// An output with no device that records messages ([`Self::sent`]).
     pub fn detached() -> Self {
         let shared = Arc::new(OutShared::default());
-        let _ = shared.port.set("detached".into());
+        shared.set_port(Some("detached".into()));
         Self {
             handle: OutHandle { shared, tx: None },
         }
@@ -446,40 +554,86 @@ impl MidiOut {
             .unwrap_or_default()
     }
 
-    pub fn port(&self) -> Option<&str> {
-        self.handle.shared.port.get().map(String::as_str)
+    /// The open port's name; `None` while not connected.
+    pub fn port(&self) -> Option<String> {
+        self.handle.shared.port.lock().ok().and_then(|p| p.clone())
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.handle.shared.error.get().map(String::as_str)
+    /// Why nothing is sent (no such port, the port went away); `None`
+    /// while connected. Allocates only when there is an error.
+    pub fn error(&self) -> Option<String> {
+        self.handle.shared.error.get()
     }
 }
 
-fn run_out(device: &str, shared: &OutShared, rx: &Receiver<Raw>) -> Result<(), String> {
+/// Connects to the output matching `device`; the connection and the
+/// port's name.
+fn connect_out(device: &str) -> Result<(midir::MidiOutputConnection, String), String> {
     let output = midir::MidiOutput::new("Lasair").map_err(|e| e.to_string())?;
     let ports = output.ports();
     let names: Vec<String> = ports
         .iter()
         .map(|p| output.port_name(p).unwrap_or_default())
         .collect();
-    let index = choose(names.iter().map(String::as_str), device).ok_or_else(|| {
-        if device.is_empty() {
-            "no MIDI output ports".to_owned()
-        } else {
-            format!("no MIDI output matching {device:?}")
-        }
-    })?;
-    let mut connection = output
+    let index = choose(names.iter().map(String::as_str), device)
+        .ok_or_else(|| not_connected("output", device))?;
+    let connection = output
         .connect(&ports[index], "lasair-out")
         .map_err(|e| e.to_string())?;
-    let _ = shared.port.set(names[index].clone());
-    // Ends when the last sender (the handle and any clones) drops.
-    while let Ok(msg) = rx.recv() {
-        if let Err(e) = connection.send(msg.as_slice()) {
-            log::warn!("MIDI out: {e}");
+    Ok((connection, names[index].clone()))
+}
+
+/// An output port's thread: connects with `connect` (retrying after
+/// `backoff` waits, the reason in `error`), passes queued messages to
+/// `send`, and every `check_every` asks `check` whether the port is still
+/// there; when not, drops the connection and connects again. Messages
+/// queued while not connected are dropped. Returns when every sender (the
+/// handle and its clones) is gone.
+fn serve_out<C>(
+    rx: &Receiver<Raw>,
+    error: &ErrorSlot,
+    mut backoff: Backoff,
+    check_every: Duration,
+    mut connect: impl FnMut() -> Result<C, String>,
+    mut send: impl FnMut(&mut C, &[u8]),
+    mut check: impl FnMut(&C) -> Result<(), String>,
+) {
+    loop {
+        match connect() {
+            Ok(mut connection) => {
+                backoff.reset();
+                error.clear();
+                let mut next_check = Instant::now() + check_every;
+                let reason = loop {
+                    match rx.recv_timeout(next_check.saturating_duration_since(Instant::now())) {
+                        Ok(msg) => send(&mut connection, msg.as_slice()),
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                    // Checked between messages too, so steady traffic
+                    // cannot hide a lost port.
+                    if Instant::now() >= next_check {
+                        next_check = Instant::now() + check_every;
+                        if let Err(e) = check(&connection) {
+                            break e;
+                        }
+                    }
+                };
+                drop(connection);
+                error.set(reason);
+            }
+            Err(e) => error.set(e),
+        }
+        // Wait out the back-off; there is nowhere to send meanwhile.
+        let until = Instant::now() + backoff.delay();
+        loop {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
     }
-    Ok(())
 }
 
 /// Names of the MIDI input and output ports (blocks while the system
@@ -610,6 +764,98 @@ mod tests {
         assert_eq!(output.sent(), [[0xB0, 1, 2], [0xF8, 0, 0]]);
         output.send_raw(&[0xFA]);
         assert_eq!(output.sent_raw()[0].0, [0xFA], "exact length is kept");
+    }
+
+    /// The port is missing at first, appears, goes, and comes back: the
+    /// error shows while it is away and clears, messages go to the live
+    /// connection, only the port's thread connects, and the thread ends
+    /// when the last sender drops.
+    #[test]
+    fn output_reconnects_when_its_port_comes_back() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::Duration;
+        let wait_for = |what: &str, mut cond: Box<dyn FnMut() -> bool + '_>| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cond() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let (tx, rx) = channel::<Raw>();
+        let error = Arc::new(ErrorSlot::new("test"));
+        let connects = Arc::new(AtomicUsize::new(0));
+        let plugged = Arc::new(AtomicBool::new(false));
+        /// (connection number, bytes) for each message sent.
+        type Sent = Vec<(usize, Vec<u8>)>;
+        let sent: Arc<Mutex<Sent>> = Arc::default();
+        let callers: Arc<Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
+        let thread = {
+            let (error, connects, plugged, sent, callers) = (
+                error.clone(),
+                connects.clone(),
+                plugged.clone(),
+                sent.clone(),
+                callers.clone(),
+            );
+            std::thread::spawn(move || {
+                serve_out(
+                    &rx,
+                    &error,
+                    Backoff::new(Duration::from_millis(20), Duration::from_millis(40)),
+                    Duration::from_millis(10),
+                    || {
+                        callers.lock().unwrap().push(std::thread::current().id());
+                        let n = connects.fetch_add(1, Ordering::SeqCst);
+                        if plugged.load(Ordering::SeqCst) {
+                            Ok(n)
+                        } else {
+                            Err(not_connected("output", "x"))
+                        }
+                    },
+                    |n, bytes| sent.lock().unwrap().push((*n, bytes.to_vec())),
+                    |_| {
+                        if plugged.load(Ordering::SeqCst) {
+                            Ok(())
+                        } else {
+                            Err("MIDI output \"x\" not connected".into())
+                        }
+                    },
+                );
+            })
+        };
+        wait_for(
+            "two failed attempts",
+            Box::new(|| connects.load(Ordering::SeqCst) >= 2),
+        );
+        assert_eq!(
+            error.get().as_deref(),
+            Some("no MIDI output matching \"x\" connected")
+        );
+        plugged.store(true, Ordering::SeqCst);
+        wait_for("connected", Box::new(|| error.get().is_none()));
+        tx.send(Raw::new(&[0xB0, 1, 2])).unwrap();
+        wait_for("sent", Box::new(|| sent.lock().unwrap().len() == 1));
+
+        plugged.store(false, Ordering::SeqCst);
+        wait_for("the loss shows", Box::new(|| error.get().is_some()));
+        let before = connects.load(Ordering::SeqCst);
+        plugged.store(true, Ordering::SeqCst);
+        wait_for(
+            "reconnected",
+            Box::new(|| connects.load(Ordering::SeqCst) > before && error.get().is_none()),
+        );
+        tx.send(Raw::new(&[0xB0, 1, 3])).unwrap();
+        wait_for("sent again", Box::new(|| sent.lock().unwrap().len() == 2));
+        let sent = sent.lock().unwrap().clone();
+        assert!(sent[1].0 > sent[0].0, "on the new connection");
+        assert_eq!(sent[1].1, [0xB0, 1, 3]);
+
+        let start = Instant::now();
+        drop(tx);
+        thread.join().unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let me = std::thread::current().id();
+        assert!(callers.lock().unwrap().iter().all(|id| *id != me));
     }
 
     #[test]

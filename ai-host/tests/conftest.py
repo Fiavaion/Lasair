@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import secrets
+import shutil
 import socket
 import tempfile
 import threading
@@ -15,8 +17,9 @@ from lsr_ai_host import PROTOCOL_VERSION
 from lsr_ai_host.adapters import Adapter, register
 from lsr_ai_host.frames import Frame
 from lsr_ai_host.framing import encode_message, read_message
-from lsr_ai_host.ring import FrameRing, remove_quietly
-from lsr_ai_host.session import HostContext, Session
+from lsr_ai_host.ring import FrameRing
+from lsr_ai_host.server import serve
+from lsr_ai_host.session import CLIENT_LABEL, HostContext, proof
 
 
 class SlowAdapter(Adapter):
@@ -112,15 +115,7 @@ class InProcessHost:
         self.ctx = HostContext(token)
         self.server = socket.create_server(("127.0.0.1", 0))
         self.addr = self.server.getsockname()
-        threading.Thread(target=self._accept, daemon=True).start()
-
-    def _accept(self) -> None:
-        while True:
-            try:
-                conn, _ = self.server.accept()
-            except OSError:
-                return
-            threading.Thread(target=Session(conn, self.ctx).run, daemon=True).start()
+        threading.Thread(target=serve, args=(self.server, self.ctx), daemon=True).start()
 
     def close(self) -> None:
         self.server.close()
@@ -135,13 +130,25 @@ def host():
 
 @pytest.fixture
 def ring_path():
-    fd, path = tempfile.mkstemp(prefix="lsr-test-ring-")
-    os.close(fd)
-    yield path
-    remove_quietly(path)
+    """A path where nothing exists yet (rings are created new)."""
+    folder = tempfile.mkdtemp(prefix="lsr-test-ring-")
+    yield os.path.join(folder, "ring")
+    shutil.rmtree(folder, ignore_errors=True)
 
 
-def open_shm(client: Client, path: str, slots: int = 8, w: int = 4, h: int = 2) -> FrameRing:
+def hello(client: Client, token: str | None = None, client_nonce: bytes | None = None) -> dict:
+    """`session.hello`; returns its result plus `client_proof` for `token` (None without one)."""
+    cn = client_nonce or secrets.token_bytes(16)
+    result = client.call("session.hello", {"protocol_version": PROTOCOL_VERSION, "client_nonce": cn.hex()})
+    hn = bytes.fromhex(result["host_nonce"])
+    return {
+        **result,
+        "client_nonce": cn,
+        "client_proof": None if token is None else proof(token, CLIENT_LABEL, cn, hn),
+    }
+
+
+def open_shm(client: Client, path: str, slots: int = 8, w: int = 4, h: int = 2, token=None) -> FrameRing:
     ring = FrameRing.create(path, slots, w, h)
     client.call(
         "session.open",
@@ -149,20 +156,21 @@ def open_shm(client: Client, path: str, slots: int = 8, w: int = 4, h: int = 2) 
             "protocol_version": PROTOCOL_VERSION,
             "client": "test",
             "transport": {"kind": "shm", "ring_path": path},
-            "token": None,
+            "client_proof": hello(client, token)["client_proof"],
         },
     )
     return ring
 
 
 def open_inline(client: Client, codecs=("rgba8",), token=None) -> dict:
+    client_proof = hello(client, token)["client_proof"]
     return client.call(
         "session.open",
         {
             "protocol_version": PROTOCOL_VERSION,
             "client": "test",
             "transport": {"kind": "inline", "codecs": list(codecs)},
-            "token": token,
+            "client_proof": client_proof,
         },
     )
 

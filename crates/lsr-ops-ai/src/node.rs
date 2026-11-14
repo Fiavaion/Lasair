@@ -14,7 +14,7 @@
 //! deterministic model.
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use lsr_ai::link::{FrameParams, Link, LinkConfig, LinkState, ModelSpec, NoResult, PVal};
@@ -34,6 +34,9 @@ const STALE_INTERVALS: f64 = 3.0;
 const OFFLINE_WAIT: Duration = Duration::from_secs(120);
 /// Motion field resolution for `flow`.
 const FLOW_SIZE: (u32, u32) = (64, 36);
+/// A refused model file is checked again after this long (it may have been
+/// converted meanwhile).
+const RECHECK_EVERY: Duration = Duration::from_secs(2);
 
 const PREP: &str = "return textureSample(in0, samp, uv);";
 
@@ -127,11 +130,36 @@ struct Applied {
     budget_ms: f64,
 }
 
+/// The path sent to the host for a model, or why the model is refused.
+type Resolved = Result<Option<String>, String>;
+
+/// Resolving a model that needs the disk: an ONNX model ID (its folder may
+/// hold `model.onnx`) or a model from outside the catalogue, whose files are
+/// checked ([`lsr_ai::models::check_local_model`]). Live it runs on a worker
+/// thread; the result is kept per adapter and model, so a frame spent
+/// waiting for it or showing its refusal touches no disk.
+enum PathCheck {
+    Running {
+        adapter: String,
+        model: String,
+        rx: mpsc::Receiver<Resolved>,
+    },
+    Done {
+        adapter: String,
+        model: String,
+        result: Resolved,
+        at: Instant,
+    },
+}
+
 pub struct AiOp {
     kind: Kind,
     supervisor: &'static Supervisor,
     link: Option<Link>,
     applied: Applied,
+    /// The model in use is outside the catalogue (no licence record).
+    outside: bool,
+    path_check: Option<PathCheck>,
     error: Option<String>,
     prep: FullscreenPass,
     govern: FullscreenPass,
@@ -174,6 +202,8 @@ pub fn create(
         supervisor,
         link: None,
         applied: Applied::default(),
+        outside: false,
+        path_check: None,
         error: None,
         prep: FullscreenPass::new(
             device,
@@ -233,7 +263,8 @@ fn texture(
 }
 
 /// A model given as an id resolves to its folder in the model cache; one
-/// given as a path (or a built-in) is used as it is.
+/// given as a path (or a built-in) is used as it is. For an ONNX model ID
+/// it reads the disk, so live it runs only through [`resolve`] on a worker.
 fn model_path(adapter: &str, model: &str) -> Option<String> {
     if adapter == "builtin" || model.is_empty() {
         return None;
@@ -256,6 +287,28 @@ fn model_path(adapter: &str, model: &str) -> Option<String> {
     )
 }
 
+/// Where `model` resolves to, after the file check of a model from outside
+/// the catalogue. Reads the disk: off the render thread when live.
+fn resolve(adapter: &str, model: &str) -> Resolved {
+    let path = model_path(adapter, model);
+    if outside_catalogue(adapter, model)
+        && let Some(p) = &path
+    {
+        lsr_ai::models::check_local_model(std::path::Path::new(p))?;
+    }
+    Ok(path)
+}
+
+/// A model the catalogue does not pin (a path, or an ID it does not have):
+/// it has no licence record and no hash, so its files are checked before
+/// anything is sent to a host. Built-ins and streaming video services name
+/// no file.
+fn outside_catalogue(adapter: &str, model: &str) -> bool {
+    !matches!(adapter, "builtin" | "video.v2v")
+        && !model.is_empty()
+        && lsr_ai::models::catalogue().get(model).is_none()
+}
+
 impl AiOp {
     fn adapter_and_task<'a>(&self, p: &Params<'a>) -> (&'a str, &'a str) {
         match self.kind {
@@ -266,9 +319,88 @@ impl AiOp {
         }
     }
 
+    /// The path to send for `model`: `Ok(None)` while it is being resolved
+    /// (live, on a worker thread); offline it is resolved here, since an
+    /// offline render waits for its frames anyway. A refusal is kept for
+    /// [`RECHECK_EVERY`], then checked again (the file may have been
+    /// converted meanwhile).
+    fn resolved(
+        &mut self,
+        adapter: &str,
+        model: &str,
+        offline: bool,
+    ) -> Result<Option<Option<String>>, String> {
+        if !(adapter == "onnx" || outside_catalogue(adapter, model)) {
+            // No disk involved.
+            return Ok(Some(model_path(adapter, model)));
+        }
+        let now = Instant::now();
+        match &self.path_check {
+            Some(PathCheck::Done {
+                adapter: a,
+                model: m,
+                result,
+                at,
+            }) if a == adapter
+                && m == model
+                && (result.is_ok() || now.duration_since(*at) < RECHECK_EVERY) =>
+            {
+                return result.clone().map(Some);
+            }
+            Some(PathCheck::Running {
+                adapter: a,
+                model: m,
+                rx,
+            }) if a == adapter && m == model => {
+                let result = match rx.try_recv() {
+                    Ok(r) => r,
+                    Err(mpsc::TryRecvError::Empty) => return Ok(None),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err("the model file check stopped unexpectedly".to_owned())
+                    }
+                };
+                self.path_check = Some(PathCheck::Done {
+                    adapter: adapter.to_owned(),
+                    model: model.to_owned(),
+                    result: result.clone(),
+                    at: now,
+                });
+                return result.map(Some);
+            }
+            _ => {}
+        }
+        if offline {
+            let result = resolve(adapter, model);
+            self.path_check = Some(PathCheck::Done {
+                adapter: adapter.to_owned(),
+                model: model.to_owned(),
+                result: result.clone(),
+                at: now,
+            });
+            return result.map(Some);
+        }
+        let (tx, rx) = mpsc::channel();
+        let (a, m) = (adapter.to_owned(), model.to_owned());
+        std::thread::Builder::new()
+            .name("lsr-ai-model-check".into())
+            .spawn(move || {
+                let _ = tx.send(resolve(&a, &m));
+            })
+            .map_err(|e| format!("cannot check the model file: {e}"))?;
+        self.path_check = Some(PathCheck::Running {
+            adapter: adapter.to_owned(),
+            model: model.to_owned(),
+            rx,
+        });
+        Ok(None)
+    }
+
     /// Re-configures the link when a parameter that decides it changed.
-    /// Compares in place, so a steady frame allocates nothing.
-    fn configure(&mut self, p: &Params<'_>) -> Result<(), String> {
+    /// Compares in place, so a steady frame allocates nothing. `Ok(false)`:
+    /// the model is still being resolved, and nothing was sent to a host
+    /// yet. While it is, or while it stays refused, a frame reads no disk
+    /// and allocates nothing beyond the error it returns.
+    fn configure(&mut self, p: &Params<'_>, offline: bool) -> Result<bool, String> {
         let (adapter, task) = self.adapter_and_task(p);
         let size = (
             p.i64("width").clamp(8, 2048) as u32,
@@ -286,10 +418,14 @@ impl AiOp {
             && a.in_flight == in_flight
             && a.budget_ms == budget
         {
-            return Ok(());
+            return Ok(true);
         }
-        let route = Route::parse(p.str("route"))?;
         let model = p.str("model");
+        let Some(path) = self.resolved(adapter, model, offline)? else {
+            return Ok(false);
+        };
+        let route = Route::parse(p.str("route"))?;
+        let outside = outside_catalogue(adapter, model);
         let mut options = serde_json::Map::new();
         if !task.is_empty() {
             options.insert("task".into(), task.into());
@@ -308,7 +444,7 @@ impl AiOp {
             model: ModelSpec {
                 model_id: model.to_owned(),
                 adapter: adapter.to_owned(),
-                path: model_path(adapter, model),
+                path,
                 options: serde_json::Value::Object(options),
             },
             realtime_vendor: matches!(self.kind, Kind::Diffusion | Kind::Video)
@@ -330,7 +466,8 @@ impl AiOp {
             in_flight,
             budget_ms: budget,
         };
-        Ok(())
+        self.outside = outside;
+        Ok(true)
     }
 
     /// Fills the per-frame parameters in place.
@@ -401,6 +538,7 @@ impl AiOp {
         }
         self.status_at = Some(now);
         let Some(link) = &self.link else { return };
+        let outside = self.outside;
         let s = &mut self.status;
         s.clear();
         link.with_status(|st| {
@@ -424,6 +562,9 @@ impl AiOp {
             if st.cost_usd > 0.0 {
                 let _ = write!(s, " · ${:.2}", st.cost_usd);
             }
+            if outside {
+                s.push_str(" · model outside the catalogue, no licence record");
+            }
         });
     }
 }
@@ -431,9 +572,18 @@ impl AiOp {
 impl GpuOp for AiOp {
     fn cook(&mut self, ctx: &mut CookCtx<'_>) -> Result<(), String> {
         let offline = ctx.params.mode().is_offline();
-        if let Err(e) = self.configure(&ctx.params) {
-            self.error = Some(e.clone());
-            return Err(e);
+        match self.configure(&ctx.params, offline) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.status.clear();
+                self.status.push_str("checking the model file…");
+                self.error = None;
+                return self.govern_blocked(ctx);
+            }
+            Err(e) => {
+                self.error = Some(e.clone());
+                return Err(e);
+            }
         }
         self.frame_params(&ctx.params);
         let size = self.applied.size;

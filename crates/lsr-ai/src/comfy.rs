@@ -57,6 +57,13 @@ const EVENT_WAIT: Duration = Duration::from_millis(200);
 const HISTORY_EVERY: Duration = Duration::from_millis(750);
 /// How long the history may lag behind the "done" event.
 const HISTORY_GRACE: Duration = Duration::from_secs(10);
+/// Largest JSON reply read (`/prompt`, `/upload/image`, `/history`, errors).
+const JSON_LIMIT: u64 = 4 << 20;
+/// Largest `/object_info` reply (every node class: several megabytes on a
+/// server with many custom nodes).
+const OBJECT_INFO_LIMIT: u64 = 64 << 20;
+/// Largest output image read from `/view`.
+const IMAGE_LIMIT: u64 = 256 << 20;
 
 /// What can go wrong talking to ComfyUI.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -919,7 +926,7 @@ impl Client {
     fn http_error(&self, e: ureq2::Error) -> ComfyError {
         match e {
             ureq2::Error::Status(code, resp) => {
-                let body = resp.into_string().unwrap_or_default();
+                let body = error_text(resp);
                 ComfyError::Server(format!(
                     "HTTP {code} from {}: {}",
                     self.server,
@@ -939,11 +946,42 @@ impl Client {
         }
     }
 
-    fn json(&self, resp: ureq2::Response) -> Result<Value, ComfyError> {
-        let text = resp
-            .into_string()
+    /// The reply body, refused past `limit` bytes: by its Content-Length
+    /// when it gives one, else once that much has been read.
+    fn read_capped(
+        &self,
+        resp: ureq2::Response,
+        limit: u64,
+        what: &str,
+    ) -> Result<Vec<u8>, ComfyError> {
+        let too_big = || {
+            ComfyError::Server(format!(
+                "{}: the {what} reply is larger than the {} MiB limit; refused",
+                self.server,
+                limit >> 20
+            ))
+        };
+        if resp
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > limit)
+        {
+            return Err(too_big());
+        }
+        let mut bytes = Vec::new();
+        resp.into_reader()
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
             .map_err(|e| ComfyError::Server(format!("{}: {e}", self.server)))?;
-        serde_json::from_str(&text)
+        if bytes.len() as u64 > limit {
+            return Err(too_big());
+        }
+        Ok(bytes)
+    }
+
+    fn json(&self, resp: ureq2::Response) -> Result<Value, ComfyError> {
+        let bytes = self.read_capped(resp, JSON_LIMIT, "JSON")?;
+        serde_json::from_slice(&bytes)
             .map_err(|e| ComfyError::Server(format!("{}: not JSON: {e}", self.server)))
     }
 
@@ -964,11 +1002,8 @@ impl Client {
             .get(&self.url("/object_info"))
             .call()
             .map_err(|e| self.http_error(e))?;
-        let mut text = String::new();
-        resp.into_reader()
-            .read_to_string(&mut text)
-            .map_err(|e| ComfyError::Server(format!("{}: {e}", self.server)))?;
-        serde_json::from_str(&text).map_err(|e| {
+        let bytes = self.read_capped(resp, OBJECT_INFO_LIMIT, "object_info")?;
+        serde_json::from_slice(&bytes).map_err(|e| {
             ComfyError::Server(format!("{}: object_info is not JSON: {e}", self.server))
         })
     }
@@ -1027,7 +1062,7 @@ impl Client {
         {
             Ok(r) => r,
             Err(ureq2::Error::Status(code, resp)) if (400..500).contains(&code) => {
-                let text = resp.into_string().unwrap_or_default();
+                let text = error_text(resp);
                 return Err(match serde_json::from_str::<Value>(&text) {
                     Ok(v) => ComfyError::Rejected(rejection(&v, prompt)),
                     Err(_) => ComfyError::Rejected(format!("HTTP {code}: {}", short(&text))),
@@ -1071,11 +1106,7 @@ impl Client {
             )
             .call()
             .map_err(|e| self.http_error(e))?;
-        let mut bytes = Vec::new();
-        resp.into_reader()
-            .read_to_end(&mut bytes)
-            .map_err(|e| ComfyError::Server(format!("{}: {e}", self.server)))?;
-        Ok(bytes)
+        self.read_capped(resp, IMAGE_LIMIT, "image")
     }
 
     /// The event stream (`/ws?clientId=`), or `None` when it cannot be
@@ -1193,6 +1224,13 @@ impl Client {
             seconds: started.elapsed().as_secs_f64(),
         })
     }
+}
+
+/// An error reply's text, at most [`JSON_LIMIT`] bytes of it (for messages).
+fn error_text(resp: ureq2::Response) -> String {
+    let mut bytes = Vec::new();
+    let _ = resp.into_reader().take(JSON_LIMIT).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// `a/b~c` as a JSON pointer token.

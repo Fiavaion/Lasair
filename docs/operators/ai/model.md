@@ -30,7 +30,7 @@ Cooks every frame (time-dependent).
 | `in_flight` | In Flight | int | `1` | 1 – 4 | Frames sent to the host at once. More hides network latency; fewer keeps the result closer to the input. |
 | `budget_ms` | Latency Budget | float | `0.0` | 0 – 5000 | When the round trip stays above this many milliseconds for 3 s, the node moves to the next host on its route; 0 turns it off. |
 | `adapter` | Adapter | menu | `"builtin"` | `builtin`, `onnx`, `diffusion.sd`, `video.v2v` | The host adapter that runs the model. |
-| `model` | Model | string | `"builtin.invert"` |  | Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path. |
+| `model` | Model | string | `"builtin.invert"` |  | Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path to a `.safetensors` or `.onnx` file or a model folder (pickle-format weights are refused). |
 | `task` | Task | string | `""` |  | Adapter-specific task (for `onnx`: generic, depth, segment, pose, flow, background, upscale). |
 
 ## Platforms

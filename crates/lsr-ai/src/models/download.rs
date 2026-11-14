@@ -9,12 +9,18 @@
 //! - Each file goes to `<file>.part`, resumes from there with an HTTP
 //!   range request, and is renamed into place only after its size and
 //!   SHA-256 match the catalogue. A mismatch deletes the `.part`.
+//! - A file already in place is trusted only once its SHA-256 matches
+//!   (hashed on the download thread; a wrong one is fetched again).
+//! - The request and the body run on their own threads (the body with a
+//!   per-read timeout): a server that stops sending ends in an error, and
+//!   Cancel is honoured within [`CANCEL_POLL`] while connecting, while a
+//!   read is stalled, and between the chunks of every hash.
 //! - HTTPS is rustls (ring) with the operating system's trust store.
 
 use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -33,6 +39,15 @@ use crate::egress::{self, EgressError};
 
 /// Where catalogue files are downloaded from.
 pub const HUGGING_FACE: &str = "https://huggingface.co";
+
+/// A download read that gets nothing for this long fails.
+const STALL: Duration = Duration::from_secs(30);
+
+/// How often the download loop looks at Cancel while it waits for data.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
+
+/// Bytes per read of a response body.
+const CHUNK: usize = 1 << 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadOptions {
@@ -173,6 +188,15 @@ impl Resolver for GateResolver {
 /// An HTTPS agent whose every connection resolves through [`gate`]; a host
 /// Sovereign mode refused is recorded in `refused`.
 pub fn agent(opts: &DownloadOptions, refused: Arc<Mutex<Option<String>>>) -> Agent {
+    agent_with(opts, refused, None)
+}
+
+/// [`agent`] whose every transport read fails after `per_read` without data.
+fn agent_with(
+    opts: &DownloadOptions,
+    refused: Arc<Mutex<Option<String>>>,
+    per_read: Option<Duration>,
+) -> Agent {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(RootCerts::PlatformVerifier)
@@ -186,6 +210,7 @@ pub fn agent(opts: &DownloadOptions, refused: Arc<Mutex<Option<String>>>) -> Age
         .timeout_resolve(Some(Duration::from_secs(20)))
         .timeout_connect(Some(Duration::from_secs(20)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
+        .timeout_per_read(per_read)
         .user_agent(concat!("lasair/", env!("CARGO_PKG_VERSION")))
         .build();
     Agent::with_parts(
@@ -206,12 +231,25 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> DownloadError + '_ {
 }
 
 /// Downloads every file of `model` that is not already there with the
-/// right size. Blocking: run it with [`start_download`] from the UI.
+/// pinned SHA-256. A file already there is hashed first (on this thread,
+/// so a multi-gigabyte model takes seconds before anything is fetched).
+/// Blocking: run it with [`start_download`] from the UI.
 pub fn download(
     store: &Store,
     model: &Model,
     opts: &DownloadOptions,
     progress: &Progress,
+) -> Result<(), DownloadError> {
+    download_with(store, model, opts, progress, STALL)
+}
+
+/// [`download`] whose reads fail after `stall` without data.
+pub(crate) fn download_with(
+    store: &Store,
+    model: &Model,
+    opts: &DownloadOptions,
+    progress: &Progress,
+    stall: Duration,
 ) -> Result<(), DownloadError> {
     let accepted = Acceptances::load(store.accepted_path()).map_err(DownloadError::Acceptances)?;
     if !accepted.is_accepted(model) {
@@ -223,13 +261,14 @@ pub fn download(
     }
     progress.set_total(model.total_size());
     let refused = Arc::new(Mutex::new(None));
-    let agent = agent(opts, refused.clone());
-    let mut buf = vec![0u8; 1 << 18];
+    let agent = agent_with(opts, refused.clone(), Some(stall));
+    let mut buf = vec![0u8; CHUNK];
     for file in &model.files {
         progress.set_file(&file.path);
         let dest = store.file(&model.id, &file.path);
-        if std::fs::metadata(&dest).is_ok_and(|m| m.len() == file.size) {
-            progress.add(file.size);
+        if std::fs::metadata(&dest).is_ok_and(|m| m.len() == file.size)
+            && in_place(&dest, file, progress, &mut buf)?
+        {
             continue;
         }
         let result = fetch(store, model, file, opts, &agent, progress, &mut buf);
@@ -241,6 +280,100 @@ pub fn download(
         result?;
     }
     Ok(())
+}
+
+/// Whether the file at `dest` (of the catalogue size) has the pinned
+/// SHA-256. A wrong one is removed, to be fetched again.
+fn in_place(
+    dest: &Path,
+    file: &ModelFile,
+    progress: &Progress,
+    buf: &mut [u8],
+) -> Result<bool, DownloadError> {
+    let mut hasher = Sha256::new();
+    let read = std::fs::File::open(dest)
+        .and_then(|f| hash_reader(f, &mut hasher, progress, buf))
+        .map_err(io(dest))?;
+    if read.is_none() {
+        return Err(DownloadError::Cancelled);
+    }
+    if hex(&hasher.finalize()) == file.sha256 {
+        return Ok(true);
+    }
+    log::warn!(
+        "{}: the file in the model cache does not match the catalogue's SHA-256; fetching it again",
+        dest.display()
+    );
+    progress.sub(file.size);
+    std::fs::remove_file(dest).map_err(io(dest))?;
+    Ok(false)
+}
+
+/// Reads `body` on its own thread and hands its chunks over (an empty one
+/// at the end), so the download loop can honour Cancel while a read is
+/// stalled. The thread ends at the end of the body, on an error (a read
+/// past the agent's per-read timeout included), or once nobody listens.
+fn read_on_thread(
+    mut body: impl std::io::Read + Send + 'static,
+) -> std::io::Result<mpsc::Receiver<std::io::Result<Vec<u8>>>> {
+    let (tx, rx) = mpsc::sync_channel(4);
+    std::thread::Builder::new()
+        .name("lsr-model-body".into())
+        .spawn(move || {
+            let mut buf = vec![0u8; CHUNK];
+            loop {
+                let chunk = body.read(&mut buf).map(|n| buf[..n].to_vec());
+                let last = !matches!(&chunk, Ok(c) if !c.is_empty());
+                if tx.send(chunk).is_err() || last {
+                    return;
+                }
+            }
+        })?;
+    Ok(rx)
+}
+
+/// `GET url` (from byte `have`) on its own thread, so Cancel is seen while
+/// it resolves, connects and waits for the headers: `Ok(Ok(None))` once
+/// cancelled. A cancelled call is left to end on its own timeouts; nothing
+/// waits for it.
+#[allow(clippy::type_complexity)]
+fn call_on_thread(
+    agent: &Agent,
+    url: &str,
+    have: u64,
+    progress: &Progress,
+) -> std::io::Result<Result<Option<ureq::http::Response<ureq::Body>>, ureq::Error>> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (agent, url) = (agent.clone(), url.to_owned());
+    std::thread::Builder::new()
+        .name("lsr-model-call".into())
+        .spawn(move || {
+            let mut req = agent.get(&url);
+            if have > 0 {
+                req = req.header("Range", format!("bytes={have}-"));
+            }
+            let _ = tx.send(req.call());
+        })?;
+    loop {
+        if progress.cancelled() {
+            return Ok(Ok(None));
+        }
+        match rx.recv_timeout(CANCEL_POLL) {
+            Ok(r) => return Ok(r.map(Some)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(std::io::Error::other("the request thread stopped"));
+            }
+        }
+    }
+}
+
+/// A read that timed out (ureq wraps its own timeout error in an `io::Error`).
+fn is_timeout(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::TimedOut
+        || e.get_ref()
+            .and_then(|x| x.downcast_ref::<ureq::Error>())
+            .is_some_and(|x| matches!(x, ureq::Error::Timeout(_)))
 }
 
 fn fetch(
@@ -273,15 +406,16 @@ fn fetch(
     let mut hasher = Sha256::new();
     if have > 0 {
         out.seek(SeekFrom::Start(0)).map_err(io(&part))?;
-        let quiet = Progress::default();
-        hash_reader(
+        let read = hash_reader(
             std::io::Read::take(&mut out, have),
             &mut hasher,
-            &quiet,
+            progress,
             buf,
         )
         .map_err(io(&part))?;
-        progress.add(have);
+        if read.is_none() {
+            return Err(DownloadError::Cancelled);
+        }
     }
     let http = |message: String| DownloadError::Http {
         file: file.path.clone(),
@@ -289,11 +423,12 @@ fn fetch(
     };
     let url = model.file_url(&opts.base_url, file);
     if have < file.size {
-        let mut req = agent.get(&url);
-        if have > 0 {
-            req = req.header("Range", format!("bytes={have}-"));
-        }
-        let resp = req.call().map_err(|e| http(e.to_string()))?;
+        let resp = call_on_thread(agent, &url, have, progress)
+            .map_err(io(&part))?
+            .map_err(|e| http(e.to_string()))?;
+        let Some(resp) = resp else {
+            return Err(DownloadError::Cancelled);
+        };
         match resp.status().as_u16() {
             206 if have > 0 => {}
             200 => {
@@ -306,13 +441,26 @@ fn fetch(
             s => return Err(http(format!("HTTP {s} from {url}"))),
         }
         out.seek(SeekFrom::Start(have)).map_err(io(&part))?;
-        let mut body = resp.into_body().into_reader();
+        let chunks = read_on_thread(resp.into_body().into_reader()).map_err(io(&part))?;
         loop {
             if progress.cancelled() {
                 out.flush().map_err(io(&part))?;
                 return Err(DownloadError::Cancelled);
             }
-            let n = std::io::Read::read(&mut body, buf).map_err(|e| http(e.to_string()))?;
+            let chunk = match chunks.recv_timeout(CANCEL_POLL) {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) if is_timeout(&e) => {
+                    return Err(http(format!(
+                        "the server stopped sending data ({e}); the part file is kept, try again"
+                    )));
+                }
+                Ok(Err(e)) => return Err(http(e.to_string())),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(http("the response body reader stopped".into()));
+                }
+            };
+            let n = chunk.len();
             if n == 0 {
                 break;
             }
@@ -325,8 +473,8 @@ fn fetch(
                     got: have + n as u64,
                 });
             }
-            out.write_all(&buf[..n]).map_err(io(&part))?;
-            hasher.update(&buf[..n]);
+            out.write_all(&chunk).map_err(io(&part))?;
+            hasher.update(&chunk);
             have += n as u64;
             progress.add(n as u64);
         }

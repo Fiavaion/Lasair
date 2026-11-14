@@ -112,7 +112,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             params = common("local", 512);
             params.extend([
                 ParamSchema::string("model", "Model", "sd-turbo").help(
-                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder. The project's commercial-safe filter applies.",
+                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder with safetensors weights (pickle-format checkpoints are refused). The project's commercial-safe filter applies.",
                 ),
             ]);
             params.extend(prompt_params());
@@ -141,7 +141,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             params = common("local", 512);
             params.extend([
                 ParamSchema::menu("adapter", "Adapter", &["builtin", "onnx", "diffusion.sd", "video.v2v"], "builtin").help("The host adapter that runs the model."),
-                ParamSchema::string("model", "Model", "builtin.invert").help("Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path."),
+                ParamSchema::string("model", "Model", "builtin.invert").help("Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path to a `.safetensors` or `.onnx` file or a model folder (pickle-format weights are refused)."),
                 ParamSchema::string("task", "Task", "").help("Adapter-specific task (for `onnx`: generic, depth, segment, pose, flow, background, upscale)."),
             ]);
             ("Runs any model an AI Host offers on the input, by adapter and model id or path, asynchronously; the Output Governor keeps the output at the project frame rate.".into(), 300)

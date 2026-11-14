@@ -55,18 +55,26 @@ The supervisor's lookup order is `LSR_AI_HOST_CMD`, then the bundled host, then 
 per AI node, each with its own shared-memory ring:
 
 ```sh
-lsr-ai-host --listen 127.0.0.1:0 --token <random> --parent-pid <engine pid>
+LSR_AI_HOST_TOKEN=<random> lsr-ai-host --listen 127.0.0.1:0 --parent-pid <engine pid>
 # stdout: lsr-ai-host listening on 127.0.0.1:<port>
 ```
+
+The engine passes the token in the environment, not on the command line, where
+other users of the computer could read it.
 
 `--connect HOST:PORT` (dial the engine, one session) still works. `--parent-pid`
 makes the host exit within about a second of the engine dying.
 
 **LAN (e.g. a Windows/NVIDIA PC serving a Mac).** Anything but loopback needs a
-token; the engine sends it in `session.open`:
+random token of at least 16 characters; make one with
+`python -c "import secrets; print(secrets.token_urlsafe(24))"`. Anyone who
+reaches the port can record the host's proof and test guesses offline, so a
+short or guessable token is refused. The token never crosses the network: each side proves it knows it
+(`docs/ai-host-protocol.md`, Handshake). Frames are not encrypted, so reach a
+host outside your own network through an SSH or WireGuard tunnel.
 
 ```sh
-lsr-ai-host --listen 0.0.0.0:7420 --token <secret>   # or LSR_AI_HOST_TOKEN=<secret>
+LSR_AI_HOST_TOKEN=<secret> lsr-ai-host --listen 0.0.0.0:7420   # or --token <secret>
 ```
 
 **Cloud (Runpod).** `Dockerfile` builds a CUDA image that listens on 7420 and

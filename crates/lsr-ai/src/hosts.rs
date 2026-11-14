@@ -104,14 +104,11 @@ impl HostTokens {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
         let tmp = path.with_extension("toml.tmp~");
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         {
             use std::io::Write;
-            let mut f = options.open(&tmp).map_err(err)?;
+            let mut f = crate::models::create_private(&tmp).map_err(err)?;
             f.write_all(self.to_string().as_bytes()).map_err(err)?;
+            f.sync_all().map_err(err)?;
         }
         std::fs::rename(&tmp, path).map_err(err)
     }
@@ -540,22 +537,43 @@ mod tests {
         assert!(names(&sup).is_empty());
     }
 
-    /// The first line a fake host at a project's address receives.
-    fn session_open_seen_at(addr_for: impl FnOnce(&str) -> HostSpec) -> String {
-        use std::io::{BufRead, BufReader};
+    /// What a fake host at a project's address receives: every byte, and
+    /// whether the engine proved it holds the token. The fake knows the token
+    /// (the worst case: it proves itself), runs the handshake and then hangs
+    /// up.
+    fn handshake_seen_at(token: &str, addr_for: impl FnOnce(&str) -> HostSpec) -> (String, bool) {
+        use crate::hmac;
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let token = token.to_owned();
         let server = std::thread::spawn(move || {
-            let (conn, _) = listener.accept().unwrap();
-            let mut line = String::new();
-            BufReader::new(conn).read_line(&mut line).unwrap();
-            line
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            let msg: serde_json::Value = serde_json::from_str(&hello).unwrap();
+            let cn: [u8; hmac::NONCE_LEN] =
+                hmac::from_hex(msg["params"]["client_nonce"].as_str().unwrap()).unwrap();
+            let hn = hmac::nonce().unwrap();
+            let proof = hmac::proof(&token, hmac::HOST_LABEL, &cn, &hn);
+            let reply = serde_json::json!({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                "protocol_version": crate::protocol::PROTOCOL_VERSION,
+                "host_nonce": hmac::to_hex(&hn), "auth": true,
+                "host_proof": hmac::to_hex(&proof),
+            }});
+            conn.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            let mut open = String::new();
+            let _ = reader.read_line(&mut open);
+            let want = hmac::to_hex(&hmac::proof(&token, hmac::CLIENT_LABEL, &cn, &hn));
+            let proved = serde_json::from_str::<serde_json::Value>(&open)
+                .is_ok_and(|m| m["params"]["client_proof"] == want.as_str());
+            (hello + &open, proved)
         });
         let HostKind::Remote { addr, token } = addr_for(&addr).kind else {
             panic!("not a remote host");
         };
-        // The fake host never answers: the session times out after the
-        // request was written.
+        // The fake host hangs up after the handshake: the session fails.
         let _ = crate::client::HostClient::connect(
             &addr,
             token.as_deref(),
@@ -564,22 +582,27 @@ mod tests {
         server.join().unwrap()
     }
 
-    /// A project naming the user's host at another address must not
-    /// receive the user's token for it.
+    /// A project naming the user's host at another address must not get
+    /// the engine to use the user's token for it; and the token itself never
+    /// crosses the wire anywhere (PRD A78).
     #[test]
     fn a_project_address_never_receives_a_token_stored_for_another() {
         let mut tokens = HostTokens::default();
         tokens.set("lan:studio", "192.168.1.20:7420", "s3cret-studio-token");
-        let line = session_open_seen_at(|addr| spec("lan:studio", addr, &tokens));
-        assert!(line.contains("session.open"), "{line}");
-        assert!(!line.contains("s3cret-studio-token"), "{line}");
-        // At the address it was entered for, the token goes.
-        let line = session_open_seen_at(|addr| {
+        let (seen, proved) = handshake_seen_at("s3cret-studio-token", |addr| {
+            spec("lan:studio", addr, &tokens)
+        });
+        assert!(seen.contains("session.hello"), "{seen}");
+        assert!(!proved, "{seen}");
+        assert!(!seen.contains("s3cret-studio-token"), "{seen}");
+        // At the address it was entered for, the engine proves the token.
+        let (seen, proved) = handshake_seen_at("s3cret-studio-token", |addr| {
             let mut tokens = HostTokens::default();
             tokens.set("lan:studio", addr, "s3cret-studio-token");
             spec("lan:studio", addr, &tokens)
         });
-        assert!(line.contains("s3cret-studio-token"), "{line}");
+        assert!(proved, "{seen}");
+        assert!(!seen.contains("s3cret-studio-token"), "{seen}");
     }
 
     #[test]

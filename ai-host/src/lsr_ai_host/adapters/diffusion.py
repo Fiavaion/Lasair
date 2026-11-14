@@ -20,6 +20,11 @@ With alpha_t = sqrt(abar_t) and beta_t = sqrt(1 - abar_t):
   (deterministic DDIM). The oldest element's x0 is the output.
 - similarity filter (SSF): S = <I, I_ref> / (|I| |I_ref|);
   P(skip) = max(0, (S - eta) / (1 - eta)); a frame that is not skipped becomes the reference.
+
+Weights (model, VAE, LoRA) load as safetensors only: a project can name any folder, and a
+pickle-format checkpoint runs code when it is loaded, so those are refused with advice to convert.
+They load only from this host's disk (`local_files_only=True`, and a path that is not there is
+refused first): a name like `someone/repo` is never fetched from a model hub.
 """
 
 from __future__ import annotations
@@ -41,6 +46,8 @@ log = logging.getLogger("lsr_ai_host.diffusion")
 
 EMBED_CACHE = 64
 RCFG_MODES = ("none", "self", "onetime")
+# Weight formats loaded through pickle: never loaded here (a project could name one).
+PICKLE_SUFFIXES = (".ckpt", ".pt", ".pth", ".bin", ".pkl", ".pickle")
 
 
 def pick_device(torch) -> str:
@@ -72,7 +79,39 @@ def alphas_cumprod(config: dict, torch):
 
 
 def _variant(folder: Path) -> str | None:
-    return "fp16" if any(folder.glob("*.fp16.safetensors")) or any(folder.glob("*.fp16.bin")) else None
+    return "fp16" if any(folder.glob("*.fp16.safetensors")) else None
+
+
+def _pickle_refusal(file: Path) -> RpcError:
+    return RpcError(
+        MODEL_LOAD_FAILED,
+        f"{file} is a pickle-format weight file, which can run code when it is loaded; "
+        "this host loads only safetensors weights: convert it to .safetensors",
+    )
+
+
+def on_disk(target: Path, what: str) -> None:
+    """Refuses a path that is not on this host's disk. The loaders would read such a string as a
+    model hub repository and download it, outside the model manager and the egress gate."""
+    if not target.exists():
+        raise RpcError(
+            MODEL_LOAD_FAILED,
+            f"{what} {target} is not on this host's disk; the host loads only files already on its "
+            "disk and never downloads from a model hub (get catalogue models with the model manager)",
+        )
+
+
+def safetensors_only(target: Path) -> None:
+    """Refuses weights that would be unpickled: `target` must be a `.safetensors` file or a
+    folder holding one (a `.bin` beside it is ignored, because every load passes
+    `use_safetensors=True`). A path that does not exist is left to the loader to report."""
+    if target.is_file():
+        if target.suffix.lower() != ".safetensors":
+            raise _pickle_refusal(target)
+    elif target.is_dir() and not any(target.glob("*.safetensors")):
+        weights = sorted(p for p in target.iterdir() if p.suffix.lower() in PICKLE_SUFFIXES)
+        if weights:
+            raise _pickle_refusal(weights[0])
 
 
 class Params:
@@ -159,26 +198,37 @@ class DiffusionAdapter(Adapter):
 
     def __init__(self, model_id: str, path: str | None, options: dict, progress: Progress) -> None:
         super().__init__(model_id, path, options, progress)
+        if not path:
+            raise RpcError(MODEL_LOAD_FAILED, "diffusion.sd needs path = the model folder")
+        root = Path(path).expanduser()
+        on_disk(root, "model")
+        if root.is_file():
+            safetensors_only(root)  # a pickle checkpoint gets the conversion advice
+        if not (root / "unet").is_dir() or not (root / "text_encoder").is_dir():
+            raise RpcError(MODEL_LOAD_FAILED, f"{root} is not a diffusers model folder (unet/, text_encoder/)")
+        for part in ("text_encoder", "unet"):
+            safetensors_only(root / part)
+
         import torch
         from diffusers import AutoencoderKL, AutoencoderTiny, UNet2DConditionModel
         from transformers import CLIPTextModel, CLIPTokenizer
 
-        if not path:
-            raise RpcError(MODEL_LOAD_FAILED, "diffusion.sd needs path = the model folder")
-        root = Path(path).expanduser()
-        if not (root / "unet").is_dir() or not (root / "text_encoder").is_dir():
-            raise RpcError(MODEL_LOAD_FAILED, f"{root} is not a diffusers model folder (unet/, text_encoder/)")
         self.torch = torch
         self.device = options.get("device") or pick_device(torch)
         dtype_name = options.get("dtype") or ("float32" if self.device == "cpu" else "float16")
         self.dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}[dtype_name]
 
         progress("tokenizer", 0.05)
-        self.tokenizer = CLIPTokenizer.from_pretrained(root, subfolder="tokenizer")
+        self.tokenizer = CLIPTokenizer.from_pretrained(root, subfolder="tokenizer", local_files_only=True)
         progress("text_encoder", 0.15)
         self.text_encoder = (
             CLIPTextModel.from_pretrained(
-                root, subfolder="text_encoder", dtype=self.dtype, variant=_variant(root / "text_encoder")
+                root,
+                subfolder="text_encoder",
+                dtype=self.dtype,
+                variant=_variant(root / "text_encoder"),
+                use_safetensors=True,
+                local_files_only=True,
             )
             .to(self.device)
             .eval()
@@ -186,7 +236,12 @@ class DiffusionAdapter(Adapter):
         progress("unet", 0.35)
         self.unet = (
             UNet2DConditionModel.from_pretrained(
-                root, subfolder="unet", torch_dtype=self.dtype, variant=_variant(root / "unet")
+                root,
+                subfolder="unet",
+                torch_dtype=self.dtype,
+                variant=_variant(root / "unet"),
+                use_safetensors=True,
+                local_files_only=True,
             )
             .to(self.device)
             .eval()
@@ -194,14 +249,27 @@ class DiffusionAdapter(Adapter):
         progress("vae", 0.85)
         vae_path = Path(options.get("vae_path") or root.parent / "taesd").expanduser()
         if options.get("vae", "tiny") == "tiny" and (vae_path / "config.json").is_file():
-            self.vae = AutoencoderTiny.from_pretrained(vae_path, torch_dtype=self.dtype).to(self.device).eval()
+            safetensors_only(vae_path)
+            self.vae = (
+                AutoencoderTiny.from_pretrained(
+                    vae_path, torch_dtype=self.dtype, use_safetensors=True, local_files_only=True
+                )
+                .to(self.device)
+                .eval()
+            )
             self.tiny_vae = True
         else:
             if options.get("vae", "tiny") == "tiny":
                 log.warning("no TAESD at %s; using the model's full VAE (slower)", vae_path)
+            safetensors_only(root / "vae")
             self.vae = (
                 AutoencoderKL.from_pretrained(
-                    root, subfolder="vae", torch_dtype=self.dtype, variant=_variant(root / "vae")
+                    root,
+                    subfolder="vae",
+                    torch_dtype=self.dtype,
+                    variant=_variant(root / "vae"),
+                    use_safetensors=True,
+                    local_files_only=True,
                 )
                 .to(self.device)
                 .eval()
@@ -259,11 +327,17 @@ class DiffusionAdapter(Adapter):
             return
         if lora and not installed("peft"):
             raise RpcError(UNSUPPORTED, "lora needs the peft package on the host")
+        for path, _ in lora:
+            if path not in self._lora_loaded:
+                on_disk(Path(path).expanduser(), "lora")
+                safetensors_only(Path(path).expanduser())
         try:
             for path, _ in lora:
                 if path not in self._lora_loaded:
                     name = f"lora{len(self._lora_loaded)}"
-                    self.unet.load_lora_adapter(path, prefix="unet", adapter_name=name)
+                    self.unet.load_lora_adapter(
+                        path, prefix="unet", adapter_name=name, use_safetensors=True, local_files_only=True
+                    )
                     self._lora_loaded[path] = name
             if lora:
                 self.unet.enable_lora()

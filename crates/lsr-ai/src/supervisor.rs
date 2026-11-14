@@ -2,7 +2,8 @@
 //! local ones that die, and hands AI nodes sessions to them.
 //!
 //! Each host has a thread. A local host is one process started with
-//! `--listen 127.0.0.1:0 --token <random> --parent-pid <this>`; it prints the
+//! `--listen 127.0.0.1:0 --parent-pid <this>` and a random token in
+//! `LSR_AI_HOST_TOKEN` (never on the command line); it prints the
 //! address it bound, the supervisor keeps a control session to it for
 //! capabilities and a health check every second, and every AI node opens its
 //! own session (frames through a shared-memory ring). A LAN or cloud host is
@@ -487,8 +488,13 @@ fn start(spec: &HostSpec, token: Option<&str>) -> Result<(Running, String, Capab
     Ok((running, addr, caps))
 }
 
-/// Starts a local host and reads the address it prints.
-fn spawn_local(cmd: &HostCommand, token: Option<&str>) -> Result<(Child, String), String> {
+/// The environment variable that carries a local host's token. The token
+/// never goes on the command line, where other users of the machine could
+/// read it in the process list.
+const TOKEN_ENV: &str = "LSR_AI_HOST_TOKEN";
+
+/// The command that starts a local host listening on loopback.
+fn local_command(cmd: &HostCommand, token: Option<&str>) -> Command {
     let mut command = Command::new(&cmd.program);
     command
         .args(&cmd.args)
@@ -497,13 +503,19 @@ fn spawn_local(cmd: &HostCommand, token: Option<&str>) -> Result<(Child, String)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(t) = token {
-        command.args(["--token", t]);
-    }
     for (k, v) in &cmd.env {
         command.env(k, v);
     }
-    let mut child = command
+    match token {
+        Some(t) => command.env(TOKEN_ENV, t),
+        None => command.env_remove(TOKEN_ENV),
+    };
+    command
+}
+
+/// Starts a local host and reads the address it prints.
+fn spawn_local(cmd: &HostCommand, token: Option<&str>) -> Result<(Child, String), String> {
+    let mut child = local_command(cmd, token)
         .spawn()
         .map_err(|e| format!("could not start {:?}: {e}", cmd.program))?;
     let stdout = child.stdout.take().expect("piped stdout");
@@ -565,5 +577,30 @@ mod tests {
         }
         let distinct: std::collections::BTreeSet<&String> = tokens.iter().collect();
         assert_eq!(distinct.len(), tokens.len());
+    }
+
+    #[test]
+    fn a_local_host_gets_its_token_in_the_environment_not_on_the_command_line() {
+        let token = random_token();
+        let cmd = HostCommand::python_module("python3", "/src");
+        let command = local_command(&cmd, Some(&token));
+        assert!(
+            command
+                .get_args()
+                .all(|a| a != "--token" && a != token.as_str()),
+            "{command:?}"
+        );
+        let env: Vec<_> = command.get_envs().collect();
+        assert!(env.contains(&(
+            std::ffi::OsStr::new(TOKEN_ENV),
+            Some(std::ffi::OsStr::new(&token))
+        )));
+        // Without a token, an inherited one is not passed on.
+        let command = local_command(&cmd, None);
+        assert!(
+            command
+                .get_envs()
+                .any(|(k, v)| k == TOKEN_ENV && v.is_none())
+        );
     }
 }

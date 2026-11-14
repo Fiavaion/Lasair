@@ -16,6 +16,10 @@ the host's container (FR-A1, PRD §5.1). It replaces the M0 prototype (`0.1`,
   and the engine connects to it. Frames travel on the socket
   (`transport.kind = "inline"`). A host listening on anything but loopback
   refuses to start without `--token` (or `LSR_AI_HOST_TOKEN`).
+  The engine keeps each token per user in `hosts.toml` with the address it
+  was entered for (`addr`), and sends it only to that address (PRD A73); the
+  client refuses a line over 1 MiB or a payload over 256 MiB, the host's own
+  limits.
 - One TCP stream per session. `TCP_NODELAY` on both ends.
 
 ## Framing

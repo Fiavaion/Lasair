@@ -48,7 +48,7 @@ pub fn file_out_schema() -> OperatorSchema {
     let mut s = op_schema(
         "file_out",
         "File Out",
-        "Writes its input to a file on a worker thread, whenever the input changes or on the Write pulse: text as it is, a table as CSV or TSV. Append adds each value to the end of the file (a log). Relative paths are relative to the project folder; missing folders are created. Outputs its input unchanged.",
+        "Writes its input to a file on a worker thread, whenever the input changes or on the Write pulse: text as it is, a table as CSV or TSV. Append adds each value to the end of the file (a log). Relative paths are relative to the project folder; missing folders are created. A file outside the project folder is written only after you allow it (File > Allow File Writes…). Outputs its input unchanged.",
         vec![
             ParamSchema::path("file", "File").help("The file to write."),
             ParamSchema::menu("format", "Format", &FORMATS, "auto").help(
@@ -267,6 +267,8 @@ pub fn create_file_in() -> Box<dyn DatOp> {
 
 struct Job {
     path: PathBuf,
+    /// The project folder: writes inside it need no approval (PRD A72).
+    project: Option<PathBuf>,
     bytes: Vec<u8>,
     append: bool,
 }
@@ -278,11 +280,17 @@ struct Written {
     done: u64,
     error: Option<String>,
     status: String,
+    /// The last write was refused for want of approval while
+    /// [`lsr_core::writes::generation`] had this value; a different value
+    /// now means the approvals changed and the write is tried again.
+    refused_at: Option<u64>,
 }
 
-fn write(job: &Job) -> std::io::Result<()> {
+/// Writes the job's bytes to `path`: the job's file as
+/// [`lsr_core::writes::check`] resolved it.
+fn write(job: &Job, path: &Path) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(dir) = job.path.parent()
+    if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
         std::fs::create_dir_all(dir)?;
@@ -292,7 +300,7 @@ fn write(job: &Job) -> std::io::Result<()> {
         .write(true)
         .append(job.append)
         .truncate(!job.append)
-        .open(&job.path)?;
+        .open(path)?;
     f.write_all(&job.bytes)
 }
 
@@ -325,9 +333,21 @@ impl FileOutOp {
                 .name("lsr-file-out".into())
                 .spawn(move || {
                     for job in rx {
-                        let r = write(&job);
+                        // Read before the check, so an approval given
+                        // while it runs is never missed.
+                        let approvals = lsr_core::writes::generation();
+                        let allowed = lsr_core::writes::check(job.project.as_deref(), &job.path);
+                        let r = match &allowed {
+                            Ok(path) => write(&job, path),
+                            Err(_) => Ok(()),
+                        };
                         let mut w = written.lock().unwrap_or_else(|e| e.into_inner());
                         w.done += 1;
+                        w.refused_at = allowed.is_err().then_some(approvals);
+                        if let Err(e) = allowed {
+                            w.error = Some(e);
+                            continue;
+                        }
                         match r {
                             Ok(()) => {
                                 w.error = None;
@@ -371,7 +391,17 @@ impl DatOp for FileOutOp {
         let changed = self.last.as_ref().is_none_or(|l| !Dat::ptr_eq(l, &input))
             || file != self.file
             || format != self.format;
-        let due = pulsed || (p.str("mode") == "on_change" && changed);
+        // A write refused for want of approval is sent again once the
+        // approvals change (the user answered the dialog).
+        // Once: not again while that retry is still on its way to the
+        // worker, or an appended line could be written twice.
+        let retry = {
+            let w = self.written.lock().unwrap_or_else(|e| e.into_inner());
+            w.done == w.sent
+                && w.refused_at
+                    .is_some_and(|g| g != lsr_core::writes::generation())
+        };
+        let due = pulsed || retry || (p.str("mode") == "on_change" && changed);
         if due && !file.trim().is_empty() {
             let mut text = match format {
                 "csv" => delim::write(&input.as_table(), "comma"),
@@ -384,6 +414,7 @@ impl DatOp for FileOutOp {
             }
             self.send(Job {
                 path: p.resolve(file),
+                project: p.project_dir().map(Path::to_path_buf),
                 bytes: text.into_bytes(),
                 append,
             });
@@ -394,7 +425,9 @@ impl DatOp for FileOutOp {
             self.format.push_str(format);
         }
         let w = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        // Cook again until the worker reports, to show its result.
+        // Cook again until the worker reports, to show its result. (A
+        // write waiting for approval is cooked again by the engine when
+        // the approvals change.)
         ctx.cook_again = w.done < w.sent;
         if self.status != w.status {
             self.status.clone_from(&w.status);
@@ -545,5 +578,79 @@ mod tests {
             "three"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cooks until the worker has answered every job; the node's result then.
+    fn answered(h: &mut Harness, op: &mut FileOutOp) -> Result<(), String> {
+        for _ in 0..5000 {
+            let _ = h.cook(op);
+            let idle = {
+                let w = op.written.lock().unwrap();
+                w.done == w.sent
+            };
+            if idle {
+                return h.cook(op).map(|_| ());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Err("the worker did not answer".into())
+    }
+
+    #[test]
+    fn a_file_outside_the_project_waits_for_approval() {
+        use lsr_core::writes;
+        let dir = temp("approval-project");
+        let outside = temp("approval-outside");
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let real_victim = writes::resolve(&victim).unwrap();
+        let mut h = Harness::new(file_out_schema());
+        h.dir = Some(dir.clone());
+        let mut op = FileOutOp::default();
+        // What a project from someone else could hold: a path that climbs
+        // out of its folder, in append mode, written on the first cook.
+        let climbing = format!(
+            "../{}/victim.txt",
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        h.input(0, Some(Dat::text("added")))
+            .set("file", json!(climbing))
+            .set("append", json!(true));
+        let e = answered(&mut h, &mut op).unwrap_err();
+        assert!(e.starts_with(writes::NEEDS_APPROVAL), "{e}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        // The same file by its absolute path, and a new file there.
+        h.set("file", json!(victim.to_string_lossy()));
+        assert!(answered(&mut h, &mut op).is_err());
+        h.set(
+            "file",
+            json!(outside.join("new/made.txt").to_string_lossy()),
+        );
+        assert!(answered(&mut h, &mut op).is_err());
+        assert!(!outside.join("new").exists(), "no folder is made either");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(writes::blocked().iter().any(|b| b.path == real_victim));
+        // Approved: the waiting write goes out with no change to the node.
+        h.set("file", json!(victim.to_string_lossy()));
+        assert!(answered(&mut h, &mut op).is_err());
+        writes::allow([real_victim]);
+        answered(&mut h, &mut op).unwrap();
+        // More cooks before and after the answer write nothing more.
+        for _ in 0..3 {
+            answered(&mut h, &mut op).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\nadded\n");
+        // A link in the project to a file that is not there yet: writing
+        // through it would create that file outside.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("planted.txt"), dir.join("log.txt")).unwrap();
+            h.set("file", json!("log.txt"));
+            let e = answered(&mut h, &mut op).unwrap_err();
+            assert!(e.starts_with(writes::NEEDS_APPROVAL), "{e}");
+            assert!(!outside.join("planted.txt").exists());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }

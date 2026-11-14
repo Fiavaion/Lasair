@@ -4,6 +4,36 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// `--allow-project-ai` was given.
+static ALLOW_PROJECT_AI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn allow_project_ai(on: bool) {
+    ALLOW_PROJECT_AI.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// The AI settings to apply for the project at `dir` (PRD A73), and a
+/// warning when the project's own were held back: a project that turns
+/// Sovereign mode off, sets a spend cap or names a host on another machine
+/// gets that only once the user approved it in the app for this folder, or
+/// passed `--allow-project-ai`.
+pub(crate) fn ai_settings(
+    ai: &lsr_format::AiSettings,
+    dir: &Path,
+) -> (lsr_format::AiSettings, Option<String>) {
+    let trusted = ALLOW_PROJECT_AI.load(std::sync::atomic::Ordering::Acquire);
+    let path = lsr_ai::hosts::Approvals::path(&lsr_ai::models::Store::default());
+    let approvals = lsr_ai::hosts::Approvals::load(&path).unwrap_or_default();
+    let (settings, held) = lsr_ai::hosts::headless_settings(ai, dir, &approvals, trusted);
+    let warning = held.then(|| {
+        "this project's AI settings (Sovereign mode off, a cloud spend cap or hosts on other \
+         machines) are not approved on this computer, so Sovereign mode stays on, nothing is \
+         spent and those hosts are not used; open the project in the app and choose Apply, or \
+         pass --allow-project-ai"
+            .to_owned()
+    });
+    (settings, warning)
+}
+
 use anyhow::{Context, Result, anyhow, bail};
 use lsr_core::graph::{Edit, Network, Node, NodeId};
 use lsr_core::pack::{Flat, PackError, PackSet};

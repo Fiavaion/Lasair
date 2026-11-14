@@ -57,6 +57,16 @@ fn main() -> ExitCode {
         .position(|a| a == "--allow-python-ops")
         .map(|i| args.remove(i))
         .is_some();
+    // Let the project's nodes write files outside its folder without asking
+    // (unattended shows, `lasair run --allow-file-writes`; PRD A72).
+    if args
+        .iter()
+        .position(|a| a == "--allow-file-writes")
+        .map(|i| args.remove(i))
+        .is_some()
+    {
+        lsr_core::writes::allow_all(true);
+    }
     let heartbeat = match args.iter().position(|a| a == "--heartbeat") {
         Some(i) if i + 1 < args.len() => {
             args.remove(i);
@@ -72,7 +82,7 @@ fn main() -> ExitCode {
         Ok(smoke) => smoke,
         Err(e) => {
             eprintln!(
-                "error: {e}\nusage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--heartbeat file] [--smoke [frames]] [--screenshot out.png]"
+                "error: {e}\nusage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png]"
             );
             return ExitCode::from(2);
         }

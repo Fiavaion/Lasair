@@ -34,6 +34,18 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "lasair", version = lsr_core::VERSION, about = "Lasair headless tools")]
 struct Cli {
+    /// Let the project's nodes (File Out, Mesh File Out) write files outside
+    /// the project folder. Without it such a node reports an error and
+    /// writes nothing: no command here can ask. With `run`, it is passed to
+    /// the app on every launch. Files inside the project folder never need it.
+    #[arg(long, global = true)]
+    allow_file_writes: bool,
+    /// Apply the project's own AI settings (Sovereign mode off, a cloud
+    /// spend cap, hosts on other machines) in `render`, `bake` and `batch`
+    /// although you have not approved them for this project in the app.
+    /// Without it Sovereign mode stays on and those hosts are not used.
+    #[arg(long, global = true)]
+    allow_project_ai: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -393,6 +405,9 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,naga=off"))
         .init();
     let cli = Cli::parse();
+    let allow_file_writes = cli.allow_file_writes;
+    lsr_core::writes::allow_all(allow_file_writes);
+    project::allow_project_ai(cli.allow_project_ai);
     let result = match cli.command {
         Command::Bench { out, no_gpu } => bench::run(out.as_deref(), !no_gpu),
         Command::Registry => {
@@ -537,6 +552,7 @@ fn main() -> ExitCode {
                 heartbeat_timeout,
                 startup_grace,
                 allow_python_ops,
+                allow_file_writes,
             },
         ),
         Command::Bake {

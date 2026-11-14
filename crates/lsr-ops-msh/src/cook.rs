@@ -4,6 +4,7 @@
 //! Live, nothing waits (rule 1); offline (`CookMode::Offline`), the cook
 //! waits so frame `i` uses the inputs of frame `i`.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -80,6 +81,11 @@ impl PartialEq for Val {
 pub struct Snap {
     names: Arc<[String]>,
     vals: Vec<Val>,
+    /// Taken from the engine (a project's node), as opposed to built by a
+    /// tool or a test with [`Snap::from_values`].
+    from_project: bool,
+    /// The project folder, when taken from the engine.
+    project: Option<PathBuf>,
 }
 
 impl Snap {
@@ -97,7 +103,24 @@ impl Snap {
                 from_json(&p.kind, v)
             })
             .collect();
-        Self { names, vals }
+        Self {
+            names,
+            vals,
+            from_project: false,
+            project: None,
+        }
+    }
+
+    /// Whether an operator may write `path` (PRD A72): a project's node
+    /// asks [`lsr_core::writes::check`]; a tool or a test that runs an
+    /// operator directly chose the path itself. File system calls: worker
+    /// threads only.
+    pub fn may_write(&self, path: &Path) -> Result<PathBuf, String> {
+        if self.from_project {
+            lsr_core::writes::check(self.project.as_deref(), path)
+        } else {
+            Ok(path.to_path_buf())
+        }
     }
 
     fn empty(schema: &OperatorSchema) -> Self {
@@ -107,6 +130,10 @@ impl Snap {
     /// Overwrites the values from the engine's parameters, reusing storage
     /// (no allocation when string values keep their length class).
     fn fill(&mut self, kinds: &[ParamKind], p: &Params<'_>) {
+        self.from_project = true;
+        if self.project.as_deref() != p.project_dir() {
+            self.project = p.project_dir().map(Path::to_path_buf);
+        }
         for ((name, kind), val) in self.names.iter().zip(kinds).zip(&mut self.vals) {
             match kind {
                 ParamKind::Float { .. } => *val = Val::Num(f64::from(p.f32(name))),
@@ -308,6 +335,11 @@ pub struct MeshNode {
     error: Option<String>,
     status: String,
     last_delivery: Option<Instant>,
+    /// [`lsr_core::writes::generation`] when the newest job started.
+    approvals: u64,
+    /// The delivered result was a write refused for want of approval, at
+    /// this value of the generation: the node cooks again when it moves.
+    refused_at: Option<u64>,
 }
 
 impl std::fmt::Debug for MeshNode {
@@ -344,6 +376,8 @@ impl MeshNode {
             error: None,
             status: String::new(),
             last_delivery: None,
+            approvals: 0,
+            refused_at: None,
         }
     }
 
@@ -351,6 +385,8 @@ impl MeshNode {
         let Some((queue, pool)) = self.upload.clone() else {
             return;
         };
+        // Read before the job runs, so an approval given meanwhile is seen.
+        self.approvals = lsr_core::writes::generation();
         let job = Job::default();
         self.running = Some(Running {
             generation: spec.generation,
@@ -404,10 +440,14 @@ impl MeshNode {
                 Ok(g) => {
                     *out = g;
                     self.error = None;
+                    self.refused_at = None;
                     set_status(&mut self.status, &format!("cooked in {:.1} ms", done.ms));
                 }
                 Err(e) => {
                     out.clear();
+                    self.refused_at = e
+                        .starts_with(lsr_core::writes::NEEDS_APPROVAL)
+                        .then_some(self.approvals);
                     self.error = Some(e);
                     set_status(&mut self.status, "");
                 }
@@ -572,11 +612,19 @@ impl GeoOp for MeshNode {
                     || (0..self.inputs).any(|i| !same(k.inputs[i].as_ref(), ctx.input(i)))
             }
         };
+        // A write refused for want of approval runs again once the
+        // approvals change (the user answered the dialog).
+        let retry = self.running.is_none()
+            && self
+                .refused_at
+                .is_some_and(|g| g != lsr_core::writes::generation());
+        let changed = changed || retry;
         // One readback at a time: a change while one is in flight is seen
         // again (and taken) once it has finished.
         if changed && self.reading.is_none() {
             let inputs: Vec<Option<Geometry>> =
                 (0..self.inputs).map(|i| ctx.input(i).cloned()).collect();
+            self.refused_at = None;
             self.generation += 1;
             self.key = Some(Key {
                 snap: self.scratch.clone(),

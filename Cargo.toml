@@ -70,6 +70,8 @@ epaint_default_fonts = "0.37"
 toml_edit = "0.25"
 rfd = "0.17"
 sha2 = "0.10"
+# The OS random source for AI Host session tokens (MIT OR Apache-2.0).
+getrandom = "0.3"
 ctrlc = { version = "3", features = ["termination"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # Splat In (FR-C1): SPZ is gzip (v1-3) or zstd streams (v4); SOG is lossless

@@ -260,6 +260,9 @@ pub struct RunOptions {
     /// Pass `--allow-python-ops` to the app: the project's Python runs
     /// without the Allow dialog (an unattended show cannot answer it).
     pub allow_python_ops: bool,
+    /// Pass `--allow-file-writes` to the app: nodes may write files outside
+    /// the project folder without the dialog (PRD A72).
+    pub allow_file_writes: bool,
 }
 
 /// `lasair run`.
@@ -303,6 +306,9 @@ pub fn run(project: &Path, opts: &RunOptions) -> Result<()> {
         }
         if opts.allow_python_ops {
             cmd.arg("--allow-python-ops");
+        }
+        if opts.allow_file_writes {
+            cmd.arg("--allow-file-writes");
         }
         cmd
     };

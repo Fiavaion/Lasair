@@ -68,14 +68,28 @@ pub fn file_out(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, St
             .ok_or("use a file ending in .obj, .ply, .gltf or .glb, or choose a format")?,
         f => Format::from_name(f).ok_or("unknown format")?,
     };
+    // Before any work or any change on disk (PRD A72). From here on the
+    // file is the one the check resolved, with no link left in its path.
+    let path = s.may_write(path)?;
+    let path = path.as_path();
     let bytes = io::write(&m, format)?;
     job.check()?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    // Write beside it and rename, so a reader never sees half a file.
+    // Write beside it and rename, so a reader never sees half a file. The
+    // partial file is made new: a link left at its name is removed, never
+    // written through.
     let tmp = path.with_extension("lsr-partial");
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let _ = std::fs::remove_file(&tmp);
+    let partial = |e: std::io::Error| format!("{}: {e}", tmp.display());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(partial)?;
+    std::io::Write::write_all(&mut f, &bytes).map_err(partial)?;
+    drop(f);
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(m)
 }

@@ -44,6 +44,17 @@ pub fn must_ask(python: Option<&lsr_py::ops::PythonOps>, blocked: &[lsr_py::allo
     python.is_some_and(|p| !p.is_empty() && !p.is_allowed()) || !blocked.is_empty()
 }
 
+/// How the Allow File Writes dialog lists a refused write: the file that
+/// would be written, after the name the project uses for it when a link
+/// or `..` takes that somewhere else.
+pub fn describe_write(b: &lsr_core::writes::Blocked) -> String {
+    let refused = if b.refused { "  (not allowed)" } else { "" };
+    match &b.named {
+        Some(named) => format!("{} → {}{refused}", named.display(), b.path.display()),
+        None => format!("{}{refused}", b.path.display()),
+    }
+}
+
 /// Network Python in `engine` that is not allowed (what the dialog lists).
 pub fn blocked_python(engine: &Engine) -> Vec<lsr_py::allow::Item> {
     lsr_py::allow::blocked(engine.network(), engine.registry())
@@ -77,6 +88,11 @@ pub struct ProjectState {
     pub python: Option<lsr_py::ops::PythonOps>,
     /// Ask whether to run them (they are not allowed yet).
     pub python_ask: bool,
+    /// Ask whether the project may write the files outside its folder that
+    /// its nodes were refused (`lsr_core::writes`, PRD A72).
+    pub write_ask: bool,
+    /// `lsr_core::writes::asking` when it was last looked at.
+    pub writes_seen: u64,
     /// The open project's kernel operators (`kernels/*.atk`,
     /// docs/kernel-dsl.md).
     pub kernels: Option<lsr_ops_pnt::project::ProjectKernels>,
@@ -117,6 +133,8 @@ impl ProjectState {
             message: None,
             python: None,
             python_ask: false,
+            write_ask: false,
+            writes_seen: lsr_core::writes::asking(),
             kernels: None,
             comfy: None,
             comfy_import: None,
@@ -134,17 +152,15 @@ impl ProjectState {
 
     /// The window title: project name, a dot when there are unsaved
     /// changes, and "Sovereign" while Sovereign mode is on (FR-A8).
-    pub fn title(&self, engine: Option<&Engine>) -> String {
+    /// `sovereign` is the mode in force, which is on while the project's
+    /// request to turn it off waits for approval (A73).
+    pub fn title(&self, engine: Option<&Engine>, sovereign: bool) -> String {
         let dot = if engine.is_some_and(|e| self.dirty(e)) {
             " •"
         } else {
             ""
         };
-        let sovereign = if self.meta.ai.sovereign {
-            " · Sovereign"
-        } else {
-            ""
-        };
+        let sovereign = if sovereign { " · Sovereign" } else { "" };
         format!("{}{dot}{sovereign} — Lasair", self.meta.name)
     }
 
@@ -175,6 +191,7 @@ impl ProjectState {
                 });
                 // An empty network: nothing allowed, nothing to allow.
                 lsr_py::allow::clear();
+                lsr_core::writes::clear();
                 let opened = self.opened + 1;
                 *self = Self::untitled(engine.network());
                 self.opened = opened;
@@ -594,7 +611,9 @@ pub fn open(engine: &mut Engine, dir: &Path) -> Result<Opened, String> {
     // The new project's Script DATs and Python expressions wait for its own
     // choice. Cleared only once it loaded (nothing cooks in between), so a
     // project that does not open leaves the open one's list as it was.
+    // The same goes for its approved file writes (PRD A72).
     lsr_py::allow::clear();
+    lsr_core::writes::clear();
     engine.set_resolution(project.resolution[0], project.resolution[1]);
     let view = view.or_else(|| output_node(engine));
     Ok(Opened {
@@ -710,6 +729,23 @@ pub(crate) mod tests {
     pub(crate) fn python_flag() -> std::sync::MutexGuard<'static, ()> {
         static FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
         FLAG.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn a_blocked_write_is_listed_in_full() {
+        let mut b = lsr_core::writes::Blocked {
+            path: "/home/u/.profile".into(),
+            named: Some("/home/u/show.lasair/link/out.csv".into()),
+            refused: false,
+        };
+        // The dialog shows where a link really leads.
+        assert_eq!(
+            describe_write(&b),
+            "/home/u/show.lasair/link/out.csv → /home/u/.profile"
+        );
+        b.named = None;
+        b.refused = true;
+        assert_eq!(describe_write(&b), "/home/u/.profile  (not allowed)");
     }
 
     pub(crate) fn engine() -> Option<Engine> {

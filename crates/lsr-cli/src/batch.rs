@@ -274,7 +274,7 @@ pub fn plan(dir: &Path, name: &str) -> Result<Plan> {
 
 /// A supervisor for one batch run: the local host, Decart and the
 /// project's hosts with the user's tokens.
-fn batch_supervisor(project: &lsr_format::Project) -> &'static Supervisor {
+fn batch_supervisor(dir: &Path, project: &lsr_format::Project) -> &'static Supervisor {
     let sup: &'static Supervisor = Box::leak(Box::new(Supervisor::new()));
     sup.set(HostSpec {
         name: "local".into(),
@@ -286,7 +286,11 @@ fn batch_supervisor(project: &lsr_format::Project) -> &'static Supervisor {
             eprintln!("warning: AI host tokens: {e}");
             Default::default()
         });
-    lsr_ai::hosts::apply(&project.ai, &tokens, sup);
+    let (ai, held) = crate::project::ai_settings(&project.ai, dir);
+    if let Some(w) = held {
+        eprintln!("warning: {w}");
+    }
+    lsr_ai::hosts::apply(&ai, &tokens, sup);
     lsr_ai::router::spend().reset();
     sup
 }
@@ -340,7 +344,7 @@ pub fn execute(
     let own = opts.supervisor.is_none();
     let sup = opts
         .supervisor
-        .unwrap_or_else(|| batch_supervisor(&plan.project));
+        .unwrap_or_else(|| batch_supervisor(dir, &plan.project));
     let result = execute_on(dir, plan, opts, sup, on);
     if own {
         sup.shutdown();

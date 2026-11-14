@@ -397,7 +397,9 @@ impl Renderer {
             self.warnings.push(format!("AI host tokens: {e}"));
             Default::default()
         });
-        lsr_ai::hosts::apply(&project.ai, &tokens, self.supervisor);
+        let (ai, held) = crate::project::ai_settings(&project.ai, dir);
+        self.warnings.extend(held);
+        lsr_ai::hosts::apply(&ai, &tokens, self.supervisor);
         lsr_ai::router::spend().reset();
         self.source = Some(Source {
             net: net.clone(),

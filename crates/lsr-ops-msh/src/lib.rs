@@ -265,7 +265,7 @@ fn defs() -> Vec<Def> {
         Def {
             id: "file_out",
             label: "Mesh File Out",
-            summary: "Writes its input to an OBJ, PLY or glTF 2.0 (.gltf, .glb) file whenever it changes, and passes it through. Files are byte-identical for the same geometry.",
+            summary: "Writes its input to an OBJ, PLY or glTF 2.0 (.gltf, .glb) file whenever it changes, and passes it through. Files are byte-identical for the same geometry. A file outside the project folder is written only after you allow it (File > Allow File Writes…).",
             inputs: &["in"],
             params: file::out_params,
             run: file::file_out,

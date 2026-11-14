@@ -39,6 +39,12 @@ pub const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Notifications kept for the UI.
 const NOTES: usize = 32;
+/// The longest control line, newline included (as `MAX_LINE` in the host's
+/// `framing.py`).
+pub const MAX_LINE: usize = 1 << 20;
+/// The largest binary payload (as `MAX_PAYLOAD` in the host's `framing.py`):
+/// an 8K RGBA8 frame is 132 MB.
+pub const MAX_PAYLOAD: u64 = 256 << 20;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ClientError {
@@ -404,21 +410,38 @@ impl Drop for HostClient {
 }
 
 /// Reads responses and notifications until the connection closes, then
-/// fails every request still waiting.
+/// fails every request still waiting. A line over [`MAX_LINE`] or a payload
+/// over [`MAX_PAYLOAD`] closes the connection before anything of that size
+/// is read or allocated.
 fn read_loop(stream: TcpStream, shared: &Shared) {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let Ok(msg) = serde_json::from_str::<Incoming>(&line) else {
+        if line.len() > MAX_LINE || line.last() != Some(&b'\n') {
+            if line.len() > MAX_LINE {
+                log::warn!("AI host sent a control line over {MAX_LINE} bytes: closing");
+                let _ = reader.get_ref().shutdown(Shutdown::Both);
+            }
+            break;
+        }
+        let Ok(msg) = serde_json::from_slice::<Incoming>(&line) else {
             log::warn!("AI host sent a malformed line");
             break;
         };
         let payload = match msg.payload {
+            Some(n) if n > MAX_PAYLOAD => {
+                log::warn!("AI host announced a {n}-byte payload (limit {MAX_PAYLOAD}): closing");
+                let _ = reader.get_ref().shutdown(Shutdown::Both);
+                break;
+            }
             Some(n) => {
                 let mut buf = vec![0; n as usize];
                 if reader.read_exact(&mut buf).is_err() {
@@ -484,5 +507,63 @@ mod tests {
         );
         assert!(split_addr("nohost").is_err());
         assert!(split_addr(":80").is_err());
+    }
+
+    /// A fake host answering `session.open` with `reply`; returns its
+    /// address and, once the client closed, the bytes it read after the
+    /// request line (0 when the client closed the connection).
+    fn fake_host(reply: Vec<u8>) -> (String, JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut conn = conn;
+            // The client may close while this is being written.
+            let _ = conn.write_all(&reply);
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).map_or(usize::MAX, |n| n)
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn an_oversized_payload_closes_the_connection_unallocated() {
+        // Allocating this would abort the test process.
+        let reply = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}},\"payload\":{}}}\n",
+            u64::MAX / 2
+        );
+        let (addr, server) = fake_host(reply.into_bytes());
+        let started = std::time::Instant::now();
+        let err = HostClient::connect(&addr, None, FramePath::Inline).unwrap_err();
+        assert!(matches!(err, ClientError::Disconnected), "{err}");
+        assert!(started.elapsed() < CALL_TIMEOUT, "it waited for a timeout");
+        assert_eq!(
+            server.join().unwrap(),
+            0,
+            "the client closed the connection"
+        );
+    }
+
+    #[test]
+    fn an_over_long_line_closes_the_connection() {
+        // A line one byte over the limit, still going: the client stops
+        // reading at the limit.
+        let reply = vec![b' '; MAX_LINE + 1];
+        let (addr, server) = fake_host(reply);
+        let started = std::time::Instant::now();
+        let err = HostClient::connect(&addr, None, FramePath::Inline).unwrap_err();
+        assert!(matches!(err, ClientError::Disconnected), "{err}");
+        assert!(started.elapsed() < CALL_TIMEOUT, "it waited for a timeout");
+        assert_eq!(
+            server.join().unwrap(),
+            0,
+            "the client closed the connection"
+        );
     }
 }

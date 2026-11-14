@@ -20,8 +20,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-
 use crate::client::{FramePath, HostClient, HostCommand};
 use crate::protocol::{Capabilities, Health};
 
@@ -306,20 +304,12 @@ pub fn default_local_command() -> HostCommand {
     HostCommand::python_module(python, root.join("src"))
 }
 
+/// A session token: 128 bits from the operating system's random source,
+/// as 32 hex characters.
 pub(crate) fn random_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut h = Sha256::new();
-    h.update(format!(
-        "{:?}{}{}{:p}",
-        std::time::SystemTime::now(),
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-        &h
-    ));
-    h.finalize()[..16]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("the operating system's random source failed");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Updates the entry if it is still this generation; false when the host
@@ -559,5 +549,21 @@ fn spawn_local(cmd: &HostCommand, token: Option<&str>) -> Result<(Child, String)
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_32_hex_characters_and_differ() {
+        let tokens: Vec<String> = (0..64).map(|_| random_token()).collect();
+        for t in &tokens {
+            assert_eq!(t.len(), 32, "{t}");
+            assert!(t.chars().all(|c| c.is_ascii_hexdigit()), "{t}");
+        }
+        let distinct: std::collections::BTreeSet<&String> = tokens.iter().collect();
+        assert_eq!(distinct.len(), tokens.len());
     }
 }

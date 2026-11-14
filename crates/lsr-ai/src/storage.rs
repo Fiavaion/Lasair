@@ -166,6 +166,11 @@ impl Storage {
         out.push((Kind::Settings, "host tokens".to_owned(), store.hosts_path()));
         out.push((
             Kind::Settings,
+            "approved project AI settings".to_owned(),
+            crate::hosts::Approvals::path(&store),
+        ));
+        out.push((
+            Kind::Settings,
             "cloud keys".to_owned(),
             store.secrets_path(),
         ));
@@ -481,7 +486,7 @@ mod tests {
         let s = layout(&root);
         let store = Store::with_settings_dir(&s.models, &s.settings);
         let mut tokens = crate::hosts::HostTokens::default();
-        tokens.set("lan:studio", "tok");
+        tokens.set("lan:studio", "192.168.1.20:7420", "tok");
         s.remove(&[Kind::Packages]);
         tokens.save(&store.hosts_path()).unwrap();
 

@@ -14,6 +14,16 @@ This chapter was written from the program's own help text (`lasair --help` and
 A **project** is a folder ending in `.lasair`. A `git:<rev>` can stand in for a project in
 `diff` and `merge` (chapter 11).
 
+One option works with every command: `--allow-file-writes`. A File Out or Mesh File Out node
+writes freely inside its project folder. A path anywhere else needs your approval: in the app
+that is File > Allow File Writes…; on the command line nothing can ask, so the node reports an
+error and writes nothing unless you pass this option. Use it only for projects you trust.
+
+`--allow-project-ai` is the same idea for AI settings in `render`, `bake` and `batch`: a
+project that turns Sovereign mode off, sets a spend cap or names a host on another machine gets
+that only if you approved it in the app for that project folder, or pass this option
+(chapter 8). Otherwise the command prints a warning and keeps Sovereign mode on.
+
 ## At a glance
 
 | Command | What it does |
@@ -97,8 +107,10 @@ lasair serve <PROJECT> [--mcp-stdio] [--http 127.0.0.1:7421] [--osc 9000] [optio
 | Option | Meaning |
 |---|---|
 | `--mcp-stdio` | Speak MCP on stdin and stdout (log messages go to stderr) |
-| `--http <ADDR>` | MCP and a REST interface over HTTP, on a loopback address such as `127.0.0.1:7421` |
+| `--http <ADDR>` | MCP (`POST /mcp`) and REST (`POST /api/tools/<tool>`) over HTTP, on a loopback address such as `127.0.0.1:7421`; requests from web pages are refused |
+| `--http-token <TOKEN>` | Require `Authorization: Bearer <TOKEN>` on every HTTP request (default: the `LSR_SERVE_TOKEN` environment variable) |
 | `--osc <PORT>` | Receive OSC on a UDP port, `/lsr/<node>/<param> <value>` |
+| `--osc-bind <IP>` | The address OSC listens on (default `127.0.0.1`, this computer only; `0.0.0.0` takes OSC from the network, with a warning) |
 | `--auto-accept` | Let the agent accept its own staged changes |
 | `--scope <SCOPE>` | Extra scopes, for example `python.exec` |
 | `--no-save` | Do not write accepted changes to the project folder |

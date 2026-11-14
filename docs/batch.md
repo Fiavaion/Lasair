@@ -96,7 +96,10 @@ the reason. A target without AI or ComfyUI nodes cooks on this machine whatever 
 scheduler says.
 
 A batch run has a supervisor of its own (its hosts are those of the project, with your
-tokens from the per-user `hosts.toml`), so it does not disturb the app's hosts.
+tokens from the per-user `hosts.toml`), so it does not disturb the app's hosts. Hosts on
+other machines, Sovereign mode off and a spend cap apply only if you approved the project's
+AI settings in the app, or pass `--allow-project-ai`; hosts on this computer always apply
+(PRD A73). A token goes only to the address you entered it for.
 
 ## Cache (FR-B3)
 

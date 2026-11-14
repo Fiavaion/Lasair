@@ -422,6 +422,12 @@ impl<'a> Params<'a> {
         self.node
     }
 
+    /// The project folder, if the project has one. Operators that write a
+    /// file hand it to [`lsr_core::writes::check`] (PRD A72).
+    pub fn project_dir(&self) -> Option<&'a Path> {
+        self.project_dir
+    }
+
     /// A path parameter's text as a file path: absolute paths as they are,
     /// relative ones relative to the project folder (PRD §5.5). This
     /// allocates, so operators call it when the text changes, not per frame.
@@ -1414,6 +1420,9 @@ pub struct Engine {
     released: Vec<wgpu::Texture>,
     /// Folder of the open project: relative paths are relative to it.
     project_dir: Option<PathBuf>,
+    /// [`lsr_core::writes::generation`] at the last cook: when it moves,
+    /// nodes whose write was refused cook again (PRD A72).
+    approvals: u64,
     /// Compiled parameter expressions (FR-P2, A22).
     exprs: ExprTable,
     /// Live parameter values (see [`LiveValues`]).
@@ -1510,6 +1519,7 @@ impl Engine {
             again: Vec::new(),
             released: Vec::new(),
             project_dir: None,
+            approvals: lsr_core::writes::generation(),
             exprs: ExprTable::default(),
             live: LiveValues::default(),
             revision: 0,
@@ -1860,6 +1870,18 @@ impl Engine {
                 .filter(|id| net.node(*id).is_some());
             self.scheduler.mark_dirty(net, again);
             self.again.clear();
+        }
+        // The user approved (or a project opened): nodes whose file write
+        // was refused cook again, and the write goes out if it may now.
+        let approvals = lsr_core::writes::generation();
+        if approvals != self.approvals {
+            self.approvals = approvals;
+            let refused = self
+                .errors
+                .iter()
+                .filter(|(_, e)| e.starts_with(lsr_core::writes::NEEDS_APPROVAL))
+                .map(|(id, _)| *id);
+            self.scheduler.mark_dirty(&self.net, refused);
         }
         let Self {
             device,

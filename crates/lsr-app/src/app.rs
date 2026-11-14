@@ -200,6 +200,7 @@ impl LasairApp {
         );
         // Nothing is allowed until a project's Python is.
         lsr_py::allow::clear();
+        lsr_core::writes::clear();
         if let (Some(engine), Some(dir)) = (engine.as_mut(), open) {
             viewed = project.run(engine, Action::OpenDir(dir));
             if shell.allow_python && project.dir.is_some() {
@@ -371,8 +372,12 @@ impl eframe::App for LasairApp {
         self.shortcuts(ui);
         self.project_frame(ui.ctx());
         let (ai, opened) = (&self.project.meta.ai, self.project.opened);
+        self.panels
+            .ai_hosts
+            .set_project_dir(self.project.dir.as_deref(), opened);
         self.panels.ai_hosts.frame(ai, opened, &mut self.settings);
         self.python_frame(ui.ctx());
+        self.writes_frame(ui.ctx());
         self.kernels_frame();
         if !self.shell.kiosk {
             egui::Panel::top("menu_bar").show(ui, |ui| {
@@ -552,7 +557,10 @@ impl eframe::App for LasairApp {
         p.models.window(ui.ctx(), &mut meta.ai, &meta.models);
         p.ai_hosts
             .window(ui.ctx(), &mut meta.ai, &mut self.settings);
-        p.ai_hosts.confirm(ui.ctx(), &mut meta.ai);
+        // A show has nobody to answer: safe AI settings stay on (A73).
+        if !self.shell.kiosk && self.smoke.is_none() {
+            p.ai_hosts.confirm(ui.ctx(), &mut meta.ai);
+        }
         p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
         let merged = p.merge.window(ui.ctx(), p.engine.as_ref(), &self.project);
         if let (Some(merged), Some(engine)) = (merged, p.engine.as_mut()) {
@@ -631,6 +639,19 @@ impl LasairApp {
             self.project.python_ask = true;
         }
         if ui
+            .add_enabled(
+                !lsr_core::writes::blocked().is_empty(),
+                egui::Button::new("Allow File Writes…"),
+            )
+            .on_hover_text(
+                "Let this project's nodes write the files outside the project folder that \
+                 they were refused (File Out, Mesh File Out)",
+            )
+            .clicked()
+        {
+            self.project.write_ask = true;
+        }
+        if ui
             .add_enabled(has_engine, egui::Button::new("Import ComfyUI Workflow…"))
             .on_hover_text(
                 "Add a ComfyUI workflow (API format) to this project as an operator; reads the node list from a ComfyUI server at 127.0.0.1:8188 (docs/comfy.md)",
@@ -685,7 +706,8 @@ impl LasairApp {
             self.show_loaded(Some(view));
         }
         let engine = self.panels.engine.as_mut().expect("checked above");
-        let title = self.project.title(Some(engine));
+        let sovereign = self.panels.ai_hosts.sovereign(&self.project.meta.ai);
+        let title = self.project.title(Some(engine), sovereign);
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -891,6 +913,75 @@ impl LasairApp {
                 self.project.message = Some((format!("Could not remember the choice: {e}"), true));
             }
         }
+    }
+
+    /// Asks before a node writes a file outside the project folder (PRD
+    /// A72): operators refuse such a write and list it in
+    /// `lsr_core::writes`; this shows the list once per new refusal. Never
+    /// in kiosk mode, where nobody can answer (`--allow-file-writes`).
+    fn writes_frame(&mut self, ctx: &egui::Context) {
+        let asking = lsr_core::writes::asking();
+        if asking != self.project.writes_seen {
+            self.project.writes_seen = asking;
+            self.project.write_ask = true;
+        }
+        // One question at a time: Python first.
+        if !self.project.write_ask
+            || self.project.python_ask
+            || self.smoke.is_some()
+            || self.shell.kiosk
+        {
+            return;
+        }
+        let blocked = lsr_core::writes::blocked();
+        if blocked.is_empty() {
+            self.project.write_ask = false;
+            return;
+        }
+        let mut choice = None;
+        let modal = egui::Modal::new(egui::Id::unique("allow_file_writes")).show(ctx, |ui| {
+            ui.heading("Let this project write outside its folder?");
+            ui.label(
+                "Nodes in this project want to write the files below, which are not in the \
+                 project folder. Writing can replace or add to files that are already there. \
+                 Allow it only if you set these paths yourself or trust where the project \
+                 came from.",
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .max_height(240.0)
+                .show(ui, |ui| {
+                    for b in &blocked {
+                        ui.monospace(crate::project::describe_write(b));
+                    }
+                });
+            ui.add_space(4.0);
+            ui.weak(
+                "Until you allow them, those nodes show an error and write nothing. Files \
+                 inside the project folder never ask. The choice lasts until the project is \
+                 closed.",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Allow these files").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Don't allow").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            choice.get_or_insert(false);
+        }
+        let Some(allow) = choice else { return };
+        let paths = blocked.into_iter().map(|b| b.path);
+        if allow {
+            lsr_core::writes::allow(paths);
+        } else {
+            lsr_core::writes::refuse(paths);
+        }
+        self.project.write_ask = false;
     }
 
     /// The textport's parameter changes, applied here as undoable edits,

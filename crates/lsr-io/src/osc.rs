@@ -1,9 +1,11 @@
 //! OSC over UDP (PRD §5.2, FR-S5 groundwork).
 //!
 //! [`OscReceiver`] listens on a port in a background thread and keeps the
-//! latest numeric value of every address. [`OscSender`] sends named values
-//! from a background thread. The cook path only swaps values under a short
-//! lock; all decoding, encoding and socket calls happen on the I/O threads.
+//! latest numeric value of every address. [`OscListener`] hands every
+//! message to a callback, and binds its socket on its own thread too.
+//! [`OscSender`] sends named values from a background thread. The cook
+//! path only swaps values under a short lock; all decoding, encoding and
+//! socket calls happen on the I/O threads.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -31,17 +33,37 @@ pub fn channel_name(address: &str) -> String {
     if name.is_empty() { "osc".into() } else { name }
 }
 
-fn number(arg: &OscType) -> Option<f32> {
+/// A numeric argument as a finite number: NaN and infinities would poison
+/// everything downstream.
+fn number(arg: &OscType) -> Option<f64> {
     let v = match arg {
-        OscType::Float(f) => Some(*f),
-        OscType::Double(d) => Some(*d as f32),
-        OscType::Int(i) => Some(*i as f32),
-        OscType::Long(l) => Some(*l as f32),
-        OscType::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        _ => None,
+        OscType::Float(f) => f64::from(*f),
+        OscType::Double(d) => *d,
+        OscType::Int(i) => f64::from(*i),
+        OscType::Long(l) => *l as f64,
+        OscType::Bool(b) => f64::from(u8::from(*b)),
+        _ => return None,
     };
-    // NaN and infinities would poison everything downstream.
-    v.filter(|v| v.is_finite())
+    v.is_finite().then_some(v)
+}
+
+/// Receives on `socket` until `stop`, passing each packet to `packet`.
+fn receive(socket: &UdpSocket, stop: &AtomicBool, mut packet: impl FnMut(OscPacket)) {
+    let mut buf = [0u8; rosc::decoder::MTU];
+    while !stop.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buf) {
+            Ok((n, _)) => match rosc::decoder::decode_udp(&buf[..n]) {
+                Ok((_, p)) => packet(p),
+                Err(e) => log::debug!("bad OSC packet: {e:?}"),
+            },
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) => {}
+            Err(e) => log::warn!("OSC receive failed: {e}"),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -54,7 +76,14 @@ struct Received {
 fn store(packet: OscPacket, received: &Mutex<Received>) {
     match packet {
         OscPacket::Message(m) => {
-            if let Some(v) = m.args.first().and_then(number) {
+            // A double too large for an f32 is not finite either.
+            if let Some(v) = m
+                .args
+                .first()
+                .and_then(number)
+                .map(|v| v as f32)
+                .filter(|v| v.is_finite())
+            {
                 let name = channel_name(&m.addr);
                 let mut r = received.lock().expect("osc values");
                 if let Some(slot) = r.values.get_mut(&name) {
@@ -104,23 +133,7 @@ impl OscReceiver {
         let (v, s) = (Arc::clone(&values), Arc::clone(&stop));
         let thread = std::thread::Builder::new()
             .name(format!("lsr-osc-in-{port}"))
-            .spawn(move || {
-                let mut buf = [0u8; rosc::decoder::MTU];
-                while !s.load(Ordering::Relaxed) {
-                    match socket.recv_from(&mut buf) {
-                        Ok((n, _)) => match rosc::decoder::decode_udp(&buf[..n]) {
-                            Ok((_, packet)) => store(packet, &v),
-                            Err(e) => log::debug!("bad OSC packet: {e:?}"),
-                        },
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(e) => log::warn!("OSC receive failed: {e}"),
-                    }
-                }
-            })?;
+            .spawn(move || receive(&socket, &s, |packet| store(packet, &v)))?;
         Ok(Self {
             values,
             stop,
@@ -148,6 +161,111 @@ impl OscReceiver {
 impl Drop for OscReceiver {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// What an [`OscListener`] shares with its thread.
+#[derive(Debug, Default)]
+struct Listening {
+    stop: AtomicBool,
+    /// `None` while binding; then the bound address or why it failed.
+    bound: Mutex<Option<Result<SocketAddr, String>>>,
+}
+
+/// Receives OSC on a UDP port and calls `on_message` with each message's
+/// address and numeric arguments (others are skipped), bundles unpacked.
+///
+/// Creating one never touches the network: its thread binds the socket,
+/// and [`Self::bound`] says where, or why it could not. A failed bind is
+/// not retried; start another listener (when the settings change).
+#[derive(Debug)]
+pub struct OscListener {
+    shared: Arc<Listening>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl OscListener {
+    /// Listens at `addr` (port 0 picks a free port).
+    pub fn start(addr: SocketAddr, on_message: impl FnMut(&str, &[f64]) + Send + 'static) -> Self {
+        Self::with_binder(move || UdpSocket::bind(addr), on_message)
+    }
+
+    /// Listens on the socket `bind` gives, called on the listener's thread.
+    pub fn with_binder(
+        bind: impl FnOnce() -> io::Result<UdpSocket> + Send + 'static,
+        mut on_message: impl FnMut(&str, &[f64]) + Send + 'static,
+    ) -> Self {
+        let shared = Arc::new(Listening::default());
+        let sh = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("lsr-osc-listen".into())
+            .spawn(move || {
+                let socket = bind().and_then(|s| {
+                    s.set_read_timeout(Some(POLL))?;
+                    let addr = s.local_addr()?;
+                    Ok((s, addr))
+                });
+                let socket = match socket {
+                    Ok((s, addr)) => {
+                        *sh.bound.lock().unwrap_or_else(|e| e.into_inner()) = Some(Ok(addr));
+                        s
+                    }
+                    Err(e) => {
+                        log::warn!("OSC in: {e}");
+                        *sh.bound.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Err(e.to_string()));
+                        return;
+                    }
+                };
+                let mut args = Vec::new();
+                receive(&socket, &sh.stop, |p| {
+                    deliver(p, &mut on_message, &mut args)
+                });
+            });
+        let thread = match spawned {
+            Ok(t) => Some(t),
+            Err(e) => {
+                *shared.bound.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Err(format!("cannot start OSC thread: {e}")));
+                None
+            }
+        };
+        Self { shared, thread }
+    }
+
+    /// `None` while binding; then where it listens, or why it does not.
+    /// Allocates only for an error.
+    pub fn bound(&self) -> Option<Result<SocketAddr, String>> {
+        self.shared
+            .bound
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+fn deliver(packet: OscPacket, on: &mut impl FnMut(&str, &[f64]), args: &mut Vec<f64>) {
+    match packet {
+        OscPacket::Message(m) => {
+            args.clear();
+            args.extend(m.args.iter().filter_map(number));
+            on(&m.addr, args);
+        }
+        OscPacket::Bundle(b) => {
+            for p in b.content {
+                deliver(p, on, args);
+            }
+        }
+    }
+}
+
+impl Drop for OscListener {
+    /// Stops the thread, waiting at most one receive poll (50 ms).
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -474,6 +592,55 @@ mod tests {
         }
         assert!(decoded > 0);
         assert!(r.lock().unwrap().values.values().all(|v| v.is_finite()));
+    }
+
+    /// The socket is bound on the listener's thread, never the caller's;
+    /// messages arrive with their numeric arguments; a port in use shows
+    /// as the listener's error.
+    #[test]
+    fn listener_binds_off_the_calling_thread() {
+        let binder = Arc::new(Mutex::new(None));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (b, g) = (binder.clone(), got.clone());
+        let rx = OscListener::with_binder(
+            move || {
+                *b.lock().unwrap() = Some(std::thread::current().id());
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            },
+            move |addr, args| g.lock().unwrap().push((addr.to_owned(), args.to_vec())),
+        );
+        assert!(wait_for(|| rx.bound().is_some()), "binds");
+        let addr = rx.bound().unwrap().unwrap();
+        assert!(addr.ip().is_loopback());
+        assert_ne!(
+            *binder.lock().unwrap(),
+            Some(std::thread::current().id()),
+            "bound on another thread"
+        );
+        let msg = OscPacket::Message(OscMessage {
+            addr: "/fader".into(),
+            args: vec![
+                OscType::Float(0.5),
+                OscType::String("x".into()),
+                OscType::Int(2),
+            ],
+        });
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.send_to(&rosc::encoder::encode(&msg).unwrap(), addr)
+            .unwrap();
+        assert!(wait_for(|| !got.lock().unwrap().is_empty()));
+        assert_eq!(
+            got.lock().unwrap()[0],
+            ("/fader".to_owned(), vec![0.5, 2.0])
+        );
+
+        // The same port again: in use, reported, not panicking.
+        let busy = OscListener::start(addr, |_, _| {});
+        assert!(wait_for(|| busy.bound().is_some()));
+        assert!(busy.bound().unwrap().is_err());
+        let start = Instant::now();
+        drop((rx, busy));
+        assert!(start.elapsed() < Duration::from_secs(2), "stops promptly");
     }
 
     #[test]

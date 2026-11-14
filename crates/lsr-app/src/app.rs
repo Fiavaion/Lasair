@@ -586,6 +586,7 @@ impl eframe::App for LasairApp {
                 &meta.name,
                 opened,
                 &mut p.meta_undo,
+                self.settings.osc_local,
             );
         }
         p.control.window(
@@ -593,6 +594,7 @@ impl eframe::App for LasairApp {
             p.engine.as_ref(),
             &mut self.project.meta.mappings,
             &mut p.meta_undo,
+            &mut self.settings,
         );
         let meta = &mut self.project.meta;
         p.models.window(ui.ctx(), &mut meta.ai, &meta.models);
@@ -953,6 +955,27 @@ impl LasairApp {
             .map(|f| format!("{}/{}.py", lsr_py::ops::OPS_DIR, f.stem))
             .chain(scripts)
             .collect();
+        // The ops/ files as the dialog showed them: a hot reload while it
+        // is open must not be allowed (or remembered) by a click meant for
+        // the files before it.
+        let hash = self
+            .project
+            .python
+            .as_ref()
+            .map_or_else(String::new, |p| p.hash().to_owned());
+        let (seen_id, note_id) = (
+            egui::Id::unique("allow_python_ops_seen"),
+            egui::Id::unique("allow_python_ops_changed"),
+        );
+        let seen: Option<String> = ctx.data(|d| d.get_temp(seen_id));
+        let changed = seen.as_ref().is_some_and(|s| *s != hash);
+        if seen.is_none() || changed {
+            ctx.data_mut(|d| d.insert_temp(seen_id, hash));
+        }
+        if changed {
+            ctx.data_mut(|d| d.insert_temp(note_id, true));
+        }
+        let note = ctx.data(|d| d.get_temp::<bool>(note_id)).unwrap_or(false);
         let mut choice = None;
         let modal = egui::Modal::new(egui::Id::unique("allow_python_ops")).show(ctx, |ui| {
             ui.heading("Run this project's Python?");
@@ -978,6 +1001,13 @@ impl LasairApp {
                  exactly as they are (any change asks again); Script nodes and expressions ask \
                  on every open.",
             );
+            if note {
+                ui.add_space(4.0);
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 160, 60),
+                    "The ops/ files changed while this was open. Check them, then choose again.",
+                );
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("Allow and remember").clicked() {
@@ -993,6 +1023,16 @@ impl LasairApp {
         });
         if modal.should_close() {
             self.project.python_ask = false;
+        }
+        if changed {
+            // A click on this frame was for the files before the change.
+            choice = None;
+        }
+        if choice.is_some() || !self.project.python_ask {
+            ctx.data_mut(|d| {
+                d.remove::<String>(seen_id);
+                d.remove::<bool>(note_id);
+            });
         }
         let Some(remember) = choice else { return };
         self.project.allow_python(items);

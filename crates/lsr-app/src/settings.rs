@@ -1,7 +1,8 @@
 //! Per-user interface settings (not in any project), kept in `ui.toml` in
 //! the app's config folder: the UI scale (Ctrl/Cmd +, -, 0), whether
-//! wires carry their type as a label (docs/accessibility.md), and the
-//! recent projects (File > Open Recent).
+//! wires carry their type as a label (docs/accessibility.md), the recent
+//! projects (File > Open Recent), and whether OSC mappings and OSCQuery
+//! listen on this computer only (docs/mappings.md).
 
 use std::path::{Path, PathBuf};
 
@@ -34,6 +35,9 @@ pub struct UiSettings {
     /// Project folders opened or saved, most recent first, as absolute
     /// paths without duplicates (at most [`RECENT_MAX`]).
     pub recent: Vec<PathBuf>,
+    /// The Mappings window's OSC input and OSCQuery listen on 127.0.0.1
+    /// ("this computer only") instead of every network interface.
+    pub osc_local: bool,
     /// Where they are kept; `None` keeps them in memory (tests, smoke runs).
     path: Option<PathBuf>,
 }
@@ -45,6 +49,7 @@ impl Default for UiSettings {
             wire_labels: false,
             ai_assist: None,
             recent: Vec::new(),
+            osc_local: false,
             path: None,
         }
     }
@@ -69,6 +74,9 @@ impl UiSettings {
                     s.wire_labels = v;
                 }
                 s.ai_assist = doc.get("ai_assist").and_then(|v| v.as_bool());
+                if let Some(v) = doc.get("osc_local").and_then(|v| v.as_bool()) {
+                    s.osc_local = v;
+                }
                 let recent = doc.get("recent").and_then(|v| v.as_array());
                 for dir in recent.into_iter().flatten().filter_map(|v| v.as_str()) {
                     let dir = PathBuf::from(dir);
@@ -92,6 +100,7 @@ impl UiSettings {
         let mut doc = DocumentMut::new();
         doc["scale"] = value(f64::from((self.scale * 100.0).round() / 100.0));
         doc["wire_labels"] = value(self.wire_labels);
+        doc["osc_local"] = value(self.osc_local);
         if let Some(on) = self.ai_assist {
             doc["ai_assist"] = value(on);
         }
@@ -208,7 +217,9 @@ mod tests {
         let path = temp("round-trip");
         let mut s = UiSettings::load(path.clone());
         assert_eq!(s.scale, 1.0);
+        assert!(!s.osc_local, "every interface by default");
         s.wire_labels = true;
+        s.osc_local = true;
         assert!(s.follow_zoom(1.5));
         assert!(!s.follow_zoom(1.5), "unchanged zoom is not saved again");
         // The write runs on a thread.
@@ -221,6 +232,7 @@ mod tests {
         let back = UiSettings::load(path.clone());
         assert_eq!(back.scale, 1.5);
         assert!(back.wire_labels);
+        assert!(back.osc_local);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

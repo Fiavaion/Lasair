@@ -11,7 +11,7 @@ A dot before the parameter name shows it is mapped (blue) or waiting for a contr
 
 ## The Mappings window
 
-**View → Mappings**. At the top: the OSC port the project listens on, OSCQuery on/off and its HTTP port, and the MIDI inputs that are open (**rescan** opens devices plugged in since). Then one row per mapping:
+**View → Mappings**. At the top: the project's OSC port and where OSC is received (address and port, "opening…", or why it cannot listen, such as a port in use), **Listen** and **This computer only** (see [Where OSC is received](#where-osc-is-received)), OSCQuery on/off with its HTTP port and address, and the MIDI inputs that are open (**rescan** opens devices plugged in since). Then one row per mapping:
 
 | Setting | Meaning |
 |---|---|
@@ -24,6 +24,14 @@ A dot before the parameter name shows it is mapped (blue) or waiting for a contr
 | delete | Removes the mapping |
 
 The **input monitor** lists the last 64 MIDI and OSC messages with their age, whether or not they are mapped.
+
+## Where OSC is received
+
+Nothing listens for OSC until something needs it. The OSC port opens while the project has an OSC mapping (so a project with OSC mappings receives as soon as it is opened), while a learn is waiting, while OSCQuery is on, or while **Listen** is on (to watch OSC in the input monitor without a mapping; for this session only, not saved). Opening the Mappings window alone opens nothing. The OSCQuery server runs only while OSCQuery is on.
+
+By default both listen on every network interface, so a phone or a controller on the network can send to them; the window shows the port they listen on. **This computer only** makes them listen on 127.0.0.1: only programs on this computer can reach them, and OSCQuery is not announced over mDNS. It is your setting (kept in `ui.toml` in the app's config folder), not part of the project.
+
+Ports are opened on a background thread, so the show never waits for them. If a port cannot be opened (another program uses it), the reason shows in red; Lasair tries again when you change the port or **This computer only** (or press **retry** for OSCQuery), not on every frame.
 
 ## Saving
 
@@ -39,7 +47,7 @@ Turn on **OSCQuery** in the Mappings window (saved with the project), or start t
 - announces `_oscjson._tcp` (the HTTP server) and `_osc._udp` (the OSC port) over mDNS, so controller apps find it on the network;
 - sets a parameter when OSC arrives at its address, `/<node name>/<param>` (all arguments for a colour or vector), on the project's OSC port (default 9000).
 
-Text and file parameters are advertised read-only. Values are current when asked: a request makes the app publish them on its next frame. `LISTEN` (WebSocket streaming) is not offered.
+Text and file parameters are advertised read-only. Values are current when asked: a request makes the app publish them on its next frame. `LISTEN` (WebSocket streaming) is not offered. Each connection is served on its own thread (at most 16 at once; more are answered 503) and gets 5 seconds in all, and a request head over 16 KiB is refused (431), so a slow or broken client delays no other client and never holds up closing the project.
 
 A value set over OSCQuery is a live value too: it holds until another writer changes the parameter or another project is opened, and it is not written back on save. Messages to one address between two frames give one write, the latest. A colour or vector sent fewer numbers than it has components holds those, and its other components keep following their binding or expression on every frame until the next message.
 
@@ -87,5 +95,5 @@ pickup = true
 ## Notes
 
 - MIDI inputs open when the project has a MIDI mapping, a learn starts or the Mappings window opens, and stay open. On Windows a MIDI input can be open in only one place at a time, so a MIDI In operator on the same device may fail after that.
-- The OSC socket listens on every network interface; your firewall may ask about it the first time.
+- Unless **This computer only** is on, the OSC socket and OSCQuery listen on every network interface; your firewall may ask about them the first time.
 - Mappings target the main network (`networks/main.toml`).

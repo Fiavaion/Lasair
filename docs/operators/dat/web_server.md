@@ -2,7 +2,7 @@
 
 DAT · version 1 · cook budget 40 µs
 
-Serves its `content` input over HTTP on a port of this machine (`http://127.0.0.1:<port>/`, any path), and outputs the requests it received as a table (`method`, `path`, `body`; newest last), so a phone or another program can send text into the show with a POST. Listens on loopback only unless LAN is on. Connections are handled on a worker thread; requests over 1 MB are refused.
+Serves its `content` input over HTTP on a port of this machine (`http://127.0.0.1:<port>/`, any path), and outputs the requests it received as a table (`method`, `path`, `body`; newest last), so a phone or another program can send text into the show with a POST. Listens on loopback only unless LAN is on. Each connection is handled on its own worker thread (at most 16 at once, 5 seconds each, so a slow client delays no other); requests over 1 MB are refused.
 
 Cooks every frame (time-dependent).
 

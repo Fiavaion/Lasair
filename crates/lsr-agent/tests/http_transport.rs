@@ -238,6 +238,47 @@ fn a_stalled_client_is_dropped() {
     );
 }
 
+/// A client trickling one byte every 200 ms (so the idle timeout never
+/// fires) is closed by the request deadline; a normal request still works.
+#[test]
+fn a_trickling_client_is_closed_by_the_request_deadline() {
+    let port = start(HttpConfig {
+        request_deadline: Duration::from_secs(1),
+        ..HttpConfig::default()
+    });
+    let mut c = connect(port);
+    c.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let started = Instant::now();
+    let mut closed = false;
+    let mut b = [0u8; 256];
+    while started.elapsed() < Duration::from_secs(15) {
+        if c.write_all(b"X").is_err() {
+            closed = true;
+            break;
+        }
+        match c.read(&mut b) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            _ => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    assert!(closed, "still open after {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "{:?}",
+        started.elapsed()
+    );
+    let r = post(port, "/mcp", &[host(port)], PING);
+    assert_eq!(status(&r), "200", "{r}");
+}
+
 #[test]
 fn too_many_connections_are_turned_away() {
     let port = start(HttpConfig {

@@ -249,6 +249,12 @@ struct OscIn {
     rx: Option<OscReceiver>,
     port: i64,
     local: bool,
+    /// Why the port did not open, shown until it does.
+    error: Option<String>,
+    /// When to try binding again after a failure (not on every cook).
+    retry_at: Option<std::time::Instant>,
+    /// Waits between failed binds: 1 s rising to 5 s.
+    backoff: Backoff,
 }
 
 impl SigOp for OscIn {
@@ -262,19 +268,40 @@ impl SigOp for OscIn {
         }
         let port = p.i64("port").clamp(0, 65_535);
         let local = p.str("listen") == "local";
-        if self.rx.is_none() || port != self.port || local != self.local {
+        if port != self.port || local != self.local {
+            // Another port: try it at once.
             self.rx = None;
             self.port = port;
             self.local = local;
+            self.error = None;
+            self.retry_at = None;
+            self.backoff.reset();
+        }
+        // A UDP bind does not wait on the network, so it stays on the
+        // cook; after a failure it is tried again only after a back-off.
+        if self.rx.is_none() && self.retry_at.is_none_or(|t| std::time::Instant::now() >= t) {
             let bound = if local {
                 OscReceiver::bind_loopback(port as u16)
             } else {
                 OscReceiver::bind(port as u16)
             };
-            self.rx = Some(bound.map_err(|e| format!("cannot listen on UDP port {port}: {e}"))?);
+            match bound {
+                Ok(rx) => {
+                    self.rx = Some(rx);
+                    self.error = None;
+                    self.retry_at = None;
+                    self.backoff.reset();
+                }
+                Err(e) => {
+                    self.error = Some(format!("cannot listen on UDP port {port}: {e}"));
+                    self.retry_at = Some(std::time::Instant::now() + self.backoff.delay());
+                }
+            }
         }
+        let Some(rx) = self.rx.as_ref() else {
+            return Err(self.error.clone().unwrap_or_default());
+        };
         let prefix = p.str("filter");
-        let rx = self.rx.as_ref().expect("bound above");
         rx.with_values(|values| {
             let mut w = ctx.output.writer();
             for (name, v) in values {
@@ -858,5 +885,34 @@ mod tests {
         h.set(rx_id, "filter", json!("test_b"));
         h.cook(rx.as_mut(), rx_id, &mut rx_out, 0.01).unwrap();
         assert_eq!(rx_out.names().collect::<Vec<_>>(), ["test_beat"]);
+    }
+
+    /// A port in use is a node error that stays shown; the bind is tried
+    /// again after about a second, not on every cook, and then works.
+    #[test]
+    fn osc_in_retries_a_busy_port_after_a_back_off() {
+        let mut h = H::new();
+        let busy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let id = h.node(
+            "osc_in",
+            &[("port", json!(port)), ("listen", json!("local"))],
+        );
+        let mut rx = op("osc_in");
+        let mut out = Channels::default();
+        let e = h.cook(rx.as_mut(), id, &mut out, 0.01).unwrap_err();
+        assert!(e.contains("cannot listen"), "{e}");
+        // The port is free now, but the next cooks do not try again yet.
+        drop(busy);
+        for _ in 0..20 {
+            let again = h.cook(rx.as_mut(), id, &mut out, 0.01).unwrap_err();
+            assert_eq!(again, e, "the error stays shown");
+        }
+        // After the back-off it binds.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.cook(rx.as_mut(), id, &mut out, 0.01).is_err() {
+            assert!(Instant::now() < deadline, "bound after the back-off");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }

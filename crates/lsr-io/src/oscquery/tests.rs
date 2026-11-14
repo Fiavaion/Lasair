@@ -193,6 +193,147 @@ fn the_http_server_answers_on_loopback_with_fresh_values() {
     });
 }
 
+fn loopback_server() -> OscQueryServer {
+    OscQueryServer::start(ServerOptions {
+        name: "Test show".into(),
+        http_port: 0,
+        osc_port: 9125,
+        loopback: true,
+        mdns: false,
+    })
+    .unwrap()
+}
+
+/// A client that sends one byte of a request head every 200 ms and never
+/// finishes it. Returns how long the server kept the connection open, or
+/// `None` if it was still open after 30 s.
+fn trickle(port: u16) -> std::thread::JoinHandle<Option<Duration>> {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut b = [0u8; 256];
+        while start.elapsed() < Duration::from_secs(30) {
+            if s.write_all(b"G").is_err() {
+                return Some(start.elapsed());
+            }
+            match s.read(&mut b) {
+                Ok(0) => return Some(start.elapsed()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                _ => return Some(start.elapsed()),
+            }
+        }
+        None
+    })
+}
+
+/// A client that gives up after `limit` (rather than hang the test).
+fn get_within(port: u16, target: &str, limit: Duration) -> String {
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    s.set_read_timeout(Some(limit)).unwrap();
+    write!(s, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text)
+        .expect("answered within the limit");
+    text
+}
+
+/// A client trickling a request that never ends neither delays a second
+/// client nor holds up dropping the server, and the request deadline
+/// closes it. The bounds are generous: they prove "not stuck".
+#[test]
+fn a_slow_client_delays_nobody_and_does_not_hold_drop() {
+    let server = loopback_server();
+    let slow = trickle(server.port());
+    std::thread::sleep(Duration::from_millis(100));
+    let start = Instant::now();
+    let text = get_within(server.port(), "/?HOST_INFO", Duration::from_secs(3));
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let start = Instant::now();
+    drop(server);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "dropping does not wait for the slow client"
+    );
+    // Dropping shut it down at once, well before its deadline: the port
+    // is free.
+    let kept = slow.join().unwrap().expect("closed");
+    assert!(kept < REQUEST_DEADLINE - Duration::from_secs(1), "{kept:?}");
+}
+
+/// The trickling client alone: the request deadline closes it.
+#[test]
+fn the_deadline_closes_a_slow_client() {
+    let server = loopback_server();
+    let kept = trickle(server.port())
+        .join()
+        .unwrap()
+        .expect("the deadline closes it");
+    assert!(kept < REQUEST_DEADLINE + Duration::from_secs(5), "{kept:?}");
+}
+
+/// Answers within 3 s, or panics.
+fn status_line(mut s: TcpStream) -> String {
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).expect("answered");
+    text.lines().next().unwrap_or("").to_owned()
+}
+
+/// [`MAX_CONNECTIONS`] silent clients hold every slot: the next is turned
+/// away with 503 at once. Closing one frees its slot; the deadline frees
+/// the rest.
+#[test]
+fn connections_are_capped_and_slots_come_back() {
+    let server = loopback_server();
+    let port = server.port();
+    let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| connect()).collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    assert_eq!(status_line(connect()), "HTTP/1.1 503 Service Unavailable");
+    assert!(start.elapsed() < Duration::from_secs(2), "at once");
+
+    // A client that closes frees its slot.
+    drop(held.pop());
+    let freed = (0..40).any(|_| {
+        std::thread::sleep(Duration::from_millis(50));
+        get_within(port, "/?HOST_INFO", Duration::from_secs(3)).starts_with("HTTP/1.1 200")
+    });
+    assert!(freed, "a closed connection frees its slot");
+    held.push(connect());
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(status_line(connect()), "HTTP/1.1 503 Service Unavailable");
+
+    // Still silent: the deadline closes them and frees every slot.
+    std::thread::sleep(REQUEST_DEADLINE + Duration::from_millis(500));
+    let text = get_within(port, "/?HOST_INFO", Duration::from_secs(3));
+    assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+    drop(held);
+}
+
+#[test]
+fn an_oversized_request_is_refused() {
+    let server = loopback_server();
+    let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, server.port())).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let path = "a".repeat(MAX_REQUEST + 1024);
+    write!(s, "GET /{path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    assert!(
+        text.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+        "{text}"
+    );
+}
+
 /// mDNS needs multicast on a network interface; some CI sandboxes have
 /// none. Registration is checked when the daemon starts; otherwise the
 /// reason is printed and the test passes.

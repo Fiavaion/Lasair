@@ -9,6 +9,20 @@
 //! ([`Control::stored_values`]), so a show reopens where it was left.
 //! Learning, editing and deleting a mapping are undo steps
 //! ([`MetaHistory`]); a drag or typing in one field is one step.
+//!
+//! Nothing listens until it is wanted: the OSC input opens while the
+//! project has an OSC mapping, a learn waits, OSCQuery is on, or the user
+//! turned **Listen** on; OSCQuery only while it is on. Both listen on every
+//! interface unless the user chose "this computer only"
+//! ([`UiSettings::osc_local`]). Sockets are bound, servers started and
+//! stopped on worker threads; the UI thread only polls for the result.
+
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, NodeId, Param};
@@ -17,30 +31,128 @@ use lsr_format::Mappings;
 use lsr_format::mappings::{Curve, Mode, Source, Target};
 use lsr_gpu::engine::Engine;
 use lsr_io::mapping::{self, MappingRuntime, Waker};
+use lsr_io::osc::OscListener;
 use lsr_io::oscquery::{self, OscQueryServer, ServerOptions};
 
 use crate::meta_undo::{Gesture, MetaHistory};
+use crate::settings::UiSettings;
 
 /// A change made in the Mappings window: its undo label and gesture.
 type Change = (&'static str, Option<Gesture>);
 
+/// Where a socket listens: the port, and whether on this computer only.
+type Bind = (u16, bool);
+
+fn socket_addr((port, local): Bind) -> SocketAddr {
+    let ip = if local {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    SocketAddr::from((ip, port))
+}
+
+/// The OSC input.
+struct Listening {
+    at: Bind,
+    listener: OscListener,
+    /// What [`OscListener::bound`] said, once it said it.
+    bound: Option<Result<SocketAddr, String>>,
+}
+
+/// How long a changed OSCQuery port must hold before the server starts on
+/// it: dragging the port value starts one server, not one per value.
+const QUIET: Duration = Duration::from_millis(300);
+
+/// Starts an OSCQuery server (blocking: binds and announces).
+type StartServer = fn(ServerOptions) -> std::io::Result<OscQueryServer>;
+
+/// The OSCQuery server.
+struct Query {
+    at: Bind,
+    state: QueryState,
+    /// Set when this server is no longer wanted: a start still waiting
+    /// for the port then does nothing (no bind, no announce).
+    abandoned: Arc<AtomicBool>,
+}
+
+enum QueryState {
+    /// A worker thread is binding and announcing.
+    Starting(
+        Receiver<std::io::Result<OscQueryServer>>,
+        Option<JoinHandle<()>>,
+    ),
+    Running(OscQueryServer),
+    Failed(String),
+}
+
+impl Drop for Query {
+    /// Waits for a start in progress, so the port is free once this is
+    /// gone (dropped on a worker thread, see [`retire`]).
+    fn drop(&mut self) {
+        self.abandoned.store(true, Ordering::Relaxed);
+        if let QueryState::Starting(_, starter) = &mut self.state
+            && let Some(t) = starter.take()
+        {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Drops `old` on a worker thread (stopping a listener or server waits for
+/// its threads) after the ones retired before it; `slot` keeps the handle,
+/// so the next start on the port can wait until it is free. If no thread
+/// can be started, `old` is leaked rather than stopped on this (the UI)
+/// thread.
+fn retire<T: Send + 'static>(old: T, slot: &mut Option<JoinHandle<()>>) {
+    let previous = slot.take();
+    let old = Arc::new(Mutex::new(Some(old)));
+    let o = Arc::clone(&old);
+    match std::thread::Builder::new()
+        .name("lsr-mappings-stop".into())
+        .spawn(move || {
+            if let Some(t) = previous {
+                let _ = t.join();
+            }
+            drop(o.lock().unwrap_or_else(|e| e.into_inner()).take());
+        }) {
+        Ok(t) => *slot = Some(t),
+        Err(e) => {
+            log::warn!("mappings: cannot start a thread to stop a listener ({e}); left running");
+            std::mem::forget(old);
+        }
+    }
+}
+
 /// What runs for the open project's mappings.
 pub struct Control {
     rt: MappingRuntime,
-    server: Option<OscQueryServer>,
+    /// The OSC input, while something wants it.
+    osc: Option<Listening>,
+    /// The OSCQuery server, while it is on.
+    query: Option<Query>,
+    /// Threads stopping a replaced OSC input or OSCQuery server.
+    osc_retiring: Option<JoinHandle<()>>,
+    query_retiring: Option<JoinHandle<()>>,
+    /// The OSCQuery port and "this computer only" last asked for, and
+    /// since when (see [`QUIET`]).
+    query_at: Option<(Bind, Instant)>,
+    /// Starts OSCQuery servers ([`OscQueryServer::start`]; tests count).
+    start_server: StartServer,
     /// Network structure the routes were built for.
     fingerprint: Option<u64>,
     /// `ProjectState::opened` last seen.
     opened: Option<u64>,
-    /// The OSC port wanted and the result of binding it.
-    osc: Option<(u16, Result<u16, String>)>,
-    server_error: Option<String>,
     midi_open: bool,
     /// `--oscquery`: advertise even if the project does not ask to.
     force_oscquery: bool,
+    /// Listen for OSC without an OSC mapping (to watch the monitor); for
+    /// this session only.
+    pub listen: bool,
     /// The Mappings window is shown.
     pub open: bool,
-    waker_set: bool,
+    /// Asks egui for a frame (set on the first frame).
+    waker: Option<Waker>,
 }
 
 impl std::fmt::Debug for Control {
@@ -53,21 +165,26 @@ impl Control {
     pub fn new(force_oscquery: bool) -> Self {
         Self {
             rt: MappingRuntime::new(),
-            server: None,
+            osc: None,
+            query: None,
+            osc_retiring: None,
+            query_retiring: None,
+            query_at: None,
+            start_server: OscQueryServer::start,
             fingerprint: None,
             opened: None,
-            osc: None,
-            server_error: None,
             midi_open: false,
             force_oscquery,
+            listen: false,
             open: false,
-            waker_set: false,
+            waker: None,
         }
     }
 
-    /// Once per frame, before the cook: I/O to match the project, learn
-    /// (an undo step in `history`), OSCQuery, and the latest mapped values
-    /// as live values.
+    /// Once per frame, before the cook: I/O to match the project (on this
+    /// computer only when `local`), learn (an undo step in `history`),
+    /// OSCQuery, and the latest mapped values as live values.
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
@@ -76,15 +193,13 @@ impl Control {
         name: &str,
         opened: u64,
         history: &mut MetaHistory,
+        local: bool,
     ) {
-        if !self.waker_set {
+        if self.waker.is_none() {
             let c = ctx.clone();
-            self.rt
-                .hub()
-                .set_waker(Some(Waker(std::sync::Arc::new(move || {
-                    c.request_repaint()
-                }))));
-            self.waker_set = true;
+            let waker = Waker(std::sync::Arc::new(move || c.request_repaint()));
+            self.rt.hub().set_waker(Some(waker.clone()));
+            self.waker = Some(waker);
         }
         if self.opened != Some(opened) {
             // Another project: the old one's live values must not land on
@@ -96,8 +211,13 @@ impl Control {
             self.fingerprint = None;
         }
         history.follow(opened, maps);
-        self.io(maps);
-        self.oscquery(ctx, engine, maps, name);
+        self.osc_input(maps, local);
+        self.midi(maps);
+        if self.oscquery_server(maps, name, local) {
+            // A changed port waits to settle: come back when it has.
+            ctx.request_repaint_after(QUIET);
+        }
+        self.publish(engine);
         if self
             .rt
             .learn_into(maps, |t| {
@@ -145,34 +265,55 @@ impl Control {
         store_edits(engine, self.rt.written())
     }
 
-    /// Opens or closes the OSC socket and MIDI inputs the project needs.
-    fn io(&mut self, maps: &Mappings) {
-        let wants_osc = self.oscquery_on(maps)
-            || self.open
+    /// Opens, moves or closes the OSC input: open while the project has an
+    /// OSC mapping, a learn waits, OSCQuery is on (its addresses arrive
+    /// there) or [`Self::listen`] is on. The socket is bound on the
+    /// listener's thread; a failure shows until the port or `local`
+    /// changes. Allocates nothing on a frame where nothing changes.
+    fn osc_input(&mut self, maps: &Mappings, local: bool) {
+        let wanted = self.listen
+            || self.oscquery_on(maps)
             || self.rt.armed().is_some()
             || maps
                 .mappings
                 .iter()
                 .any(|m| matches!(m.source, Source::Osc { .. }));
-        let port = maps.osc.port;
-        match (&self.osc, wants_osc) {
-            (Some((p, _)), true) if *p == port => {}
-            (_, true) => {
-                let r = self
-                    .rt
-                    .listen_osc(port, false)
-                    .map_err(|e| format!("OSC port {port}: {e}"));
-                if let Err(e) = &r {
-                    log::warn!("{e}");
-                }
-                self.osc = Some((port, r));
-            }
-            (Some(_), false) => {
-                self.rt.stop_osc();
-                self.osc = None;
-            }
-            (None, false) => {}
+        let at = (maps.osc.port, local);
+        if self.osc.as_ref().is_some_and(|l| !wanted || l.at != at) {
+            retire(self.osc.take(), &mut self.osc_retiring);
         }
+        if wanted && self.osc.is_none() {
+            let hub = self.rt.hub().clone();
+            let wait = self.osc_retiring.take();
+            let addr = socket_addr(at);
+            let listener = OscListener::with_binder(
+                move || {
+                    // The input this one replaces lets go of the port first.
+                    if let Some(t) = wait {
+                        let _ = t.join();
+                    }
+                    UdpSocket::bind(addr)
+                },
+                move |address, args| hub.push_osc(address, args),
+            );
+            self.osc = Some(Listening {
+                at,
+                listener,
+                bound: None,
+            });
+        }
+        if let Some(l) = &mut self.osc
+            && l.bound.is_none()
+        {
+            l.bound = l.listener.bound();
+            if let Some(Err(e)) = &l.bound {
+                log::warn!("OSC port {}: {e}", at.0);
+            }
+        }
+    }
+
+    /// Opens the MIDI inputs the project needs.
+    fn midi(&mut self, maps: &Mappings) {
         // MIDI inputs open once something needs them and stay open; on
         // Windows they are exclusive, so not before (docs/mappings.md).
         let wants_midi = self.open
@@ -191,40 +332,105 @@ impl Control {
         maps.osc.oscquery || self.force_oscquery
     }
 
-    fn oscquery(&mut self, ctx: &egui::Context, engine: &Engine, maps: &Mappings, name: &str) {
+    /// Starts, moves or stops the OSCQuery server, on worker threads. On
+    /// this computer only it is not announced over mDNS (nothing on the
+    /// network could reach it). A failure shows until the port or `local`
+    /// changes, or **retry**. A changed port starts a server once it has
+    /// held for [`QUIET`] (the first one starts at once); returns whether
+    /// a start is waiting for that.
+    fn oscquery_server(&mut self, maps: &Mappings, name: &str, local: bool) -> bool {
         let wanted = self.oscquery_on(maps);
-        let port = maps.osc.oscquery_port;
-        if self.server.as_ref().is_some_and(|s| s.port() != port) && port != 0 {
-            self.server = None;
+        let at = (maps.osc.oscquery_port, local);
+        let now = Instant::now();
+        match self.query_at {
+            Some((a, _)) if a == at => {}
+            Some(_) => self.query_at = Some((at, now)),
+            None => self.query_at = Some((at, now.checked_sub(QUIET).unwrap_or(now))),
         }
-        if !wanted {
-            if self.server.take().is_some() {
-                self.rt.set_routes(Vec::new());
-                self.fingerprint = None;
+        let settled = self
+            .query_at
+            .is_some_and(|(_, since)| now.duration_since(since) >= QUIET);
+        if self.query.as_ref().is_some_and(|q| !wanted || q.at != at) {
+            let old = self.query.take();
+            if let Some(q) = &old {
+                q.abandoned.store(true, Ordering::Relaxed);
             }
-            self.server_error = None;
-            return;
+            retire(old, &mut self.query_retiring);
+            self.rt.set_routes(Vec::new());
+            self.fingerprint = None;
         }
-        if self.server.is_none() && self.server_error.is_none() {
-            match OscQueryServer::start(ServerOptions {
+        if wanted && self.query.is_none() && !settled {
+            return true;
+        }
+        if wanted && self.query.is_none() {
+            let opts = ServerOptions {
                 name: if name.is_empty() { "Lasair" } else { name }.to_owned(),
-                http_port: port,
+                http_port: at.0,
                 osc_port: maps.osc.port,
-                loopback: false,
-                mdns: true,
-            }) {
-                Ok(s) => {
-                    let c = ctx.clone();
-                    s.set_waker(Some(Waker(std::sync::Arc::new(move || {
-                        c.request_repaint()
-                    }))));
-                    self.server = Some(s);
+                loopback: local,
+                mdns: !local,
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wait = self.query_retiring.take();
+            let abandoned = Arc::new(AtomicBool::new(false));
+            let (gone, start) = (Arc::clone(&abandoned), self.start_server);
+            let spawned = std::thread::Builder::new()
+                .name("lsr-oscquery-start".into())
+                .spawn(move || {
+                    if let Some(t) = wait {
+                        let _ = t.join();
+                    }
+                    if gone.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    // Nobody waiting any more: the server is dropped here.
+                    let _ = tx.send(start(opts));
+                });
+            let state = match spawned {
+                Ok(t) => QueryState::Starting(rx, Some(t)),
+                Err(e) => QueryState::Failed(format!("OSCQuery: cannot start a thread: {e}")),
+            };
+            self.query = Some(Query {
+                at,
+                state,
+                abandoned,
+            });
+        }
+        if let Some(q) = &mut self.query
+            && let QueryState::Starting(rx, _) = &q.state
+        {
+            let next = match rx.try_recv() {
+                Err(TryRecvError::Empty) => None,
+                Ok(Ok(s)) => {
+                    s.set_waker(self.waker.clone());
                     self.fingerprint = None;
+                    Some(QueryState::Running(s))
                 }
-                Err(e) => self.server_error = Some(format!("OSCQuery port {port}: {e}")),
+                Ok(Err(e)) => Some(QueryState::Failed(format!("OSCQuery port {}: {e}", q.at.0))),
+                Err(TryRecvError::Disconnected) => {
+                    Some(QueryState::Failed("OSCQuery: the start failed".into()))
+                }
+            };
+            if let Some(next) = next {
+                if let QueryState::Failed(e) = &next {
+                    log::warn!("{e}");
+                }
+                q.state = next;
             }
         }
-        let Some(server) = &self.server else { return };
+        false
+    }
+
+    /// Publishes the parameters to OSCQuery when the network changed or a
+    /// request asks, and the routes OSC to them takes.
+    fn publish(&mut self, engine: &Engine) {
+        let Some(Query {
+            state: QueryState::Running(server),
+            ..
+        }) = &self.query
+        else {
+            return;
+        };
         let fp = oscquery::fingerprint(engine.network());
         let changed = self.fingerprint != Some(fp);
         if changed || server.wants_values() {
@@ -320,20 +526,25 @@ impl Control {
     }
 
     /// The Mappings window: settings, the list (edit, delete) and the
-    /// live input monitor. Each change is an undo step in `history`.
+    /// live input monitor. Each change to the project's settings is an
+    /// undo step in `history`; "this computer only" is the user's
+    /// (`settings`), saved there.
     pub fn window(
         &mut self,
         ctx: &egui::Context,
         engine: Option<&Engine>,
         maps: &mut Mappings,
         history: &mut MetaHistory,
+        settings: &mut UiSettings,
     ) {
         let mut open = self.open;
         let mut change = None;
         egui::Window::new("Mappings")
             .open(&mut open)
             .default_size([620.0, 480.0])
-            .show(ctx, |ui| change = self.window_ui(ui, engine, maps));
+            .show(ctx, |ui| {
+                change = self.window_ui(ui, engine, maps, settings)
+            });
         if let Some((label, gesture)) = change {
             history.mappings_changed(label, gesture, maps);
         }
@@ -350,8 +561,9 @@ impl Control {
         ui: &mut Ui,
         engine: Option<&Engine>,
         maps: &mut Mappings,
+        settings: &mut UiSettings,
     ) -> Option<Change> {
-        let mut change = self.status_ui(ui, maps);
+        let mut change = self.status_ui(ui, maps, settings);
         ui.separator();
         if let Some(t) = self.armed() {
             ui.horizontal(|ui| {
@@ -437,8 +649,15 @@ impl Control {
         change
     }
 
-    /// Ports, OSCQuery and MIDI inputs; returns the change made.
-    fn status_ui(&mut self, ui: &mut Ui, maps: &mut Mappings) -> Option<Change> {
+    /// Ports, where OSC is received, OSCQuery and MIDI inputs; returns the
+    /// change made to the project.
+    fn status_ui(
+        &mut self,
+        ui: &mut Ui,
+        maps: &mut Mappings,
+        settings: &mut UiSettings,
+    ) -> Option<Change> {
+        let red = egui::Color32::from_rgb(230, 80, 80);
         let mut change = None;
         ui.horizontal(|ui| {
             ui.label("OSC port");
@@ -448,11 +667,29 @@ impl Control {
             {
                 change = Some(("OSC port", Some(("osc port", 0))));
             }
-            match &self.osc {
-                Some((_, Ok(p))) => ui.weak(format!("listening on {p}")),
-                Some((_, Err(e))) => ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e),
-                None => ui.weak("not listening"),
+            match self.osc.as_ref().map(|l| &l.bound) {
+                None => ui.weak("not listening (no OSC mapping, learn or Listen)"),
+                Some(None) => ui.weak("opening…"),
+                Some(Some(Ok(a))) => ui.weak(listening_text(*a)),
+                Some(Some(Err(e))) => ui.colored_label(red, format!("cannot listen: {e}")),
             };
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.listen, "Listen").on_hover_text(
+                "Receive OSC now, without an OSC mapping (to watch the input monitor). \
+                 This session only.",
+            );
+            if ui
+                .checkbox(&mut settings.osc_local, "This computer only")
+                .on_hover_text(
+                    "Receive OSC and answer OSCQuery on 127.0.0.1 only: phones and \
+                     controllers on the network cannot reach them. Off: they can (the \
+                     usual). Your setting, not saved in the project.",
+                )
+                .changed()
+            {
+                settings.save();
+            }
         });
         ui.horizontal(|ui| {
             if ui
@@ -472,16 +709,35 @@ impl Control {
             if self.force_oscquery {
                 ui.weak("(on: --oscquery)");
             }
-            if let Some(e) = &self.server_error {
-                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e);
-                if ui.small_button("retry").clicked() {
-                    self.server_error = None;
+            let mut retry = false;
+            match self.query.as_ref().map(|q| (q.at.1, &q.state)) {
+                // On, but the port is still changing (see `QUIET`).
+                None if self.oscquery_on(maps) => {
+                    ui.weak("starting…");
                 }
-            } else if let Some(s) = &self.server {
-                ui.weak(format!("http://localhost:{}/", s.port()));
-                if let Some(e) = s.mdns_error() {
-                    ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("mDNS: {e}"));
+                None => {}
+                Some((_, QueryState::Starting(..))) => {
+                    ui.weak("starting…");
                 }
+                Some((_, QueryState::Failed(e))) => {
+                    ui.colored_label(red, e);
+                    retry = ui.small_button("retry").clicked();
+                }
+                Some((local, QueryState::Running(s))) => {
+                    let ip = if local {
+                        Ipv4Addr::LOCALHOST
+                    } else {
+                        Ipv4Addr::UNSPECIFIED
+                    };
+                    ui.weak(listening_text(SocketAddr::from((ip, s.port()))));
+                    if let Some(e) = s.mdns_error() {
+                        ui.colored_label(red, format!("mDNS: {e}"));
+                    }
+                }
+            }
+            if retry {
+                // Holds no socket: started again next frame.
+                self.query = None;
             }
         });
         let inputs = self.rt.midi_inputs();
@@ -530,6 +786,18 @@ impl Control {
                     ui.label(RichText::new(format!("{age:>6.1}s  {}", e.text)).monospace());
                 }
             });
+    }
+}
+
+/// Where a socket listens, in words.
+fn listening_text(a: SocketAddr) -> String {
+    if a.ip().is_unspecified() {
+        format!(
+            "listening on every network interface, port {} ({a})",
+            a.port()
+        )
+    } else {
+        format!("listening on {a} (this computer only)")
     }
 }
 
@@ -728,6 +996,162 @@ mod tests {
             .param_value(e.registry(), id, "colour")
             .unwrap()
             .clone()
+    }
+
+    fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }
+
+    /// The Mappings window open, a MIDI mapping, OSCQuery off, Listen off:
+    /// no OSC socket and no OSCQuery server.
+    #[test]
+    fn nothing_listens_without_an_osc_mapping() {
+        let mut maps = Mappings::default();
+        maps.add(
+            Source::Midi {
+                control: MidiControl::Cc(7),
+                channel: None,
+                device: String::new(),
+            },
+            Target {
+                node: NodeId(1),
+                param: "gain".into(),
+                component: None,
+            },
+            [0.0, 127.0],
+        );
+        let mut c = Control::new(false);
+        c.open = true;
+        c.osc_input(&maps, true);
+        c.oscquery_server(&maps, "Show", true);
+        assert!(c.osc.is_none(), "no OSC socket");
+        assert!(c.query.is_none(), "no OSCQuery server");
+        // Listen turns it on, and off again.
+        c.listen = true;
+        c.osc_input(&maps, true);
+        assert!(c.osc.is_some());
+        c.listen = false;
+        c.osc_input(&maps, true);
+        assert!(c.osc.is_none());
+    }
+
+    /// OSCQuery servers started through [`counting_start`].
+    static STARTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Counts, then starts on a free loopback port without mDNS.
+    fn counting_start(opts: ServerOptions) -> std::io::Result<OscQueryServer> {
+        STARTS.fetch_add(1, Ordering::SeqCst);
+        OscQueryServer::start(ServerOptions {
+            http_port: 0,
+            loopback: true,
+            mdns: false,
+            ..opts
+        })
+    }
+
+    fn running(c: &Control) -> bool {
+        matches!(
+            c.query.as_ref().map(|q| &q.state),
+            Some(QueryState::Running(_))
+        )
+    }
+
+    /// Dragging the OSCQuery port through 50 values starts one server once
+    /// it settles, not one per value; a start abandoned while it waits for
+    /// the port never starts (so never binds or announces).
+    #[test]
+    fn a_port_drag_starts_one_oscquery_server() {
+        let mut maps = Mappings::default();
+        maps.osc.oscquery = true;
+        maps.osc.oscquery_port = 40_000;
+        let mut c = Control::new(false);
+        c.start_server = counting_start;
+        let step = |c: &mut Control, maps: &Mappings| c.oscquery_server(maps, "t", true);
+        assert!(!step(&mut c, &maps), "the first start does not wait");
+        assert!(wait_for(|| {
+            step(&mut c, &maps);
+            running(&c)
+        }));
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1);
+
+        for p in 1..=50 {
+            maps.osc.oscquery_port = 40_000 + p;
+            assert!(step(&mut c, &maps), "waits for the port to settle");
+        }
+        assert!(c.query.is_none(), "the old server is stopped at once");
+        assert_eq!(STARTS.load(Ordering::SeqCst), 1, "nothing started mid-drag");
+
+        // A start that is still waiting for the port when the port changes
+        // again is abandoned. (A slow stop holds the port meanwhile.)
+        let before = c.query_retiring.take();
+        c.query_retiring = Some(std::thread::spawn(move || {
+            if let Some(t) = before {
+                let _ = t.join();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }));
+        std::thread::sleep(QUIET + std::time::Duration::from_millis(50));
+        assert!(!step(&mut c, &maps));
+        assert!(matches!(
+            c.query.as_ref().map(|q| &q.state),
+            Some(QueryState::Starting(..))
+        ));
+        maps.osc.oscquery_port = 41_000;
+        assert!(step(&mut c, &maps));
+        assert!(wait_for(|| {
+            step(&mut c, &maps);
+            running(&c)
+        }));
+        assert_eq!(
+            STARTS.load(Ordering::SeqCst),
+            2,
+            "one start after the drag; the abandoned one never ran"
+        );
+    }
+
+    /// A project that has an OSC mapping receives OSC once opened, on
+    /// 127.0.0.1 with "this computer only"; the bind happens on another
+    /// thread, and polling it again changes nothing.
+    #[test]
+    fn a_project_with_an_osc_mapping_receives_after_opening() {
+        let mut maps = Mappings::default();
+        osc_map(&mut maps, "/red", NodeId(1), 0);
+        maps.osc.port = 0;
+        let mut c = Control::new(false);
+        c.osc_input(&maps, true);
+        assert!(
+            wait_for(|| {
+                c.osc_input(&maps, true);
+                c.osc.as_ref().is_some_and(|l| l.bound.is_some())
+            }),
+            "binds"
+        );
+        let addr = c.osc.as_ref().unwrap().bound.clone().unwrap().unwrap();
+        assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST, "this computer only");
+        assert!(listening_text(addr).contains("this computer only"));
+        // `/red ,f 0.5`: padded strings, then a big-endian float.
+        let mut msg = b"/red\0\0\0\0,f\0\0".to_vec();
+        msg.extend_from_slice(&0.5f32.to_be_bytes());
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sock.send_to(&msg, addr).unwrap();
+        assert!(
+            wait_for(|| c.rt.hub().received() == 1),
+            "the message arrives"
+        );
+        assert!(
+            c.rt.monitor()
+                .iter()
+                .any(|e| e.text.starts_with("OSC /red")),
+            "{:?}",
+            c.rt.monitor().iter().map(|e| &e.text).collect::<Vec<_>>()
+        );
     }
 
     /// Saving stores what the mapping wrote, only in the component it

@@ -131,6 +131,10 @@ pub struct HttpConfig {
     pub token: Option<String>,
     /// A connection that sends nothing for this long is dropped.
     pub idle_timeout: Duration,
+    /// One request (waiting for it, reading it, writing the answer) must
+    /// finish in this time, however slowly the client trickles bytes; then
+    /// the connection is dropped.
+    pub request_deadline: Duration,
     /// Connections served at once; more are answered 503 and closed.
     pub max_connections: usize,
 }
@@ -140,6 +144,7 @@ impl Default for HttpConfig {
         Self {
             token: None,
             idle_timeout: Duration::from_secs(10),
+            request_deadline: Duration::from_secs(30),
             max_connections: 32,
         }
     }
@@ -220,9 +225,14 @@ fn http_conn(
 ) -> std::io::Result<()> {
     conn.set_read_timeout(Some(config.idle_timeout))?;
     conn.set_write_timeout(Some(config.idle_timeout))?;
-    let mut reader = BufReader::new(conn.try_clone()?);
+    let mut reader = BufReader::new(Timed {
+        conn: conn.try_clone()?,
+        idle: config.idle_timeout,
+        until: Instant::now(),
+    });
     let mut out = conn;
     loop {
+        reader.get_mut().until = Instant::now() + config.request_deadline;
         let head = match read_head(&mut reader) {
             Ok(Some(h)) => h,
             Ok(None) | Err(HeadError::Io) => return Ok(()),
@@ -273,10 +283,43 @@ fn http_conn(
             return Ok(());
         }
         let (status, answer) = route(&head.method, &head.target, &body, tx);
+        // The answer is written within what is left of the deadline.
+        let left = reader.get_ref().left()?;
+        out.set_write_timeout(Some(left.min(config.idle_timeout)))?;
         respond(&mut out, status, &answer, head.close)?;
         if head.close {
             return Ok(());
         }
+    }
+}
+
+/// The reading side of a connection: each read waits at most the idle
+/// timeout, and never past the current request's deadline, so a client
+/// trickling bytes cannot hold a connection slot longer.
+struct Timed {
+    conn: TcpStream,
+    idle: Duration,
+    until: Instant,
+}
+
+impl Timed {
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.left()?;
+        self.conn.set_read_timeout(Some(left.min(self.idle)))?;
+        self.conn.read(buf)
     }
 }
 

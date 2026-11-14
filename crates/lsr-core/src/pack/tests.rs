@@ -1298,3 +1298,58 @@ fn random_pack_sets_never_panic() {
     }
     assert!(ok > 20 && failed > 20, "{ok} valid, {failed} invalid");
 }
+
+/// Packs `p0`…`p{levels-1}`, each holding `fan` instances of the next; the
+/// last holds `fan` generators. An instance of `p0` expands to fan^levels.
+fn fan(levels: usize, fan: usize) -> PackSet {
+    let mut set = PackSet::default();
+    for i in 0..levels {
+        let ty = if i + 1 < levels {
+            type_id(&format!("p{}", i + 1))
+        } else {
+            "img.gen".into()
+        };
+        let nodes: Vec<_> = (0..fan)
+            .map(|k| json!({"id": k, "type_id": ty, "name": format!("inner{k}"), "pos": [0, 0]}))
+            .collect();
+        let net =
+            serde_json::from_value(json!({"next_id": fan, "nodes": nodes, "wires": []})).unwrap();
+        set.insert(PackDef {
+            outputs: vec![PackOutput {
+                name: "out".into(),
+                source: Endpoint::new(NodeId(0), "out"),
+            }],
+            network: net,
+            ..PackDef::new(format!("p{i}"))
+        });
+    }
+    set
+}
+
+#[test]
+fn a_pack_that_expands_too_far_is_an_error() {
+    let reg = base();
+    // 10 per level, 8 levels: 10^8 nodes if it were expanded.
+    let packs = fan(8, 10);
+    let r = packs.register(&reg).unwrap();
+    let mut top = Network::default();
+    node(&mut top, &r, "cmp.pack_p0", "bomb1");
+    let start = std::time::Instant::now();
+    let err = packs.flatten(&top, &r).unwrap_err();
+    let took = start.elapsed();
+    assert_eq!(err, PackError::TooLarge("p0".into()));
+    assert_eq!(
+        err.to_string(),
+        format!("Pack `p0` expands to more than {MAX_FLAT_NODES} nodes")
+    );
+    // It is counted before anything is built: a few milliseconds.
+    assert!(took.as_secs_f64() < 0.25, "took {took:?}");
+
+    // Below the limit it still flattens: 10^4 generators.
+    let packs = fan(4, 10);
+    let r = packs.register(&reg).unwrap();
+    let mut top = Network::default();
+    node(&mut top, &r, "cmp.pack_p0", "ok1");
+    let flat = packs.flatten(&top, &r).unwrap();
+    assert_eq!(flat.network.len(), 10_000);
+}

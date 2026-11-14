@@ -43,6 +43,11 @@ pub const TYPE_PREFIX: &str = "cmp.pack_";
 /// Packs may contain Packs up to this depth; deeper nesting is an error.
 pub const MAX_DEPTH: usize = 16;
 
+/// Most nodes the Pack instances of one network may expand into. Nesting
+/// alone does not bound it: a Pack holding k instances of another, per
+/// level, expands to k^depth nodes.
+pub const MAX_FLAT_NODES: usize = 100_000;
+
 /// Longest Pack, parameter or socket name.
 pub const MAX_NAME_LEN: usize = 48;
 
@@ -702,6 +707,8 @@ pub enum PackError {
     Cycle(String),
     #[error("Packs nest more than {MAX_DEPTH} deep: {0}")]
     TooDeep(String),
+    #[error("Pack `{0}` expands to more than {MAX_FLAT_NODES} nodes")]
+    TooLarge(String),
     #[error("Pack `{pack}`: {message}")]
     Invalid { pack: String, message: String },
     #[error("Pack `{pack}`, inner network: {source}")]
@@ -853,8 +860,38 @@ impl PackSet {
             used: BTreeSet::new(),
             flat: Flat::default(),
         };
+        let mut inner = 0;
+        for node in net.nodes() {
+            if let Some(def) = self.for_type(&node.type_id)
+                && !self.fits(&def.network, 1, &mut inner)
+            {
+                return Err(PackError::TooLarge(def.name.clone()));
+            }
+        }
         f.walk(net, &[], "", "", &BTreeMap::new(), 0)?;
         f.finish(net)
+    }
+
+    /// Adds the nodes `flatten` would visit inside `net` (a Pack's network at
+    /// nesting `depth`) to `count`; false once it passes [`MAX_FLAT_NODES`].
+    /// Allocates nothing and visits at most that many nodes. Nesting past
+    /// [`MAX_DEPTH`] is left for `flatten` to report.
+    fn fits(&self, net: &Network, depth: usize, count: &mut usize) -> bool {
+        if depth > MAX_DEPTH {
+            return true;
+        }
+        for node in net.nodes() {
+            *count += 1;
+            if *count > MAX_FLAT_NODES {
+                return false;
+            }
+            if let Some(def) = self.for_type(&node.type_id)
+                && !self.fits(&def.network, depth + 1, count)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Applies `edits` to the network inside Pack `name` (one undoable

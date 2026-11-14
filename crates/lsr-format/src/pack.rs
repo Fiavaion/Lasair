@@ -350,6 +350,7 @@ pub fn error_file(e: &lsr_core::pack::PackError) -> Option<String> {
         | E::Unknown(_)
         | E::Cycle(_)
         | E::TooDeep(_)
+        | E::TooLarge(_)
         | E::Network(_) => None,
     }
 }

@@ -172,3 +172,46 @@ fn size_expressions_never_panic() {
         assert!(r.is_ok(), "eval_size panicked on {expr:?}");
     }
 }
+
+/// A header's size expression nested 100,000 deep is an error, not a stack
+/// overflow (which no panic guard catches), on a 2 MiB stack; ordinary
+/// nesting still evaluates.
+#[test]
+fn deeply_nested_size_expressions_are_an_error() {
+    let n = 100_000;
+    let cases = [
+        format!("{}1{}", "(".repeat(n), ")".repeat(n)),
+        format!("{}1", "-".repeat(n)),
+        format!("{}1{}", "floor(".repeat(n), ")".repeat(n)),
+    ];
+    let results = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || {
+            let vars = |_: &str| None;
+            let deep: Vec<_> = cases.iter().map(|e| eval_size(e, &vars)).collect();
+            let fine = eval_size(&format!("{}2{}", "(".repeat(30), ")".repeat(30)), &vars);
+            (deep, fine)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    for r in results.0 {
+        assert_eq!(r, Err("size expression is nested too deeply".into()));
+    }
+    assert_eq!(results.1, Ok(2.0));
+    // Through the header, as an imported file supplies it.
+    let src = format!(
+        "/*{{ \"PASSES\": [{{\"TARGET\": \"a\", \"WIDTH\": \"{}1{}\"}}, {{}}] }}*/\nvoid main() {{ gl_FragColor = vec4(1.0); }}\n",
+        "(".repeat(n),
+        ")".repeat(n)
+    );
+    let header = parse_header(&src).unwrap();
+    let width = header.passes[0].width.clone().unwrap();
+    let r = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(move || eval_size(&width, &|_| Some(1.0)))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(r.is_err());
+}

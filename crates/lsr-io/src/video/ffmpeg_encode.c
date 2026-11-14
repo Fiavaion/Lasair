@@ -237,7 +237,14 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     }
 
     if (!(e->fmt->oformat->flags & AVFMT_NOFILE)) {
-        r = avio_open(&e->fmt->pb, path, AVIO_FLAG_WRITE);
+        /* Local files only: an output path such as `http://...` or
+         * `tcp://...` must not make FFmpeg send the recording anywhere. */
+        AVDictionary *io_opts = NULL;
+        r = av_dict_set(&io_opts, "protocol_whitelist", "file", 0);
+        if (r >= 0) {
+            r = avio_open2(&e->fmt->pb, path, AVIO_FLAG_WRITE, NULL, &io_opts);
+        }
+        av_dict_free(&io_opts);
         if (r < 0) {
             set_err(err, errlen, "creating the file", r);
             goto fail;

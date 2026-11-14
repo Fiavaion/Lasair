@@ -7,7 +7,10 @@
 //! Limits (stated in the operator's docs): inputs should be closed; the
 //! result is welded by position but can keep T-junctions where splits meet,
 //! so it is closed visually though not always by index; work grows roughly
-//! with the square of the polygon count (inputs are capped).
+//! with the square of the polygon count (inputs are capped, and so are the
+//! pieces splitting makes).
+
+use std::cell::Cell;
 
 use lsr_core::geo::{AttrClass, names};
 use lsr_core::registry::ParamSchema;
@@ -18,6 +21,34 @@ use crate::mesh::{Column, Mesh, Values, v3};
 
 /// Most polygons (after triangulation) per input.
 pub const MAX_POLYGONS: usize = 200_000;
+
+/// Most pieces splitting may add over the whole operation: about 20 times
+/// what two overlapping 81,920-triangle spheres add (47,000). It bounds
+/// memory (a piece is a few hundred bytes) for inputs that make the trees
+/// split almost everything.
+pub const MAX_PIECES: usize = 1_000_000;
+
+/// The pieces splitting has added so far, checked where cancellation is.
+struct Pieces {
+    made: Cell<usize>,
+    max: usize,
+}
+
+impl Pieces {
+    fn add(&self, n: usize) {
+        self.made.set(self.made.get().saturating_add(n));
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.made.get() > self.max {
+            return Err(format!(
+                "the inputs split into more than {} extra pieces (reduce them first)",
+                self.max
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub fn params() -> Vec<ParamSchema> {
     vec![
@@ -75,6 +106,7 @@ const SPANNING: u8 = 3;
 
 /// Sorts `poly` relative to `plane`: coplanar pieces go to `same` or
 /// `opposite` by facing, the rest to `front` and `back`, split if needed.
+/// The pieces it added (1 when it split `poly` in two).
 fn split(
     plane: Plane,
     eps: f64,
@@ -83,7 +115,7 @@ fn split(
     opposite: &mut Vec<Poly>,
     front: &mut Vec<Poly>,
     back: &mut Vec<Poly>,
-) {
+) -> usize {
     // Classify without allocating (most polygons do not span the plane).
     let kind = |v: &Vert| {
         let t = v3::dot(plane.n, v.p) - plane.w;
@@ -103,9 +135,16 @@ fn split(
             } else {
                 opposite.push(poly);
             }
+            0
         }
-        FRONT => front.push(poly),
-        BACK => back.push(poly),
+        FRONT => {
+            front.push(poly);
+            0
+        }
+        BACK => {
+            back.push(poly);
+            0
+        }
         _ => {
             let n = poly.v.len();
             let (mut f, mut b) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
@@ -149,6 +188,7 @@ fn split(
                     side: poly.side,
                 });
             }
+            1
         }
     }
 }
@@ -168,16 +208,16 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(polys: Vec<Poly>, eps: f64, job: &Job) -> Result<Self, String> {
+    fn new(polys: Vec<Poly>, eps: f64, job: &Job, pieces: &Pieces) -> Result<Self, String> {
         let mut t = Tree {
             nodes: vec![Node::default()],
             eps,
         };
-        t.build(polys, job)?;
+        t.build(polys, job, pieces)?;
         Ok(t)
     }
 
-    fn build(&mut self, polys: Vec<Poly>, job: &Job) -> Result<(), String> {
+    fn build(&mut self, polys: Vec<Poly>, job: &Job, pieces: &Pieces) -> Result<(), String> {
         let mut stack = vec![(0usize, polys)];
         let mut steps = 0;
         while let Some((ni, polys)) = stack.pop() {
@@ -186,12 +226,13 @@ impl Tree {
             }
             steps += 1;
             job.every(steps)?;
+            pieces.check()?;
             let plane = *self.nodes[ni].plane.get_or_insert(polys[0].plane);
             let (mut same, mut opp, mut front, mut back) = (vec![], vec![], vec![], vec![]);
             for p in polys {
-                split(
+                pieces.add(split(
                     plane, self.eps, p, &mut same, &mut opp, &mut front, &mut back,
-                );
+                ));
             }
             self.nodes[ni].polys.extend(same);
             self.nodes[ni].polys.extend(opp);
@@ -224,13 +265,14 @@ impl Tree {
     }
 
     /// The parts of `polys` outside this solid (in front of its surface).
-    fn clip(&self, polys: Vec<Poly>, job: &Job) -> Result<Vec<Poly>, String> {
+    fn clip(&self, polys: Vec<Poly>, job: &Job, pieces: &Pieces) -> Result<Vec<Poly>, String> {
         let mut out = Vec::new();
         let mut stack = vec![(0usize, polys)];
         let mut steps = 0;
         while let Some((ni, polys)) = stack.pop() {
             steps += 1;
             job.every(steps)?;
+            pieces.check()?;
             let node = &self.nodes[ni];
             let Some(plane) = node.plane else {
                 out.extend(polys);
@@ -240,9 +282,9 @@ impl Tree {
             for p in polys {
                 // Coplanar pieces facing the same way count as in front.
                 let (mut same, mut opp) = (Vec::new(), Vec::new());
-                split(
+                pieces.add(split(
                     plane, self.eps, p, &mut same, &mut opp, &mut front, &mut back,
-                );
+                ));
                 front.extend(same);
                 back.extend(opp);
             }
@@ -258,10 +300,10 @@ impl Tree {
     }
 
     /// Removes the parts of this tree's polygons inside `other`.
-    fn clip_to(&mut self, other: &Tree, job: &Job) -> Result<(), String> {
+    fn clip_to(&mut self, other: &Tree, job: &Job, pieces: &Pieces) -> Result<(), String> {
         for i in 0..self.nodes.len() {
             let polys = std::mem::take(&mut self.nodes[i].polys);
-            self.nodes[i].polys = other.clip(polys, job)?;
+            self.nodes[i].polys = other.clip(polys, job, pieces)?;
         }
         Ok(())
     }
@@ -331,7 +373,7 @@ impl Layout {
     }
 }
 
-fn polygons(m: &Mesh, layout: &Layout, side: u8, job: &Job) -> Result<Vec<Poly>, String> {
+fn polygons(m: &Mesh, layout: &Layout, side: u8, eps: f64, job: &Job) -> Result<Vec<Poly>, String> {
     let t = triangulated(m, job)?;
     let tris = (0..t.prims()).filter(|&f| t.closed[f]).count();
     if tris > MAX_POLYGONS {
@@ -351,7 +393,10 @@ fn polygons(m: &Mesh, layout: &Layout, side: u8, job: &Job) -> Result<Vec<Poly>,
             .map(|&i| layout.vert(&t, i as usize))
             .collect();
         let n = v3::cross(v3::sub(v[1].p, v[0].p), v3::sub(v[2].p, v[0].p));
-        if v3::len(n) <= 1e-300 {
+        // Degenerate at the plane tolerance (twice the area against the
+        // tolerance squared); a NaN or infinite normal fails this too.
+        let len = v3::len(n);
+        if !(len.is_finite() && len > eps * eps) {
             continue;
         }
         let n = v3::norm(n);
@@ -365,6 +410,15 @@ fn polygons(m: &Mesh, layout: &Layout, side: u8, job: &Job) -> Result<Vec<Poly>,
 }
 
 pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String> {
+    run_limited(s, inputs, job, MAX_PIECES)
+}
+
+fn run_limited(
+    s: &Snap,
+    inputs: &[Option<Mesh>],
+    job: &Job,
+    max_pieces: usize,
+) -> Result<Mesh, String> {
     let get = |i: usize| inputs.get(i).and_then(Option::as_ref);
     let op = s.str("operation");
     let (a, b) = match (get(0), get(1)) {
@@ -373,6 +427,13 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
         (None, Some(b)) if op == "union" => return Ok(b.clone()),
         _ => return Ok(Mesh::new()),
     };
+    for (m, name) in [(a, "a"), (b, "b")] {
+        if let Some(i) = m.p.iter().position(|p| !p.iter().all(|x| x.is_finite())) {
+            return Err(format!(
+                "input `{name}`: point {i} has a position that is not a finite number"
+            ));
+        }
+    }
     let layout = Layout::new(&[a, b]);
     let diag = match (a.bounds(), b.bounds()) {
         (Some((l0, h0)), Some((l1, h1))) => {
@@ -383,35 +444,40 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
         _ => 1.0,
     };
     let eps = 1e-7 * diag.max(1e-3);
-    let mut ta = Tree::new(polygons(a, &layout, 0, job)?, eps, job)?;
-    let mut tb = Tree::new(polygons(b, &layout, 1, job)?, eps, job)?;
+    let pieces = Pieces {
+        made: Cell::new(0),
+        max: max_pieces,
+    };
+    let pieces = &pieces;
+    let mut ta = Tree::new(polygons(a, &layout, 0, eps, job)?, eps, job, pieces)?;
+    let mut tb = Tree::new(polygons(b, &layout, 1, eps, job)?, eps, job, pieces)?;
     match op {
         "intersect" => {
             ta.invert();
-            tb.clip_to(&ta, job)?;
+            tb.clip_to(&ta, job, pieces)?;
             tb.invert();
-            ta.clip_to(&tb, job)?;
-            tb.clip_to(&ta, job)?;
-            ta.build(tb.all(), job)?;
+            ta.clip_to(&tb, job, pieces)?;
+            tb.clip_to(&ta, job, pieces)?;
+            ta.build(tb.all(), job, pieces)?;
             ta.invert();
         }
         "subtract" => {
             ta.invert();
-            ta.clip_to(&tb, job)?;
-            tb.clip_to(&ta, job)?;
+            ta.clip_to(&tb, job, pieces)?;
+            tb.clip_to(&ta, job, pieces)?;
             tb.invert();
-            tb.clip_to(&ta, job)?;
+            tb.clip_to(&ta, job, pieces)?;
             tb.invert();
-            ta.build(tb.all(), job)?;
+            ta.build(tb.all(), job, pieces)?;
             ta.invert();
         }
         _ => {
-            ta.clip_to(&tb, job)?;
-            tb.clip_to(&ta, job)?;
+            ta.clip_to(&tb, job, pieces)?;
+            tb.clip_to(&ta, job, pieces)?;
             tb.invert();
-            tb.clip_to(&ta, job)?;
+            tb.clip_to(&ta, job, pieces)?;
             tb.invert();
-            ta.build(tb.all(), job)?;
+            ta.build(tb.all(), job, pieces)?;
         }
     }
     let polys = ta.all();
@@ -458,4 +524,70 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
         soup.corners.len() as u64,
     )?;
     fused(&soup, eps * 10.0, job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn snap(op: &str) -> Snap {
+        let d = crate::defs()
+            .into_iter()
+            .find(|d| d.id == "boolean")
+            .expect("Boolean is defined");
+        Snap::from_values(&crate::schema(&d), &[("operation", json!(op))])
+    }
+
+    fn sphere() -> Mesh {
+        crate::run(
+            "msh.sphere",
+            &[("type", json!("ico")), ("level", json!(3))],
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn non_finite_positions_are_refused_by_input() {
+        let a = sphere();
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut b = crate::run("msh.box", &[], &[]).unwrap();
+            b.p[3][1] = bad;
+            let e = run(&snap("union"), &[Some(a.clone()), Some(b)], &Job::new()).unwrap_err();
+            assert!(e.contains("input `b`") && e.contains("point 3"), "{e}");
+        }
+    }
+
+    #[test]
+    fn splitting_stops_at_its_budget() {
+        let a = sphere();
+        let mut b = sphere();
+        for p in &mut b.p {
+            p[0] += 0.3;
+        }
+        let inputs = [Some(a), Some(b)];
+        let e = run_limited(&snap("union"), &inputs, &Job::new(), 10).unwrap_err();
+        assert!(e.contains("more than 10 extra pieces"), "{e}");
+        // The real budget leaves room for realistic inputs.
+        run(&snap("union"), &inputs, &Job::new()).unwrap();
+    }
+
+    #[test]
+    fn degenerate_and_overflowing_triangles_are_skipped() {
+        let mut m = Mesh::new();
+        let tri = |m: &mut Mesh, ps: [[f32; 3]; 3]| {
+            let ids: Vec<u32> = ps.iter().map(|&p| m.add_point(p)).collect();
+            m.add_polygon(&ids);
+        };
+        tri(&mut m, [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        // Collinear: zero area.
+        tri(&mut m, [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]);
+        // A sliver far below the tolerance (denormal-sized area).
+        tri(&mut m, [[0.0; 3], [1.0, 0.0, 0.0], [0.5, 1e-30, 0.0]]);
+        let layout = Layout::new(&[&m]);
+        let polys = polygons(&m, &layout, 0, 1e-7, &Job::new()).unwrap();
+        assert_eq!(polys.len(), 1);
+        assert!(polys[0].plane.n.iter().all(|x| x.is_finite()));
+    }
 }

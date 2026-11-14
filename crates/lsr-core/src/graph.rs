@@ -210,6 +210,20 @@ pub enum GraphError {
     InvalidBinding(String),
 }
 
+/// Node and comment IDs stay below this, the largest integer a TOML
+/// project file can hold, so the ID counter can never wrap round.
+pub const MAX_ID: u64 = i64::MAX as u64;
+
+/// An ID a network can hold (below [`MAX_ID`]).
+fn check_id(id: u64) -> Result<(), GraphError> {
+    if id >= MAX_ID {
+        return Err(GraphError::InvalidValue(format!(
+            "ID {id} is past the largest ID {MAX_ID}"
+        )));
+    }
+    Ok(())
+}
+
 /// A single, invertible change to a network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case")]
@@ -321,6 +335,12 @@ impl TryFrom<NetworkRepr> for Network {
 
     /// Structural checks only; schema checks need a [`Registry`].
     fn try_from(repr: NetworkRepr) -> Result<Self, String> {
+        if repr.next_id > MAX_ID {
+            return Err(format!(
+                "next_id {} is past the largest ID {MAX_ID}",
+                repr.next_id
+            ));
+        }
         let mut net = Network {
             next_id: repr.next_id,
             ..Default::default()
@@ -421,9 +441,12 @@ impl Network {
     }
 
     /// Reserves a fresh node ID. IDs are never reused, even after removal.
+    /// Past [`MAX_ID`] the counter stops and the edit that uses the ID fails
+    /// (an ID is never wrapped round).
     pub fn alloc_id(&mut self) -> NodeId {
         let id = NodeId(self.next_id);
-        self.next_id += 1;
+        // `next_id <= MAX_ID < u64::MAX`: the add cannot overflow.
+        self.next_id = (self.next_id + 1).min(MAX_ID);
         id
     }
 
@@ -687,6 +710,7 @@ impl Network {
                 {
                     return Err(GraphError::DuplicateId(node.id));
                 }
+                check_id(node.id.0)?;
                 self.validate_node(registry, &node)?;
                 let id = node.id;
                 self.next_id = self.next_id.max(id.0 + 1);
@@ -748,6 +772,7 @@ impl Network {
                 if self.nodes.contains_key(&node.id) {
                     return Err(GraphError::DuplicateId(node.id));
                 }
+                check_id(node.id.0)?;
                 self.validate_node(registry, &node)?;
                 let id = node.id;
                 self.next_id = self.next_id.max(id.0 + 1);
@@ -889,6 +914,7 @@ impl Network {
                 if self.comments.contains_key(&id) || self.nodes.contains_key(&NodeId(id.0)) {
                     return Err(GraphError::CommentIdInUse(id));
                 }
+                check_id(id.0)?;
                 self.next_id = self.next_id.max(id.0 + 1);
                 self.comments.insert(id, comment);
                 Ok(Applied {
@@ -1918,6 +1944,39 @@ pub(crate) mod tests {
             loaded > 0 && rejected > 0,
             "{loaded} loaded, {rejected} rejected"
         );
+    }
+
+    #[test]
+    fn ids_near_the_top_are_errors_never_a_wrap() {
+        let reg = test_registry();
+        for next in [u64::MAX, MAX_ID + 1] {
+            let json = format!(r#"{{"next_id":{next},"nodes":[],"wires":[]}}"#);
+            let e = serde_json::from_str::<Network>(&json).unwrap_err();
+            assert!(e.to_string().contains("largest ID"), "{e}");
+        }
+        // At the top: the counter stops, the edit fails.
+        let json = format!(
+            r#"{{"next_id":{MAX_ID},"nodes":[{{"id":{},"type_id":"img.gen","name":"a","pos":[0,0]}}],"wires":[]}}"#,
+            MAX_ID - 1
+        );
+        let mut net = serde_json::from_str::<Network>(&json)
+            .unwrap()
+            .validated(&reg)
+            .unwrap();
+        for _ in 0..2 {
+            let id = net.alloc_id();
+            assert_eq!(id, NodeId(MAX_ID));
+            let node = Node::new(id, "img.gen", "b");
+            assert!(net.apply(&reg, Edit::AddNode { node }).is_err());
+            assert!(net.alloc_comment_id().0 == MAX_ID);
+        }
+        // An edit from outside with an ID at the very top.
+        for id in [MAX_ID, u64::MAX] {
+            let mut net = Network::default();
+            let node = Node::new(NodeId(id), "img.gen", "c");
+            let e = net.apply(&reg, Edit::AddNode { node }).unwrap_err();
+            assert!(e.to_string().contains("largest ID"), "{e}");
+        }
     }
 
     #[test]

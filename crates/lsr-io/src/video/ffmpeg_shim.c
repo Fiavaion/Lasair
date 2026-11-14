@@ -213,7 +213,15 @@ lsr_video *lsr_video_open(const char *path, int hardware, char *err, int errlen)
         return NULL;
     }
     v->hw_format = AV_PIX_FMT_NONE;
-    int r = avformat_open_input(&v->fmt, path, NULL, NULL);
+    /* Local files only: a path such as `http://...`, `concat:...` or
+     * `subfile:...` must not make FFmpeg fetch or read anything else.
+     * Nested opens (an HLS playlist's segments, say) inherit the list. */
+    AVDictionary *opts = NULL;
+    int r = av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    if (r >= 0) {
+        r = avformat_open_input(&v->fmt, path, NULL, &opts);
+    }
+    av_dict_free(&opts);
     if (r < 0) {
         set_err(err, errlen, "opening", r);
         goto fail;

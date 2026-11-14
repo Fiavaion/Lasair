@@ -1,0 +1,204 @@
+# The engine on its own thread (PRD A75)
+
+**Status:** draft for Mark's approval, 2026-11-14. Nothing here is built. Written for audit
+Phase C (`docs/audit-2026-11-14.md`, findings R3, R4, R7).
+**Covers:** what runs where, what crosses between the two threads, how undo, the agent's
+staged edits and the viewer keep working, the order to build it in, and four decisions that
+are Mark's.
+
+## What happens today
+
+- The whole show runs inside the editor window's frame. `LasairApp::ui`
+  (`crates/lsr-app/src/app.rs`) draws every panel, then calls `cook_and_present`, which ticks
+  the timeline, the Stage and the mappings, cooks the engine, and copies results into the
+  viewer and the output windows.
+- Output windows are egui viewports (`crates/lsr-app/src/outputs.rs`, `show_viewport_deferred`).
+  They paint in their own pass, but on the same thread and event loop as the editor.
+- The clock is sampled once per editor frame (`p.time = self.start.elapsed()`).
+- Open and Save run on that thread, and so does recording (`record.frame`).
+- The engine shares eframe's GPU device, so the viewer shows engine textures without a copy
+  through the CPU.
+
+What this costs a show:
+
+| What the editor is doing | What stops |
+|---|---|
+| A save, an open, a file dialog, a slow panel | Every output, the timeline, Stage returns, DMX and OSC out |
+| A window drag or resize (the OS runs its own loop meanwhile) | The same |
+| The editor window is minimised or fully covered | The cook slows or stops: eframe 0.37 throttles repaints of an invisible window and, when the OS withholds a redraw for 250 ms, runs only `App::logic`, which Lasair does not use (`eframe/src/native/run.rs`) |
+
+The last row is the most likely cause of the intermittent macOS stall (R4): a fullscreen
+output covering the editor is the normal show layout. This fits the code but has not been
+reproduced. A two-minute check is listed under "Decisions".
+
+## Goal
+
+While a show runs, the cook, the clock, the sinks and the output windows keep their rate
+whatever the editor's thread is doing. Rule 1 of `CLAUDE.md` then holds in the full sense.
+
+Not goals: a faster cook, multi-threaded cooking, or a second GPU device. Headless
+(`lsr-cli render`, `run`, `serve`, `bench`) stays single-threaded and unchanged.
+
+## Design
+
+### Two owners
+
+| | Editor thread (main) | Show thread (new) |
+|---|---|---|
+| Owns | The **document**: the network, the undo history, the operator registry (all `lsr-core` types, no GPU). The timeline and mappings documents. Every panel. | The **engine** as it is today, the clock, the timeline player, the Stage's running state, mapping input, recording, the output surfaces. |
+| Never waits on | The show thread | The editor thread |
+
+The split follows a line that already exists in the code. `Engine::edit` is two steps:
+`History::commit(&mut net, &registry, …)` changes the network and returns the dirty nodes,
+then `Engine::after_change(dirty)` tells the cook side. The first step needs no GPU. Moving it
+to the editor keeps every edit synchronous for the panels: the 58 reads of
+`engine.network()`, the 16 `engine.edit` call sites, `alloc_id`, undo and redo all keep their
+shape and their return values.
+
+The show thread keeps a whole `Engine`, including its own copy of the network. The editor
+sends it each committed batch of edits, in order, and the engine applies the same batch with
+`lsr_core::history::transact` (no history on that side). Both sides count revisions; a
+mismatch, a load, or a registry reload sends a full copy of the network instead. Keeping
+`Engine` whole is what leaves headless, the benches and the offline determinism tests alone.
+
+### What crosses
+
+Editor to show, over a channel drained at the start of each show frame:
+
+- committed edits (with the revision they produce), or a whole network on load and resync;
+- a new registry and operator library after a hot reload (kernels, Python operators, ISF);
+- what to watch: the viewed node, the Outputs tab's selection, nodes whose values a panel shows;
+- commands to the players: timeline play, stop and seek; Stage launches; learn on and off;
+  record start and stop;
+- settings: resolution, project folder, approvals.
+
+Show to editor, as one report per cooked frame:
+
+- time, frame number, cook count, frame time and dropped frames (this is also the data the
+  performance readout in Phase F needs);
+- per node: error, status, timing;
+- for watched nodes only: channels, table data, driven parameter values;
+- player state: playhead, what is launched on the Stage, the last control received (for learn);
+- display textures (below).
+
+The report must not allocate once warm (rule 2). Three report buffers are allocated up front
+and swapped; the show thread writes into the spare one, reusing its capacity, and the editor
+takes the newest. The show calls `egui::Context::request_repaint` when a report is ready,
+so the editor never has to ask for frames.
+
+### Timeline, Stage and mappings
+
+These are the show, so their running halves move to the show thread: `lsr_timeline::Player`
+already drives the engine through `set_live` and moves as it is; the Stage's frame step and
+the mappings' input-to-live-values step move with it. Their panels become views that send
+commands and draw the report.
+
+Anything that changes the saved project stays an edit on the editor thread. MIDI or OSC learn
+is the one mixed case: the show reports the control it received, and the editor makes the
+mapping edit (one undo step, as now).
+
+This matches A77 (Stage launches are live state). Phase F builds A77 before this phase is
+built, so it should put launches behind one small command type from the start; this phase
+then moves the receiver, not the feature.
+
+### Undo, the agent, Python
+
+- **Undo** stays where the document is. The one undo order across nodes, timeline and
+  mappings (A76) is unchanged.
+- **Agent edits** (FR-G2) are staged, reviewed and accepted on the editor thread and commit
+  to the document like any edit. Tools that read cook results read the report; a tool that
+  needs pixels sends a request and gets the readback on a reply channel.
+- **Python.** Expression and Script workers already run off the frame and stay engine-side.
+  A hot reload builds the new registry on the editor thread and sends it over.
+- **Textport** runs against the document for edits and the report for values.
+
+### Textures in the editor
+
+Today `TextureViewer::present` draws an engine texture into a display texture on the editor
+thread. Across threads that would race with the texture pool: a result's texture can be
+reused for another node while the editor still reads it. So the display pass moves to the
+show thread, submitted with the frame that produced it. The report carries the display
+texture handle and a generation number; the editor registers it with egui when the
+generation changes and otherwise just draws it. Queue submissions are ordered, so the editor
+always samples a complete frame.
+
+### Output windows
+
+Leaving the output windows as egui viewports would move the cook but not the picture: a
+blocked editor thread would still freeze what the audience sees. So each output window
+becomes a plain window with its own GPU surface, presented by the show thread.
+
+- Windows must be created on the main thread. eframe 0.37 exposes its event-loop handler
+  (`eframe::create_native` returns `EframeWinitApplication`, an `ApplicationHandler`), so a
+  thin wrapper forwards everything to eframe and also creates and closes the output windows.
+- The GPU instance has to be ours to make surfaces: `egui_wgpu::RenderState` exposes it.
+- Position, size, fullscreen and display stay window calls on the main thread; resize sends
+  the new size to the show thread, which reconfigures the surface.
+- A side effect worth having: each surface can pick its own format, which removes the reason
+  outputs are 8-bit today (`outputs.rs` header; FR-S6 asks for 10-bit and HDR where supported).
+
+### Pacing
+
+The show thread needs its own beat. With outputs open, one of them paces the loop by vsync
+and the others present without waiting. With none, a timer at the display rate. When a
+frame cooks nothing and nothing is animating, the thread sleeps until a message or a worker
+result wakes it, as the app idles today.
+
+### When it goes wrong
+
+A panic on the show thread is caught at the loop. The document is on the other thread and is
+intact, so autosave still runs and the editor can offer to restart the engine.
+
+## Alternatives not taken
+
+- **One engine behind a lock.** The editor would hold the lock for its whole frame, so a
+  stalled editor still stalls the cook.
+- **Everything on the show thread, the editor as a remote client.** Every edit and every
+  network read becomes asynchronous; about 200 call sites change shape, and undo needs a
+  round trip. Much more work for the same result.
+- **Cook in `App::logic`.** Still the same thread; it helps a covered window and nothing else.
+
+## Build order
+
+Two spikes first, each a day or less, because the design depends on them:
+
+1. **Surfaces beside eframe.** A wrapper handler with one extra window presented from another
+   thread at vsync while the main thread sleeps for five seconds, and during a window drag,
+   on macOS and on Windows. If this fails, output windows stay in egui and the phase delivers
+   less (see decision 2).
+2. **`Engine: Send`.** A compile-time assertion, and a fix for whatever fails it.
+
+Then, each slice leaving the tree green:
+
+| # | Slice | Proof |
+|---|---|---|
+| 1 | A document type in `lsr-app` and `Engine::apply(edits)`; panels edit the document, the engine follows. Still one thread. | Random edit, undo and redo sequences give the same network text on both sides |
+| 2 | The report and the watch list; panels read the report. Still one thread. | Existing app tests; no allocation in the report path once warm |
+| 3 | The engine, clock and display pass move to the show thread | A test hook blocks the editor thread for two seconds: the frame counter and an OSC Out to loopback keep their rate |
+| 4 | Timeline player, Stage state, mapping input and recording move | The same test with a playing timeline and a Stage one-shot |
+| 5 | Output windows with their own surfaces | The same test counts presents; hand check with a real second display |
+| 6 | Gate, soak run, docs, PRD row | Full suite, `--smoke`, a one-hour soak |
+
+Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
+two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
+compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows
+machine.
+
+Shader and pipeline compiles on first cook (R7) still stall a show frame after this change.
+They are a separate fix (compile on a worker, show the provisional result the engine already
+supports) and are not in this phase.
+
+## Decisions for Mark
+
+1. **The two-owner design above.** Recommended. The alternative costs more for the same result.
+2. **Output windows leave egui in this phase.** Recommended: without it a blocked editor
+   still freezes the picture, which is the thing a show cannot have. Deferring it halves the
+   phase and still fixes sinks, timing and the covered-window stall.
+3. **What paces the show.** Recommended: the first enabled output paces by vsync, the others
+   present without waiting (they can judder if their refresh rate differs). The alternative is
+   a fixed project frame rate on a timer, which is even on every output but not locked to any.
+4. **No interim repaint change.** The audit plan suggested always requesting a repaint while
+   an output is open. Reading eframe shows that would not help a covered or minimised editor,
+   because the OS withholds the redraw. Recommended: skip it and confirm the cause instead, by
+   hand on the Mac: run a patch with a moving image to a fullscreen output that covers the
+   editor, then minimise the editor, and watch whether the output slows or stops.

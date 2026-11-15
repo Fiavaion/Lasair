@@ -10,16 +10,30 @@
 # Host's source sits beside it in Contents/Resources/ai-host
 # (packaging/stage-ai-host.sh), so the supervisor starts it with no setup.
 #
+# FFmpeg (PRD A23): an LGPL build made from source by
+# packaging/ffmpeg/build-ffmpeg.sh (cached in $CARGO_TARGET_DIR/ffmpeg), its
+# four shared libraries in Contents/Frameworks, replaceable, found through
+# the executables' rpath and nowhere else. The programs are built with the
+# `ffmpeg` feature against it; never against Homebrew's FFmpeg (a GPL build).
+# Contents/Resources/THIRD-PARTY-NOTICES.txt carries every Rust crate's
+# licence, CPython's, Syphon's and FFmpeg's (packaging/third-party-notices.sh;
+# needs cargo-about, pinned in packaging/tools.env).
+#
 #   packaging/macos/build-dmg.sh            # release build, then dist/*.dmg
 #
 # Environment (all optional):
+#   LSR_BUNDLE_FFMPEG=0       build without FFmpeg (only HAP and stills
+#                             play; no .mov/.mp4 recording). Default 1
 #   LSR_VERSION               version in Info.plist and the file name
 #                             (default: the workspace version in Cargo.toml)
 #   LSR_BUNDLE_ID             CFBundleIdentifier (default org.lasair.Lasair)
 #   LSR_SKIP_BUILD=1          use the binaries already in the target folder
 #                             (they must have been built against the bundled
 #                             runtime: PYO3_CONFIG_FILE=$LSR_DIST/tools/
-#                             python-<version>-<release>-<triple>/pyo3-config.txt)
+#                             python-<version>-<release>-<triple>/pyo3-config.txt,
+#                             and against the bundled FFmpeg: FFMPEG_DIR=<the
+#                             folder build-ffmpeg.sh prints>, --features
+#                             lsr-app/ffmpeg,lsr-cli/ffmpeg)
 #   CARGO_TARGET_DIR          as for cargo (default: target)
 #   LSR_DIST                  output folder (default: dist)
 #   LSR_MACOS_SIGN_IDENTITY   "Developer ID Application: Name (TEAMID)"; signs
@@ -45,8 +59,22 @@ esac
 
 # The bundled runtime, checked against its pinned SHA-256.
 PY_HOME=$(packaging/fetch-python.sh "$TRIPLE" "$DIST/tools")
+# The bundled FFmpeg, built once from its pinned source release.
+BUNDLE_FFMPEG=${LSR_BUNDLE_FFMPEG:-1}
+FFMPEG_LIBS="libavformat.63.dylib libavcodec.63.dylib libavutil.61.dylib libswscale.10.dylib"
+if [ "$BUNDLE_FFMPEG" = "1" ]; then
+    FF_HOME=$(packaging/ffmpeg/build-ffmpeg.sh macos "$TARGET/ffmpeg")
+    for lib in $FFMPEG_LIBS; do
+        [ -f "$FF_HOME/lib/$lib" ] || { echo "error: $FF_HOME/lib/$lib is missing (FFmpeg's library versions changed? update FFMPEG_LIBS)" >&2; exit 1; }
+    done
+fi
 if [ "${LSR_SKIP_BUILD:-}" != "1" ]; then
-    PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" cargo build --release -p lsr-app -p lsr-cli
+    if [ "$BUNDLE_FFMPEG" = "1" ]; then
+        FFMPEG_DIR="$FF_HOME" PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" \
+            cargo build --release -p lsr-app -p lsr-cli --features lsr-app/ffmpeg,lsr-cli/ffmpeg
+    else
+        PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" cargo build --release -p lsr-app -p lsr-cli
+    fi
 fi
 REL="$TARGET/release"
 for bin in lasair-app lasair; do
@@ -91,6 +119,43 @@ for bin in lasair-app lasair; do
     otool -L "$APP/Contents/MacOS/$bin" | grep -q '@rpath/libpython3' ||
         { echo "error: $bin does not link @rpath/libpython3" >&2; exit 1; }
 done
+# FFmpeg's libraries in Contents/Frameworks under their install names
+# (@rpath/libavcodec.63.dylib, ...), found through the executables' rpath.
+# Every FFmpeg library a program links must be one of these, and no rpath
+# may point outside the bundle, so a system or Homebrew FFmpeg is never used.
+if [ "$BUNDLE_FFMPEG" = "1" ]; then
+    for lib in $FFMPEG_LIBS; do
+        cp -L "$FF_HOME/lib/$lib" "$APP/Contents/Frameworks/$lib"
+        chmod 644 "$APP/Contents/Frameworks/$lib"
+    done
+    for bin in lasair-app lasair; do
+        f="$APP/Contents/MacOS/$bin"
+        install_name_tool -add_rpath @executable_path/../Frameworks "$f"
+        otool -L "$f" | grep -q '@rpath/libavcodec\.' ||
+            { echo "error: $bin is not built with FFmpeg (LSR_SKIP_BUILD with other binaries?)" >&2; exit 1; }
+        for dep in $(otool -L "$f" | awk 'NR > 1 { print $1 }' | grep -E 'lib(av|sw|postproc)[a-z]*\.' || true); do
+            name=${dep#@rpath/}
+            if [ "$name" = "$dep" ] || [ ! -f "$APP/Contents/Frameworks/$name" ]; then
+                echo "error: $bin links $dep, which is not a bundled FFmpeg library" >&2
+                exit 1
+            fi
+        done
+        if otool -l "$f" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }' | grep -v -E '^@(executable|loader)_path/' | grep -q .; then
+            echo "error: $bin has an rpath outside the bundle:" >&2
+            otool -l "$f" | awk '/cmd LC_RPATH/ { getline; getline; print "  " $2 }' >&2
+            exit 1
+        fi
+    done
+    set -- "FFmpeg $(sed -n 's/^FFMPEG_VERSION=//p' packaging/ffmpeg/ffmpeg.env) (LGPL-2.1-or-later)" \
+        "$FF_HOME/share/lasair/FFmpeg-NOTICE.txt"
+else
+    set --
+fi
+# One notices file for everything the app carries.
+packaging/third-party-notices.sh "$TRIPLE" "$PY/bin/python3" "$APP/Contents/Resources/THIRD-PARTY-NOTICES.txt" \
+    "CPython (python-build-standalone runtime), PSF License" "$APP/Contents/Resources/Python-License.txt" \
+    "Syphon-Framework (macOS), BSD-3-Clause" third-party/Syphon/License.txt \
+    "$@"
 # The AI Host (source, lock, extras' pinned requirements; precompiled), so
 # the app starts its local host with no setup. Extras the user installs go
 # to ~/Library/Application Support/Lasair/ai-host, never into the bundle.
@@ -110,10 +175,12 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Lasair.icns"
 rm -rf "$ICONSET"
 
 # The runtime's Mach-O files (libpython, extension modules, the python3.N
-# program) and any in the AI Host folder (none today: it is source only),
-# signed before the bundle that seals them.
+# program), FFmpeg's libraries in Contents/Frameworks, and any in the AI Host
+# folder (none today: it is source only), signed before the bundle that
+# seals them. Syphon.framework is signed as a whole below.
 MACHO="$STAGE/macho.txt"
-find "$PY" "$APP/Contents/Resources/ai-host" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) -print | while IFS= read -r f; do
+find "$PY" "$APP/Contents/Resources/ai-host" "$APP/Contents/Frameworks" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) \
+    ! -path '*/Syphon.framework/*' -print | while IFS= read -r f; do
     if file -b "$f" | grep -q Mach-O; then printf '%s\n' "$f"; fi
 done > "$MACHO"
 

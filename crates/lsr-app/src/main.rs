@@ -30,6 +30,7 @@ mod stage;
 mod storage_panel;
 mod suggest;
 mod textport;
+mod theme;
 mod timeline;
 mod viewer;
 mod wires;

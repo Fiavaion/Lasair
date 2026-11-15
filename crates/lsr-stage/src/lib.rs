@@ -7,16 +7,20 @@
 //!   nodes, layers are `img.layer` nodes wired into them (directly or
 //!   through effects), clips are the nodes wired into a layer's slots, and
 //!   columns are slot indices.
-//! - [`Launcher`] turns performer actions into graph [`Edit`]s on the
+//! - [`Launcher`] turns performer actions into [`Launch`] commands on the
 //!   layers' `target` parameter: trigger, toggle, flash (press and
-//!   release), one-shot (back after the clip's length), column launch (one
-//!   undo step for every layer) and stop. [`Launcher::tick`], called by the
-//!   app each frame with the clock's beat position, returns one-shots and
-//!   runs the autopilot (FR-S8).
+//!   release), one-shot (back after the clip's length), column launch (every
+//!   layer at once) and stop. [`Launcher::tick`], called by the app each
+//!   frame with the clock's beat position, returns one-shots and runs the
+//!   autopilot (FR-S8).
 //!
-//! Quantised switching and transitions happen inside the layer's cook
-//! (`lsr-ops-img`), so launches are undoable, saved, recordable and
-//! deterministic offline.
+//! A launch is live state (decision A77, amending A54): the app applies
+//! each [`Launch`] as a live value of the layer's `target`, not as an edit,
+//! so it is no undo step and does not mark the project unsaved; Save stores
+//! what plays as the stored `target`. [`Stage::follow_live`] puts the live
+//! targets on a model read from the network. Quantised switching and
+//! transitions happen inside the layer's cook (`lsr-ops-img`), so a launch
+//! is still a parameter value on the layer, deterministic offline.
 
 pub mod ai;
 
@@ -133,12 +137,46 @@ pub fn parse_slots(text: &str) -> (BTreeMap<usize, SlotSettings>, Vec<String>) {
 pub fn format_slots(slots: &BTreeMap<usize, SlotSettings>) -> String {
     let mut out = String::new();
     for (slot, s) in slots {
-        let beats = if s.beats.fract() == 0.0 {
-            format!("{}", s.beats as i64)
-        } else {
-            format!("{}", s.beats)
-        };
-        out.push_str(&format!("{slot},{},{beats},{}\n", s.mode.name(), s.label));
+        out.push_str(&slot_line(*slot, s));
+        out.push('\n');
+    }
+    out
+}
+
+/// One `slot,mode,beats,label` line (without its line break).
+fn slot_line(slot: usize, s: &SlotSettings) -> String {
+    let beats = if s.beats.fract() == 0.0 {
+        format!("{}", s.beats as i64)
+    } else {
+        format!("{}", s.beats)
+    };
+    // A label is one line, read back trimmed.
+    let label = s.label.replace(['\n', '\r'], " ");
+    format!("{slot},{},{beats},{}", s.mode.name(), label.trim())
+}
+
+/// A `slots` parameter with `slot`'s settings replaced by `settings` (the
+/// Stage grid's clip editor). The line [`parse_slots`] reads for that slot
+/// is rewritten in place, or a line is added; comments, other slots and
+/// lines it cannot read are kept as they are.
+pub fn with_slot(text: &str, slot: usize, settings: &SlotSettings) -> String {
+    let line = slot_line(slot, settings);
+    // The last readable line for the slot is the one that counts.
+    let reads_slot = |l: &str| {
+        parse_slots(l)
+            .0
+            .first_key_value()
+            .is_some_and(|(s, _)| *s == slot)
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    match lines.iter().rposition(|l| reads_slot(l)) {
+        Some(at) => lines[at] = &line,
+        None => lines.push(&line),
+    }
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
     }
     out
 }
@@ -161,8 +199,11 @@ pub struct Layer {
     pub name: String,
     /// The mixer input it reaches (`layer{input}`).
     pub input: usize,
-    /// The stored `target` (its fallback value when bound to a channel).
+    /// What plays: the live `target` once [`Stage::follow_live`] has put
+    /// it on, else [`Self::stored`].
     pub target: Option<usize>,
+    /// The stored `target` (its fallback value when bound to a channel).
+    pub stored: Option<usize>,
     /// Whether `target` follows a channel or an expression rather than
     /// launches.
     pub target_driven: bool,
@@ -325,6 +366,44 @@ impl Stage {
             .find(|d| d.stage)
             .or_else(|| self.decks.first())
     }
+
+    /// Puts what plays on every layer: `live` gives a layer's live
+    /// `target` ([`target_of`] its value), and a layer without one plays
+    /// its stored target. Live values do not change the network, so a
+    /// model cached by revision calls this every frame; it allocates
+    /// nothing.
+    pub fn follow_live(&mut self, live: impl Fn(NodeId) -> Option<Option<usize>>) {
+        for layer in self.decks.iter_mut().flat_map(|d| d.layers.iter_mut()) {
+            layer.target = live(layer.node).unwrap_or(layer.stored);
+        }
+    }
+}
+
+/// The slot a `target` value plays (`None`: stopped), or `None` when the
+/// value is not a number.
+pub fn target_of(value: &Value) -> Option<Option<usize>> {
+    let t = value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f.round() as i64))?;
+    Some(usize::try_from(t).ok().filter(|t| *t < SLOTS))
+}
+
+/// A launch: what plays on a layer from now (`None` stops it). Plain data
+/// a performer action or the clock produces ([`Launcher`]) and the app
+/// applies in one place as the live value of the layer's `target` (A77);
+/// a show thread can receive the same commands over a channel (A75).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Launch {
+    pub layer: NodeId,
+    pub target: Option<usize>,
+}
+
+impl Launch {
+    /// The `target` value it sets: the slot, or -1 to stop. A number, so
+    /// building one allocates nothing.
+    pub fn value(self) -> Value {
+        self.target.map_or(json!(-1), |t| json!(t))
+    }
 }
 
 fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
@@ -388,7 +467,9 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
             beats: s.beats,
         });
     }
-    let target = int(net, reg, id, "target");
+    let target = usize::try_from(int(net, reg, id, "target"))
+        .ok()
+        .filter(|t| *t < SLOTS);
     let driven = layer
         .params
         .get("target")
@@ -397,7 +478,8 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
         node: id,
         name: layer.name.clone(),
         input,
-        target: usize::try_from(target).ok().filter(|t| *t < SLOTS),
+        target,
+        stored: target,
         target_driven: driven,
         clock: source(net, id, "clock"),
         clips,
@@ -430,13 +512,14 @@ impl LayerStatus {
     }
 }
 
-/// The edit that launches `target` on `layer` (`None` stops it).
+/// The edit that stores `target` as what `layer` plays (`None`: stopped):
+/// an ordinary undoable edit, for the agent and cues. Stage launches are
+/// live values instead ([`Launch`]).
 pub fn set_target(layer: NodeId, target: Option<usize>) -> Edit {
-    let value = target.map_or(json!(-1), |t| json!(t));
     Edit::SetParam {
         node: layer,
         param: "target".into(),
-        value: Some(Param::constant(value)),
+        value: Some(Param::constant(Launch { layer, target }.value())),
     }
 }
 
@@ -450,9 +533,16 @@ struct Return {
     at: Option<f64>,
 }
 
-/// Launch logic over a deck: performer actions and the clock in, edits
-/// out. Holds the state that is app behaviour rather than graph state
-/// (held flashes, pending one-shot returns, the autopilot's timing).
+/// The launch of `target` on `layer`.
+fn go(layer: NodeId, target: Option<usize>) -> Launch {
+    Launch { layer, target }
+}
+
+/// Launch logic over a deck: performer actions and the clock in,
+/// [`Launch`] commands out. Reads what plays from the layers' `target`
+/// (live, after [`Stage::follow_live`]). Holds the state that is app
+/// behaviour rather than graph state (held flashes, pending one-shot
+/// returns, the autopilot's timing).
 #[derive(Debug, Clone, Default)]
 pub struct Launcher {
     returns: Vec<Return>,
@@ -463,19 +553,19 @@ pub struct Launcher {
 
 impl Launcher {
     /// A clip pressed at beat position `now`: what its launch mode does.
-    pub fn press(&mut self, layer: &Layer, slot: usize, now: f64) -> Vec<Edit> {
+    pub fn press(&mut self, layer: &Layer, slot: usize, now: f64) -> Vec<Launch> {
         let Some(clip) = layer.clip(slot) else {
             return Vec::new();
         };
         match clip.mode {
             LaunchMode::Trigger => {
                 self.forget(layer.node);
-                vec![set_target(layer.node, Some(slot))]
+                vec![go(layer.node, Some(slot))]
             }
             LaunchMode::Toggle => {
                 self.forget(layer.node);
                 let next = (layer.target != Some(slot)).then_some(slot);
-                vec![set_target(layer.node, next)]
+                vec![go(layer.node, next)]
             }
             LaunchMode::Flash | LaunchMode::OneShot => {
                 // Pressed again while it plays: return to the original clip.
@@ -499,13 +589,13 @@ impl Launcher {
                     back_to,
                     at,
                 });
-                vec![set_target(layer.node, Some(slot))]
+                vec![go(layer.node, Some(slot))]
             }
         }
     }
 
     /// A clip released: a held flash returns to what played before.
-    pub fn release(&mut self, layer: &Layer, slot: usize) -> Vec<Edit> {
+    pub fn release(&mut self, layer: &Layer, slot: usize) -> Vec<Launch> {
         let Some(i) = self
             .returns
             .iter()
@@ -515,42 +605,39 @@ impl Launcher {
         };
         let r = self.returns.remove(i);
         if layer.target == Some(slot) {
-            vec![set_target(layer.node, r.back_to)]
+            vec![go(layer.node, r.back_to)]
         } else {
             Vec::new()
         }
     }
 
     /// Stops one layer.
-    pub fn stop(&mut self, layer: &Layer) -> Vec<Edit> {
+    pub fn stop(&mut self, layer: &Layer) -> Vec<Launch> {
         self.forget(layer.node);
-        vec![set_target(layer.node, None)]
+        vec![go(layer.node, None)]
     }
 
-    /// Stops every layer of the deck (one undo step).
-    pub fn stop_all(&mut self, deck: &Deck) -> Vec<Edit> {
+    /// Stops every layer of the deck.
+    pub fn stop_all(&mut self, deck: &Deck) -> Vec<Launch> {
         self.returns.clear();
-        deck.layers
-            .iter()
-            .map(|l| set_target(l.node, None))
-            .collect()
+        deck.layers.iter().map(|l| go(l.node, None)).collect()
     }
 
-    /// Launches column `column` on every layer of the deck in one undo
-    /// step: layers with a clip there play it, the others stop. Layers
+    /// Launches column `column` on every layer of the deck at once:
+    /// layers with a clip there play it, the others stop. Layers
     /// already there are left alone; layers whose target follows a channel
     /// are skipped.
-    pub fn column(&mut self, deck: &Deck, column: usize, now: f64) -> Vec<Edit> {
+    pub fn column(&mut self, deck: &Deck, column: usize, now: f64) -> Vec<Launch> {
         self.autopilot = Some((Some(column), now));
-        let mut edits = Vec::new();
+        let mut launches = Vec::new();
         for l in deck.layers.iter().filter(|l| !l.target_driven) {
             let next = l.clip(column).map(|c| c.slot);
             self.forget(l.node);
             if l.target != next {
-                edits.push(set_target(l.node, next));
+                launches.push(go(l.node, next));
             }
         }
-        edits
+        launches
     }
 
     /// Whether the launcher acts on the clock without input: a one-shot
@@ -560,14 +647,26 @@ impl Launcher {
         !self.returns.is_empty() || self.autopilot.is_some()
     }
 
-    fn forget(&mut self, layer: NodeId) {
+    /// What `layer` returns to while a held flash or a one-shot plays on
+    /// it (`Some(None)`: back to stopped), else `None`. Save stores this
+    /// rather than the passing clip.
+    pub fn resting(&self, layer: NodeId) -> Option<Option<usize>> {
+        self.returns
+            .iter()
+            .find(|r| r.layer == layer)
+            .map(|r| r.back_to)
+    }
+
+    /// Drops `layer`'s pending return (a held flash, a one-shot): something
+    /// else now decides what it plays.
+    pub fn forget(&mut self, layer: NodeId) {
         self.returns.retain(|r| r.layer != layer);
     }
 
     /// One frame at beat position `now`: one-shots whose length has passed
     /// return, and the autopilot launches its next column when due.
-    pub fn tick(&mut self, deck: &Deck, now: f64) -> Vec<Edit> {
-        let mut edits = Vec::new();
+    pub fn tick(&mut self, deck: &Deck, now: f64) -> Vec<Launch> {
+        let mut launches = Vec::new();
         self.returns.retain(|r| {
             let Some(at) = r.at else { return true };
             if now < at {
@@ -578,15 +677,15 @@ impl Launcher {
                 .layer(r.layer)
                 .is_some_and(|l| l.target == Some(r.slot))
             {
-                edits.push(set_target(r.layer, r.back_to));
+                launches.push(go(r.layer, r.back_to));
             }
             false
         });
-        edits.extend(self.autopilot_tick(deck, now));
-        edits
+        launches.extend(self.autopilot_tick(deck, now));
+        launches
     }
 
-    fn autopilot_tick(&mut self, deck: &Deck, now: f64) -> Vec<Edit> {
+    fn autopilot_tick(&mut self, deck: &Deck, now: f64) -> Vec<Launch> {
         let columns = deck.columns();
         if deck.autopilot.mode == AutopilotMode::Off || columns == 0 {
             self.autopilot = None;
@@ -654,9 +753,12 @@ mod tests {
     use super::*;
     use lsr_core::graph::{Endpoint, Wire};
 
+    /// A network and the live `target` values launches set on it (as the
+    /// app's engine holds them): launches never edit the network.
     struct Fixture {
         reg: Registry,
         net: Network,
+        live: BTreeMap<NodeId, Value>,
     }
 
     impl Fixture {
@@ -667,6 +769,7 @@ mod tests {
             Self {
                 reg,
                 net: Network::default(),
+                live: BTreeMap::new(),
             }
         }
 
@@ -710,14 +813,16 @@ mod tests {
                 .unwrap();
         }
 
-        fn apply(&mut self, edits: Vec<Edit>) {
-            for e in edits {
-                self.net.apply(&self.reg, e).unwrap();
+        fn apply(&mut self, launches: Vec<Launch>) {
+            for l in launches {
+                self.live.insert(l.layer, l.value());
             }
         }
 
         fn deck(&self) -> Deck {
-            Stage::read(&self.net, &self.reg).deck().unwrap().clone()
+            let mut stage = Stage::read(&self.net, &self.reg);
+            stage.follow_live(|n| self.live.get(&n).and_then(target_of));
+            stage.deck().unwrap().clone()
         }
     }
 
@@ -817,6 +922,68 @@ mod tests {
     }
 
     #[test]
+    fn slot_edits_rewrite_one_line_and_round_trip() {
+        let text = "# backs\n0,trigger,0,Tunnel\n1,spin,0,bad\n2,flash,0,Strobe\n";
+        let hit = SlotSettings {
+            mode: LaunchMode::OneShot,
+            beats: 2.5,
+            label: " Hit, big ".into(),
+        };
+        let out = with_slot(text, 2, &hit);
+        assert_eq!(
+            out, "# backs\n0,trigger,0,Tunnel\n1,spin,0,bad\n2,one_shot,2.5,Hit, big\n",
+            "the slot's line in place; the comment and the unreadable line kept"
+        );
+        let (slots, errors) = parse_slots(&out);
+        assert_eq!(errors.len(), 1, "the line it could not read is still there");
+        assert_eq!(
+            slots[&2],
+            SlotSettings {
+                label: "Hit, big".into(),
+                ..hit.clone()
+            }
+        );
+        // A slot without a line gets one; a later duplicate is the one read
+        // and rewritten.
+        let out = with_slot("3,toggle,0,a\n3,trigger,0,b\n", 3, &SlotSettings::default());
+        assert_eq!(out, "3,toggle,0,a\n3,trigger,0,\n");
+        let out = with_slot("", 5, &hit);
+        assert_eq!(parse_slots(&out).0[&5].mode, LaunchMode::OneShot);
+        // Every edit reads back as written through format_slots.
+        let (slots, _) = parse_slots(&with_slot(text, 7, &hit));
+        assert_eq!(parse_slots(&format_slots(&slots)).0, slots);
+    }
+
+    #[test]
+    fn launches_are_live_targets_over_the_stored_one() {
+        let (mut f, [_, l0, l1]) = two_layers();
+        let before = f.net.clone();
+        let mut launch = Launcher::default();
+        let deck = f.deck();
+        let launches = launch.press(&deck.layers[0], 0, 0.0);
+        assert_eq!(
+            launches,
+            [Launch {
+                layer: l0,
+                target: Some(0)
+            }]
+        );
+        f.apply(launches);
+        assert_eq!(f.net, before, "a launch is no edit");
+        let deck = f.deck();
+        let backs = deck.layer(l0).unwrap();
+        assert_eq!((backs.target, backs.stored), (Some(0), None));
+        // Stop is a live -1 over a stored 1.
+        f.apply(launch.stop(deck.layer(l1).unwrap()));
+        let fronts = f.deck().layer(l1).unwrap().clone();
+        assert_eq!((fronts.target, fronts.stored), (None, Some(1)));
+        assert_eq!(f.live[&l1], json!(-1));
+        assert_eq!(target_of(&json!(3.0)), Some(Some(3)));
+        assert_eq!(target_of(&json!(99)), Some(None));
+        assert_eq!(target_of(&json!("x")), None);
+    }
+
+    #[test]
     fn status_lines_parse() {
         assert_eq!(
             LayerStatus::parse("playing 2"),
@@ -876,6 +1043,7 @@ mod tests {
         let deck = f.deck();
         f.apply(launch.press(&deck.layers[0], 2, 1.0));
         assert_eq!(f.deck().layer(l0).unwrap().target, Some(2));
+        assert_eq!(launch.resting(l0), Some(Some(0)), "returns to clip 0");
         assert!(launch.tick(&f.deck(), 50.0).is_empty(), "held: no return");
         let deck = f.deck();
         f.apply(launch.release(&deck.layers[0], 2));
@@ -894,6 +1062,7 @@ mod tests {
         f.apply(edits);
         assert_eq!(f.deck().layer(l0).unwrap().target, Some(0));
         assert!(!launch.busy());
+        assert_eq!(launch.resting(l0), None, "nothing pending");
         assert!(launch.tick(&f.deck(), 13.0).is_empty(), "returned once");
 
         // A launch meanwhile wins over the return.
@@ -906,7 +1075,7 @@ mod tests {
     }
 
     #[test]
-    fn column_launch_is_one_step_for_every_layer() {
+    fn column_launch_moves_every_layer() {
         let (mut f, [_, l0, l1]) = two_layers();
         let mut launch = Launcher::default();
         let deck = f.deck();

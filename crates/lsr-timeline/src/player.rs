@@ -36,6 +36,25 @@ impl Signals for EngineSignals<'_> {
     }
 }
 
+/// What the Stage plays, for Follow-Stage: [`EngineSignals`] with live
+/// values, as Stage launches are live values of the layers' `target`
+/// (A77). While following, the timeline's own cues launch nothing.
+#[derive(Debug, Clone, Copy)]
+struct StageSignals<'a>(&'a Engine);
+
+impl Signals for StageSignals<'_> {
+    fn channel(&self, node: NodeId, channel: &str) -> Option<f64> {
+        EngineSignals(self.0).channel(node, channel)
+    }
+
+    fn param(&self, node: NodeId, param: &str, index: Option<usize>) -> Option<f64> {
+        match index {
+            Some(i) => self.0.param_component(node, param, i, true),
+            None => self.0.param_number(node, param, true),
+        }
+    }
+}
+
 /// A timeline driving an engine (see the module docs).
 #[derive(Debug)]
 pub struct Player {
@@ -223,7 +242,7 @@ impl Player {
             }
         }
         if self.timeline.follow_stage()
-            && let Some(at) = self.timeline.observe_stage(&EngineSignals(engine))
+            && let Some(at) = self.timeline.observe_stage(&StageSignals(engine))
         {
             // The Stage launched this cue: the playhead goes to it, and
             // cues after it can fire again.

@@ -482,7 +482,9 @@ fn launch_next(
 ) -> bool {
     let time = ws.time();
     let engine = ws.engine_mut();
-    let stage = lsr_stage::Stage::read(engine.network(), engine.registry());
+    let mut stage = lsr_stage::Stage::read(engine.network(), engine.registry());
+    let live = engine.live_values();
+    stage.follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
     let Some(deck) = stage.deck() else {
         return false;
     };
@@ -496,12 +498,11 @@ fn launch_next(
         clock.and_then(|c| c.value("beat_phase")),
         time,
     );
-    let edits = launcher.column(deck, *next % columns, beat);
+    let launches = launcher.column(deck, *next % columns, beat);
     *next += 1;
-    if !edits.is_empty()
-        && let Err(e) = engine.edit("Soak: launch column", edits)
-    {
-        log::warn!("soak launch: {e}");
+    // Launches are live values, as in the app (A77).
+    for l in launches {
+        engine.set_live(l.layer, "target", Some(&l.value()));
     }
     true
 }

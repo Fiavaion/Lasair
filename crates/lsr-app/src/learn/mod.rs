@@ -134,7 +134,13 @@ impl LearnPanel {
             self.packs_for = Some(project.opened);
             self.packs = pack_instances(engine.network(), &project.meta.packs);
         }
-        let stage = need_stage.then(|| Stage::read(engine.network(), engine.registry()));
+        // With what plays: Stage launches are live values (A77).
+        let stage = need_stage.then(|| {
+            let mut stage = Stage::read(engine.network(), engine.registry());
+            let live = engine.live_values();
+            stage.follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
+            stage
+        });
         let cook = EngineCook(engine);
         let packs = std::mem::take(&mut self.packs);
         let snapshot = Snapshot {

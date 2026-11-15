@@ -755,8 +755,9 @@ impl LasairApp {
 
     fn save(&mut self) {
         if let Some(engine) = &mut self.panels.engine {
-            let control = &self.panels.control;
-            self.project.save(engine, |e| control.stored_values(e));
+            let (control, stage) = (&self.panels.control, &self.panels.stage);
+            self.project
+                .save(engine, |e| crate::stage::stored_values(control, stage, e));
         }
     }
 
@@ -781,8 +782,11 @@ impl LasairApp {
         let Some(engine) = &mut self.panels.engine else {
             return;
         };
-        let control = &self.panels.control;
-        if let Some(view) = self.project.poll(engine, |e| control.stored_values(e)) {
+        let (control, stage) = (&self.panels.control, &self.panels.stage);
+        if let Some(view) = self
+            .project
+            .poll(engine, |e| crate::stage::stored_values(control, stage, e))
+        {
             self.show_loaded(Some(view));
         }
         // An untitled project was saved first: now do what was asked.
@@ -1144,9 +1148,10 @@ impl LasairApp {
             return;
         };
         self.autosave.poll(&mut self.project);
-        let control = &self.panels.control;
-        self.autosave
-            .tick(now, engine, &mut self.project, |e| control.stored_values(e));
+        let (control, stage) = (&self.panels.control, &self.panels.stage);
+        self.autosave.tick(now, engine, &mut self.project, |e| {
+            crate::stage::stored_values(control, stage, e)
+        });
         if let Some(wake) = self.autosave.wake(now) {
             ctx.request_repaint_after(wake);
         }

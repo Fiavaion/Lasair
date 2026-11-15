@@ -40,22 +40,33 @@ node. The Stage reads a **deck** that you build in the Patch.
 The Learn quest [Your first clip deck](../../learn/quests/03-first-clip-deck.toml) walks
 through exactly this. The example
 [`stage-deck`](../../examples/stage-deck.lasair/) is a finished deck of three layers by four
-columns. If the Stage shows "No deck yet", there is no Mixer in the project.
+columns. If the Stage shows "No deck yet", there is no Mixer in the project: press **Create a
+deck** there to add a Mixer with one Layer wired in (one undo step). **Add layer** in the Stage
+toolbar adds a Layer wired into the deck's next free Mixer input (one undo step).
 
 ### Playing the Stage
 
 | Control | What it does |
 |---|---|
 | Click a cell | Launches that clip. The cell shows `>` while it plays and `...` while it waits for the next beat or bar. The colour helps, but the mark carries the meaning. |
-| **Column N** buttons | Launch a whole column, on every layer, as one undo step |
+| **Column N** buttons | Launch a whole column, on every layer at once |
 | **Stop** (per layer), **Stop all** | Stop a layer, or the whole deck |
 | **Crossfader A/B** | Fades between the layers in crossfader group A and group B. Set a layer's group on the Mixer (`group0`, `group1`, ...) |
 | **Master** | Fades the whole composite to black |
 | Autopilot | Shows the Mixer's autopilot mode. Set it on the Mixer: it can launch the next or a random column by itself every N beats or when the longest clip ends |
 | Beat | The deck's clock position |
+| **Edit clips** | Turns each clip into its fields: label, launch mode and length. Clips, columns and Stop do not launch while it is on |
 
-Launching a clip is an ordinary, undoable edit of the layer's `target` parameter. It is saved
-with the project.
+Launching is live, not an edit: a launch, a stop, a one-shot or flash returning and an autopilot
+step take no undo step and do not mark the project as having unsaved changes, so Undo in a show
+never takes back a launch. What plays is the live value of each layer's `target` parameter.
+**Save** stores what plays into `target` (as it stores mapped values), so the project reopens on
+the same clips; during a held flash or a one-shot it stores the clip the layer returns to. If you
+change a layer's `target` yourself (in Parameters, with Undo or Redo, or through the assistant
+or a cue), your change plays and the Stage lets go of that layer. An edit that leaves `target`
+as it was stored does not change what plays.
+
+The crossfader and master sliders are ordinary edits of the Mixer: one undo step per drag.
 
 ### Launch modes, transitions and timing
 
@@ -68,6 +79,13 @@ Set these on the Layer node:
 - **Slots**: one line per clip, `slot,mode,beats,label`. The modes are `trigger` (the default),
   `toggle` (launching again stops it), `flash` (plays while you hold the cell) and `one_shot`
   (plays for its length in beats, then returns). Example: `2,one_shot,4,Strobe hit`.
+
+You can also set a clip's label, mode and length in the Stage itself: turn on **Edit clips** and
+each clip shows a label field (empty: the source node's name), a mode menu and a length in beats.
+Tab moves between the fields, so the keyboard reaches all of them. A label is stored when you
+press Enter or leave the field (Escape cancels); each change is one undo step and edits the same
+`slots` text, keeping its other lines and comments. A one-shot with length 0 plays 4 beats; the
+autopilot's "after clip end" also reads the length.
 
 Clips that are not showing do not cook, so a clip with memory (a feedback loop, a simulation, a
 movie) pauses while hidden.

@@ -1547,7 +1547,14 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                         .iter()
                         .map(|c| json!({"slot": c.slot, "clip": c.label}))
                         .collect();
-                    json!({"layer": l.name, "playing": l.target, "clips": clips})
+                    // What plays, as the layer's cook reports it: a Stage
+                    // launch is a live value, not the stored target (A77).
+                    let playing = ws
+                        .status(l.node)
+                        .as_deref()
+                        .and_then(lsr_stage::LayerStatus::parse)
+                        .map_or(l.target, |s| s.playing);
+                    json!({"layer": l.name, "playing": playing, "clips": clips})
                 })
                 .collect();
             json!({"mixer": d.name, "crossfader": d.crossfader, "layers": layers})

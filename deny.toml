@@ -1,10 +1,15 @@
 # cargo-deny policy (CLAUDE.md rule 3, PRD §10): no GPL, LGPL-static or
-# non-commercial code in core crates. Optional plugins that bind GPL code
-# (lsr-plugin-link) must be excluded here when they gain such dependencies,
-# and are never linked into core builds.
+# non-commercial code in core crates. The optional plugins (lsr-plugin-link
+# binds GPL Ableton Link, lsr-plugin-ndi the proprietary NDI SDK) are
+# excluded from this graph and are not default members, so they are never
+# built into core; each is checked on its own once it gains dependencies.
+# A core crate depending on a plugin fails the plugins' own test
+# (`no_core_crate_depends_on_this_plugin`): an excluded crate is invisible
+# here, so a `bans` rule could not catch it.
 
 [graph]
 all-features = false
+exclude = ["lsr-plugin-link", "lsr-plugin-ndi"]
 # The platforms Lasair ships on (CLAUDE.md rule 6; Linux best-effort).
 # Dependencies that exist only for other targets (wasm32, Android) are not
 # checked: e.g. rustls-platform-verifier pulls webpki-root-certs
@@ -46,7 +51,45 @@ crate = "epaint_default_fonts"
 allow = ["OFL-1.1", "Ubuntu-font-1.0"]
 
 [bans]
-multiple-versions = "allow"
+# A new duplicate fails the check. Today's duplicates are all transitive
+# (or a direct dependency of ours that a dependency also pulls at another
+# version) and are listed below with what pulls the older copy; cargo deny
+# warns when an entry no longer matches, so remove it then.
+multiple-versions = "deny"
+skip = [
+    # winit 0.30 (eframe/egui-winit) is still on the objc2 0.5 family and
+    # core-foundation 0.9 (via core-graphics 0.23, which also pulls
+    # bitflags 1); egui, wgpu, cpal and rfd are on objc2 0.6.
+    { crate = "objc2@0.5.3", reason = "winit 0.30 (eframe)" },
+    { crate = "objc2-app-kit@0.2.2", reason = "winit 0.30 (eframe)" },
+    { crate = "objc2-foundation@0.2.2", reason = "winit 0.30 (eframe)" },
+    { crate = "block2@0.5.1", reason = "winit 0.30 (eframe)" },
+    { crate = "core-foundation@0.9.4", reason = "winit 0.30 and core-graphics 0.23 (eframe)" },
+    { crate = "bitflags@1.3.2", reason = "core-graphics 0.23 (winit) and redox_syscall 0.4" },
+    # winit 0.30's Wayland stack (calloop 0.13, smithay-client-toolkit 0.19;
+    # Linux) is on rustix 0.38 and thiserror 1.
+    { crate = "rustix@0.38.44", reason = "calloop 0.13 / smithay-client-toolkit 0.19 (winit, Linux)" },
+    { crate = "linux-raw-sys@0.4.15", reason = "rustix 0.38 (winit, Linux)" },
+    { crate = "windows-sys@0.59.0", reason = "rustix 0.38 (winit)" },
+    { crate = "thiserror@1.0.69", reason = "calloop, smithay-client-toolkit, ndk (winit)" },
+    { crate = "thiserror-impl@1.0.69", reason = "thiserror 1" },
+    { crate = "windows-sys@0.52.0", reason = "ring 0.17 and winit 0.30" },
+    # sha2 0.10 (ours: model and project hashes) is on digest 0.10;
+    # sha1 0.11 (tungstenite's WebSocket handshake) is on digest 0.11.
+    { crate = "digest@0.10.7", reason = "sha2 0.10 (ours) vs sha1 0.11 (tungstenite)" },
+    { crate = "block-buffer@0.10.4", reason = "digest 0.10 (sha2 0.10)" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10 (sha2 0.10)" },
+    { crate = "cpufeatures@0.2.17", reason = "sha2 0.10; chacha20 (rand) is on 0.3" },
+    # getrandom: 0.2 by ring, 0.3 by ahash and our AI Host session tokens,
+    # 0.4 by rand and zip.
+    { crate = "getrandom@0.2.17", reason = "ring 0.17" },
+    { crate = "getrandom@0.3.4", reason = "ahash and lsr-ai (ours) vs 0.4 in rand and zip" },
+    { crate = "hashbrown@0.16.1", reason = "gpu-allocator 0.28 (wgpu-hal)" },
+    { crate = "rustc-hash@1.1.0", reason = "naga and wgpu-core 30 vs 2.x in type-map (egui)" },
+    { crate = "miniz_oxide@0.8.9", reason = "png 0.18 and exr 1.73 vs 0.9 in flate2" },
+    { crate = "pollster@0.4.0", reason = "ours and rfd 0.17 vs 1.0 in eframe 0.37" },
+    { crate = "syn@2.0.119", reason = "proc macros not yet on syn 3 (thiserror-impl 1, zerocopy-derive, num_enum_derive, windows-implement, ...)" },
+]
 wildcards = "deny"
 allow-wildcard-paths = true
 

@@ -92,7 +92,9 @@ enum Command {
         /// have no frame rate yet.
         #[arg(long, default_value_t = render::DEFAULT_FPS, value_parser = render::parse_fps)]
         fps: f64,
-        /// Fixed time step. Always on: accepted for the PRD's command line.
+        /// Has no effect: a render always uses a fixed time step (frame i
+        /// at i/fps seconds). Accepted so existing scripts and the PRD's
+        /// command line keep working.
         #[arg(long)]
         fixed_step: bool,
         /// The node to render, by name; default: the output node the app's
@@ -471,28 +473,7 @@ fn main() -> ExitCode {
                 compile_timeout: std::time::Duration::from_secs(compile_timeout),
             },
         ),
-        Command::Render {
-            project,
-            out,
-            range,
-            fps,
-            fixed_step: _,
-            node,
-            allow_python_ops,
-            codec,
-            bitrate,
-        } => render::run(
-            &project,
-            &out,
-            &render::RenderOptions {
-                range,
-                fps,
-                node,
-                size: None,
-                allow_python_ops,
-            },
-            &render::MovieOptions { codec, bitrate },
-        ),
+        cmd @ Command::Render { .. } => run_render(cmd),
         Command::Kernel {
             file,
             target,
@@ -593,6 +574,37 @@ fn main() -> ExitCode {
     }
 }
 
+/// `lasair render`. `--fixed-step` is not passed on: every render already
+/// cooks frame i at i/fps seconds, one fixed step after the last.
+fn run_render(cmd: Command) -> anyhow::Result<()> {
+    let Command::Render {
+        project,
+        out,
+        range,
+        fps,
+        fixed_step: _,
+        node,
+        allow_python_ops,
+        codec,
+        bitrate,
+    } = cmd
+    else {
+        unreachable!("run_render is called with a render command");
+    };
+    render::run(
+        &project,
+        &out,
+        &render::RenderOptions {
+            range,
+            fps,
+            node,
+            size: None,
+            allow_python_ops,
+        },
+        &render::MovieOptions { codec, bitrate },
+    )
+}
+
 fn parse_mesh_format(s: &str) -> Result<lsr_ops_msh::io::Format, String> {
     lsr_ops_msh::io::Format::from_name(s).ok_or_else(|| "use obj, ply, gltf or glb".to_owned())
 }
@@ -609,4 +621,50 @@ pub(crate) fn builtin_registry() -> lsr_core::Registry {
     lsr_ops_cmp::register(&mut registry);
     lsr_ops_ai::register(&mut registry);
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--fixed-step` is accepted and changes nothing: the same render with
+    /// and without it writes byte-identical frames.
+    #[test]
+    fn render_with_and_without_fixed_step_is_identical() {
+        if lsr_gpu::GpuContext::headless().is_err() {
+            let required =
+                std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+            assert!(
+                !required,
+                "LSR_REQUIRE_GPU is set but there is no GPU adapter"
+            );
+            return;
+        }
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/audio-reactive-feedback.lasair");
+        let root = std::env::temp_dir().join(format!("lsr-fixed-step-{}", std::process::id()));
+        let mut frames = Vec::new();
+        for (dir, extra) in [("plain", None), ("fixed", Some("--fixed-step"))] {
+            let out = root.join(dir);
+            let mut args = vec![
+                "lasair".into(),
+                "render".into(),
+                project.clone().into_os_string(),
+                "--out".into(),
+                out.clone().into_os_string(),
+                "--range".into(),
+                "0-3".into(),
+            ];
+            args.extend(extra.map(Into::into));
+            let cli = Cli::try_parse_from(args).unwrap();
+            run_render(cli.command).unwrap_or_else(|e| panic!("{e:#}"));
+            frames.push(
+                (0..3)
+                    .map(|i| std::fs::read(out.join(render::frame_name(i))).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+        assert!(frames[0] == frames[1], "--fixed-step changed the frames");
+    }
 }

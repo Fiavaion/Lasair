@@ -27,6 +27,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
+use ureq::config::Config;
+use ureq::http::{Response, Uri};
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::{Agent, Body};
 
 use crate::egress;
 
@@ -861,8 +866,45 @@ pub struct Client {
     host: String,
     port: u16,
     addrs: Vec<SocketAddr>,
-    agent: ureq2::Agent,
+    agent: Agent,
     client_id: String,
+}
+
+/// ureq's resolver for one server: always the addresses the egress gate
+/// returned in [`Client::new`], so the name is never resolved again (and
+/// cannot be re-pointed at another host after the gate's check).
+#[derive(Debug)]
+struct Pinned(Vec<SocketAddr>);
+
+impl Resolver for Pinned {
+    fn resolve(
+        &self,
+        _uri: &Uri,
+        _config: &Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let mut out = self.empty();
+        for a in self.0.iter().take(16) {
+            out.push(*a);
+        }
+        Ok(out)
+    }
+}
+
+/// A plain-HTTP agent that connects only to `addrs`, whatever host the URL
+/// names: no proxy (one from the environment would bypass the gate), no
+/// redirects, and error statuses returned as replies (their body is read
+/// for the message).
+fn pinned_agent(addrs: Vec<SocketAddr>) -> Agent {
+    let config = Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .timeout_per_write(Some(READ_TIMEOUT))
+        .build();
+    Agent::with_parts(config, DefaultConnector::default(), Pinned(addrs))
 }
 
 impl fmt::Debug for Client {
@@ -886,16 +928,9 @@ impl Client {
             sovereign: matches!(e, egress::EgressError::Sovereign { .. }),
             message: e.to_string(),
         })?;
-        let fixed = addrs.clone();
         // ureq connects only to the addresses the gate returned; the URL
         // (and so the Host header) keeps the name the user gave.
-        let agent = ureq2::AgentBuilder::new()
-            .resolver(move |_: &str| -> io::Result<Vec<SocketAddr>> { Ok(fixed.clone()) })
-            .timeout_connect(CONNECT_TIMEOUT)
-            .timeout_read(READ_TIMEOUT)
-            .timeout_write(READ_TIMEOUT)
-            .redirects(0)
-            .build();
+        let agent = pinned_agent(addrs.clone());
         let n = CLIENTS.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -923,34 +958,44 @@ impl Client {
         format!("http://{}{path}", self.netloc())
     }
 
-    fn http_error(&self, e: ureq2::Error) -> ComfyError {
+    fn transport_error(&self, e: ureq::Error) -> ComfyError {
         match e {
-            ureq2::Error::Status(code, resp) => {
-                let body = error_text(resp);
-                ComfyError::Server(format!(
-                    "HTTP {code} from {}: {}",
-                    self.server,
-                    short(&body)
-                ))
-            }
-            ureq2::Error::Transport(t) => match t.kind() {
-                ureq2::ErrorKind::ConnectionFailed | ureq2::ErrorKind::Io => {
-                    ComfyError::Unreachable {
-                        server: self.server.clone(),
-                        why: std::error::Error::source(&t)
-                            .map_or_else(|| t.to_string(), ToString::to_string),
-                    }
-                }
-                _ => ComfyError::Server(format!("{}: {t}", self.server)),
+            ureq::Error::Io(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound
+            | ureq::Error::Timeout(_) => ComfyError::Unreachable {
+                server: self.server.clone(),
+                why: e.to_string(),
             },
+            _ => ComfyError::Server(format!("{}: {e}", self.server)),
         }
+    }
+
+    /// The reply of a call, or an error for a transport failure or a
+    /// status other than 2xx (with the start of its body): a redirect is
+    /// not followed, so it is an error too.
+    fn checked(
+        &self,
+        r: Result<Response<Body>, ureq::Error>,
+    ) -> Result<Response<Body>, ComfyError> {
+        let resp = r.map_err(|e| self.transport_error(e))?;
+        let code = resp.status().as_u16();
+        if !resp.status().is_success() {
+            let body = error_text(resp);
+            return Err(ComfyError::Server(format!(
+                "HTTP {code} from {}: {}",
+                self.server,
+                short(&body)
+            )));
+        }
+        Ok(resp)
     }
 
     /// The reply body, refused past `limit` bytes: by its Content-Length
     /// when it gives one, else once that much has been read.
     fn read_capped(
         &self,
-        resp: ureq2::Response,
+        resp: Response<Body>,
         limit: u64,
         what: &str,
     ) -> Result<Vec<u8>, ComfyError> {
@@ -962,14 +1007,17 @@ impl Client {
             ))
         };
         if resp
-            .header("Content-Length")
+            .headers()
+            .get("Content-Length")
+            .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok())
             .is_some_and(|n| n > limit)
         {
             return Err(too_big());
         }
         let mut bytes = Vec::new();
-        resp.into_reader()
+        resp.into_body()
+            .into_reader()
             .take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| ComfyError::Server(format!("{}: {e}", self.server)))?;
@@ -979,29 +1027,21 @@ impl Client {
         Ok(bytes)
     }
 
-    fn json(&self, resp: ureq2::Response) -> Result<Value, ComfyError> {
+    fn json(&self, resp: Response<Body>) -> Result<Value, ComfyError> {
         let bytes = self.read_capped(resp, JSON_LIMIT, "JSON")?;
         serde_json::from_slice(&bytes)
             .map_err(|e| ComfyError::Server(format!("{}: not JSON: {e}", self.server)))
     }
 
     fn get_json(&self, path: &str) -> Result<Value, ComfyError> {
-        let resp = self
-            .agent
-            .get(&self.url(path))
-            .call()
-            .map_err(|e| self.http_error(e))?;
+        let resp = self.checked(self.agent.get(&self.url(path)).call())?;
         self.json(resp)
     }
 
     /// `GET /object_info`: every node class the server has.
     pub fn object_info(&self) -> Result<Value, ComfyError> {
         // The whole catalogue can be several megabytes.
-        let resp = self
-            .agent
-            .get(&self.url("/object_info"))
-            .call()
-            .map_err(|e| self.http_error(e))?;
+        let resp = self.checked(self.agent.get(&self.url("/object_info")).call())?;
         let bytes = self.read_capped(resp, OBJECT_INFO_LIMIT, "object_info")?;
         serde_json::from_slice(&bytes).map_err(|e| {
             ComfyError::Server(format!("{}: object_info is not JSON: {e}", self.server))
@@ -1032,15 +1072,15 @@ impl Client {
         );
         body.extend_from_slice(bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let resp = self
-            .agent
-            .post(&self.url("/upload/image"))
-            .set(
-                "Content-Type",
-                &format!("multipart/form-data; boundary={boundary}"),
-            )
-            .send_bytes(&body)
-            .map_err(|e| self.http_error(e))?;
+        let resp = self.checked(
+            self.agent
+                .post(&self.url("/upload/image"))
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .send(&body[..]),
+        )?;
         let v = self.json(resp)?;
         let name = v.get("name").and_then(Value::as_str).ok_or_else(|| {
             ComfyError::Server(format!("upload: no name in {}", short(&v.to_string())))
@@ -1054,22 +1094,21 @@ impl Client {
     /// `POST /prompt`; returns the prompt ID.
     pub fn queue(&self, prompt: &Value) -> Result<String, ComfyError> {
         let body = json!({ "prompt": prompt, "client_id": self.client_id });
-        let resp = match self
+        let resp = self
             .agent
             .post(&self.url("/prompt"))
-            .set("Content-Type", "application/json")
-            .send_string(&body.to_string())
-        {
-            Ok(r) => r,
-            Err(ureq2::Error::Status(code, resp)) if (400..500).contains(&code) => {
-                let text = error_text(resp);
-                return Err(match serde_json::from_str::<Value>(&text) {
-                    Ok(v) => ComfyError::Rejected(rejection(&v, prompt)),
-                    Err(_) => ComfyError::Rejected(format!("HTTP {code}: {}", short(&text))),
-                });
-            }
-            Err(e) => return Err(self.http_error(e)),
-        };
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| self.transport_error(e))?;
+        let code = resp.status().as_u16();
+        if (400..500).contains(&code) {
+            let text = error_text(resp);
+            return Err(match serde_json::from_str::<Value>(&text) {
+                Ok(v) => ComfyError::Rejected(rejection(&v, prompt)),
+                Err(_) => ComfyError::Rejected(format!("HTTP {code}: {}", short(&text))),
+            });
+        }
+        let resp = self.checked(Ok(resp))?;
         let v = self.json(resp)?;
         if let Some(errors) = v.get("node_errors").and_then(Value::as_object)
             && !errors.is_empty()
@@ -1091,21 +1130,21 @@ impl Client {
     /// `GET /view`: an output file (`{filename, subfolder, type}`).
     pub fn view(&self, file: &Value) -> Result<Vec<u8>, ComfyError> {
         let s = |k: &str| file.get(k).and_then(Value::as_str).unwrap_or("");
-        let resp = self
-            .agent
-            .get(&self.url("/view"))
-            .query("filename", s("filename"))
-            .query("subfolder", s("subfolder"))
-            .query(
-                "type",
-                if s("type").is_empty() {
-                    "output"
-                } else {
-                    s("type")
-                },
-            )
-            .call()
-            .map_err(|e| self.http_error(e))?;
+        let resp = self.checked(
+            self.agent
+                .get(&self.url("/view"))
+                .query("filename", s("filename"))
+                .query("subfolder", s("subfolder"))
+                .query(
+                    "type",
+                    if s("type").is_empty() {
+                        "output"
+                    } else {
+                        s("type")
+                    },
+                )
+                .call(),
+        )?;
         self.read_capped(resp, IMAGE_LIMIT, "image")
     }
 
@@ -1227,9 +1266,13 @@ impl Client {
 }
 
 /// An error reply's text, at most [`JSON_LIMIT`] bytes of it (for messages).
-fn error_text(resp: ureq2::Response) -> String {
+fn error_text(resp: Response<Body>) -> String {
     let mut bytes = Vec::new();
-    let _ = resp.into_reader().take(JSON_LIMIT).read_to_end(&mut bytes);
+    let _ = resp
+        .into_body()
+        .into_reader()
+        .take(JSON_LIMIT)
+        .read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -1796,6 +1839,119 @@ mod tests {
                 "LoadImage": {"input": {"required": {"image": [[], {"image_upload": true}]}}},
                 "SaveImage": {"input": {}}
             })
+        );
+    }
+
+    /// A one-request HTTP server: answers `reply` and hands back the
+    /// request head it got.
+    fn one_shot(reply: String) -> (SocketAddr, std::thread::JoinHandle<String>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut head = Vec::new();
+            let mut b = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap() == 1 {
+                head.push(b[0]);
+            }
+            io::Write::write_all(&mut s, reply.as_bytes()).unwrap();
+            String::from_utf8_lossy(&head).into_owned()
+        });
+        (addr, t)
+    }
+
+    /// A client for `host` whose connections go to `addrs` (as if the gate
+    /// had resolved `host` to them).
+    fn client_at(host: &str, addrs: Vec<SocketAddr>) -> Client {
+        Client {
+            server: format!("{host}:8188"),
+            host: host.to_owned(),
+            port: 8188,
+            agent: pinned_agent(addrs.clone()),
+            addrs,
+            client_id: "test".into(),
+        }
+    }
+
+    /// The name in the URL is never resolved again: the request goes to the
+    /// address the gate returned, with the name kept in the Host header.
+    #[test]
+    fn requests_go_only_to_the_gated_address() {
+        let body = r#"{"p": {"status": {}}}"#;
+        let (addr, server) = one_shot(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let client = client_at("comfy.invalid", vec![addr]);
+        let entry = client.history("p").unwrap();
+        assert_eq!(entry, Some(json!({"status": {}})));
+        let head = server.join().unwrap();
+        assert!(head.starts_with("GET /history/p HTTP/1.1\r\n"), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("\r\nhost: comfy.invalid:8188\r\n"),
+            "{head}"
+        );
+    }
+
+    /// A redirect is not followed (its target was never checked by the
+    /// gate): one request is sent and the 302 is reported as an error.
+    #[test]
+    fn redirects_are_not_followed() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        l.set_nonblocking(true).unwrap();
+        let (count, stop) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let server = {
+            let (count, stop) = (count.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Ok((mut s, _)) = l.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    s.set_nonblocking(false).unwrap();
+                    let mut head = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap() == 1 {
+                        head.push(b[0]);
+                    }
+                    // The first request is redirected; any later one (a
+                    // followed redirect) would get a valid entry.
+                    let reply = if count.fetch_add(1, Ordering::AcqRel) == 0 {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/history/q\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        let body = r#"{"p": {"status": {}}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    io::Write::write_all(&mut s, reply.as_bytes()).unwrap();
+                }
+            })
+        };
+        let client = client_at("127.0.0.1", vec![addr]);
+        let r = client.history("p");
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(
+            count.load(Ordering::Acquire),
+            1,
+            "the redirect was followed"
+        );
+        let e = r.unwrap_err();
+        assert!(matches!(e, ComfyError::Server(_)), "{e}");
+        assert!(
+            e.to_string().starts_with("HTTP 302 from 127.0.0.1:8188"),
+            "{e}"
         );
     }
 }

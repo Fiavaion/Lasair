@@ -19,7 +19,7 @@ lasair render examples/audio-reactive-feedback.lasair --out renders/arf --range 
 | `--bitrate <bit/s>` | H.264/H.265 bit rate; default about 0.15 bit per pixel per frame (25 Mbit/s at 1080p60). |
 | `--range A-B` | Frames `A` (inclusive) to `B` (exclusive). Default `0-60`. |
 | `--fps N` | Frame `i` is at `i / N` seconds. Default 60 (project files have no frame rate yet). |
-| `--fixed-step` | Accepted for the PRD's command line; the step is always fixed. |
+| `--fixed-step` | Has no effect: every render uses a fixed step (frame `i` at `i / fps`; there is no variable-step mode). Accepted so the PRD's command line and existing scripts keep working; a test checks that frames with and without it are byte-identical. |
 | `--node <name>` | The IMG node to render. Default: the node the app's viewer shows first (the last IMG node nothing reads from, else the last IMG node). An unknown name or a non-IMG node is an error that lists the IMG nodes. |
 
 The resolution is the project's. Frames are 8-bit RGBA, as the engine renders them.

@@ -245,6 +245,19 @@ pub fn spec(name: &str, addr: &str, tokens: &HostTokens) -> HostSpec {
     }
 }
 
+/// The shortest token an AI Host accepts when it listens on an address
+/// other than loopback (`MIN_TOKEN` in `ai-host/src/lsr_ai_host/__main__.py`;
+/// the two must agree).
+pub const MIN_TOKEN: usize = 16;
+
+/// Whether `token` is too short for a host at `addr`: the host refuses to
+/// listen off this machine with fewer than [`MIN_TOKEN`] characters
+/// (counted as Python counts them, in characters). An empty token is not
+/// "short" (there is none to judge), and loopback hosts need no length.
+pub fn token_too_short(addr: &str, token: &str) -> bool {
+    !token.is_empty() && !on_this_machine(addr) && token.chars().count() < MIN_TOKEN
+}
+
 /// Whether a `host:port` address is this machine: `localhost` or a
 /// loopback IP. Decided from the text, with no lookup.
 pub fn on_this_machine(addr: &str) -> bool {
@@ -464,6 +477,30 @@ mod tests {
 
     fn names(sup: &Supervisor) -> Vec<String> {
         sup.snapshot().into_iter().map(|h| h.name).collect()
+    }
+
+    /// The host's own rule (`__main__.py`): off loopback, under 16
+    /// characters is refused.
+    #[test]
+    fn short_tokens_are_flagged_only_off_this_machine() {
+        let fifteen = "abcdefghijklmno";
+        assert!(token_too_short("192.168.1.20:7420", fifteen));
+        assert!(token_too_short("studio.local:7420", "short"));
+        assert!(!token_too_short(
+            "192.168.1.20:7420",
+            &format!("{fifteen}p")
+        ));
+        assert!(
+            !token_too_short("127.0.0.1:7420", "x"),
+            "loopback needs no length"
+        );
+        assert!(!token_too_short("localhost:7420", "x"));
+        assert!(
+            !token_too_short("192.168.1.20:7420", ""),
+            "no token: nothing to judge"
+        );
+        // Characters, not bytes: 15 two-byte characters are still 15.
+        assert!(token_too_short("10.0.0.2:7420", &"é".repeat(15)));
     }
 
     fn hosts(list: &[(&str, &str)]) -> BTreeMap<String, String> {

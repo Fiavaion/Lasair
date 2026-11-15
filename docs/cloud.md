@@ -72,12 +72,17 @@ host (A60).
    lasair cloud runpod down --name studio --terminate   # delete pod and disk
    ```
 
-   The app stops every pod it brought up when it exits
-   (`lsr_ai::cloud::runpod::stop_all`). The CLI's `up` leaves the pod running
-   on purpose (that is its job) and says so with the price and the `down`
-   command. A stopped pod still bills a little for its disk; terminate it when
-   you are done. If a stop fails, the error says to stop it in the Runpod
-   console.
+   The app stops every pod it brought up before its window closes
+   (`lsr_app::quit_stop`, with `lsr_ai::cloud::runpod::running_pods` and
+   `stop_pod`): the stops run on worker threads while the window lists the
+   pods; when all are stopped it quits. If a stop fails or 20 s pass, it says
+   which pods may still be running and billed, with Retry and Quit anyway.
+   Kiosk and smoke runs show no dialog; they try within the same 20 s and log
+   the result. If the app is ended without its window being asked to close,
+   one last attempt runs at exit and waits at most 3 s. The CLI's `up` leaves
+   the pod running on purpose (that is its job) and says so with the price and
+   the `down` command. A stopped pod still bills a little for its disk;
+   terminate it when you are done.
 
 **Costs:** the pod's `costPerHr` (USD/h) is charged for the time between
 results while a node uses it. An RTX 4090 on Secure Cloud is roughly

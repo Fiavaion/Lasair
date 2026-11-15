@@ -213,25 +213,42 @@ impl TimelinePanel {
         let fps = self.doc.fps;
         let Some(p) = &mut self.player else { return };
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Stop")
-                .on_hover_text("Stop: back to the start, clears the timeline's values")
-                .clicked()
+            use crate::icons::{Icon, button};
+            if button(
+                ui,
+                Icon::Stop,
+                "Stop",
+                "Stop: back to the start, clears the timeline's values",
+            )
+            .clicked()
             {
                 p.stop(engine);
             }
+            // The shape says what a click does; the label says the state.
             let playing = p.transport.state() == PlayState::Playing;
-            if ui
-                .button(if playing { "Pause" } else { "Play" })
-                .on_hover_text("Play / pause (Space over the timeline)")
-                .clicked()
-            {
+            let (icon, label, hover) = if playing {
+                (
+                    Icon::Pause,
+                    "Pause (playing)",
+                    "Pause (Space over the timeline)",
+                )
+            } else {
+                (
+                    Icon::Play,
+                    "Play (stopped or paused)",
+                    "Play (Space over the timeline)",
+                )
+            };
+            if button(ui, icon, label, hover).clicked() {
                 p.transport.toggle();
             }
-            if ui
-                .button("Go")
-                .on_hover_text("Fire the next manual cue")
-                .clicked()
+            if button(
+                ui,
+                Icon::Next,
+                "Go: next cue",
+                "Go: fire the next manual cue",
+            )
+            .clicked()
             {
                 p.go();
             }
@@ -244,7 +261,15 @@ impl TimelinePanel {
             .on_hover_text(format!("Timecode at {fps} fps, and seconds"));
             ui.separator();
             let mut looping = p.transport.looping;
-            if ui.checkbox(&mut looping, "Loop").changed() {
+            if crate::icons::toggle(
+                ui,
+                crate::icons::Icon::Loop,
+                &mut looping,
+                "Loop",
+                "Loop: play the loop region over and over",
+            )
+            .changed()
+            {
                 p.transport.looping = looping;
                 if looping && self.doc.loop_region.is_none() {
                     self.doc.loop_region = Some([0.0, self.doc.length.min(8.0)]);

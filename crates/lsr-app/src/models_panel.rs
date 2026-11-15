@@ -84,7 +84,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// Opens an https URL in the system browser, on its own thread.
-fn open_url(url: &str) {
+pub(crate) fn open_url(url: &str) {
     if !url.starts_with("https://") {
         return;
     }

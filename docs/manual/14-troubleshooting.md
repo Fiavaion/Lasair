@@ -63,6 +63,8 @@ fallback under **Platforms**.
 (`resolution` in `project.toml`) or a node's size; turn off heavy effects such as Fluid, Bloom
 and large Blurs; check the AI Hosts window for hosts that are restarting; build with
 `--release` (`cargo run --release -p lsr-app`). `lasair bench` measures the standard cases.
+The frame rate and dropped-frame count in the menu bar show whether a change helped
+([chapter 10](10-shows-reliability.md)).
 
 **An AI node is slow or delayed.** Model results are asynchronous. The Governor fills the gaps
 (`hold`, `blend`, `flow` or `passthrough`). Real-time diffusion runs well on a Windows PC with

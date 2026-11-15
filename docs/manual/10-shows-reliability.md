@@ -25,6 +25,38 @@ and **New Project** (Cmd/Ctrl+N). The app asks first before it replaces a projec
 that is no longer there, Lasair says it could not open it and drops it from the list. **Clear
 Recent** at the end of the list empties it.
 
+### Settings and the window layout
+
+**File, Settings** (Cmd/Ctrl+,) holds what Lasair keeps for your user account, not in any
+project: the interface scale (applied when you let go of the slider), wire type labels, whether
+OSC and OSCQuery listen on this computer only, the AI assist state (changed in the AI Hosts
+window), and the recent projects (remove one, or clear them all). Each change applies at once.
+They are kept in `ui.toml` in your Lasair settings folder, which the window names at the bottom.
+
+The window layout is kept there too: which tabs are in which panel, the panel sizes, and the
+main window's size, place and (on Windows and Linux) maximised state. It is written a second
+after you stop moving things, and restored the next time Lasair starts. If the saved place is
+on a screen that is no longer connected, the window opens on the main screen; if the saved
+panels do not fit this version of Lasair, you get the default layout. **Reset window layout**
+in Settings puts both back as a new user has them. Kiosk mode and smoke runs neither read nor
+write the layout.
+
+### Help
+
+**Help, Manual** opens this manual on the project's website in your browser (the installers do
+not include it). **Help, Keyboard Shortcuts** lists the keys. **Help, About Lasair** shows the
+version, the licence (MIT OR Apache-2.0), the GPU in use and where the third-party notices
+file is (`THIRD-PARTY-NOTICES.txt`, beside the app on Windows, in `Lasair.app/Contents/Resources`
+on macOS).
+
+### Frame rate and dropped frames
+
+The menu bar shows the frame rate and a count of dropped frames, for example `60 fps · 0
+dropped` (`idle` when nothing is moving and Lasair draws only when needed). A frame is dropped
+when Lasair is showing something that moves and a 1/60 s frame slot passes without a new
+frame: a 50 ms gap counts 2. Pauses over a second (a hidden window, sleep) are not counted.
+Click the readout to start the count again; point at it for the same explanation.
+
 ### Autosave and recovery
 
 While a project has unsaved changes, Lasair writes a copy of it every 30 seconds, in the

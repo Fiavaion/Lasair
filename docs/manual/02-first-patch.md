@@ -107,7 +107,8 @@ folder** ending in `.lasair`. Inside, the files are plain text. You can open it 
 | Navigate | Drag the background or middle-drag to pan, scroll to zoom, click the minimap |
 | Bind a parameter | The **bind...** menu, or drop a wire dragged from a SIG output onto the parameter's name |
 
-(From the repository [README](../../README.md).)
+(From the repository [README](../../README.md).) **Help, Keyboard Shortcuts** lists every key,
+with the modifier your system uses (Cmd on macOS, Ctrl on Windows).
 
 ## What next
 

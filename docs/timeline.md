@@ -20,8 +20,8 @@ same graph as the Patch: it owns no media and no second model. Try it with
 
 | Area | What it does |
 |---|---|
-| Transport | **Stop** (back to the start, or the loop start; clears values), **Play/Pause** (also Space over the tracks), **Go** (fires the next manual cue), timecode `hh:mm:ss:ff` at the timeline's frame rate, then seconds |
-| Loop, Length | Turns the loop region on and sets its start and end; the timeline's length (playback pauses there) |
+| Transport | Buttons drawn as shapes, each named when you point at it and to screen readers: **Stop** (square: back to the start, or the loop start; clears values), **Play/Pause** (triangle while stopped or paused, two bars while playing; also Space over the tracks), **Go** (triangle against a bar: fires the next manual cue), timecode `hh:mm:ss:ff` at the timeline's frame rate, then seconds |
+| Loop, Length | **Loop** (two arrows in a circle; a bar under it while it is on) turns the loop region on and sets its start and end; the timeline's length (playback pauses there) |
 | Drive / Follow Stage | *Drive*: cues launch clips and columns. *Follow*: launches on the Stage move the cue list. The next cue that launches what the Stage just launched fires (its other actions run, its launch is not repeated), and the playhead jumps to it |
 | Clock | *Internal clock*, or *Chase* a Timecode In node (`sig.timecode_in`, MTC or LTC). Shows the chase state (no code, locking, locked, freewheel) and an offset: timeline time = timecode + offset |
 | Key at playhead | With a node selected in the Patch: pick a parameter (or one component of a colour or vector) and add a key with its current value, snapped to a frame. A key already at that time takes the new value |

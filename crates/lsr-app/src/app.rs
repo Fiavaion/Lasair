@@ -10,15 +10,10 @@ use lsr_gpu::engine::{Engine, EngineConfig, OpLibrary};
 use serde_json::json;
 
 use crate::dock::{Area, DockState, TabViewer};
+use crate::help::{NEW, OPEN, REDO, REDO_Y, SAVE, SAVE_AS, SETTINGS, UNDO};
 use crate::patch::PatchEditor;
 use crate::project::{Action, ProjectState};
 use crate::smoke::{Smoke, SmokeArgs};
-
-const NEW: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
-const OPEN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-const SAVE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
-const SAVE_AS: KeyboardShortcut =
-    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S);
 
 /// A file shortcut.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +65,9 @@ pub struct Shell {
     /// `--allow-python-ops` (`lasair run --allow-python-ops`): the opened
     /// project's Python runs without asking, for unattended shows.
     pub allow_python: bool,
+    /// The user's settings, read before the window opened (`main.rs`
+    /// placed it from them); the defaults in smoke runs.
+    pub settings: crate::settings::UiSettings,
 }
 
 pub struct LasairApp {
@@ -97,6 +95,16 @@ pub struct LasairApp {
     /// A recent project being opened, and `ProjectState::opened` before:
     /// dropped from the list if it does not open because it is gone.
     recent_open: Option<(std::path::PathBuf, u64)>,
+    /// The Help menu's windows.
+    help: crate::help::Help,
+    /// File > Settings.
+    settings_window: crate::settings_window::SettingsWindow,
+    /// The frame-rate and dropped-frame readout.
+    frame_stats: crate::frame_stats::FrameStats,
+    /// Stopping billed cloud pods before the window closes.
+    quit_stop: crate::quit_stop::QuitStop,
+    /// Keeps the window layout in the user settings.
+    layout: crate::layout::LayoutKeeper,
 }
 
 /// Everything the tabs render, split from the dock so both can be borrowed.
@@ -148,7 +156,7 @@ impl LasairApp {
         smoke: Option<SmokeArgs>,
         open: Option<std::path::PathBuf>,
         oscquery: bool,
-        shell: Shell,
+        mut shell: Shell,
     ) -> Self {
         let rs = cc.wgpu_render_state.as_ref();
         let info = rs.map(|rs| rs.adapter.get_info());
@@ -244,18 +252,23 @@ impl LasairApp {
         }
 
         // Smoke runs use the defaults and leave the user's settings alone.
-        let settings = if smoke.is_some() {
-            crate::settings::UiSettings::default()
-        } else {
-            crate::settings::UiSettings::user()
-        };
+        let settings = std::mem::take(&mut shell.settings);
         cc.egui_ctx.set_zoom_factor(settings.scale);
 
-        let mut dock = DockState::new(
-            vec![Tab::Operators, Tab::Platform],
-            vec![Tab::Viewer, Tab::Parameters],
-            vec![Tab::Timeline],
-            vec![Tab::Patch, Tab::Stage, Tab::Outputs],
+        // The layout is kept between runs, except in shows and smoke runs.
+        let keep_layout = smoke.is_none() && !shell.kiosk;
+        let mut dock = if keep_layout {
+            if settings.window.is_some_and(|w| w.position.is_some()) {
+                crate::layout::keep_on_screen(cc, settings.scale);
+            }
+            crate::layout::restore_dock(settings.dock.as_ref())
+        } else {
+            crate::layout::default_dock()
+        };
+        let layout = crate::layout::LayoutKeeper::new(keep_layout, &dock);
+        let quit_stop = crate::quit_stop::QuitStop::new(
+            std::sync::Arc::new(crate::quit_stop::Runpod),
+            !keep_layout,
         );
         let mut ai_hosts = crate::ai_hosts::AiHostsPanel::default();
         if smoke.is_some() {
@@ -306,6 +319,11 @@ impl LasairApp {
             accessibility: false,
             autosave,
             recent_open: None,
+            help: Default::default(),
+            settings_window: Default::default(),
+            frame_stats: Default::default(),
+            quit_stop,
+            layout,
         }
     }
 }
@@ -380,18 +398,20 @@ impl std::fmt::Debug for LasairApp {
 }
 
 impl eframe::App for LasairApp {
-    /// Never leave a cloud pod running (and billing) after the app quits,
-    /// and stop the AI Hosts. A clean quit leaves no autosave behind.
+    /// Stop the AI Hosts and keep the layout. A clean quit leaves no
+    /// autosave behind. Billed cloud pods were stopped before the window
+    /// closed (`crate::quit_stop`); only a window gone without a close
+    /// request makes a last, short attempt here.
     fn on_exit(&mut self) {
         self.autosave.finish();
-        let sup = lsr_ai::supervisor::Supervisor::global();
-        for (pod, e) in lsr_ai::cloud::runpod::stop_all(sup) {
-            log::error!("could not stop the Runpod pod {pod}: {e}");
-        }
-        sup.shutdown();
+        self.layout.finish(&self.settings);
+        self.quit_stop.last_attempt(crate::quit_stop::EXIT_WAIT);
+        lsr_ai::supervisor::Supervisor::global().shutdown();
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let (now, animating) = (ui.input(|i| i.time), ui.ctx().requested_repaint_last_pass());
+        self.frame_stats.tick(now, animating);
         if let Some(hb) = &self.shell.heartbeat {
             hb.tick();
             // An idle show still draws, so it keeps beating.
@@ -403,6 +423,7 @@ impl eframe::App for LasairApp {
         }
         self.shortcuts(ui);
         self.project_frame(ui.ctx());
+        self.quit_frame(ui.ctx());
         let (ai, opened) = (&self.project.meta.ai, self.project.opened);
         self.panels
             .ai_hosts
@@ -523,8 +544,11 @@ impl eframe::App for LasairApp {
                             self.dock.open(Area::Bottom, Tab::Textport);
                         }
                     });
+                    ui.menu_button("Help", |ui| self.help.menu(ui));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.weak(format!("Lasair {}", lsr_core::VERSION));
+                        ui.separator();
+                        self.frame_stats.ui(ui);
                         let ai = &mut self.project.meta.ai;
                         self.panels.ai_hosts.badge(ui, ai);
                         if let Some((msg, error)) = self.project.message.clone() {
@@ -575,6 +599,9 @@ impl eframe::App for LasairApp {
         if std::mem::take(&mut self.panels.textport.close) {
             self.dock.close(|t| *t == Tab::Textport);
         }
+        let now = Instant::now();
+        self.layout
+            .frame(ui.ctx(), &self.dock, &mut self.settings, now);
         self.feed_input(ui.ctx());
         let p = &mut self.panels;
         if let Some(engine) = &mut p.engine {
@@ -626,6 +653,14 @@ impl eframe::App for LasairApp {
         }
         self.learn_frame(ui.ctx());
         crate::accessibility::window(ui.ctx(), &mut self.accessibility, &mut self.settings);
+        self.help.windows(ui.ctx(), self.panels.adapter.as_ref());
+        match self.settings_window.show(ui.ctx(), &mut self.settings) {
+            crate::settings_window::Event::None => {}
+            crate::settings_window::Event::OpenAiHosts => self.panels.ai_hosts.open = true,
+            crate::settings_window::Event::ResetLayout => {
+                crate::layout::reset(ui.ctx(), &mut self.dock, &mut self.settings);
+            }
+        }
         // Ctrl/Cmd +, - and 0 change the zoom at the end of a frame; keep it.
         self.settings.follow_zoom(ui.ctx().zoom_factor());
         let p = &mut self.panels;
@@ -739,6 +774,13 @@ impl LasairApp {
             .clicked()
         {
             self.project.import_comfy();
+        }
+        ui.separator();
+        if ui
+            .add(egui::Button::new("Settings…").shortcut_text(ui.ctx().format_shortcut(&SETTINGS)))
+            .clicked()
+        {
+            self.settings_window.open = true;
         }
         ui.separator();
         if ui.button("Quit").clicked() {
@@ -1244,6 +1286,9 @@ impl LasairApp {
         if let Some(forward) = f6 {
             self.dock.focus_next_area(ui.ctx(), forward);
         }
+        if ui.input_mut(|i| i.consume_shortcut(&SETTINGS)) {
+            self.settings_window.open = true;
+        }
         if self.panels.engine.is_none() {
             return;
         }
@@ -1297,23 +1342,37 @@ impl LasairApp {
         let Some(engine) = &mut self.panels.engine else {
             return;
         };
-        let undo = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
-        let redo = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
-        let redo_y = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
         // Check the longer shortcut first: Cmd+Shift+Z also matches Cmd+Z.
         let history = &mut self.panels.meta_undo;
-        if ui.input_mut(|i| i.consume_shortcut(&redo) || i.consume_shortcut(&redo_y)) {
+        if ui.input_mut(|i| i.consume_shortcut(&REDO) || i.consume_shortcut(&REDO_Y)) {
             history.redo(engine, &mut self.project);
-        } else if ui.input_mut(|i| i.consume_shortcut(&undo)) {
+        } else if ui.input_mut(|i| i.consume_shortcut(&UNDO)) {
             history.undo(engine, &mut self.project);
         }
     }
 
-    /// Cooks the viewed node and hands its texture to egui.
+    /// Puts off a close while billed cloud pods are being stopped, shows
+    /// that, and closes when they are (`crate::quit_stop`). An "unsaved
+    /// changes?" question is answered first.
+    fn quit_frame(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.project.confirm.is_none()
+            && self.quit_stop.close_requested(now)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if self.quit_stop.poll(now) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.quit_stop.dialog(ctx, now);
+    }
+
     /// Publishes the pointer (over the viewed image) and held keys for the
     /// Input Devices operator.
     fn feed_input(&mut self, ctx: &egui::Context) {
         let p = &mut self.panels;
+        let typing = ctx.text_edit_focused();
         let (pos, buttons, scroll, keys) = ctx.input(|i| {
             let b = |btn| i.pointer.button_down(btn);
             (
@@ -1324,7 +1383,7 @@ impl LasairApp {
                     b(egui::PointerButton::Secondary),
                 ],
                 i.smooth_scroll_delta.y,
-                i.keys_down.iter().map(|k| k.name()).collect::<Vec<_>>(),
+                fed_keys(typing, i.keys_down.iter().copied()),
             )
         });
         let mut pointer = lsr_io::input::pointer().unwrap_or_default();
@@ -1345,6 +1404,7 @@ impl LasairApp {
         lsr_io::input::set_keys(keys);
     }
 
+    /// Cooks the viewed node and hands its texture to egui.
     fn cook_and_present(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let p = &mut self.panels;
         let Some(engine) = &mut p.engine else { return };
@@ -1408,6 +1468,17 @@ impl LasairApp {
             ctx.request_repaint();
         }
     }
+}
+
+/// The keys published to Input Devices: none while a text field has the
+/// keyboard (typing is not a performance input, audit F8). Keys held when
+/// a field takes focus read as released while it has it, so none sticks
+/// down; one still held when the field lets go reads as down again.
+fn fed_keys(typing: bool, held: impl Iterator<Item = Key>) -> Vec<&'static str> {
+    if typing {
+        return Vec::new();
+    }
+    held.map(|k| k.name()).collect()
 }
 
 fn tab_title(tab: Tab) -> &'static str {
@@ -1748,6 +1819,16 @@ pub(crate) fn builtin_registry() -> Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_keys_do_not_reach_input_devices() {
+        let held = || [Key::A, Key::Space].into_iter();
+        assert_eq!(fed_keys(false, held()), ["A", "Space"]);
+        // A field took focus with A and Space down: both read as released.
+        assert!(fed_keys(true, held()).is_empty());
+        // The field let go and Space is still down: it reads as down.
+        assert_eq!(fed_keys(false, [Key::Space].into_iter()), ["Space"]);
+    }
 
     /// A project's Python operators show under "Project", not with the
     /// built-in operators of their family.

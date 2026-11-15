@@ -621,7 +621,14 @@ impl AiHostsPanel {
             .max_height(260.0)
             .show(ui, |ui| self.table(ui, ai));
         for (name, addr) in &ai.hosts {
-            if let Some(why) = token_note(&self.tokens, name, addr) {
+            let short = self
+                .tokens
+                .token_for(name, addr)
+                .and_then(|t| short_token_note(addr, t));
+            for why in token_note(&self.tokens, name, addr)
+                .into_iter()
+                .chain(short)
+            {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("! {name}: {why}"));
             }
         }
@@ -756,6 +763,9 @@ impl AiHostsPanel {
                 });
             }
         });
+        if let Some(why) = short_token_note(self.addr.trim(), &self.token) {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("! {why}"));
+        }
     }
 
     /// Adds the form's host to the project and its token to the user store.
@@ -804,6 +814,20 @@ fn token_note(tokens: &HostTokens, name: &str, addr: &str) -> Option<String> {
              enter a token for this address"
         )),
     }
+}
+
+/// The warning for a token the host would refuse: on an address that is
+/// not this machine, an AI Host does not start with fewer than
+/// [`hosts::MIN_TOKEN`] characters.
+fn short_token_note(addr: &str, token: &str) -> Option<String> {
+    hosts::token_too_short(addr, token).then(|| {
+        format!(
+            "this token has {} characters; an AI Host on another machine refuses to start \
+             with fewer than {}. Start the host with a longer random token and enter that here.",
+            token.chars().count(),
+            hosts::MIN_TOKEN
+        )
+    })
 }
 
 fn state_label(ui: &mut Ui, state: &HostState) {
@@ -875,6 +899,21 @@ mod tests {
         assert_eq!(uptime(5.4), "5 s");
         assert_eq!(uptime(125.0), "2 min");
         assert_eq!(uptime(3_725.0), "1 h 2 min");
+    }
+
+    #[test]
+    fn a_short_lan_token_is_warned_about_in_words() {
+        let note = short_token_note("192.168.1.20:7420", "tok-123").unwrap();
+        assert!(
+            note.contains("7 characters") && note.contains("fewer than 16"),
+            "{note}"
+        );
+        assert_eq!(short_token_note("127.0.0.1:7420", "tok"), None, "loopback");
+        assert_eq!(
+            short_token_note("192.168.1.20:7420", "0123456789abcdef"),
+            None
+        );
+        assert_eq!(short_token_note("192.168.1.20:7420", ""), None);
     }
 
     #[test]

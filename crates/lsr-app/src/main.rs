@@ -12,7 +12,11 @@ mod channels;
 mod dat_view;
 mod diff_view;
 mod dock;
+mod frame_stats;
 mod heartbeat;
+mod help;
+mod icons;
+mod layout;
 mod learn;
 mod mappings;
 mod media_bin;
@@ -23,8 +27,10 @@ mod outputs;
 mod params;
 mod patch;
 mod project;
+mod quit_stop;
 mod record;
 mod settings;
+mod settings_window;
 mod smoke;
 mod stage;
 mod storage_panel;
@@ -105,16 +111,25 @@ fn main() -> ExitCode {
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
     };
+    // Smoke runs use the defaults and leave the user's settings alone.
+    let settings = if smoke.is_some() {
+        settings::UiSettings::default()
+    } else {
+        settings::UiSettings::user()
+    };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Lasair")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([800.0, 500.0])
-            .with_fullscreen(kiosk)
-            .with_decorations(!kiosk)
-            .with_icon(window_icon()),
+        viewport: window_place(
+            egui::ViewportBuilder::default()
+                .with_title("Lasair")
+                .with_inner_size(layout::DEFAULT_SIZE)
+                .with_min_inner_size([800.0, 500.0])
+                .with_fullscreen(kiosk)
+                .with_decorations(!kiosk)
+                .with_icon(window_icon()),
+            settings.window.filter(|_| !kiosk && smoke.is_none()),
+        ),
         ..Default::default()
     };
     let heartbeat = heartbeat.and_then(|path| {
@@ -126,6 +141,7 @@ fn main() -> ExitCode {
         kiosk,
         heartbeat,
         allow_python,
+        settings,
     };
     let result = eframe::run_native(
         "Lasair",
@@ -146,6 +162,23 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The main window where it was left (`crate::layout`): its size, place and,
+/// except on macOS (see `layout`), its maximised state. A place on no
+/// screen is moved back when the app starts.
+fn window_place(
+    builder: egui::ViewportBuilder,
+    kept: Option<settings::WindowGeometry>,
+) -> egui::ViewportBuilder {
+    let Some(w) = kept else {
+        return builder;
+    };
+    let mut builder = builder.with_inner_size(w.size);
+    if let Some(pos) = w.position {
+        builder = builder.with_position(pos);
+    }
+    builder.with_maximized(w.maximized && !cfg!(target_os = "macos"))
 }
 
 /// The window's icon (title bar, taskbar, Alt-Tab; PRD A69): the 256 px

@@ -9,8 +9,10 @@
 //!
 //! **Stopping.** A running pod bills by the hour whether or not frames flow.
 //! Every pod brought up in this process is recorded; [`RunpodHost::down`]
-//! stops one and [`stop_all`] stops them all (the app calls it on exit;
-//! `lasair cloud runpod down` stops a pod from the command line). A pod is
+//! stops one; [`running_pods`] lists the rest and [`stop_pod`] stops one of
+//! them (the app does this on workers when its window is closed, and shows
+//! any pod it could not stop; `lasair cloud runpod down` stops a pod from
+//! the command line). A pod is
 //! never left running without the user having been told its hourly price.
 //!
 //! Blocking: run [`RunpodHost::up`] through [`spawn_up`] (a worker thread
@@ -333,19 +335,49 @@ fn running() -> &'static Mutex<Vec<(RunpodClient, String, String)>> {
     &RUNNING
 }
 
-/// Stops every pod this process brought up and removes their hosts (on
-/// app exit). Returns the pods it could not stop, with why.
-pub fn stop_all(supervisor: &Supervisor) -> Vec<(String, RunpodError)> {
-    let pods = std::mem::take(&mut *running().lock().expect("pods"));
-    let mut failed = Vec::new();
-    for (client, pod_id, host) in pods {
-        supervisor.remove(&host);
-        if let Err(e) = client.stop(&pod_id) {
-            log::error!("could not stop Runpod pod {pod_id}: {e}; stop it in the Runpod console");
-            failed.push((pod_id, e));
-        }
-    }
-    failed
+/// A pod this process brought up and has not stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningPod {
+    pub pod_id: String,
+    /// Its `cloud:<name>` host.
+    pub host: String,
+}
+
+/// The pods this process brought up that are not known to be stopped (a
+/// short lock, no network).
+pub fn running_pods() -> Vec<RunningPod> {
+    running()
+        .lock()
+        .expect("pods")
+        .iter()
+        .map(|(_, pod_id, host)| RunningPod {
+            pod_id: pod_id.clone(),
+            host: host.clone(),
+        })
+        .collect()
+}
+
+/// Removes the pod's host and stops the pod (one blocking request: call it
+/// from a worker thread). A pod that is stopped leaves [`running_pods`]; one
+/// that could not be stopped stays there, so it can be tried again. A pod
+/// that is not listed is already stopped.
+pub fn stop_pod(supervisor: &Supervisor, pod_id: &str) -> Result<(), RunpodError> {
+    let found = running()
+        .lock()
+        .expect("pods")
+        .iter()
+        .find(|(_, id, _)| id == pod_id)
+        .map(|(client, _, host)| (client.clone(), host.clone()));
+    let Some((client, host)) = found else {
+        return Ok(());
+    };
+    supervisor.remove(&host);
+    client.stop(pod_id)?;
+    running()
+        .lock()
+        .expect("pods")
+        .retain(|(_, id, _)| id != pod_id);
+    Ok(())
 }
 
 /// One `cloud:<name>` host on a Runpod pod.
@@ -683,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_pod_is_resumed_and_stop_all_stops_it() {
+    fn a_stopped_pod_is_resumed_and_stop_pod_stops_it() {
         let m = mock(|method, path, _| {
             match (method, path) {
             ("GET", p) if p.starts_with("/pods?") => (
@@ -709,8 +741,18 @@ mod tests {
         let ready = host.up(&sup, &|_| {}).unwrap();
         assert_eq!(ready.addr, "127.0.0.1:14001");
         assert!((ready.usd_per_hour - 0.34).abs() < 1e-9);
-        assert!(stop_all(&sup).is_empty());
+        let pod = RunningPod {
+            pod_id: "p2".into(),
+            host: "cloud:gpu".into(),
+        };
+        assert!(running_pods().contains(&pod));
+        stop_pod(&sup, "p2").unwrap();
+        assert!(
+            !running_pods().contains(&pod),
+            "a stopped pod leaves the list"
+        );
         assert!(sup.host("cloud:gpu").is_none());
+        stop_pod(&sup, "p2").expect("a pod not listed is already stopped");
         let log = m.log.lock().unwrap();
         let calls: Vec<String> = log.iter().map(|(m, p, _)| format!("{m} {p}")).collect();
         assert!(
@@ -722,6 +764,41 @@ mod tests {
             "{calls:?}"
         );
         assert!(!calls.iter().any(|c| c == "POST /pods"), "{calls:?}");
+        let _ = std::fs::remove_file(&secrets);
+    }
+
+    /// A stop that fails leaves the pod listed, so it can be tried again.
+    #[test]
+    fn a_pod_that_does_not_stop_stays_listed() {
+        let m = mock(|method, path, _| {
+            match (method, path) {
+            ("GET", p) if p.starts_with("/pods?") => (
+                200,
+                r#"[{"id":"p7","name":"lsr-stuck","desiredStatus":"RUNNING"}]"#.into(),
+            ),
+            ("GET", "/pods/p7") => (
+                200,
+                r#"{"id":"p7","desiredStatus":"RUNNING","publicIp":"127.0.0.1","portMappings":{"7420":"14002"},"costPerHr":"0.5"}"#.into(),
+            ),
+            ("POST", "/pods/p7/stop") => (502, "upstream".into()),
+            _ => (404, "{}".into()),
+        }
+        });
+        let secrets = temp_secrets("stuck");
+        crate::cloud::write_secret(&secrets, &["runpod", "tokens", "stuck"], "known").unwrap();
+        let host = RunpodHost::new(
+            RunpodClient::new(&m.base, "test-key"),
+            PodSpec::new("stuck", "img"),
+            secrets.clone(),
+        );
+        let sup = Supervisor::new();
+        host.up(&sup, &|_| {}).unwrap();
+        assert!(matches!(
+            stop_pod(&sup, "p7"),
+            Err(RunpodError::Http { status: 502, .. })
+        ));
+        assert!(running_pods().iter().any(|p| p.pod_id == "p7"));
+        running().lock().unwrap().retain(|(_, id, _)| id != "p7");
         let _ = std::fs::remove_file(&secrets);
     }
 

@@ -7,6 +7,8 @@ name: Release
 # Runs only for a version tag (v1.2.3) or by hand; never on
 # ordinary pushes. Started by hand it is a dry run: it builds the installers
 # and keeps them as workflow artefacts, without signing or publishing.
+# Either way it first runs CI (ci.yml) on the same commit, and nothing is
+# built, signed or published unless CI passed.
 #
 # Signing and notarisation use these repository secrets when they are set
 # (docs/install.md); without them the artefacts are unsigned:
@@ -24,22 +26,35 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI
+    # Gets no secrets: none are passed to the called workflow.
+    uses: ./.github/workflows/ci.yml
+
   macos:
     name: macOS DMG
+    needs: ci
     runs-on: macos-latest
     env:
       HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master as of 2026-11-14
         with:
           toolchain: "1.97.0"
+      # Writes THIRD-PARTY-NOTICES.txt; the version is the one in packaging/tools.env.
+      - name: cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
+      # Before the certificate is imported: this runs FFmpeg's own configure
+      # and make. build-dmg.sh then finds the build in target/ffmpeg.
+      - name: Build FFmpeg (LGPL, bundled in the DMG)
+        run: packaging/ffmpeg/build-ffmpeg.sh macos target/ffmpeg
       - name: Import the signing certificate
         if: github.event_name == 'push' && env.HAS_CERT == 'true'
         env:
@@ -68,21 +83,25 @@ jobs:
           packaging/macos/build-dmg.sh
       - name: Check that the bundled Python loads user-installed extensions
         run: packaging/macos/check-library-validation.sh dist/*.dmg
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-macos
           path: dist/*.dmg
 
   windows:
     name: Windows setup and MSI
+    needs: ci
     runs-on: windows-latest
     env:
       HAS_CERT: ${{ secrets.WINDOWS_CERTIFICATE_PFX != '' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master as of 2026-11-14
         with:
           toolchain: "1.97.0"
+      # Writes THIRD-PARTY-NOTICES.txt; the version is the one in packaging/tools.env.
+      - name: cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
       - name: WiX Toolset
         run: dotnet tool install --global wix --version 5.0.2
       - name: Write the signing certificate
@@ -105,7 +124,7 @@ jobs:
         if: always()
         shell: pwsh
         run: Remove-Item -Force "$env:RUNNER_TEMP\sign.pfx" -ErrorAction SilentlyContinue
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-windows
           path: |
@@ -114,13 +133,17 @@ jobs:
 
   linux:
     name: Linux AppImage (best-effort)
+    needs: ci
     runs-on: ubuntu-22.04
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master as of 2026-11-14
         with:
           toolchain: "1.97.0"
+      # Writes THIRD-PARTY-NOTICES.txt; the version is the one in packaging/tools.env.
+      - name: cargo-about
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
       - name: Linux headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev librsvg2-bin
       - name: Build the AppImage
@@ -129,7 +152,7 @@ jobs:
         run: |
           export LSR_VERSION="${LSR_VERSION#v}"
           packaging/linux/build-appimage.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-linux
           path: dist/*.AppImage
@@ -138,11 +161,14 @@ jobs:
     name: Draft release
     # Tags only; a run started by hand stops at the artefacts above.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [macos, windows, linux]
+    needs: [ci, macos, windows, linux]
     # The Linux job is best-effort: publish without it if it failed.
     runs-on: ubuntu-latest
+    # The only job that writes: it creates the draft release.
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: installer-*

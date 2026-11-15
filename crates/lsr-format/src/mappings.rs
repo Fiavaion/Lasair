@@ -38,7 +38,8 @@ use lsr_core::graph::NodeId;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
 use crate::network::{
-    check_format, invalid, only_keys, required_str, required_u64, string, table_like, tables,
+    check_format, invalid, only_keys, required_id, required_str, required_u64, string, table_like,
+    tables,
 };
 use crate::{FORMAT, FormatError};
 
@@ -528,6 +529,8 @@ pub fn mappings_from_str(source: &str) -> Result<Mappings, FormatError> {
         }
     }
     let mut mappings: Vec<Mapping> = Vec::new();
+    // By set, not by scanning the list: a long file loads in linear time.
+    let mut ids = std::collections::BTreeSet::new();
     for (i, t) in tables(root.get("mapping"), "mapping")?
         .into_iter()
         .enumerate()
@@ -540,9 +543,9 @@ pub fn mappings_from_str(source: &str) -> Result<Mappings, FormatError> {
             ],
             &at,
         )?;
-        let id = required_u64(t, "id", &at)?;
+        let id = required_id(t, "id", &at)?;
         let at = format!("mapping {id}");
-        if mappings.iter().any(|m| m.id == id) {
+        if !ids.insert(id) {
             return Err(invalid(format!("{at}: the ID is used twice")));
         }
         let source = read_source(

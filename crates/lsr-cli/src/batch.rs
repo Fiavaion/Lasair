@@ -442,6 +442,8 @@ fn summary(r: &Report) -> String {
 
 /// `lasair batch status`.
 fn status(dir: &Path, only: Option<&str>) -> Result<()> {
+    // A folder that is not a project (a typo) is an error, not "no wedges".
+    lsr_format::load(dir)?;
     let names = match only {
         Some(n) => vec![n.to_owned()],
         None => lsr_format::batch::list_wedges(dir)?,

@@ -467,10 +467,14 @@ fn axis(t: &dyn TableLike, i: usize) -> Result<Axis, FormatError> {
                 .get("from")
                 .and_then(Item::as_integer)
                 .ok_or_else(|| invalid(format!("{rat}: `from` must be a whole number")))?;
-            AxisValues::Seeds {
-                from,
-                count: count(r, "count", &rat, MAX_ITEMS as u64)?,
+            let count = count(r, "count", &rat, MAX_ITEMS as u64)?;
+            // The last seed must be a whole number too.
+            if from.checked_add(i64::from(count.max(1) - 1)).is_none() {
+                return Err(invalid(format!(
+                    "{rat}: `from` + `count` is past the largest whole number"
+                )));
             }
+            AxisValues::Seeds { from, count }
         }
     };
     if values.is_empty() {

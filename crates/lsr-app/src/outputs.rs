@@ -6,27 +6,61 @@
 //! node's parameters (`slices` is rewritten in its canonical text), so it
 //! is undoable and saved; the mapping itself happens in the node's cook.
 //!
+//! Without a mouse: Tab to the preview, Space / Shift+Space select the
+//! next / previous point (warp, or mask with Edit mask on), the arrows
+//! move it 1% of the output (Shift: 0.1%). Presses less than
+//! [`KEY_BURST`] apart are one undo step, as one drag is.
+//!
 //! 10-bit/HDR: eframe gives every window the same 8-bit surface format
 //! (`egui_wgpu::preferred_framebuffer_format`), so outputs are 8-bit for
 //! now (`docs/outputs.md`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_gpu::engine::Engine;
 use lsr_gpu::output::{MAX_GRID, MAX_MASK_POINTS, OutputMap, Pattern, Slice, Warp};
 use lsr_ops_cmp::window::TYPE_ID;
 use serde_json::{Value, json};
 
+use crate::theme::Theme;
 use crate::viewer::{Mode, TextureViewer};
 
 /// Handle radius in the preview, in points.
 const HANDLE: f32 = 5.0;
-const SELECTED: Color32 = Color32::from_rgb(255, 200, 40);
-const OTHER: Color32 = Color32::from_rgb(120, 160, 220);
-const MASK: Color32 = Color32::from_rgb(240, 90, 160);
+/// An arrow key moves a point this far (in output units, 0 to 1); with
+/// Shift, the fine step.
+const KEY_STEP: f32 = 0.01;
+const KEY_STEP_FINE: f32 = 0.001;
+/// Arrow presses closer together than this are one undo step.
+const KEY_BURST: Duration = Duration::from_millis(600);
+
+/// Point `p` moved one key step in `dir`, kept in the range a drag can
+/// reach.
+fn key_move(p: [f32; 2], dir: Vec2, fine: bool) -> [f32; 2] {
+    let step = if fine { KEY_STEP_FINE } else { KEY_STEP };
+    [
+        (p[0] + dir.x * step).clamp(-0.5, 1.5),
+        (p[1] + dir.y * step).clamp(-0.5, 1.5),
+    ]
+}
+
+/// The point after (or with `back`, before) `i` of `len`, wrapping round.
+fn cycle(i: usize, len: usize, back: bool) -> usize {
+    match len {
+        0 => 0,
+        _ if back => (i + len - 1) % len,
+        _ => (i + 1) % len,
+    }
+}
+
+/// Whether arrow presses are still one burst `now`, the last at `last`.
+fn in_burst(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.duration_since(t) < KEY_BURST)
+}
 
 #[derive(Debug)]
 struct Output {
@@ -75,6 +109,11 @@ pub struct OutputsPanel {
     edit_mask: bool,
     /// The point being dragged in the preview.
     drag: Option<usize>,
+    /// The point the keyboard moves (warp, or mask in mask mode).
+    key_point: usize,
+    /// When an arrow last moved it: presses within [`KEY_BURST`] are one
+    /// undo step.
+    key_moved: Option<Instant>,
     message: Option<String>,
 }
 
@@ -267,6 +306,7 @@ impl OutputsPanel {
                     self.selected = Some(*id);
                     self.slice = 0;
                     self.drag = None;
+                    self.key_point = 0;
                 }
             }
         });
@@ -298,7 +338,14 @@ impl OutputsPanel {
         if changed {
             self.set(engine, node, "slices", json!(map.to_text()));
         }
-        if !ui.input(|i| i.pointer.any_down()) {
+        // A drag, or a burst of arrow presses, is one undo step.
+        let bursting = in_burst(self.key_moved, Instant::now());
+        if bursting {
+            ui.ctx().request_repaint_after(KEY_BURST);
+        } else {
+            self.key_moved = None;
+        }
+        if !ui.input(|i| i.pointer.any_down()) && !bursting {
             engine.seal_history();
         }
     }
@@ -541,8 +588,9 @@ impl OutputsPanel {
             vec2(avail.x, avail.x / aspect)
         };
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let theme = Theme::of(ui);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::BLACK);
+        painter.rect_filled(rect, 0.0, theme.preview_bg);
         if let Some(tex) = self.outputs.get(&node).and_then(|o| o.viewer.texture_id) {
             painter.image(
                 tex,
@@ -558,8 +606,15 @@ impl OutputsPanel {
                 ((q.y - rect.min.y) / rect.height()).clamp(-0.5, 1.5),
             ]
         };
+        let handle = |p: Pos2, colour: Color32| {
+            painter.circle(p, HANDLE, colour, Stroke::new(1.0, theme.warp_outline));
+        };
         for (k, s) in map.slices.iter().enumerate() {
-            let colour = if k == self.slice { SELECTED } else { OTHER };
+            let colour = if k == self.slice {
+                theme.warp_selected
+            } else {
+                theme.warp_other
+            };
             let pts = s.control_points();
             let [cols, rows] = [s.grid[0] as usize, s.grid[1] as usize];
             let stroke = Stroke::new(if k == self.slice { 1.5 } else { 1.0 }, colour);
@@ -573,17 +628,17 @@ impl OutputsPanel {
                         painter.line_segment([p, to_screen(pts[(j + 1) * cols + i])], stroke);
                     }
                     if k == self.slice && !self.edit_mask {
-                        painter.circle_filled(p, HANDLE, colour);
+                        handle(p, colour);
                     }
                 }
             }
             if !s.mask.is_empty() {
                 let mut ring: Vec<Pos2> = s.mask.iter().map(|p| to_screen(*p)).collect();
                 ring.push(ring[0]);
-                painter.line(ring, Stroke::new(1.5, MASK));
+                painter.line(ring, Stroke::new(1.5, theme.warp_mask));
                 if k == self.slice && self.edit_mask {
                     for p in &s.mask {
-                        painter.circle_filled(to_screen(*p), HANDLE, MASK);
+                        handle(to_screen(*p), theme.warp_mask);
                     }
                 }
             }
@@ -629,10 +684,15 @@ impl OutputsPanel {
         if resp.drag_stopped() {
             self.drag = None;
         }
+        changed |= self.keyboard(ui, &resp, &painter, rect, theme, s);
         if self.edit_mask
             && let Some(q) = resp.interact_pointer_pos()
         {
-            if resp.clicked() && nearest(&s.mask, q).is_none() && s.mask.len() < MAX_MASK_POINTS {
+            // A pointer click only: Space on the focused preview is not one.
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && nearest(&s.mask, q).is_none()
+                && s.mask.len() < MAX_MASK_POINTS
+            {
                 if s.mask.is_empty() {
                     s.mask = bounds(&s.control_points());
                 } else {
@@ -649,6 +709,105 @@ impl OutputsPanel {
             }
         }
         changed
+    }
+
+    /// Keys on the focused preview: Space / Shift+Space choose a point of
+    /// the selected slice (its mask's in mask mode), the arrows move it.
+    /// True when a point moved.
+    fn keyboard(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        painter: &egui::Painter,
+        rect: Rect,
+        theme: &Theme,
+        s: &mut Slice,
+    ) -> bool {
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::accesskit::Role::Canvas,
+                true,
+                "Output preview: Space chooses a point, the arrows move it",
+            )
+        });
+        if !resp.has_focus() {
+            return false;
+        }
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                    tab: false,
+                },
+            );
+        });
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            0.0,
+            Stroke::new(2.0, theme.selection),
+            egui::StrokeKind::Inside,
+        );
+        let (arrow, shift, next) = ui.input(|i| {
+            let arrow = [
+                (Key::ArrowLeft, Vec2::LEFT),
+                (Key::ArrowRight, Vec2::RIGHT),
+                (Key::ArrowUp, Vec2::UP),
+                (Key::ArrowDown, Vec2::DOWN),
+            ]
+            .into_iter()
+            .find(|(k, _)| i.key_pressed(*k))
+            .map(|(_, d)| d);
+            (arrow, i.modifiers.shift, i.key_pressed(Key::Space))
+        });
+        let mut pts = if self.edit_mask {
+            s.mask.clone()
+        } else {
+            s.control_points()
+        };
+        let hint = if pts.is_empty() {
+            "No mask yet: New mask makes one".to_owned()
+        } else {
+            self.key_point = self.key_point.min(pts.len() - 1);
+            if next {
+                self.key_point = cycle(self.key_point, pts.len(), shift);
+            }
+            let k = self.key_point;
+            if let Some(dir) = arrow {
+                pts[k] = key_move(pts[k], dir, shift);
+                self.key_moved = Some(Instant::now());
+            }
+            let p = rect.min + vec2(pts[k][0] * rect.width(), pts[k][1] * rect.height());
+            painter.circle_stroke(p, HANDLE + 3.0, Stroke::new(2.0, theme.warp_focus));
+            painter.circle_stroke(p, HANDLE + 5.0, Stroke::new(1.0, theme.warp_outline));
+            format!(
+                "Point {} of {} ({:.3}, {:.3}) · Space next · arrows move · Shift fine",
+                k + 1,
+                pts.len(),
+                pts[k][0],
+                pts[k][1]
+            )
+        };
+        let galley =
+            painter.layout_no_wrap(hint, egui::FontId::proportional(12.0), theme.hint_text);
+        let at = rect.left_bottom() + vec2(8.0, -8.0 - galley.size().y);
+        painter.rect_filled(
+            Rect::from_min_size(at, galley.size()).expand(4.0),
+            3.0,
+            theme.hint_bg,
+        );
+        painter.galley(at, galley, theme.hint_text);
+        if arrow.is_none() || pts.is_empty() {
+            return false;
+        }
+        if self.edit_mask {
+            s.mask = pts;
+        } else {
+            s.points = Some(pts);
+        }
+        true
     }
 }
 
@@ -717,6 +876,27 @@ fn bounds(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_move_points_in_steps_and_cycle() {
+        let p = key_move([0.5, 0.5], Vec2::RIGHT, false);
+        assert!((p[0] - 0.51).abs() < 1e-6 && p[1] == 0.5, "{p:?}");
+        let p = key_move([0.5, 0.5], Vec2::UP, true);
+        assert!((p[1] - 0.499).abs() < 1e-6 && p[0] == 0.5, "{p:?}");
+        // As far as a drag reaches, no further.
+        assert_eq!(
+            key_move([1.5, -0.5], Vec2::new(1.0, -1.0), false),
+            [1.5, -0.5]
+        );
+        assert_eq!(cycle(0, 4, false), 1);
+        assert_eq!(cycle(3, 4, false), 0);
+        assert_eq!(cycle(0, 4, true), 3);
+        assert_eq!(cycle(0, 0, false), 0);
+        let now = Instant::now();
+        assert!(!in_burst(None, now));
+        assert!(in_burst(Some(now), now + KEY_BURST / 2));
+        assert!(!in_burst(Some(now), now + KEY_BURST));
+    }
 
     #[test]
     fn warp_switches_keep_valid_grids() {

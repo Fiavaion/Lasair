@@ -1,8 +1,10 @@
 # Accessibility
 
-Lasair can be used without a mouse, at any interface size, and with colour-blind-safe wire
-colours. View > Accessibility shows the scale, the wire legend and the keys below. The same keys
-work on Windows and macOS (Ctrl on Windows and Linux is Cmd on macOS).
+Lasair works at any interface size, in a dark or a light theme, with colour-blind-safe wire
+colours, and the Patch canvas and the output mapping editor can be used without a mouse (what
+still needs one is listed under [Still needs a mouse](#still-needs-a-mouse)). View >
+Accessibility shows the scale, the wire legend and the keys below. The same keys work on Windows
+and macOS (Ctrl on Windows and Linux is Cmd on macOS).
 
 ## Interface scale
 
@@ -37,15 +39,19 @@ sockets are not tab stops, so Tab leaves the canvas in one press.
 
 | Keys | What they do |
 |---|---|
-| Arrows | Select the nearest node that way (nodes within 45° first). With nothing selected, start from the centre |
-| Shift+arrows | Move the selection 20 units (Shift+Ctrl/Cmd+arrows: 100). Each press is one undo step |
+| Arrows | Select the nearest node or comment that way (within 45° first; a comment counts from the middle of its title bar). With nothing selected, start from the centre |
+| Shift+arrows | Move the selected nodes 20 units (Shift+Ctrl/Cmd+arrows: 100); on a selected comment, move it with the nodes inside it. Each press is one undo step |
 | W | Start a wire from the selected node's first output; W again picks the next output |
 | then arrows | Choose the node to wire to (it is outlined, the wire is previewed) |
 | then I | Cycle the target's inputs (inputs of the wire's type first, free ones before connected ones) |
 | then Enter | Connect; the target becomes the selection, so W, arrows, Enter chain a patch |
 | then Esc | Cancel the wire |
+| D | Show the selected node's first wire (inputs first, in the operator's order, then outputs); D again shows the next |
+| then Delete, Backspace or Enter | Disconnect the wire shown (one undo step, as right-clicking the input) |
+| then Esc | Cancel |
+| Enter (on a comment) | Edit its text (the first line is the title); Ctrl/Cmd+Enter keeps it, Esc cancels, Tab reaches OK and Cancel; focus returns to the canvas |
 | N | Add an operator at the centre (type to search, Enter adds, Esc closes); focus returns to the canvas |
-| Delete / Backspace | Delete the selection |
+| Delete / Backspace | Delete the selection (nodes, or the selected comment) |
 | Ctrl/Cmd+A, Ctrl/Cmd+D | Select all, duplicate |
 | Ctrl/Cmd+C, X, V | Copy, cut, paste |
 | C | Put the selection in a comment box |
@@ -54,6 +60,63 @@ sockets are not tab stops, so Tab leaves the canvas in one press.
 
 The parameter panel is ordinary controls: Tab to a field and type, or use the arrows on a focused
 slider.
+
+### Output mapping editor
+
+In the Outputs tab, Tab to the preview: a ring shows it has focus and a line at its foot names
+the point.
+
+| Keys | What they do |
+|---|---|
+| Space / Shift+Space | Select the next / previous point of the selected slice: its warp points, or its mask points with Edit mask on |
+| Arrows | Move the point 1% of the output (with Shift: 0.1%). Presses less than 0.6 s apart are one undo step, as one drag is |
+
+### Still needs a mouse
+
+- Resizing a comment box (drag its corner).
+- Adding and removing mask points (click, right-click); moving them works with the keys above.
+- Box selection (Ctrl/Cmd+A selects everything, the arrows one node at a time).
+- Binding a parameter by dropping a SIG output on it.
+- The overview in the canvas corner (F frames the whole patch instead).
+
+## Scrolling and zooming the canvas
+
+| Input | What it does |
+|---|---|
+| Two-finger scroll on a trackpad | Pan |
+| Pinch | Zoom about the pointer |
+| Mouse wheel | Zoom about the pointer |
+| Shift + mouse wheel, or a sideways wheel tilt | Pan sideways |
+| Ctrl/Cmd + scroll (wheel or trackpad) | Zoom about the pointer |
+| Drag the background (left or middle button) | Pan |
+
+macOS tells a trackpad from a wheel. Windows reports a precision touchpad's two-finger scroll as
+wheel steps, so on Windows a touchpad scroll zooms like a wheel, and its pinch arrives as Ctrl +
+wheel and zooms. Linux trackpads that report pixel deltas pan.
+
+## Screen readers
+
+The Patch canvas reports itself to screen readers (through AccessKit: Narrator and NVDA on
+Windows, VoiceOver on macOS) as a list box, "Patch, *n* nodes". Each node on screen is an option
+in it, read as its name, operator, wires in and out, then any error, capability warning and
+status, for example "blur1, Blur, 0 wires in, 1 wire out. Error: …"; each comment is read as
+"Comment: " and its title. The selected node or comment is marked selected and is the list's
+active item, so moving with the arrows is announced. Nodes scrolled off the canvas are not in the
+list; selecting one with the arrows brings it on screen. The output preview is read as "Output
+preview" with its keys. Nothing is built for screen readers while none is running.
+
+## Errors
+
+A node in error has a red outline and a "!" mark on its header (at far zoom, at its corner), so
+the error does not rely on colour. Hovering the node shows "Error: " and the message, and screen
+readers read it. A node whose operator runs in a reduced form on this machine already carries a
+"! *flag*" badge above it.
+
+## Light and dark
+
+The canvas, nodes, comments and the output editor's handles follow the interface's dark or light
+mode, from one set of named colours (`crates/lsr-app/src/theme.rs`). Every text colour there is
+tested against the fill it is drawn on for at least 4.5:1 contrast in both sets.
 
 ## Wire colours
 
@@ -71,8 +134,12 @@ cue: each type has its own socket shape, socket tooltips name the type, and View
 | Material | vermillion `#D55E00` | hexagon | MAT |
 | Composition | grey `#BBBBBB` | ring | CMP |
 
+The colours are the same in the light theme, where each wire and socket also gets a dark casing
+so it stands out from the light canvas.
+
 `crates/lsr-app/src/wires.rs` tests the palette: with the Machado, Oliveira & Fernandes (2009)
 simulation at full severity, every pair stays at least 15 ΔE\*ab apart in normal vision and under
-each dichromacy (the closest pair is yellow and orange under deuteranopia, 17), every colour has
-at least 3:1 contrast against the dark canvas, and labels have at least 4.5:1 on their wire.
+each dichromacy (the closest pair is yellow and orange under deuteranopia, 17).
+`crates/lsr-app/src/theme.rs` tests that every wire (or, in the light theme, its casing) has at
+least 3:1 contrast against the canvas and that labels have at least 4.5:1 on their wire.
 Feedback inputs keep their extra ring, and channel bindings and feedback wires stay dashed.

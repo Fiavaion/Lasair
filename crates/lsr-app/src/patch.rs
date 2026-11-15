@@ -15,17 +15,25 @@
 //!   duplicates it. Each of these is one undo step.
 //!
 //! Without a mouse (docs/accessibility.md): Tab moves keyboard focus to the
-//! canvas (a ring shows it). Then the arrows select the nearest node in
-//! that direction; Shift+arrows move the selection (Shift+Ctrl/Cmd+arrows
-//! further); W starts a wire from the selected node's output (W again picks
-//! the next output), the arrows choose the node to wire to, I its input,
-//! Enter connects and Esc cancels; N adds an operator at the centre; Delete
-//! removes the selection; F frames the patch. Nodes and sockets are not tab
-//! stops, so Tab leaves the canvas in one press.
+//! canvas (a ring shows it). Then the arrows select the nearest node or
+//! comment in that direction; Shift+arrows move the selection
+//! (Shift+Ctrl/Cmd+arrows further); W starts a wire from the selected
+//! node's output (W again picks the next output), the arrows choose the
+//! node to wire to, I its input, Enter connects and Esc cancels; D steps
+//! through the selected node's wires and Delete disconnects the one shown;
+//! Enter edits the selected comment's text; N adds an operator at the
+//! centre; Delete removes the selection; F frames the patch. Nodes and
+//! sockets are not tab stops, so Tab leaves the canvas in one press.
+//!
+//! Screen readers: the canvas is a list box and each visible node and
+//! comment an option in it (name, operator, wires in and out, any error),
+//! built only while AccessKit is active; the selected item is the active
+//! descendant, so moving with the arrows is announced.
 //!
 //! Wire colours are colour-blind safe and each wire type has its own socket
 //! shape (`crate::wires`); the View > Accessibility window can also label
-//! every wire with its type.
+//! every wire with its type. A node in error has a "!" mark as well as its
+//! red outline. Colours come from `crate::theme` (dark or light).
 //!
 //! Drawing reads the engine immutably and queues edits, which are applied
 //! after the frame's layout as undo steps.
@@ -35,7 +43,8 @@ use std::time::{Duration, Instant};
 
 use egui::epaint::CubicBezierShape;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, accesskit,
 };
 use lsr_core::PlatformInfo;
 use lsr_core::fragment::Fragment;
@@ -44,6 +53,7 @@ use lsr_core::registry::{OpFamily, OperatorSchema, Registry, WireType};
 use lsr_gpu::engine::Engine;
 
 use crate::canvas::{View, paint_grid};
+use crate::theme::Theme;
 use crate::wires;
 
 pub const NODE_W: f32 = 150.0;
@@ -86,15 +96,155 @@ fn node_centre(net: &Network, reg: &Registry, id: NodeId) -> Option<Pos2> {
     Some(Pos2::new(n.pos[0], n.pos[1]) + size * 0.5)
 }
 
-/// The node whose centre is nearest `from` in direction `dir` (a unit
-/// vector), favouring nodes near the line: the distance along it plus
-/// twice the distance across. Nodes within 45° of the direction come
-/// first; when there are none, any node ahead.
-pub fn nearest_in_direction(
+/// Something the arrows select: a node, or a comment by its title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Item {
+    Node(NodeId),
+    Comment(CommentId),
+}
+
+/// Where the arrows measure a comment from: the middle of its title bar.
+fn comment_anchor(c: &Comment) -> Pos2 {
+    Pos2::new(c.pos[0] + c.size[0] * 0.5, c.pos[1] + COMMENT_HEADER * 0.5)
+}
+
+/// Every node and comment with the point the arrows measure it from.
+fn items<'a>(net: &'a Network, reg: &'a Registry) -> impl Iterator<Item = (Item, Pos2)> + 'a {
+    net.nodes()
+        .filter_map(|n| Some((Item::Node(n.id), node_centre(net, reg, n.id)?)))
+        .chain(
+            net.comments()
+                .map(|c| (Item::Comment(c.id), comment_anchor(c))),
+        )
+}
+
+/// The wires at `node`, in the order D steps through them: its inputs in
+/// the operator's input order, then its outputs in output order (each by
+/// the node and input it feeds).
+pub fn connections(net: &Network, reg: &Registry, node: NodeId) -> Vec<Wire> {
+    let Some(schema) = net.node(node).and_then(|n| reg.get(&n.type_id)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<Wire> = schema
+        .inputs
+        .iter()
+        .filter_map(|s| {
+            net.inputs_of(node)
+                .find(|(name, _)| *name == s.name)
+                .map(|(_, src)| Wire::new(src.clone(), Endpoint::new(node, s.name.clone())))
+        })
+        .collect();
+    let mut from: Vec<(usize, Wire)> = net
+        .wires()
+        .filter(|w| w.from.node == node)
+        .map(|w| {
+            let i = schema
+                .outputs
+                .iter()
+                .position(|s| s.name == w.from.socket)
+                .unwrap_or(usize::MAX);
+            (i, w)
+        })
+        .collect();
+    from.sort();
+    out.extend(from.into_iter().map(|(_, w)| w));
+    out
+}
+
+/// The wire after `current` in `list` (the first when `current` is not in
+/// it), wrapping round; `None` for no wires.
+pub fn next_connection(list: &[Wire], current: Option<&Wire>) -> Option<Wire> {
+    let next = match current.and_then(|c| list.iter().position(|w| w == c)) {
+        Some(i) => (i + 1) % list.len(),
+        None => 0,
+    };
+    list.get(next).cloned()
+}
+
+/// What a screen reader says for a node: its name, operator, how many
+/// wires come in and go out, then its error, warning and status line, if
+/// any.
+pub fn node_label(
+    name: &str,
+    operator: &str,
+    wires_in: usize,
+    wires_out: usize,
+    error: Option<&str>,
+    warning: Option<&str>,
+    status: Option<&str>,
+) -> String {
+    let wires = |n: usize| if n == 1 { "wire" } else { "wires" };
+    let mut s = format!(
+        "{name}, {operator}, {wires_in} {} in, {wires_out} {} out",
+        wires(wires_in),
+        wires(wires_out)
+    );
+    if let Some(e) = error {
+        s.push_str(". Error: ");
+        s.push_str(e);
+    }
+    if let Some(w) = warning {
+        s.push_str(". Warning: ");
+        s.push_str(w);
+    }
+    if let Some(st) = status.filter(|st| !st.is_empty()) {
+        s.push_str(". ");
+        s.push_str(st);
+    }
+    s
+}
+
+/// Nodes wholly inside `area` (canvas units): they move with a comment.
+fn contained(net: &Network, reg: &Registry, area: Rect) -> BTreeSet<NodeId> {
+    net.nodes()
+        .filter(|n| {
+            reg.get(&n.type_id).is_some_and(|s| {
+                area.contains_rect(Rect::from_min_size(
+                    Pos2::new(n.pos[0], n.pos[1]),
+                    node_size(s),
+                ))
+            })
+        })
+        .map(|n| n.id)
+        .collect()
+}
+
+/// The edits that move comment `c` and the `inside` nodes by `offset`.
+fn comment_move(net: &Network, c: &Comment, offset: Vec2, inside: &BTreeSet<NodeId>) -> Vec<Edit> {
+    let mut edits: Vec<Edit> = inside
+        .iter()
+        .filter_map(|id| net.node(*id))
+        .map(|n| Edit::Move {
+            node: n.id,
+            pos: [(n.pos[0] + offset.x).round(), (n.pos[1] + offset.y).round()],
+        })
+        .collect();
+    let mut comment = c.clone();
+    comment.pos = [(c.pos[0] + offset.x).round(), (c.pos[1] + offset.y).round()];
+    edits.push(Edit::UpdateComment { comment });
+    edits
+}
+
+/// Whether `wire` is still in the network.
+fn wire_exists(net: &Network, wire: &Wire) -> bool {
+    net.inputs_of(wire.to.node)
+        .any(|(name, src)| name == wire.to.socket && *src == wire.from)
+}
+
+/// What a screen reader says for a comment: "Comment: " and its title.
+fn comment_label(text: &str) -> String {
+    format!("Comment: {}", text.lines().next().unwrap_or(""))
+}
+
+/// The item whose centre is nearest `from` in direction `dir` (a unit
+/// vector), favouring items near the line: the distance along it plus
+/// twice the distance across. Items within 45° of the direction come
+/// first; when there are none, any item ahead.
+pub fn nearest_in_direction<T: Copy>(
     from: Pos2,
     dir: Vec2,
-    nodes: impl IntoIterator<Item = (NodeId, Pos2)>,
-) -> Option<NodeId> {
+    nodes: impl IntoIterator<Item = (T, Pos2)>,
+) -> Option<T> {
     // (in the cone, score): the cone sorts first.
     nodes
         .into_iter()
@@ -148,17 +298,11 @@ struct KeyWire {
     input: usize,
 }
 
-fn family_colour(f: OpFamily) -> Color32 {
-    match f {
-        OpFamily::Img => Color32::from_rgb(92, 64, 140),
-        OpFamily::Sig => Color32::from_rgb(48, 110, 72),
-        OpFamily::Pnt => Color32::from_rgb(40, 90, 140),
-        OpFamily::Msh => Color32::from_rgb(40, 110, 120),
-        OpFamily::Mat => Color32::from_rgb(130, 60, 60),
-        OpFamily::Dat => Color32::from_rgb(120, 100, 40),
-        OpFamily::Cmp => Color32::from_rgb(80, 80, 80),
-        OpFamily::Ai => Color32::from_rgb(140, 70, 110),
-    }
+/// A wire chosen with D to disconnect: one of `node`'s [`connections`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeyUnplug {
+    node: NodeId,
+    wire: Wire,
 }
 
 /// Matches operators against a search query: every word must appear in the
@@ -262,12 +406,13 @@ struct CommentEdit {
     /// Screen position of the editor.
     at: Pos2,
     focus: bool,
+    /// Opened with Enter on the focused canvas: focus returns there after.
+    from_keyboard: bool,
 }
 
 /// Height of a comment's title bar, in canvas units.
 const COMMENT_HEADER: f32 = 26.0;
 const MIN_COMMENT: Vec2 = Vec2::new(80.0, 40.0);
-const COMMENT_FILL: Color32 = Color32::from_rgba_premultiplied(30, 36, 46, 70);
 
 /// The allow-list items for the pasted copies (`new`, in the fragment's
 /// order) of fragment nodes whose Python, exactly as copied, is already
@@ -333,6 +478,7 @@ pub struct PatchEditor {
     /// Draw each wire's type at its middle (a per-user setting).
     pub wire_labels: bool,
     key_wire: Option<KeyWire>,
+    key_unplug: Option<KeyUnplug>,
 }
 
 impl PatchEditor {
@@ -447,13 +593,14 @@ impl PatchEditor {
                     egui::EventFilter {
                         horizontal_arrows: true,
                         vertical_arrows: true,
-                        escape: self.key_wire.is_some(),
+                        escape: self.key_wire.is_some() || self.key_unplug.is_some(),
                         tab: false,
                     },
                 );
             });
         } else {
             self.key_wire = None;
+            self.key_unplug = None;
         }
         let typing = ui.ctx().text_edit_focused();
         let frame_key = (bg.hovered() || focused)
@@ -479,8 +626,29 @@ impl PatchEditor {
                 self.selected = self.selection.iter().next_back().copied();
             }
         }
+        let theme = Theme::of(ui);
         let painter = ui.painter_at(rect);
         paint_grid(ui, &painter, rect, origin, self.view);
+        // Screen readers: the canvas is a list box of its nodes and
+        // comments. Nothing is built unless AccessKit is active (`ak`).
+        let count = engine.network().len();
+        let ak = ui
+            .ctx()
+            .accesskit_node_builder(bg.id, |n| {
+                n.set_role(accesskit::Role::ListBox);
+                n.set_label(format!("Patch, {count} nodes"));
+            })
+            .is_some();
+        // With AccessKit on, nodes, comments and sockets are hit-tested in
+        // a child whose accessibility parent is the canvas, so they are its
+        // options. Without it, in `ui` itself (no child Ui each frame).
+        let child;
+        let items_ui: &Ui = if ak {
+            child = ui.new_child(UiBuilder::new().max_rect(rect).accessibility_parent(bg.id));
+            &child
+        } else {
+            ui
+        };
         let view = self.view;
         let zoom = view.zoom;
         let to_screen = |p: Pos2| view.to_screen(origin, p);
@@ -489,6 +657,13 @@ impl PatchEditor {
         let mut pending: Vec<(String, Vec<Edit>)> = Vec::new();
         let net = engine.network();
         let reg = engine.registry();
+        // Wires out of each node, for the accessible labels.
+        let mut wires_out: std::collections::BTreeMap<NodeId, usize> = Default::default();
+        if ak {
+            for w in net.wires() {
+                *wires_out.entry(w.from.node).or_default() += 1;
+            }
+        }
 
         // Snapshot of the nodes being dragged (the closure must not borrow
         // self): the whole selection when dragging a selected node.
@@ -543,12 +718,12 @@ impl PatchEditor {
             }
             let selected = self.selected_comment == Some(c.id);
             let stroke = if selected {
-                Stroke::new(2.0, ui.visuals().selection.stroke.color)
+                Stroke::new(2.0, theme.selection)
             } else {
-                Stroke::new(1.0, Color32::from_white_alpha(40))
+                Stroke::new(1.0, theme.comment_border)
             };
             let r = (6.0 * zoom).clamp(1.0, 10.0);
-            painter.rect(screen, r, COMMENT_FILL, stroke, StrokeKind::Inside);
+            painter.rect(screen, r, theme.comment_body, stroke, StrokeKind::Inside);
             let header = Rect::from_min_size(
                 screen.min,
                 Vec2::new(screen.width(), (COMMENT_HEADER * zoom).min(screen.height())),
@@ -561,7 +736,7 @@ impl PatchEditor {
                     sw: 0,
                     se: 0,
                 },
-                Color32::from_white_alpha(14),
+                theme.comment_header,
             );
             if zoom > 0.2 {
                 let clip = painter.with_clip_rect(screen.shrink(2.0));
@@ -571,7 +746,7 @@ impl PatchEditor {
                     Align2::LEFT_CENTER,
                     lines.next().unwrap_or(""),
                     FontId::proportional(14.0 * zoom),
-                    Color32::from_gray(220),
+                    theme.comment_text,
                 );
                 let body: Vec<&str> = lines.collect();
                 if !body.is_empty() && zoom > LOD_ZOOM {
@@ -580,24 +755,27 @@ impl PatchEditor {
                         Align2::LEFT_TOP,
                         body.join("\n"),
                         FontId::proportional(11.0 * zoom),
-                        ui.visuals().weak_text_color(),
+                        theme.comment_weak_text,
                     );
                 }
             }
-            let hr = ui.interact(
+            let hr = items_ui.interact(
                 header,
                 Id::unique(("lsr-comment", c.id.0)),
                 Sense::CLICK | Sense::DRAG,
             );
+            if ak {
+                expose(ui, hr.id, screen, selected, || comment_label(&c.text));
+            }
             let grip = Rect::from_min_size(screen.max - Vec2::splat(14.0), Vec2::splat(14.0));
-            let gr = ui.interact(grip, Id::unique(("lsr-comment-size", c.id.0)), Sense::DRAG);
+            let gr = items_ui.interact(grip, Id::unique(("lsr-comment-size", c.id.0)), Sense::DRAG);
             for k in [4.0, 8.0] {
                 painter.line_segment(
                     [
                         Pos2::new(screen.max.x - k, screen.max.y - 2.0),
                         Pos2::new(screen.max.x - 2.0, screen.max.y - k),
                     ],
-                    Stroke::new(1.0, Color32::from_white_alpha(80)),
+                    Stroke::new(1.0, theme.comment_grip),
                 );
             }
             if hr.clicked() || hr.drag_started() {
@@ -613,23 +791,11 @@ impl PatchEditor {
                     text: c.text.clone(),
                     at: header.left_bottom(),
                     focus: true,
+                    from_keyboard: false,
                 });
             }
             if hr.drag_started() {
-                // Nodes wholly inside the box move with it.
-                let area = Rect::from_min_size(pos, size);
-                let contained = net
-                    .nodes()
-                    .filter(|n| {
-                        reg.get(&n.type_id).is_some_and(|s| {
-                            area.contains_rect(Rect::from_min_size(
-                                Pos2::new(n.pos[0], n.pos[1]),
-                                node_size(s),
-                            ))
-                        })
-                    })
-                    .map(|n| n.id)
-                    .collect();
+                let contained = contained(net, reg, Rect::from_min_size(pos, size));
                 self.drag = Some(Drag::Comment {
                     id: c.id,
                     offset: Vec2::ZERO,
@@ -661,21 +827,14 @@ impl PatchEditor {
                 && id == c.id
                 && offset != Vec2::ZERO
             {
-                let mut comment = c.clone();
-                let mut edits = Vec::new();
-                if resize {
+                let edits = if resize {
+                    let mut comment = c.clone();
                     let s = (Vec2::new(c.size[0], c.size[1]) + offset).max(MIN_COMMENT);
                     comment.size = [s.x.round(), s.y.round()];
+                    vec![Edit::UpdateComment { comment }]
                 } else {
-                    comment.pos = [(c.pos[0] + offset.x).round(), (c.pos[1] + offset.y).round()];
-                    for n in contained.iter().filter_map(|id| net.node(*id)) {
-                        edits.push(Edit::Move {
-                            node: n.id,
-                            pos: [(n.pos[0] + offset.x).round(), (n.pos[1] + offset.y).round()],
-                        });
-                    }
-                }
-                edits.push(Edit::UpdateComment { comment });
+                    comment_move(net, c, offset, &contained)
+                };
                 let label = if resize {
                     "resize comment"
                 } else {
@@ -707,9 +866,9 @@ impl PatchEditor {
             let b = to_screen(input_pos(node_pos(to.id).unwrap_or_default(), ii));
             let feedback = ts.inputs.get(ii).is_some_and(|s| s.feedback);
             let kind = fs.outputs.get(oi).map_or(WireType::Img, |s| s.wire);
-            draw_wire(&painter, a, b, wires::colour(kind), zoom, feedback);
+            draw_wire(&painter, a, b, theme.wire(kind), theme, zoom, feedback);
             if self.wire_labels && zoom > 0.6 {
-                wire_label(ui, &painter, a, b, zoom, kind);
+                wire_label(&painter, a, b, zoom, kind, theme);
             }
         }
 
@@ -723,8 +882,8 @@ impl PatchEditor {
                 let a = to_screen(output_pos(node_pos(src.id).unwrap_or_default(), 0));
                 let t =
                     to_screen(node_pos(node.id).unwrap_or_default() + Vec2::new(0.0, HEADER * 0.5));
-                let c = wires::colour(WireType::Sig).gamma_multiply(0.7);
-                draw_wire(&painter, a, t, c, zoom, true);
+                let c = theme.wire(WireType::Sig).gamma_multiply(0.7);
+                draw_wire(&painter, a, t, c, theme, zoom, true);
             }
         }
 
@@ -744,7 +903,7 @@ impl PatchEditor {
             if !held && !rect.intersects(screen.expand(SNAP)) {
                 continue;
             }
-            let resp = ui.interact(
+            let resp = items_ui.interact(
                 screen,
                 Id::unique(("lsr-node", node.id.0)),
                 Sense::CLICK | Sense::DRAG,
@@ -808,17 +967,36 @@ impl PatchEditor {
             let error = engine.error(node.id);
             let selected = self.selection.contains(&node.id);
             let active = self.selected == Some(node.id);
+            if ak {
+                let capability = crate::ai_badges::capability_badge(schema, platform);
+                expose(ui, resp.id, screen, selected, || {
+                    let warning =
+                        capability.map(|(flag, _)| format!("needs {flag} for full quality"));
+                    node_label(
+                        &node.name,
+                        &schema.label,
+                        net.inputs_of(node.id).count(),
+                        wires_out.get(&node.id).copied().unwrap_or(0),
+                        error,
+                        warning.as_deref(),
+                        engine.status(node.id),
+                    )
+                });
+            }
             if zoom < LOD_ZOOM {
                 // Far out: one rect per node, no sockets to hit or draw
                 // (zoom in to wire). Wire drops still find inputs.
-                painter.rect_filled(screen, 1.0, family_colour(schema.family));
+                painter.rect_filled(screen, 1.0, theme.header(schema.family));
                 if selected || error.is_some() {
                     let colour = if error.is_some() {
-                        Color32::from_rgb(230, 70, 70)
+                        theme.error
                     } else {
-                        ui.visuals().selection.stroke.color
+                        theme.selection
                     };
                     painter.rect_stroke(screen, 1.0, Stroke::new(1.5, colour), StrokeKind::Outside);
+                }
+                if error.is_some() {
+                    error_mark(&painter, screen.right_top(), 5.0, theme);
                 }
                 for (i, s) in schema.inputs.iter().enumerate() {
                     input_targets.push((
@@ -831,7 +1009,7 @@ impl PatchEditor {
                 continue;
             }
             let r = CornerRadius::same((6.0 * zoom).clamp(1.0, 12.0) as u8);
-            painter.rect_filled(screen, r, ui.visuals().window_fill);
+            painter.rect_filled(screen, r, theme.node_body);
             let header = Rect::from_min_size(screen.min, Vec2::new(size.x, HEADER * zoom));
             painter.rect_filled(
                 header,
@@ -841,13 +1019,13 @@ impl PatchEditor {
                     sw: 0,
                     se: 0,
                 },
-                family_colour(schema.family),
+                theme.header(schema.family),
             );
             let stroke = match (error.is_some(), selected) {
-                (true, _) => Stroke::new(2.0, Color32::from_rgb(230, 70, 70)),
-                (false, true) if active => Stroke::new(2.5, Color32::WHITE),
-                (false, true) => Stroke::new(2.0, ui.visuals().selection.stroke.color),
-                _ => Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                (true, _) => Stroke::new(2.0, theme.error),
+                (false, true) if active => Stroke::new(2.5, theme.active),
+                (false, true) => Stroke::new(2.0, theme.selection),
+                _ => Stroke::new(1.0, theme.node_border),
             };
             painter.rect_stroke(screen, r, stroke, StrokeKind::Outside);
             {
@@ -856,20 +1034,23 @@ impl PatchEditor {
                     Align2::LEFT_CENTER,
                     &node.name,
                     FontId::proportional(13.0 * zoom),
-                    Color32::WHITE,
+                    theme.header_text,
                 );
                 painter.text(
                     screen.center_bottom() - Vec2::new(0.0, 5.0 * zoom),
                     Align2::CENTER_BOTTOM,
                     &schema.label,
                     FontId::proportional(10.0 * zoom),
-                    ui.visuals().weak_text_color(),
+                    theme.node_weak_text,
                 );
             }
-            if let Some(e) = error
-                && resp.hovered()
-            {
-                resp.on_hover_text(e);
+            if let Some(e) = error {
+                // Not colour alone: a "!" mark on the header too.
+                let at = header.right_center() - Vec2::new(12.0 * zoom, 0.0);
+                error_mark(&painter, at, 7.0 * zoom, theme);
+                if resp.hovered() {
+                    resp.on_hover_text(format!("Error: {e}"));
+                }
             }
             if let Some(cap) = crate::ai_badges::capability_badge(schema, platform) {
                 let id = node.id.0;
@@ -902,7 +1083,7 @@ impl PatchEditor {
                 let c = to_screen(input_pos(pos, i));
                 input_targets.push((c, node.id, s.name.as_str(), s.wire));
                 let hit = Rect::from_center_size(c, Vec2::splat(SNAP));
-                let sr = ui.interact(hit, Id::unique(("lsr-in", node.id.0, i)), Sense::CLICK);
+                let sr = items_ui.interact(hit, Id::unique(("lsr-in", node.id.0, i)), Sense::CLICK);
                 if sr.secondary_clicked()
                     && let Some((_, src)) = net.inputs_of(node.id).find(|(n, _)| *n == s.name)
                 {
@@ -913,9 +1094,9 @@ impl PatchEditor {
                     ));
                 }
                 let r = SOCKET_R * zoom.max(0.5);
-                painter.add(wires::socket(c, r, s.wire));
+                painter.add(wires::socket(c, r, s.wire, theme));
                 if s.feedback {
-                    painter.circle_stroke(c, r + 2.0, Stroke::new(1.0, wires::colour(s.wire)));
+                    painter.circle_stroke(c, r + 2.0, Stroke::new(1.0, theme.wire(s.wire)));
                 }
                 if zoom > 0.6 {
                     painter.text(
@@ -923,7 +1104,7 @@ impl PatchEditor {
                         Align2::LEFT_CENTER,
                         &s.name,
                         FontId::proportional(10.0 * zoom),
-                        ui.visuals().text_color(),
+                        theme.node_text,
                     );
                 }
                 if sr.hovered() {
@@ -939,7 +1120,7 @@ impl PatchEditor {
             for (i, s) in schema.outputs.iter().enumerate() {
                 let c = to_screen(output_pos(pos, i));
                 let hit = Rect::from_center_size(c, Vec2::splat(SNAP));
-                let sr = ui.interact(hit, Id::unique(("lsr-out", node.id.0, i)), Sense::DRAG);
+                let sr = items_ui.interact(hit, Id::unique(("lsr-out", node.id.0, i)), Sense::DRAG);
                 if sr.drag_started() {
                     self.drag = Some(Drag::Wire {
                         from: node.id,
@@ -958,7 +1139,7 @@ impl PatchEditor {
                         );
                     }
                 }
-                painter.add(wires::socket(c, SOCKET_R * zoom.max(0.5), s.wire));
+                painter.add(wires::socket(c, SOCKET_R * zoom.max(0.5), s.wire, theme));
                 if sr.hovered() {
                     sr.on_hover_text(format!(
                         "{} ({}, {} socket) — drag to an input",
@@ -984,14 +1165,7 @@ impl PatchEditor {
                     .filter(|t| t.0.distance(p) < SNAP)
                     .min_by(|a, b| a.0.distance(p).total_cmp(&b.0.distance(p)));
                 let end = target.map_or(p, |t| t.0);
-                draw_wire(
-                    &painter,
-                    *start,
-                    end,
-                    ui.visuals().selection.stroke.color,
-                    zoom,
-                    false,
-                );
+                draw_wire(&painter, *start, end, theme.selection, theme, zoom, false);
                 if released {
                     if let Some((_, to, input, _)) = target {
                         let wire = Wire::new(
@@ -1013,16 +1187,16 @@ impl PatchEditor {
                 Align2::CENTER_CENTER,
                 "Tab or double-click to add an operator",
                 FontId::proportional(14.0),
-                ui.visuals().weak_text_color(),
+                theme.weak_text,
             );
         }
-        self.minimap(ui, &painter, rect, origin, engine);
+        self.minimap(ui, &painter, rect, origin, engine, theme);
         painter.text(
             rect.left_bottom() + Vec2::new(8.0, -8.0),
             Align2::LEFT_BOTTOM,
             format!("{:.0}%", zoom * 100.0),
             FontId::proportional(11.0),
-            ui.visuals().weak_text_color(),
+            theme.weak_text,
         );
         if let Some((msg, at)) = &self.status {
             if at.elapsed() < STATUS_FOR {
@@ -1031,7 +1205,7 @@ impl PatchEditor {
                     Align2::CENTER_BOTTOM,
                     msg,
                     FontId::proportional(13.0),
-                    Color32::from_rgb(240, 110, 110),
+                    theme.error_text,
                 );
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             } else {
@@ -1053,8 +1227,8 @@ impl PatchEditor {
                 painter.rect(
                     r,
                     2.0,
-                    ui.visuals().selection.bg_fill.gamma_multiply(0.25),
-                    Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                    theme.selection_fill,
+                    Stroke::new(1.0, theme.selection),
                     StrokeKind::Inside,
                 );
                 if ui.input(|i| i.pointer.any_released()) {
@@ -1093,11 +1267,25 @@ impl PatchEditor {
                 hits: None,
             });
         }
+        // Delete on a wire chosen with D disconnects it, not the node.
+        let mut unplugged = false;
         if focused && self.search.is_none() && !typing {
-            self.keyboard(ui, net, reg, rect, origin, &mut pending);
+            unplugged = self.keyboard(ui, net, reg, rect, origin, &mut pending);
         }
         if focused {
-            self.paint_keyboard(ui, &painter, net, reg, rect, origin);
+            self.paint_keyboard(&painter, net, reg, rect, origin, theme);
+        }
+        if ak && focused {
+            let id = match (self.selected_comment, self.selected) {
+                (Some(c), _) => Id::unique(("lsr-comment", c.0)),
+                (None, Some(n)) => Id::unique(("lsr-node", n.0)),
+                (None, None) => bg.id,
+            };
+            if id != bg.id && ui.ctx().has_accesskit_node(id) {
+                ui.ctx().accesskit_node_builder(bg.id, |n| {
+                    n.set_active_descendant(id.accesskit_id());
+                });
+            }
         }
         let keys = !typing && self.search.is_none() && (focused || ui.rect_contains_pointer(rect));
         let mut clipboard: Option<Fragment> = None;
@@ -1122,7 +1310,7 @@ impl PatchEditor {
                 self.selection = net.nodes().map(|n| n.id).collect();
                 self.selected = self.selection.iter().next_back().copied();
             }
-            delete = del;
+            delete = del && !unplugged;
             for event in events {
                 match event {
                     egui::Event::Copy if !self.selection.is_empty() => {
@@ -1209,12 +1397,17 @@ impl PatchEditor {
                         text: "Comment".into(),
                         at: to_screen(area.min) + Vec2::new(0.0, COMMENT_HEADER * zoom),
                         focus: true,
+                        from_keyboard: focused,
                     });
                 }
                 Err(e) => self.status(e.to_string()),
             }
         }
+        let editing_from_keyboard = self.editing.as_ref().is_some_and(|e| e.from_keyboard);
         self.comment_editor(ui, engine);
+        if editing_from_keyboard && self.editing.is_none() {
+            ui.memory_mut(|m| m.request_focus(bg.id));
+        }
         if let Some((fragment, offset)) = paste {
             self.paste(engine, &fragment, offset);
         }
@@ -1237,8 +1430,10 @@ impl PatchEditor {
         }
     }
 
-    /// Keys on the focused canvas: select, move, wire and add without a
-    /// mouse. Edits go to `pending` like the pointer's.
+    /// Keys on the focused canvas: select, move, wire, disconnect, edit
+    /// comments and add without a mouse. Edits go to `pending` like the
+    /// pointer's. True when Delete disconnected a wire, so it deletes
+    /// nothing else.
     fn keyboard(
         &mut self,
         ui: &Ui,
@@ -1247,39 +1442,89 @@ impl PatchEditor {
         rect: Rect,
         origin: Pos2,
         pending: &mut Vec<(String, Vec<Edit>)>,
-    ) {
-        let (arrow, shift, command, wire, input, enter, escape, add) = ui.input(|i| {
-            let arrow = [
-                (Key::ArrowLeft, Vec2::LEFT),
-                (Key::ArrowRight, Vec2::RIGHT),
-                (Key::ArrowUp, Vec2::UP),
-                (Key::ArrowDown, Vec2::DOWN),
-            ]
-            .into_iter()
-            .find(|(k, _)| i.key_pressed(*k))
-            .map(|(_, d)| d);
-            let plain = |k| i.key_pressed(k) && i.modifiers.is_none();
-            (
-                arrow,
-                i.modifiers.shift,
-                i.modifiers.command,
-                plain(Key::W),
-                plain(Key::I),
-                plain(Key::Enter),
-                plain(Key::Escape),
-                plain(Key::N),
-            )
-        });
+    ) -> bool {
+        let (arrow, shift, command, wire, input, enter, escape, add, unplug, delete) =
+            ui.input(|i| {
+                let arrow = [
+                    (Key::ArrowLeft, Vec2::LEFT),
+                    (Key::ArrowRight, Vec2::RIGHT),
+                    (Key::ArrowUp, Vec2::UP),
+                    (Key::ArrowDown, Vec2::DOWN),
+                ]
+                .into_iter()
+                .find(|(k, _)| i.key_pressed(*k))
+                .map(|(_, d)| d);
+                let plain = |k| i.key_pressed(k) && i.modifiers.is_none();
+                (
+                    arrow,
+                    i.modifiers.shift,
+                    i.modifiers.command,
+                    plain(Key::W),
+                    plain(Key::I),
+                    plain(Key::Enter),
+                    plain(Key::Escape),
+                    plain(Key::N),
+                    plain(Key::D),
+                    plain(Key::Delete) || plain(Key::Backspace),
+                )
+            });
         if self.key_wire.is_some_and(|k| {
             net.node(k.from).is_none() || k.target.is_some_and(|t| net.node(t).is_none())
         }) {
             self.key_wire = None;
         }
+        if self
+            .key_unplug
+            .as_ref()
+            .is_some_and(|u| self.selected != Some(u.node) || !wire_exists(net, &u.wire))
+        {
+            self.key_unplug = None;
+        }
+
+        // D: step through the selected node's wires; Delete disconnects.
+        if unplug {
+            let Some(node) = self.selected else {
+                self.status("Select a node (arrows), then D to choose one of its wires");
+                return false;
+            };
+            self.key_wire = None;
+            let list = connections(net, reg, node);
+            let current = self.key_unplug.as_ref().map(|u| &u.wire);
+            match next_connection(&list, current) {
+                Some(wire) => self.key_unplug = Some(KeyUnplug { node, wire }),
+                None => {
+                    self.key_unplug = None;
+                    self.status("This node has no wires");
+                }
+            }
+            return false;
+        }
+        if let Some(u) = &self.key_unplug {
+            if escape {
+                self.key_unplug = None;
+                return false;
+            }
+            if delete || enter {
+                // As right-clicking the input does.
+                let to = net.node(u.wire.to.node).map_or("?", |n| n.name.as_str());
+                pending.push((
+                    format!("disconnect {to}.{}", u.wire.to.socket),
+                    vec![Edit::Disconnect {
+                        wire: u.wire.clone(),
+                    }],
+                ));
+                self.key_unplug = None;
+                return true;
+            }
+            if arrow.is_some() {
+                self.key_unplug = None;
+            }
+        }
 
         if wire {
             let Some(from) = self.selected else {
                 self.status("Select a node to wire from (arrows), then W");
-                return;
+                return false;
             };
             let outputs = net
                 .node(from)
@@ -1287,7 +1532,7 @@ impl PatchEditor {
                 .map_or(0, |s| s.outputs.len());
             if outputs == 0 {
                 self.status("This node has no outputs to wire from");
-                return;
+                return false;
             }
             self.key_wire = Some(match self.key_wire {
                 // W again: the next output.
@@ -1302,13 +1547,13 @@ impl PatchEditor {
                     input: 0,
                 },
             });
-            return;
+            return false;
         }
 
         if let Some(mut k) = self.key_wire {
             if escape {
                 self.key_wire = None;
-                return;
+                return false;
             }
             if let Some(dir) = arrow.filter(|_| !shift) {
                 let at = k
@@ -1358,12 +1603,17 @@ impl PatchEditor {
                 }
                 self.key_wire = None;
             }
-            return;
+            return false;
         }
 
+        let moving_comment = if shift && self.selection.is_empty() {
+            self.selected_comment.and_then(|id| net.comment(id))
+        } else {
+            None
+        };
+        let step = if command { KEY_STEP_BIG } else { KEY_STEP };
         match arrow {
             Some(dir) if shift && !self.selection.is_empty() => {
-                let step = if command { KEY_STEP_BIG } else { KEY_STEP };
                 let moves: Vec<Edit> = self
                     .selection
                     .iter()
@@ -1382,32 +1632,68 @@ impl PatchEditor {
                     self.reveal(rect, origin, c + dir * step);
                 }
             }
+            Some(dir) if moving_comment.is_some() => {
+                // As dragging its title bar: the nodes inside move with it.
+                let c = moving_comment.expect("checked");
+                let offset = dir * step;
+                let area = Rect::from_min_size(
+                    Pos2::new(c.pos[0], c.pos[1]),
+                    Vec2::new(c.size[0], c.size[1]),
+                );
+                pending.push((
+                    "move comment".into(),
+                    comment_move(net, c, offset, &contained(net, reg, area)),
+                ));
+                self.reveal(rect, origin, comment_anchor(c) + offset);
+            }
             Some(dir) if !shift => {
-                let at = self
-                    .selected
-                    .and_then(|id| node_centre(net, reg, id))
+                let current = match (self.selected_comment, self.selected) {
+                    (Some(c), _) => Some(Item::Comment(c)),
+                    (None, Some(n)) => Some(Item::Node(n)),
+                    (None, None) => None,
+                };
+                let anchor = |it: Item| match it {
+                    Item::Node(id) => node_centre(net, reg, id),
+                    Item::Comment(id) => net.comment(id).map(comment_anchor),
+                };
+                let at = current
+                    .and_then(anchor)
                     .unwrap_or_else(|| self.view.to_canvas(origin, rect.center()));
-                let candidates = net
-                    .nodes()
-                    .filter(|n| Some(n.id) != self.selected)
-                    .filter_map(|n| Some((n.id, node_centre(net, reg, n.id)?)));
+                let candidates = items(net, reg).filter(|(it, _)| Some(*it) != current);
                 let next = nearest_in_direction(at, dir, candidates).or_else(|| {
-                    // Nothing selected and nothing that way: the nearest node.
-                    self.selected.is_none().then(|| {
-                        net.nodes()
-                            .filter_map(|n| Some((n.id, node_centre(net, reg, n.id)?)))
+                    // Nothing selected and nothing that way: the nearest.
+                    current.is_none().then(|| {
+                        items(net, reg)
                             .min_by(|a, b| a.1.distance(at).total_cmp(&b.1.distance(at)))
-                            .map(|(id, _)| id)
+                            .map(|(it, _)| it)
                     })?
                 });
-                if let Some(id) = next {
-                    self.select_only(Some(id));
-                    if let Some(c) = node_centre(net, reg, id) {
+                if let Some(it) = next {
+                    match it {
+                        Item::Node(id) => self.select_only(Some(id)),
+                        Item::Comment(id) => {
+                            self.select_only(None);
+                            self.selected_comment = Some(id);
+                        }
+                    }
+                    if let Some(c) = anchor(it) {
                         self.reveal(rect, origin, c);
                     }
                 }
             }
             _ => {}
+        }
+        // Enter on a comment edits its text, as double-clicking it does.
+        if enter && let Some(c) = self.selected_comment.and_then(|id| net.comment(id)) {
+            self.editing = Some(CommentEdit {
+                id: c.id,
+                text: c.text.clone(),
+                at: self
+                    .view
+                    .to_screen(origin, Pos2::new(c.pos[0], c.pos[1] + COMMENT_HEADER)),
+                focus: true,
+                from_keyboard: true,
+            });
         }
         if add {
             let centre = rect.center();
@@ -1420,6 +1706,7 @@ impl PatchEditor {
                 hits: None,
             });
         }
+        false
     }
 
     /// Pans so the canvas point `at` is on screen, if it is not.
@@ -1430,17 +1717,18 @@ impl PatchEditor {
         }
     }
 
-    /// The focus ring, the keyboard wire being made, and what the keys do.
+    /// The focus ring, the keyboard wire being made or chosen to
+    /// disconnect, and what the keys do.
     fn paint_keyboard(
         &self,
-        ui: &Ui,
         painter: &egui::Painter,
         net: &Network,
         reg: &Registry,
         rect: Rect,
         origin: Pos2,
+        theme: &Theme,
     ) {
-        let accent = ui.visuals().selection.stroke.color;
+        let accent = theme.selection;
         painter.rect_stroke(
             rect.shrink(1.0),
             0.0,
@@ -1461,7 +1749,7 @@ impl PatchEditor {
                     let a = view.to_screen(origin, output_pos(Pos2::new(f.pos[0], f.pos[1]), k.output));
                     if let (Some(t), Some(_)) = (to, inp) {
                         let b = view.to_screen(origin, input_pos(Pos2::new(t.pos[0], t.pos[1]), k.input));
-                        draw_wire(painter, a, b, accent, view.zoom, true);
+                        draw_wire(painter, a, b, accent, theme, view.zoom, true);
                         if let Some(s) = reg.get(&t.type_id) {
                             let r = Rect::from_min_size(
                                 view.to_screen(origin, Pos2::new(t.pos[0], t.pos[1])),
@@ -1486,20 +1774,49 @@ impl PatchEditor {
                     String::new()
                 }
             }
-            None => "Arrows select · Shift+arrows move · W wire · N add · Delete remove · F frame · Tab leaves".into(),
+            None => match &self.key_unplug {
+                Some(u) => {
+                    let ends = (net.node(u.wire.from.node), net.node(u.wire.to.node));
+                    if let (Some(f), Some(t)) = ends {
+                        let socket = |n: &Node, input: bool, name: &str| {
+                            let s = reg.get(&n.type_id)?;
+                            let list = if input { &s.inputs } else { &s.outputs };
+                            let i = list.iter().position(|x| x.name == name)?;
+                            let p = Pos2::new(n.pos[0], n.pos[1]);
+                            Some(if input { input_pos(p, i) } else { output_pos(p, i) })
+                        };
+                        if let (Some(a), Some(b)) = (
+                            socket(f, false, &u.wire.from.socket),
+                            socket(t, true, &u.wire.to.socket),
+                        ) {
+                            let (a, b) = (view.to_screen(origin, a), view.to_screen(origin, b));
+                            draw_wire(painter, a, b, accent, theme, view.zoom, false);
+                            for p in [a, b] {
+                                painter.circle_stroke(p, 8.0, Stroke::new(2.0, accent));
+                            }
+                        }
+                        format!(
+                            "Wire {}.{} → {}.{}: D next wire · Delete disconnects · Esc cancels",
+                            f.name, u.wire.from.socket, t.name, u.wire.to.socket
+                        )
+                    } else {
+                        String::new()
+                    }
+                }
+                None if self.selected_comment.is_some() => {
+                    "Comment: Enter edits the text · Shift+arrows move it · Delete removes · arrows select".into()
+                }
+                None => "Arrows select · Shift+arrows move · W wire · D disconnect · N add · Delete remove · F frame · Tab leaves".into(),
+            },
         };
-        let galley = painter.layout_no_wrap(
-            hint,
-            FontId::proportional(12.0),
-            ui.visuals().strong_text_color(),
-        );
+        let galley = painter.layout_no_wrap(hint, FontId::proportional(12.0), theme.hint_text);
         let at = rect.left_top() + Vec2::new(8.0, 8.0);
         painter.rect_filled(
             Rect::from_min_size(at, galley.size()).expand(4.0),
             3.0,
-            ui.visuals().window_fill.gamma_multiply(0.9),
+            theme.hint_bg,
         );
-        painter.galley(at, galley, Color32::WHITE);
+        painter.galley(at, galley, theme.hint_text);
     }
 
     /// Canvas area for a new comment: around the selection, or at `at`.
@@ -1552,6 +1869,8 @@ impl PatchEditor {
                         edit.focus = false;
                     }
                     ui.horizontal(|ui| {
+                        let commit =
+                            egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Key::Enter);
                         if ui.button("OK").clicked()
                             || ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
                         {
@@ -1561,7 +1880,10 @@ impl PatchEditor {
                         {
                             done = Some(false);
                         }
-                        ui.weak("Ctrl+Enter");
+                        ui.weak(format!(
+                            "{} OK · Esc cancels",
+                            ui.ctx().format_shortcut(&commit)
+                        ));
                     });
                 });
             });
@@ -1594,6 +1916,7 @@ impl PatchEditor {
         rect: Rect,
         origin: Pos2,
         engine: &Engine,
+        theme: &Theme,
     ) {
         let net = engine.network();
         let reg = engine.registry();
@@ -1626,11 +1949,11 @@ impl PatchEditor {
         let inner = Rect::from_center_size(map.center(), bounds.size() * scale);
         let to_map = |p: Pos2| inner.min + (p - bounds.min) * scale;
 
-        painter.rect_filled(map, 4.0, ui.visuals().window_fill.gamma_multiply(0.85));
+        painter.rect_filled(map, 4.0, theme.minimap_bg);
         painter.rect_stroke(
             map,
             4.0,
-            Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            Stroke::new(1.0, theme.node_border),
             StrokeKind::Inside,
         );
         for c in net.comments() {
@@ -1641,8 +1964,8 @@ impl PatchEditor {
             painter.rect(
                 r,
                 1.0,
-                COMMENT_FILL,
-                Stroke::new(1.0, Color32::from_white_alpha(50)),
+                theme.comment_body,
+                Stroke::new(1.0, theme.comment_border),
                 StrokeKind::Inside,
             );
         }
@@ -1653,16 +1976,16 @@ impl PatchEditor {
             let p = to_map(Pos2::new(node.pos[0], node.pos[1]));
             let r = Rect::from_min_size(p, (node_size(schema) * scale).max(Vec2::splat(2.0)));
             let colour = if self.selection.contains(&node.id) {
-                ui.visuals().selection.stroke.color
+                theme.selection
             } else {
-                family_colour(schema.family)
+                theme.header(schema.family)
             };
             painter.rect_filled(r, 0.0, colour);
         }
         painter.rect_stroke(
             Rect::from_two_pos(to_map(visible.min), to_map(visible.max)).intersect(map),
             0.0,
-            Stroke::new(1.0, Color32::WHITE),
+            Stroke::new(1.0, theme.minimap_view),
             StrokeKind::Inside,
         );
         let resp = ui.interact(map, Id::unique("lsr-minimap"), Sense::CLICK | Sense::DRAG);
@@ -1728,8 +2051,49 @@ impl PatchEditor {
     }
 }
 
+/// Makes `id` an option of the canvas list box for screen readers, with
+/// the text `label` builds. Call only while AccessKit is active: the
+/// label is built for every visible item each frame.
+fn expose(ui: &Ui, id: Id, rect: Rect, selected: bool, label: impl FnOnce() -> String) {
+    ui.ctx().accesskit_node_builder(id, |n| {
+        n.set_role(accesskit::Role::ListBoxOption);
+        n.set_label(label());
+        n.set_selected(selected);
+        n.set_bounds(accesskit::Rect {
+            x0: rect.min.x.into(),
+            y0: rect.min.y.into(),
+            x1: rect.max.x.into(),
+            y1: rect.max.y.into(),
+        });
+        n.add_action(accesskit::Action::Click);
+    });
+}
+
+/// The "!" mark of a node in error, a warning triangle centred on `at`
+/// with half-height `r`: the error is not shown by colour alone.
+fn error_mark(painter: &egui::Painter, at: Pos2, r: f32, theme: &Theme) {
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            at + Vec2::new(0.0, -r * 1.1),
+            at + Vec2::new(r * 1.15, r * 0.9),
+            at + Vec2::new(-r * 1.15, r * 0.9),
+        ],
+        theme.error,
+        Stroke::new(1.0, theme.on_error),
+    ));
+    if r >= 4.0 {
+        painter.text(
+            at + Vec2::new(0.0, r * 0.2),
+            Align2::CENTER_CENTER,
+            "!",
+            FontId::proportional(r * 1.5),
+            theme.on_error,
+        );
+    }
+}
+
 /// The wire's type (IMG, SIG, ...) in a small box at its middle.
-fn wire_label(ui: &Ui, painter: &egui::Painter, a: Pos2, b: Pos2, zoom: f32, kind: WireType) {
+fn wire_label(painter: &egui::Painter, a: Pos2, b: Pos2, zoom: f32, kind: WireType, theme: &Theme) {
     let dx = ((b.x - a.x).abs() * 0.5).max(40.0 * zoom);
     // The cubic's point at t = 0.5: (a + 3c1 + 3c2 + b) / 8, with the
     // control points draw_wire uses.
@@ -1741,23 +2105,33 @@ fn wire_label(ui: &Ui, painter: &egui::Painter, a: Pos2, b: Pos2, zoom: f32, kin
     if !painter.clip_rect().contains(mid) {
         return;
     }
+    let fill = theme.wire(kind);
     let galley = painter.layout_no_wrap(
         wires::tag(kind).to_owned(),
         FontId::monospace(9.0 * zoom.min(1.5)),
-        wires::text_on(kind),
+        wires::text_on(fill),
     );
     let r = Rect::from_center_size(mid, galley.size()).expand(2.0);
     painter.rect(
         r,
         2.0,
-        wires::colour(kind),
-        Stroke::new(1.0, ui.visuals().window_fill),
+        fill,
+        Stroke::new(1.0, theme.node_body),
         StrokeKind::Outside,
     );
-    painter.galley(r.min + Vec2::splat(2.0), galley, wires::text_on(kind));
+    painter.galley(r.min + Vec2::splat(2.0), galley, wires::text_on(fill));
 }
 
-fn draw_wire(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, zoom: f32, dashed: bool) {
+/// A wire from `a` to `b`, over the theme's casing when it has one.
+fn draw_wire(
+    painter: &egui::Painter,
+    a: Pos2,
+    b: Pos2,
+    colour: Color32,
+    theme: &Theme,
+    zoom: f32,
+    dashed: bool,
+) {
     let dx = ((b.x - a.x).abs() * 0.5).max(40.0 * zoom);
     let points = [a, a + Vec2::new(dx, 0.0), b - Vec2::new(dx, 0.0), b];
     // Culling: the curve stays inside its control points' bounding box.
@@ -1775,6 +2149,14 @@ fn draw_wire(painter: &egui::Painter, a: Pos2, b: Pos2, colour: Color32, zoom: f
         return;
     }
     let width = (2.0 * zoom).clamp(1.0, 3.0);
+    if theme.wire_casing != Color32::TRANSPARENT {
+        painter.add(CubicBezierShape::from_points_stroke(
+            points,
+            false,
+            Color32::TRANSPARENT,
+            Stroke::new(width + 2.0, theme.wire_casing),
+        ));
+    }
     if dashed {
         let curve =
             CubicBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, Stroke::NONE);
@@ -1881,6 +2263,277 @@ mod tests {
         // Along the line beats closer but far off it.
         let near_off = [(b, Pos2::new(100.0, 90.0)), (c, Pos2::new(160.0, 0.0))];
         assert_eq!(nearest_in_direction(from, Vec2::RIGHT, near_off), Some(c));
+    }
+
+    /// D steps through a node's wires: inputs in the operator's order,
+    /// then outputs; it wraps round, and a wire no longer there restarts.
+    #[test]
+    fn d_steps_through_inputs_then_outputs() {
+        let mut reg = Registry::default();
+        lsr_ops_img::register(&mut reg);
+        let mut net = Network::default();
+        let (n1, n2, comp, lvl) = (NodeId(1), NodeId(2), NodeId(3), NodeId(4));
+        for (id, ty, name) in [
+            (n1, "img.noise", "noise1"),
+            (n2, "img.noise", "noise2"),
+            (comp, "img.composite", "comp1"),
+            (lvl, "img.level", "level1"),
+        ] {
+            net.apply(
+                &reg,
+                Edit::AddNode {
+                    node: Node::new(id, ty, name),
+                },
+            )
+            .unwrap();
+        }
+        let wire = |a: NodeId, out: &str, b: NodeId, inp: &str| {
+            Wire::new(Endpoint::new(a, out), Endpoint::new(b, inp))
+        };
+        // Connected b before a: the order is the operator's, not the edits'.
+        for w in [
+            wire(n2, "out", comp, "b"),
+            wire(n1, "out", comp, "a"),
+            wire(comp, "out", lvl, "in"),
+        ] {
+            net.apply(&reg, Edit::Connect { wire: w }).unwrap();
+        }
+        let list = connections(&net, &reg, comp);
+        assert_eq!(
+            list,
+            vec![
+                wire(n1, "out", comp, "a"),
+                wire(n2, "out", comp, "b"),
+                wire(comp, "out", lvl, "in"),
+            ]
+        );
+        assert_eq!(next_connection(&list, None), Some(list[0].clone()));
+        assert_eq!(
+            next_connection(&list, Some(&list[0])),
+            Some(list[1].clone())
+        );
+        assert_eq!(
+            next_connection(&list, Some(&list[2])),
+            Some(list[0].clone())
+        );
+        let gone = wire(n2, "out", lvl, "in");
+        assert_eq!(next_connection(&list, Some(&gone)), Some(list[0].clone()));
+        assert_eq!(next_connection(&[], None), None);
+        assert!(connections(&net, &reg, NodeId(99)).is_empty());
+        assert!(wire_exists(&net, &list[1]));
+        assert!(!wire_exists(&net, &gone));
+    }
+
+    /// What a screen reader hears for a node, with and without an error.
+    #[test]
+    fn node_labels_name_the_operator_wires_and_error() {
+        assert_eq!(
+            node_label("level1", "Level", 1, 2, None, None, None),
+            "level1, Level, 1 wire in, 2 wires out"
+        );
+        assert_eq!(
+            node_label(
+                "blur1",
+                "Blur",
+                0,
+                1,
+                Some("input a is not connected"),
+                None,
+                Some("")
+            ),
+            "blur1, Blur, 0 wires in, 1 wire out. Error: input a is not connected"
+        );
+        assert_eq!(
+            node_label(
+                "gen1",
+                "Generate",
+                0,
+                0,
+                None,
+                Some("needs win+nvidia for full quality"),
+                Some("lan:studio · 28.4 AI fps")
+            ),
+            "gen1, Generate, 0 wires in, 0 wires out. Warning: needs win+nvidia for full \
+             quality. lan:studio · 28.4 AI fps"
+        );
+        assert_eq!(comment_label("Inputs\nfrom the camera"), "Comment: Inputs");
+    }
+
+    /// Without a mouse: D then Delete disconnects a wire (one undo step, as
+    /// right-clicking the input does) and leaves the node; the arrows reach
+    /// a comment, Enter edits its text, Ctrl/Cmd+Enter keeps it and focus
+    /// comes back to the canvas; Shift+arrows move it with its nodes.
+    /// AccessKit exposes each node as a labelled option, and builds nothing
+    /// while it is off.
+    #[test]
+    fn keyboard_disconnects_edits_comments_and_reads_out() {
+        let Some(mut engine) = crate::project::tests::engine() else {
+            return;
+        };
+        let (noise, level) = (engine.alloc_id(), engine.alloc_id());
+        let mut edits = Vec::new();
+        for (id, ty, name, pos) in [
+            (noise, "img.noise", "noise1", [0.0, 0.0]),
+            (level, "img.level", "level1", [300.0, 0.0]),
+        ] {
+            let mut node = Node::new(id, ty, name);
+            node.pos = pos;
+            edits.push(Edit::AddNode { node });
+        }
+        edits.push(Edit::Connect {
+            wire: Wire::new(Endpoint::new(noise, "out"), Endpoint::new(level, "in")),
+        });
+        let note = engine.alloc_comment_id();
+        edits.push(Edit::AddComment {
+            comment: Comment {
+                id: note,
+                text: "Notes".into(),
+                pos: [250.0, -300.0],
+                size: [200.0, 100.0],
+            },
+        });
+        engine.edit("build", edits).unwrap();
+
+        let mut editor = PatchEditor::default();
+        let platform = PlatformInfo::host();
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)));
+        let key = |key, modifiers| {
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ]
+        };
+        let frame = |editor: &mut PatchEditor, engine: &mut Engine, events: Vec<egui::Event>| {
+            let mut last = None;
+            for events in [
+                events,
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+            ] {
+                let input = egui::RawInput {
+                    screen_rect: screen,
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let _ = ui.button("before");
+                    editor.ui(ui, engine, &platform);
+                });
+                out.textures_delta.clear();
+                last = Some(out);
+            }
+            last.expect("two frames")
+        };
+        let none = egui::Modifiers::NONE;
+        frame(&mut editor, &mut engine, vec![]);
+        frame(&mut editor, &mut engine, key(Key::Tab, none));
+        let out = frame(&mut editor, &mut engine, key(Key::Tab, none));
+        let canvas = ctx.memory(|m| m.focused());
+        assert!(canvas.is_some(), "Tab focuses the canvas");
+        assert!(
+            out.platform_output.accesskit_update.is_none(),
+            "nothing is built for screen readers while AccessKit is off"
+        );
+
+        // D shows level1's wire; Delete disconnects it, not the node.
+        editor.select_only(Some(level));
+        frame(&mut editor, &mut engine, key(Key::D, none));
+        assert!(editor.key_unplug.is_some());
+        frame(&mut editor, &mut engine, key(Key::Delete, none));
+        assert_eq!(engine.network().wires().count(), 0, "disconnected");
+        assert!(engine.network().node(level).is_some(), "the node stays");
+        assert_eq!(engine.history().undo_label(), Some("disconnect level1.in"));
+        assert!(editor.key_unplug.is_none());
+        engine.undo().unwrap();
+        assert_eq!(engine.network().wires().count(), 1, "undo reconnects");
+
+        // Up from level1 reaches the comment; Enter edits its text.
+        frame(&mut editor, &mut engine, key(Key::ArrowUp, none));
+        assert_eq!(editor.selected_comment, Some(note));
+        assert_eq!(editor.selected, None);
+        frame(&mut editor, &mut engine, key(Key::Enter, none));
+        assert!(editor.editing.as_ref().is_some_and(|e| e.from_keyboard));
+        frame(
+            &mut editor,
+            &mut engine,
+            vec![egui::Event::Text(" here".into())],
+        );
+        assert!(
+            editor
+                .editing
+                .as_ref()
+                .is_some_and(|e| e.text.contains("here")),
+            "typing goes to the comment"
+        );
+        frame(
+            &mut editor,
+            &mut engine,
+            key(Key::Enter, egui::Modifiers::COMMAND),
+        );
+        frame(&mut editor, &mut engine, vec![]);
+        assert!(editor.editing.is_none());
+        let text = &engine.network().comment(note).unwrap().text;
+        assert!(text.contains("here") && text.contains("Notes"), "{text}");
+        assert_eq!(engine.history().undo_label(), Some("edit comment"));
+        assert_eq!(ctx.memory(|m| m.focused()), canvas, "focus is back");
+
+        // Shift+Down moves the comment (no node is inside it).
+        frame(
+            &mut editor,
+            &mut engine,
+            key(Key::ArrowDown, egui::Modifiers::SHIFT),
+        );
+        assert_eq!(
+            engine.network().comment(note).unwrap().pos,
+            [250.0, -300.0 + KEY_STEP]
+        );
+        assert_eq!(engine.history().undo_label(), Some("move comment"));
+
+        // A screen reader: each node is a labelled option of the canvas.
+        ctx.enable_accesskit();
+        editor.select_only(Some(level));
+        let out = frame(&mut editor, &mut engine, vec![]);
+        let update = out.platform_output.accesskit_update.expect("a tree");
+        let labels: Vec<(accesskit::Role, String, Option<bool>)> = update
+            .nodes
+            .iter()
+            .filter_map(|(_, n)| Some((n.role(), n.label()?.to_owned(), n.is_selected())))
+            .collect();
+        assert!(
+            labels.contains(&(
+                accesskit::Role::ListBoxOption,
+                "level1, Level, 1 wire in, 0 wires out".into(),
+                Some(true)
+            )),
+            "{labels:#?}"
+        );
+        assert!(
+            labels.contains(&(
+                accesskit::Role::ListBoxOption,
+                "noise1, Noise, 0 wires in, 1 wire out".into(),
+                Some(false)
+            )),
+            "{labels:#?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|(r, l, _)| *r == accesskit::Role::ListBoxOption
+                    && l.starts_with("Comment: ")
+                    && l.contains("Notes")),
+            "{labels:#?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .any(|(r, l, _)| *r == accesskit::Role::ListBox && l == "Patch, 2 nodes")
+        );
     }
 
     /// The canvas without a mouse: Tab focuses it, arrows select, W /

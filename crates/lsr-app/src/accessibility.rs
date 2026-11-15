@@ -25,7 +25,10 @@ pub const KEYS: &[(&str, &str)] = &[
         "Make the interface larger / smaller / 100%",
     ),
     ("Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z", "Undo, redo"),
-    ("Canvas: arrows", "Select the nearest node that way"),
+    (
+        "Canvas: arrows",
+        "Select the nearest node or comment that way",
+    ),
     (
         "Canvas: Shift+arrows",
         "Move the selection (with Ctrl/Cmd: further)",
@@ -42,12 +45,33 @@ pub const KEYS: &[(&str, &str)] = &[
         "Canvas: Esc",
         "Cancel the wire (otherwise: leave the canvas)",
     ),
+    (
+        "Canvas: D, Delete",
+        "Choose one of the selected node's wires (D again: next), disconnect it",
+    ),
+    (
+        "Canvas: Enter (on a comment)",
+        "Edit its text; Ctrl/Cmd+Enter keeps it, Esc cancels",
+    ),
     ("Canvas: N", "Add an operator at the centre"),
     ("Canvas: Delete / Backspace", "Delete the selection"),
     ("Canvas: Ctrl/Cmd+A, Ctrl/Cmd+D", "Select all, duplicate"),
     ("Canvas: Ctrl/Cmd+C, X, V", "Copy, cut, paste"),
     ("Canvas: C", "Put the selection in a comment box"),
     ("Canvas: F", "Frame the whole patch"),
+    (
+        "Canvas: two-finger scroll, pinch",
+        "Pan, zoom (a mouse wheel zooms; Shift+wheel pans sideways)",
+    ),
+    ("Canvas: Ctrl/Cmd+scroll", "Zoom about the pointer"),
+    (
+        "Output preview: Space / Shift+Space",
+        "Select the next / previous warp or mask point",
+    ),
+    (
+        "Output preview: arrows",
+        "Move the point 1% (with Shift: 0.1%); a burst of presses is one undo step",
+    ),
 ];
 
 /// The window; `open` is the View menu's toggle.
@@ -80,6 +104,7 @@ pub fn window(ctx: &Context, open: &mut bool, settings: &mut UiSettings) {
             ui.add_space(8.0);
 
             ui.heading("Wires");
+            let theme = crate::theme::Theme::of(ui);
             if ui
                 .checkbox(&mut settings.wire_labels, "Label every wire with its type")
                 .changed()
@@ -99,12 +124,13 @@ pub fn window(ctx: &Context, open: &mut bool, settings: &mut UiSettings) {
                             rect.left_center(),
                             rect.right_center() - Vec2::new(8.0, 0.0),
                         ],
-                        egui::Stroke::new(2.5, crate::wires::colour(w)),
+                        egui::Stroke::new(2.5, theme.wire(w)),
                     );
                     p.add(crate::wires::socket(
                         rect.right_center() - Vec2::new(5.0, 0.0),
                         5.0,
                         w,
+                        theme,
                     ));
                     ui.monospace(crate::wires::tag(w));
                     ui.label(crate::wires::shape_name(w));

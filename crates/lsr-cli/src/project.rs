@@ -424,6 +424,15 @@ fn cook(
         lsr_py::allow::allow_network(engine.network(), engine.registry());
     }
     let ids: Vec<NodeId> = engine.network().nodes().map(|n| n.id).collect();
+    // Every operator is there before the first frame: one that is made
+    // late, or cannot be made, must not go unchecked. A software GPU on a
+    // CI runner compiles slowly, hence the long bound.
+    if !engine.finish_builds(Duration::from_secs(300)) {
+        bail!(
+            "{} operators were not made in five minutes",
+            engine.building()
+        );
+    }
     // Cook in real time, as the app would: movies, audio and shaders load
     // on worker threads while frames go by.
     let start = Instant::now();

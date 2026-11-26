@@ -1617,6 +1617,19 @@ impl Engine {
         self.builds.len()
     }
 
+    /// Waits until every operator asked for is made, at most `timeout`:
+    /// for a check or a test, where the first frame should be the real
+    /// one. Never for a show (rule 1). `false` if some were not made.
+    pub fn finish_builds(&mut self, timeout: std::time::Duration) -> bool {
+        let (net, gpu_ops) = (&self.net, &mut self.gpu_ops);
+        self.builds
+            .wait(std::time::Instant::now() + timeout, |id, op| {
+                if net.node(id).is_some() {
+                    gpu_ops.entry(id).or_insert(op);
+                }
+            })
+    }
+
     /// Asks the workers for the IMG operators of `nodes` (`None`: of every
     /// node) that have none yet.
     fn prebuild(&mut self, nodes: Option<&[NodeId]>) {
@@ -2140,6 +2153,16 @@ impl Engine {
             };
             let idle = op.needed_inputs(&params).map_or(0, |needed| !needed);
             scheduler.set_idle_inputs(id, idle);
+        }
+        // A node whose operator is being made and that shows nothing
+        // meanwhile reads no input: a Stage layer's hidden clips stay
+        // paused until the layer can say which it shows.
+        for id in builds.waiting() {
+            let through = net
+                .node(id)
+                .and_then(|n| registry.get(&n.type_id))
+                .is_some_and(shows_input_meanwhile);
+            scheduler.set_idle_inputs(id, if through { 0 } else { !0 });
         }
         scheduler.plan(net, registry, requested, plan)?;
         // Offline every frame is exactly one step long, the first included.
@@ -2799,9 +2822,11 @@ impl Engine {
                 ..key
             });
             if building {
-                // Until its operator is there the node shows its first
-                // image input (an effect not yet applied), or nothing.
+                // Until its operator is there an effect on one picture
+                // shows that picture (not yet applied); any other node
+                // shows nothing.
                 let through = first_image
+                    .filter(|_| shows_input_meanwhile(schema))
                     .and_then(|i| inputs[i].as_ref())
                     .filter(|t| t.size() == output.size());
                 match through {
@@ -3426,7 +3451,17 @@ fn reads_from(u: &Unroll<'_>, consumer: NodeId, source: NodeId) -> bool {
         || net.bindings_of(consumer).any(|b| b.node == source)
 }
 
-/// Counts the wires leaving each node (on edits, not per frame).
+/// Whether a node of `schema` shows its image input while its operator is
+/// being made (`build.rs`): only an effect on one picture does. With
+/// several image inputs, which one shows is for the operator to say.
+fn shows_input_meanwhile(schema: &lsr_core::registry::OperatorSchema) -> bool {
+    let images = schema
+        .inputs
+        .iter()
+        .filter(|i| i.wire == WireType::Img && !i.feedback);
+    images.count() == 1
+}
+
 /// Whether the cook runs an operator of `schema` as an IMG operator: its
 /// first output is none of the other kinds.
 fn is_img(schema: &lsr_core::registry::OperatorSchema) -> bool {
@@ -3438,6 +3473,7 @@ fn is_img(schema: &lsr_core::registry::OperatorSchema) -> bool {
     })
 }
 
+/// Counts the wires leaving each node (on edits, not per frame).
 fn count_consumers(net: &Network, out: &mut HashMap<NodeId, u32>) {
     out.clear();
     for w in net.wires() {

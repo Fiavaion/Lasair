@@ -539,11 +539,31 @@ mod background {
 
     const INVERT: &str = "let c = textureSample(in0, samp, uv); return vec4f(1.0 - c.rgb, c.a);";
 
-    /// Holds factories back until the test opens it.
+    /// Holds factories back until the test opens it, and counts the
+    /// operators made behind it that have been dropped since.
     #[derive(Clone, Default)]
-    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+    struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicUsize>);
+
+    /// An Invert that tells its gate when it is dropped.
+    struct Gated(Invert, Arc<AtomicUsize>);
+
+    impl GpuOp for Gated {
+        fn cook(&mut self, ctx: &mut CookCtx<'_>) -> Result<(), String> {
+            self.0.cook(ctx)
+        }
+    }
+
+    impl Drop for Gated {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     impl Gate {
+        fn dropped(&self) -> usize {
+            self.1.load(Ordering::SeqCst)
+        }
+
         fn open(&self) {
             *self.0.0.lock().unwrap() = true;
             self.0.1.notify_all();
@@ -559,9 +579,10 @@ mod background {
         }
     }
 
-    /// An engine that makes its operators in the background, with three
-    /// more: `img.gated`, an Invert made once `gate` is open; `img.counted`,
-    /// an Invert that counts in `made` when it has been made; `img.panics`.
+    /// An engine that makes its operators in the background, with four
+    /// more: `img.gated`, an Invert made once `gate` is open; `img.gated2`,
+    /// the same with two image inputs; `img.counted`, an Invert that counts
+    /// in `made` when it has been made; `img.panics`.
     fn engine(gate: &Gate, made: &Arc<AtomicUsize>) -> Option<Engine> {
         let mut e = super::engine()?;
         e.set_background_builds(true);
@@ -573,10 +594,17 @@ mod background {
             }
             reg.register(schema("img.panics", vec![], vec![], false))
                 .unwrap();
-            lib.add("img.gated", move |d, f| {
-                gate.pass();
-                Box::new(Invert(FullscreenPass::new(d, "gated", f, 1, "", INVERT)))
-            });
+            let two = vec![socket("a", false), socket("b", false)];
+            reg.register(schema("img.gated2", two, vec![], false))
+                .unwrap();
+            for type_id in ["img.gated", "img.gated2"] {
+                let gate = gate.clone();
+                lib.add(type_id, move |d, f| {
+                    gate.pass();
+                    let invert = Invert(FullscreenPass::new(d, "gated", f, 1, "", INVERT));
+                    Box::new(Gated(invert, gate.1.clone()))
+                });
+            }
             lib.add("img.counted", move |d, f| {
                 let op = Box::new(Invert(FullscreenPass::new(d, "counted", f, 1, "", INVERT)));
                 made.fetch_add(1, Ordering::SeqCst);
@@ -650,6 +678,82 @@ mod background {
             e.building() == 0 && !e.pending()
         });
         assert_eq!(pixel(&e, alone), [255, 255, 255, 0]);
+    }
+
+    /// Which of several image inputs a node shows (a Stage layer's clip, a
+    /// mixer's layers) only its operator knows: until it is made the node
+    /// shows nothing and its inputs do not cook on its account.
+    #[test]
+    fn a_node_with_several_inputs_shows_nothing_until_its_operator_is_made() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let a = add(&mut e, "img.fill", "a");
+        set_colour(&mut e, a, [1.0, 0.0, 0.2, 1.0]);
+        let b = add(&mut e, "img.fill", "b");
+        let mix = add(&mut e, "img.gated2", "mix");
+        wire(&mut e, a, mix, "a");
+        wire(&mut e, b, mix, "b");
+        let cooks = |e: &Engine, n| e.stat(n).map_or(0, |s| s.cooks);
+        for frame in 0..3 {
+            e.cook(&[mix], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert_eq!(pixel(&e, mix), [0, 0, 0, 0], "not its first input");
+        }
+        assert_eq!((cooks(&e, a), cooks(&e, b)), (0, 0), "inputs wait");
+
+        gate.open();
+        cook_until(&mut e, mix, "the operator is made", |e| {
+            e.building() == 0 && !e.pending()
+        });
+        assert_eq!(pixel(&e, mix), [0, 255, 204, 255]);
+        assert!(cooks(&e, a) > 0);
+    }
+
+    /// An operator still being made when a project is loaded is dropped
+    /// where it is made: it does not wait in the engine with its pipelines
+    /// until some later build is taken.
+    #[test]
+    fn an_operator_made_across_a_load_is_dropped() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let gated = add(&mut e, "img.gated", "gated1");
+        assert_eq!(e.building(), 1);
+        e.load(e.network().clone()).unwrap();
+        assert_eq!(e.building(), 1, "asked for again");
+        gate.open();
+        // No cook in between: nothing takes it from the engine.
+        wait("the first is dropped", || gate.dropped() == 1);
+        cook_until(&mut e, gated, "the second is made", |e| {
+            e.building() == 0 && !e.pending()
+        });
+        assert_eq!(pixel(&e, gated), [255, 255, 255, 0]);
+        assert_eq!(gate.dropped(), 1);
+    }
+
+    /// A check wants its first frame to be the real one: it can wait for
+    /// the operators, with a bound.
+    #[test]
+    fn a_check_can_wait_for_its_operators() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let gated = add(&mut e, "img.gated", "gated1");
+        assert!(
+            !e.finish_builds(Duration::from_millis(20)),
+            "the gate is shut"
+        );
+        assert_eq!(e.building(), 1);
+        gate.open();
+        assert!(e.finish_builds(Duration::from_secs(10)));
+        assert_eq!(e.building(), 0);
+        e.cook(&[gated], 0.0).unwrap();
+        assert!(!e.pending(), "the first cook is the real one");
+        assert_eq!(pixel(&e, gated), [255, 255, 255, 0]);
     }
 
     /// A node's operator is asked for when the node appears (an edit, a

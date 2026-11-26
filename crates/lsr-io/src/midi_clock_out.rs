@@ -37,10 +37,6 @@ enum Transport {
     Stop,
 }
 
-/// The last stretch before a pulse is spent spinning, because a sleeping
-/// thread wakes late (by a millisecond or more on a busy desktop). The
-/// stretch starts at the minimum and follows the lateness actually seen,
-/// up to the maximum.
 /// The fastest clock sent: 400 pulses a second. A tempo with no bound (a
 /// channel gone wrong, a division by nearly nothing) left no time between
 /// pulses: the thread sent without pause into the port's queue, which has
@@ -48,6 +44,10 @@ enum Transport {
 /// through (audit R12).
 pub const MAX_BPM: f64 = 1000.0;
 
+/// The last stretch before a pulse is spent spinning, because a sleeping
+/// thread wakes late (by a millisecond or more on a busy desktop). The
+/// stretch starts at the minimum and follows the lateness actually seen,
+/// up to the maximum.
 const MIN_SPIN: Duration = Duration::from_micros(300);
 const MAX_SPIN: Duration = Duration::from_millis(3);
 const MAX_SLEEP: Duration = Duration::from_millis(1);

@@ -9,8 +9,11 @@
 //! With [`crate::engine::Engine::set_background_builds`] on, the engine
 //! asks for a node's operator here as soon as the node exists, and a few
 //! worker threads shared by the process make it. A node that cooks before
-//! its operator is there shows its first image input (nothing, without
-//! one) and cooks again the next frame.
+//! its operator is there cooks again the next frame. Meanwhile an effect
+//! on one picture (one image input) shows that picture; any other node
+//! shows nothing and reads none of its inputs, because which of several
+//! inputs it would show (a Stage layer's clip, a mixer's layers, a
+//! window's mapping) only its operator knows.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -145,9 +148,17 @@ impl Builds {
         self.waiting.len()
     }
 
-    /// Forgets every build: the network was replaced.
+    /// Forgets every build: the network was replaced. Operators still
+    /// being made find the channel closed and are dropped where they are
+    /// made, so none waits here holding its pipelines.
     pub fn clear(&mut self) {
         self.waiting.clear();
+        (self.tx, self.rx) = channel();
+    }
+
+    /// The nodes whose operators are being made.
+    pub fn waiting(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.waiting.keys().copied()
     }
 
     /// Forgets the builds of nodes that are gone.
@@ -159,10 +170,31 @@ impl Builds {
     /// node that still waits for it.
     pub fn take(&mut self, mut each: impl FnMut(NodeId, Box<dyn GpuOp>)) {
         while let Ok(built) = self.rx.try_recv() {
-            if self.waiting.get(&built.node) == Some(&built.ticket) {
-                self.waiting.remove(&built.node);
-                each(built.node, built.op);
+            self.hand(built, &mut each);
+        }
+    }
+
+    /// As [`Self::take`], waiting until `deadline` for those still being
+    /// made. `false` if some were not made in time.
+    pub fn wait(
+        &mut self,
+        deadline: std::time::Instant,
+        mut each: impl FnMut(NodeId, Box<dyn GpuOp>),
+    ) -> bool {
+        while !self.waiting.is_empty() {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(built) => self.hand(built, &mut each),
+                Err(_) => return false,
             }
+        }
+        true
+    }
+
+    fn hand(&mut self, built: Built, each: &mut impl FnMut(NodeId, Box<dyn GpuOp>)) {
+        if self.waiting.get(&built.node) == Some(&built.ticket) {
+            self.waiting.remove(&built.node);
+            each(built.node, built.op);
         }
     }
 }

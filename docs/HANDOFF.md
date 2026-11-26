@@ -1,6 +1,12 @@
 # Handoff: continuing M1 locally
 
-> **2026-10-31 (newest; read this first):** M5 finished and M6 built on the M5 Pro Mac, overnight.
+> **2026-11-26 (newest; read this first):** the audit of 14 November and its fixes. Everything is in [`docs/audit-2026-11-14.md`](audit-2026-11-14.md): the findings, what each phase changed, the gates, what is open.
+> - Phases A, B, D, E, F and C are built on this branch, with main merged in. Phase C (PRD A78) moved the cook and the output windows to a show thread, so nothing the editor does holds an output. Built and gated on macOS only.
+> - Night of 26 November: R7 for image operators (PRD A88, **Proposed**, for Mark), R10 to R13 and R16 fixed, R9 found already fixed, R14 measured and left open. One review, findings fixed. Gate on `01c43db`: `cargo test --workspace --no-fail-fast` 1509 passed, 0 failed; clippy, fmt, `docs --check` clean; `check --gpu` 69/69; FFmpeg tests 225 passed; release smoke runs ok.
+> - **Start with "Hand checks for Mark" at the end of the audit document.** The first is the whole of Phase C on Windows, where nothing has been run.
+> - **Nothing is pushed**, on purpose: the audit document lists open security findings and the repository is public. A push or a pull request is Mark's decision.
+
+> **2026-10-31:** M5 finished and M6 built on the M5 Pro Mac, overnight.
 > - **M5:** AC1 eval met: 19/20, 18/20, 19/20 over three runs, strict criteria, qwen2.5-coder 7B (plan-then-build with Ollama structured output); cloud-model row: Haiku, Sonnet and Opus 5.5 each 20/20 on three runs (2026-11-01). In-app Assistant panel, in-show cues (A62), `create_pack`, Speech to Text and LLM Chat. See `docs/milestones/M5.md`.
 > - **M6:** registry at 211 operators (MSH modelling and construction, VAT In, PNT capture/attributes/neighbours, Sensor In, point caches, Splat In + Splat MAT with GPU sort, DAT routing and 13 DAT ops, To Channels / Pixel Out / Resample); `lasair soak` (60-min PT-10 pass here); accessibility pass; installer scripts (DMG built unsigned; MSI never built); user manual. See `docs/milestones/M6.md`.
 > - Later the same night: vector and colour parameters can be animated (A66); this lifted AC1 to 95/90/95% over three runs. Python-tier expressions and Script code now run only from a content allow-list (A67), which closes the "opening an untrusted project runs its Python" gap. It passed three security review rounds.

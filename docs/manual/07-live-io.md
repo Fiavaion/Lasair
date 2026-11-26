@@ -124,6 +124,10 @@ same is true of tempo sharing between programs over a network (`lsr-plugin-link`
   what the Viewer shows at 60 frames a second until you press **Stop**. View the Mixer to
   record a whole composition. Needs a build with FFmpeg. If the computer cannot keep up, frames
   are dropped and counted in the status.
+  A recording cut short by a crash or a power cut is not lost: the file plays up to about its
+  last second. Some editing programs do not open a file in that state; `ffmpeg -i cut.mov -c
+  copy whole.mov` turns it into an ordinary one. A recording you stop yourself is an ordinary
+  file already.
 - For exact, repeatable movies use an offline render (chapter 13).
 
 ## Outputs: projectors and mapping

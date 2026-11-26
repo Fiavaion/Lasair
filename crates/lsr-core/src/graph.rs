@@ -304,6 +304,41 @@ pub struct Network {
     inputs: BTreeMap<Endpoint, Endpoint>,
     comments: BTreeMap<CommentId, Comment>,
     next_id: u64,
+    stamp: Stamp,
+}
+
+/// Names one state of one network: every new network and every edit gets
+/// a number no other has had, and a clone keeps its original's until it is
+/// edited. Something derived from a network (the scheduler's list of who
+/// reads whom) is still right while the stamp is the one it was made for.
+/// It is not part of what a network is: networks compare equal whatever
+/// their stamps.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp(u64);
+
+impl Stamp {
+    fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Whether `other` names the same state.
+    pub fn is(self, other: Stamp) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Default for Stamp {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl PartialEq for Stamp {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Serialised form: nodes, wires and comments as sorted lists, which read
@@ -701,8 +736,15 @@ impl Network {
         Ok(())
     }
 
+    /// The state this network is in ([`Stamp`]).
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
     /// Validates and applies one edit, returning its inverse.
     pub fn apply(&mut self, registry: &Registry, edit: Edit) -> Result<Applied, GraphError> {
+        // Every change to the nodes and wires is made here.
+        self.stamp = Stamp::fresh();
         match edit {
             Edit::AddNode { node } => {
                 if self.nodes.contains_key(&node.id)

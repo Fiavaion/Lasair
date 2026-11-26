@@ -2268,7 +2268,7 @@ impl Engine {
                     dat_sources.push(src.filter(|_| socket.wire == WireType::Dat));
                     sig_sources.push(src.filter(|_| socket.wire == WireType::Sig));
                     others_cooked |=
-                        socket.wire != WireType::Dat && src.is_some_and(|s| plan.contains(&s));
+                        socket.wire != WireType::Dat && src.is_some_and(|s| scheduler.planned(s));
                 }
                 let seen = dat_seen.entry(id).or_default();
                 let inputs_changed = !dat.contains_key(&id)
@@ -2287,7 +2287,7 @@ impl Engine {
                     && !schema.time_dependent
                     && !scheduler.is_dirty(id)
                     && !exprs.has(id)
-                    && !net.bindings_of(id).any(|b| plan.contains(&b.node));
+                    && !net.bindings_of(id).any(|b| scheduler.planned(b.node));
                 if unchanged {
                     continue;
                 }
@@ -2601,7 +2601,7 @@ impl Engine {
                         .map(|(_, src)| src.node)
                         .filter(|_| matches!(socket.wire, WireType::Img | WireType::Geo));
                     // The plan is in dependency order: sources come first.
-                    inputs_cooked |= src.is_some_and(|s| plan.contains(&s));
+                    inputs_cooked |= src.is_some_and(|s| scheduler.planned(s));
                     let img = src.filter(|_| socket.wire == WireType::Img);
                     inputs.push(img.and_then(|s| results.get(&s)).cloned());
                     geo_sources.push(src.filter(|_| socket.wire == WireType::Geo));
@@ -2755,7 +2755,7 @@ impl Engine {
                     .find(|(name, _)| *name == socket.name)
                     .map(|(_, src)| src.node);
                 // The plan is in dependency order: sources come first.
-                inputs_cooked |= !socket.feedback && src.is_some_and(|s| plan.contains(&s));
+                inputs_cooked |= !socket.feedback && src.is_some_and(|s| scheduler.planned(s));
                 let tex = src.and_then(|s| results.get(&s)).cloned();
                 if input_size.is_none()
                     && socket.wire == WireType::Img
@@ -3127,7 +3127,7 @@ impl GeoSources<'_> {
     /// will next frame, and nobody asked to see it.
     fn can_hand_over(&self, a: NodeId) -> bool {
         self.consumers.get(&a) == Some(&1)
-            && self.plan.contains(&a)
+            && self.scheduler.planned(a)
             && !self.requested.contains(&a)
             && self.scheduler.continuous(a)
     }

@@ -19,10 +19,11 @@ use lsr_core::graph::NodeId;
 use lsr_core::registry::ParamKind;
 use lsr_format::timeline::{Cue, CueAction, Interp, Marker, TimecodeClock, TimelineDoc};
 use lsr_io::timecode::Timecode;
-use lsr_timeline::{ChaseState, ClockSource, PlayState, Player};
+use lsr_timeline::{ChaseState, ClockSource, PlayState};
 use serde_json::Value;
 
 use crate::meta_undo::{Gesture, MetaHistory};
+use crate::show::TransportCommand;
 
 const GUTTER: f32 = 170.0;
 const RULER: f32 = 22.0;
@@ -38,7 +39,9 @@ type Change = (&'static str, Option<Gesture>);
 #[derive(Debug)]
 pub struct TimelinePanel {
     doc: TimelineDoc,
-    player: Option<Player>,
+    /// What the transport bar asked for since the last frame: the player
+    /// runs in the show, which is told in [`Self::frame`].
+    send: Vec<TransportCommand>,
     /// The last edit of `doc` this frame; written to the project (and
     /// recorded as an undo step) when set.
     change: Option<Change>,
@@ -46,8 +49,6 @@ pub struct TimelinePanel {
     restored: u64,
     /// The project (`ProjectState::opened`) the document belongs to.
     opened: Option<u64>,
-    /// Network shape the player was bound at (node count, ID sum).
-    bound: (usize, u64),
     /// Pixels per second, and the time at the left edge.
     zoom: f32,
     scroll: f64,
@@ -66,11 +67,10 @@ impl Default for TimelinePanel {
     fn default() -> Self {
         Self {
             doc: TimelineDoc::default(),
-            player: None,
+            send: Vec::new(),
             change: None,
             restored: 0,
             opened: None,
-            bound: (0, 0),
             zoom: 40.0,
             scroll: 0.0,
             selected: None,
@@ -82,29 +82,20 @@ impl Default for TimelinePanel {
     }
 }
 
-fn fingerprint(engine: &Session) -> (usize, u64) {
-    let net = engine.network();
-    let sum = net.nodes().fold(0u64, |s, n| s.wrapping_add(n.id.0 + 1));
-    (net.nodes().count(), sum)
-}
-
 impl TimelinePanel {
-    /// Once per frame, before the cook: follows project changes, writes
-    /// edits to the project's timeline (each an undo step in `history`),
-    /// and ticks the player at local time `now` (seconds).
+    /// Once per frame, before the show's frame: follows project changes,
+    /// writes edits to the project's timeline (each an undo step in
+    /// `history`), gives the show the document and what the transport bar
+    /// asked for, and commits the edits of cues that fired.
     pub fn frame(
         &mut self,
         engine: &mut Session,
         project: &mut Option<TimelineDoc>,
         opened: u64,
-        now: f64,
         history: &mut MetaHistory,
     ) {
         if self.opened != Some(opened) {
             // Another project: its values go, its timeline comes in.
-            if let Some(p) = &mut self.player {
-                p.stop(engine.engine_mut());
-            }
             *self = Self {
                 doc: project.clone().unwrap_or_default(),
                 opened: Some(opened),
@@ -112,6 +103,7 @@ impl TimelinePanel {
                 zoom: self.zoom,
                 ..Self::default()
             };
+            engine.set_timeline(self.doc.clone(), true);
         }
         if self.restored != history.timeline_restored() {
             // Undo, redo or Merge replaced it: take it back in.
@@ -119,50 +111,26 @@ impl TimelinePanel {
             self.doc = project.clone().unwrap_or_default();
             self.change = None;
             self.selected = None;
-            if let Some(p) = &mut self.player {
-                p.rebind(self.doc.clone(), engine.engine_mut());
-            }
+            engine.set_timeline(self.doc.clone(), false);
         }
         if let Some((label, gesture)) = self.change.take() {
             let before = project.replace(self.doc.clone());
             history.timeline_changed(label, gesture, before, project);
-            if let Some(p) = &mut self.player {
-                p.rebind(self.doc.clone(), engine.engine_mut());
+            engine.set_timeline(self.doc.clone(), false);
+        }
+        for command in self.send.drain(..) {
+            engine.transport(command);
+        }
+        for (label, edits) in engine.take_cue_edits() {
+            if let Err(e) = engine.edit(&label, edits) {
+                self.message = Some(format!("{label}: {e}"));
             }
         }
-        let shape = fingerprint(engine);
-        match &mut self.player {
-            Some(p) if shape != self.bound => p.rebind(self.doc.clone(), engine.engine_mut()),
-            Some(_) => {}
-            None => {
-                let mut p = Player::new(self.doc.clone(), engine.engine());
-                // Cue edits are undo steps: the document commits them.
-                p.hand_over_cue_edits();
-                self.player = Some(p);
-            }
-        }
-        self.bound = shape;
-        if let Some(p) = &mut self.player {
-            p.tick(engine.engine_mut(), now);
-            for (label, edits) in p.take_cue_edits() {
-                if let Err(e) = engine.edit(&label, edits) {
-                    self.message = Some(format!("{label}: {e}"));
-                }
-            }
-        }
-    }
-
-    /// Nodes the timeline reads this frame (cue conditions, the chased
-    /// Timecode In): they cook whatever node is viewed.
-    pub fn watched(&self) -> &[NodeId] {
-        self.player.as_ref().map_or(&[][..], Player::watched)
     }
 
     /// Whether the playhead moves (the app keeps frames coming).
-    pub fn playing(&self) -> bool {
-        self.player
-            .as_ref()
-            .is_some_and(|p| p.transport.state() == PlayState::Playing)
+    pub fn playing(engine: &Session) -> bool {
+        engine.timeline_report().transport.state() == PlayState::Playing
     }
 
     /// `doc` was edited: put it in order, and write it to the project as
@@ -172,14 +140,8 @@ impl TimelinePanel {
         self.change = Some((label, gesture));
     }
 
-    fn time(&self) -> f64 {
-        self.player.as_ref().map_or(0.0, |p| p.transport.time())
-    }
-
     fn seek(&mut self, t: f64) {
-        if let Some(p) = &mut self.player {
-            p.transport.seek(t, false);
-        }
+        self.send.push(TransportCommand::Seek(t));
     }
 
     /// The tab.
@@ -190,10 +152,8 @@ impl TimelinePanel {
         };
         self.transport_ui(ui, engine);
         self.add_ui(ui, engine, selected);
-        if let Some(p) = &self.player {
-            for e in p.timeline().problems() {
-                ui.colored_label(crate::theme::Theme::of(ui).warning_text, e);
-            }
+        for e in &engine.timeline_report().problems {
+            ui.colored_label(crate::theme::Theme::of(ui).warning_text, e);
         }
         if let Some(m) = &self.message {
             ui.colored_label(crate::theme::Theme::of(ui).error_text, m);
@@ -215,7 +175,9 @@ impl TimelinePanel {
 
     fn transport_ui(&mut self, ui: &mut Ui, engine: &mut Session) {
         let fps = self.doc.fps;
-        let Some(p) = &mut self.player else { return };
+        // The transport as of the last frame; what is asked for here
+        // reaches the player at the next one.
+        let transport = engine.timeline_report().transport.clone();
         ui.horizontal_wrapped(|ui| {
             use crate::icons::{Icon, button};
             if button(
@@ -226,10 +188,10 @@ impl TimelinePanel {
             )
             .clicked()
             {
-                p.stop(engine.engine_mut());
+                self.send.push(TransportCommand::Stop);
             }
             // The shape says what a click does; the label says the state.
-            let playing = p.transport.state() == PlayState::Playing;
+            let playing = transport.state() == PlayState::Playing;
             let (icon, label, hover) = if playing {
                 (
                     Icon::Pause,
@@ -244,7 +206,7 @@ impl TimelinePanel {
                 )
             };
             if button(ui, icon, label, hover).clicked() {
-                p.transport.toggle();
+                self.send.push(TransportCommand::Toggle);
             }
             if button(
                 ui,
@@ -254,9 +216,9 @@ impl TimelinePanel {
             )
             .clicked()
             {
-                p.go();
+                self.send.push(TransportCommand::Go);
             }
-            let t = p.transport.time();
+            let t = transport.time();
             let tc = Timecode::from_frame_count((t * fps).round() as i64, fps as f32);
             ui.monospace(format!(
                 "{:02}:{:02}:{:02}:{:02}  {t:7.2} s",
@@ -264,7 +226,7 @@ impl TimelinePanel {
             ))
             .on_hover_text(format!("Timecode at {fps} fps, and seconds"));
             ui.separator();
-            let mut looping = p.transport.looping;
+            let mut looping = transport.looping;
             if crate::icons::toggle(
                 ui,
                 crate::icons::Icon::Loop,
@@ -274,7 +236,7 @@ impl TimelinePanel {
             )
             .changed()
             {
-                p.transport.looping = looping;
+                self.send.push(TransportCommand::Looping(looping));
                 if looping && self.doc.loop_region.is_none() {
                     self.doc.loop_region = Some([0.0, self.doc.length.min(8.0)]);
                     self.change = Some(("Loop", None));
@@ -377,10 +339,10 @@ impl TimelinePanel {
                 self.doc.clock = c.map(|node| TimecodeClock { node, offset });
                 self.change = Some(("Timeline clock", None));
             }
-            if p.transport.clock == ClockSource::Timecode
+            if transport.clock == ClockSource::Timecode
                 && let Some(clock) = &mut self.doc.clock
             {
-                let state = match p.transport.chase.state() {
+                let state = match transport.chase.state() {
                     ChaseState::NoCode => "no code",
                     ChaseState::Locking => "locking",
                     ChaseState::Locked => "locked",
@@ -405,7 +367,7 @@ impl TimelinePanel {
 
     /// Adding keys, markers and cues at the playhead.
     fn add_ui(&mut self, ui: &mut Ui, engine: &Session, selected: Option<NodeId>) {
-        let t = self.time();
+        let t = engine.timeline_report().transport.time();
         ui.horizontal_wrapped(|ui| {
             let node = selected.and_then(|id| engine.network().node(id));
             let schema = node.and_then(|n| engine.registry().get(&n.type_id));
@@ -525,9 +487,8 @@ impl TimelinePanel {
             }
             if !ui.ctx().egui_wants_keyboard_input()
                 && ui.input(|i| i.key_pressed(egui::Key::Space))
-                && let Some(p) = &mut self.player
             {
-                p.transport.toggle();
+                self.send.push(TransportCommand::Toggle);
             }
         }
         let (scroll, zoom) = (self.scroll, self.zoom);
@@ -635,6 +596,7 @@ impl TimelinePanel {
             );
         }
         let mut cue_clicked = None;
+        let cues = &engine.timeline_report().cues;
         for (i, c) in self.doc.cues.iter().enumerate() {
             let Some(t) = c.t else { continue };
             let x = x_of(t);
@@ -642,7 +604,7 @@ impl TimelinePanel {
                 continue;
             }
             let r = lane(1.0);
-            let fired = self.player.as_ref().is_some_and(|p| p.timeline().fired(i));
+            let fired = cues.get(i).is_some_and(|c| c.fired);
             let colour = if fired {
                 visuals.weak_text_color()
             } else {
@@ -870,7 +832,7 @@ impl TimelinePanel {
             self.seek(t_of(pos.x).clamp(0.0, self.doc.length));
         }
         // Playhead.
-        let x = x_of(self.time());
+        let x = x_of(engine.timeline_report().transport.time());
         if x >= left {
             painter.vline(
                 x,
@@ -878,7 +840,7 @@ impl TimelinePanel {
                 Stroke::new(1.5, crate::theme::Theme::of(ui).views.playhead),
             );
         }
-        if self.playing() {
+        if Self::playing(engine) {
             ui.ctx().request_repaint();
         }
     }
@@ -953,16 +915,17 @@ impl TimelinePanel {
     fn cues_ui(&mut self, ui: &mut Ui, engine: &Session, selected: Option<NodeId>) {
         let mut remove = None;
         let mut change: Option<Change> = None;
-        let player = self.player.as_ref();
+        // Cue states as of the last frame, by index: a cue added since
+        // has none yet.
+        let report = engine.timeline_report();
         for (i, c) in self.doc.cues.iter_mut().enumerate() {
             ui.horizontal_wrapped(|ui| {
-                let status = player.map_or("", |p| {
-                    let tl = p.timeline();
-                    if tl.current() == Some(i) {
+                let status = report.cues.get(i).map_or("", |state| {
+                    if report.current == Some(i) {
                         ">"
-                    } else if tl.fired(i) {
+                    } else if state.fired {
                         "done"
-                    } else if tl.armed(i) {
+                    } else if state.armed {
                         "armed"
                     } else {
                         ""
@@ -1016,8 +979,8 @@ impl TimelinePanel {
                     c.when = (!when.trim().is_empty()).then_some(when);
                     change = Some(("Cue condition", Some(("cue when", c.id))));
                 }
-                if let Some(e) = player.and_then(|p| p.timeline().cue_error(i)) {
-                    ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
+                if let Some(e) = report.cues.get(i).filter(|c| !c.error.is_empty()) {
+                    ui.colored_label(crate::theme::Theme::of(ui).error_text, &e.error);
                 }
                 ui.weak(format!("{} action(s)", c.actions.len()));
                 if ui
@@ -1259,13 +1222,20 @@ mod tests {
         });
         let mut h = MetaHistory::default();
         let mut panel = TimelinePanel::default();
-        panel.frame(&mut e, &mut state.meta.timeline, state.opened, 0.0, &mut h);
+        panel.frame(&mut e, &mut state.meta.timeline, state.opened, &mut h);
         let stored = |net: &lsr_core::graph::Network, e: &Session| {
             net.param_value(e.registry(), level, "brightness").cloned()
         };
         let before = stored(e.network(), &e);
-        panel.player.as_mut().unwrap().transport.play();
-        panel.frame(&mut e, &mut state.meta.timeline, state.opened, 0.0, &mut h);
+        // Play is asked for here, the cue fires in the show's frame, and
+        // the panel commits its edit at its next frame.
+        panel.send.push(TransportCommand::Toggle);
+        panel.frame(&mut e, &mut state.meta.timeline, state.opened, &mut h);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert!(TimelinePanel::playing(&e));
+        assert!(e.timeline_report().cues[0].fired);
+        assert_eq!(stored(e.network(), &e), before, "not committed yet");
+        panel.frame(&mut e, &mut state.meta.timeline, state.opened, &mut h);
         let dimmed = Some(serde_json::json!(0.25));
         assert_eq!(stored(e.network(), &e), dimmed, "the document");
         assert_eq!(stored(e.engine().network(), &e), dimmed, "the engine");
@@ -1291,7 +1261,7 @@ mod tests {
                      e: &mut Session,
                      state: &mut crate::project::ProjectState,
                      h: &mut MetaHistory| {
-            panel.frame(e, &mut state.meta.timeline, state.opened, 0.0, h);
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
         };
         frame(&mut panel, &mut e, &mut state, &mut h);
         assert_eq!(state.meta.timeline, None, "nothing written unedited");

@@ -248,6 +248,19 @@ Then, each slice leaving the tree green:
   `Show` value that takes commands and returns the report; slice 4 moves that value to its
   own thread with the display pass; slice 5 is the output windows as before.
 
+- **Slice 3, parts 1 and 2, built 26 November 2026.** `crates/lsr-app/src/show.rs`: a
+  `Show` owns the engine. The session tells it things as `Command` values (committed edits,
+  a whole network, operator types, project folder, resolution, the timeline document,
+  transport commands) and reads back a `ShowReport` and a list of events (so far: a cue
+  that fired and sets parameters, for the document to commit). The operator registry now
+  lives with the document; the engine gets a copy and the newly registered implementations
+  whenever it changes. The timeline player runs inside the show: the Timeline tab sends
+  the document and transport commands and draws the playhead and cue states from the
+  report, one frame behind. A cue's edit reaches the document one frame after it fires.
+  Commands still run at once on the same thread. Still reaching the engine through the
+  session: the Stage, the mappings (live values), the viewer, outputs and recording
+  (textures).
+
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
 compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows

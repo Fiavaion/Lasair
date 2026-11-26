@@ -29,7 +29,7 @@ use lsr_gpu::engine::{
 };
 use lsr_gpu::report::Report;
 
-use crate::show::{Command, Show};
+use crate::show::{Command, Event, Show, TimelineReport, TransportCommand};
 use serde_json::Value;
 
 /// The network and its undo history: what a save writes.
@@ -276,6 +276,31 @@ impl Session {
         self.config
     }
 
+    /// Gives the show the timeline document to play; `fresh` when it
+    /// belongs to another project ([`Command::Timeline`]).
+    pub fn set_timeline(&mut self, doc: lsr_format::timeline::TimelineDoc, fresh: bool) {
+        let doc = Box::new(doc);
+        self.send(Command::Timeline { doc, fresh });
+    }
+
+    pub fn transport(&mut self, command: TransportCommand) {
+        self.send(Command::Transport(command));
+    }
+
+    /// The timeline player as of the last frame.
+    pub fn timeline_report(&self) -> &TimelineReport {
+        &self.show.report().timeline
+    }
+
+    /// The label and edits of each cue that fired and sets parameters,
+    /// oldest first, for the caller to commit: one undo step each.
+    pub fn take_cue_edits(&mut self) -> Vec<(String, Vec<Edit>)> {
+        self.show
+            .take_events()
+            .map(|Event::CueEdit(label, edits)| (label, edits))
+            .collect()
+    }
+
     /// Cooks one frame; see [`Engine::cook_frame_with`].
     pub fn cook_frame_with(
         &mut self,
@@ -372,14 +397,15 @@ impl Session {
         self.report().stat(node)
     }
 
-    /// The engine itself, for the parts that run the show and move with it
-    /// to the show thread: the timeline player, outputs and recording.
+    /// The engine itself, for tests to compare with the document. Panels
+    /// never see it.
+    #[cfg(test)]
     pub fn engine(&self) -> &Engine {
         self.show.engine()
     }
 
-    /// See [`Self::engine`]. Never edit, undo or load through this: the
-    /// document would not know.
+    /// See [`Self::engine`].
+    #[cfg(test)]
     pub fn engine_mut(&mut self) -> &mut Engine {
         self.show.engine_mut()
     }

@@ -7,10 +7,13 @@
 
 use std::path::PathBuf;
 
+use lsr_core::expr::EvalError;
 use lsr_core::graph::{Edit, Network, NodeId};
 use lsr_core::registry::Registry;
+use lsr_format::timeline::TimelineDoc;
 use lsr_gpu::engine::{Engine, EngineError, OpLibrary};
 use lsr_gpu::report::Report;
+use lsr_timeline::{Player, Transport};
 
 /// What the editor tells the show. Commands take effect in the order sent.
 pub enum Command {
@@ -24,6 +27,96 @@ pub enum Command {
     Operators(Box<(Registry, OpLibrary)>),
     ProjectDir(Option<PathBuf>),
     Resolution(u32, u32),
+    /// The timeline document to play. `fresh`: it belongs to another
+    /// project, so the old one stops and its values go; otherwise the
+    /// player keeps its place and takes the document in.
+    Timeline {
+        doc: Box<TimelineDoc>,
+        fresh: bool,
+    },
+    Transport(TransportCommand),
+}
+
+/// What the timeline's transport bar can ask for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TransportCommand {
+    /// Back to the start; the timeline's live values are cleared.
+    Stop,
+    /// Play or pause.
+    Toggle,
+    /// Fire the next manual cue.
+    Go,
+    Seek(f64),
+    Looping(bool),
+}
+
+/// Something that happened in the show that the editor must not miss (a
+/// report only says how things are now).
+#[derive(Debug)]
+pub enum Event {
+    /// A cue fired that sets parameters: its label and edits, for the
+    /// document to commit as one undo step.
+    CueEdit(String, Vec<Edit>),
+}
+
+/// One cue as the player has it.
+#[derive(Debug, Default)]
+pub struct CueState {
+    pub fired: bool,
+    /// Waiting for its condition.
+    pub armed: bool,
+    code: Option<EvalError>,
+    /// The condition's error, empty when there is none.
+    pub error: String,
+}
+
+/// The timeline player, as the Timeline tab shows it.
+#[derive(Debug)]
+pub struct TimelineReport {
+    /// The player's transport as it was after the frame's tick.
+    pub transport: Transport,
+    /// Tracks and cue actions left out, and why.
+    pub problems: Vec<String>,
+    /// By cue index of the document the player has.
+    pub cues: Vec<CueState>,
+    /// The cue the playhead is at.
+    pub current: Option<usize>,
+}
+
+impl Default for TimelineReport {
+    fn default() -> Self {
+        Self {
+            transport: Transport::new(0.0),
+            problems: Vec::new(),
+            cues: Vec::new(),
+            current: None,
+        }
+    }
+}
+
+impl TimelineReport {
+    /// Refilled in place: allocates only when the problems or a cue's
+    /// error change.
+    fn fill(&mut self, player: &Player) {
+        self.transport.clone_from(&player.transport);
+        let tl = player.timeline();
+        self.current = tl.current();
+        if self.problems != tl.problems() {
+            self.problems.clear();
+            self.problems.extend_from_slice(tl.problems());
+        }
+        self.cues
+            .resize_with(tl.doc().cues.len(), CueState::default);
+        for (i, c) in self.cues.iter_mut().enumerate() {
+            c.fired = tl.fired(i);
+            c.armed = tl.armed(i);
+            let code = tl.cue_error_code(i);
+            if code != c.code {
+                c.code = code;
+                c.error = tl.cue_error(i).unwrap_or_default();
+            }
+        }
+    }
 }
 
 /// What the show did last frame, as the editor reads it.
@@ -34,19 +127,41 @@ pub struct ShowReport {
     /// The engine refused edits the document had committed: its network
     /// is no longer the document's, and the editor must send all of it.
     pub lost_step: bool,
+    pub timeline: TimelineReport,
 }
 
 /// See the module docs.
 pub struct Show {
     engine: Engine,
     report: ShowReport,
+    events: Vec<Event>,
+    /// The timeline player, from the first [`Command::Timeline`] on.
+    player: Option<Player>,
+    /// The network shape the player was bound at.
+    bound: (usize, u64),
+    /// Nodes cooked this frame besides the viewed one (reused).
+    extra: Vec<NodeId>,
+}
+
+/// A network's node count and ID sum: it moves when nodes come or go, and
+/// the timeline then binds its tracks and cues again.
+fn shape(net: &Network) -> (usize, u64) {
+    let sum = net.nodes().fold(0u64, |s, n| s.wrapping_add(n.id.0 + 1));
+    (net.nodes().count(), sum)
 }
 
 impl Show {
     pub fn new(engine: Engine) -> Self {
         let mut report = ShowReport::default();
         engine.report(&mut report.cook);
-        Self { engine, report }
+        Self {
+            engine,
+            report,
+            events: Vec::new(),
+            player: None,
+            bound: (0, 0),
+            extra: Vec::new(),
+        }
     }
 
     /// Carries out one command.
@@ -79,7 +194,37 @@ impl Show {
             }
             Command::ProjectDir(dir) => self.engine.set_project_dir(dir),
             Command::Resolution(width, height) => self.engine.set_resolution(width, height),
+            Command::Timeline { doc, fresh } => {
+                if fresh && let Some(mut old) = self.player.take() {
+                    old.stop(&mut self.engine);
+                }
+                match &mut self.player {
+                    Some(p) => p.rebind(*doc, &mut self.engine),
+                    None => {
+                        let mut p = Player::new(*doc, &self.engine);
+                        // Cue edits are undo steps: the document commits them.
+                        p.hand_over_cue_edits();
+                        self.player = Some(p);
+                    }
+                }
+                self.bound = shape(self.engine.network());
+            }
+            Command::Transport(command) => {
+                let Some(p) = &mut self.player else { return };
+                match command {
+                    TransportCommand::Stop => p.stop(&mut self.engine),
+                    TransportCommand::Toggle => p.transport.toggle(),
+                    TransportCommand::Go => p.go(),
+                    TransportCommand::Seek(t) => p.transport.seek(t, false),
+                    TransportCommand::Looping(on) => p.transport.looping = on,
+                }
+            }
         }
+    }
+
+    /// What happened since the last call, oldest first.
+    pub fn take_events(&mut self) -> std::vec::Drain<'_, Event> {
+        self.events.drain(..)
     }
 
     /// Cooks one frame at `time` (see [`Engine::cook_frame_with`]) and
@@ -90,8 +235,28 @@ impl Show {
         extra: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
-        let cooked = self.engine.cook_frame_with(viewed, extra, time);
+        self.extra.clear();
+        self.extra.extend_from_slice(extra);
+        if let Some(p) = &mut self.player {
+            let now = shape(self.engine.network());
+            if now != self.bound {
+                self.bound = now;
+                let doc = p.timeline().doc().clone();
+                p.rebind(doc, &mut self.engine);
+            }
+            p.tick(&mut self.engine, time);
+            self.events.extend(
+                p.take_cue_edits()
+                    .map(|(label, edits)| Event::CueEdit(label, edits)),
+            );
+            // What cue conditions and the chased clock read cooks too.
+            self.extra.extend_from_slice(p.watched());
+        }
+        let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
         self.engine.report(&mut self.report.cook);
+        if let Some(p) = &self.player {
+            self.report.timeline.fill(p);
+        }
         cooked
     }
 

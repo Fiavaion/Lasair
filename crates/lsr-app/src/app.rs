@@ -1438,13 +1438,11 @@ impl LasairApp {
         let viewed = p.viewed;
         p.time = self.start.elapsed().as_secs_f64();
         let (tl, opened) = (&mut self.project.meta.timeline, self.project.opened);
-        p.timeline
-            .frame(engine, tl, opened, p.time, &mut p.meta_undo);
+        p.timeline.frame(engine, tl, opened, &mut p.meta_undo);
         p.meta_undo.end_frame(ctx, engine);
         let deck = p.stage.frame(engine, p.time);
         p.extra.clear();
         p.extra.extend(deck);
-        p.extra.extend_from_slice(p.timeline.watched());
         p.extra.extend_from_slice(p.outputs.prepare(engine));
         let cooked = match engine.cook_frame_with(viewed, &p.extra, p.time) {
             Ok(n) => n,
@@ -1460,7 +1458,8 @@ impl LasairApp {
         // Something changed or is animating (a playing timeline, a Stage
         // one-shot or flash waiting to return, the autopilot): keep frames
         // coming, whether or not anything is viewed.
-        if cooked > 0 || p.timeline.playing() || p.stage.wants_frames() {
+        let playing = crate::timeline::TimelinePanel::playing(engine);
+        if cooked > 0 || playing || p.stage.wants_frames() {
             ctx.request_repaint();
         }
         let Some(viewed) = viewed else {

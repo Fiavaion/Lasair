@@ -25,3 +25,5 @@ __pycache__/
 
 # Files set aside rather than deleted (never committed)
 _archive/
+# Local secrets (API keys); see .env.example
+.env

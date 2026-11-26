@@ -3,6 +3,7 @@
 //! M0 measures start-up costs only. Each milestone adds the PT-n cases it is
 //! accountable for; results are compared across runs by case `id`.
 
+mod msh;
 mod splat;
 
 use std::path::Path;
@@ -360,6 +361,115 @@ fn pt2(gpu: &GpuContext) -> anyhow::Result<Case> {
         ms: Some(p50),
         note: Some(format!(
             "2M particles (curl noise, attract, age), 2-px additive sprites at {w}×{h}, {} frames: p50 {p50:.2} ms ({:.1} fps), p95 {p95:.2} ms, max {max:.2} ms{split}; no buffers, bind groups or textures created after warm-up; target p95 ≤ 16.7 ms on RTX 4070{}",
+            frames.len(),
+            1000.0 / p50,
+            if software { " (software adapter)" } else { "" }
+        )),
+    })
+}
+
+/// PT-5 (PRD §8), compositing half: 500k particles (the PT-2 system) drawn
+/// as 2-pixel additive sprites at 1920×1080, then composited over a ramp,
+/// blurred and levelled. Frame time includes GPU completion; the 1080p60
+/// target is p95 ≤ 16.7 ms and is judged on an Apple M-series chip (M2 Pro
+/// or better). The AI interactive tier (≥ 5 fps local) is not measured here.
+fn pt5(gpu: &GpuContext) -> anyhow::Result<Case> {
+    use lsr_core::graph::{Edit, Endpoint, Node, Param, Wire};
+    use lsr_gpu::engine::{Engine, EngineConfig, OpLibrary};
+    use serde_json::json;
+
+    let mut library = OpLibrary::default();
+    lsr_ops_pnt::library(&mut library);
+    lsr_ops_img::library(&mut library);
+    let (w, h) = (1920, 1080);
+    let mut engine = Engine::new(
+        gpu.device.clone(),
+        gpu.queue.clone(),
+        crate::builtin_registry(),
+        library,
+        EngineConfig {
+            width: w,
+            height: h,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+        },
+    );
+    let ids: Vec<_> = (0..6).map(|_| engine.alloc_id()).collect();
+    let [sys, draw, ramp, comp, blur, out] = [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]];
+    let nodes = [
+        (sys, "pnt.particles"),
+        (draw, "img.render_points"),
+        (ramp, "img.ramp"),
+        (comp, "img.composite"),
+        (blur, "img.blur"),
+        (out, "img.level"),
+    ];
+    let mut edits: Vec<Edit> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (id, ty))| Edit::AddNode {
+            node: Node::new(*id, *ty, format!("n{i}")),
+        })
+        .collect();
+    for (src, dst, socket) in [
+        (sys, draw, "geo"),
+        (draw, comp, "a"),
+        (ramp, comp, "b"),
+        (comp, blur, "in"),
+        (blur, out, "in"),
+    ] {
+        edits.push(Edit::Connect {
+            wire: Wire::new(Endpoint::new(src, "out"), Endpoint::new(dst, socket)),
+        });
+    }
+    let params = [
+        (sys, "capacity", json!(500_000)),
+        (sys, "initial", json!(500_000)),
+        (sys, "rate", json!(125_000.0)),
+        (sys, "life", json!(4.0)),
+        (sys, "attract", json!(0.5)),
+        (draw, "intensity", json!(0.3)),
+        (draw, "height", json!(3.0)),
+        (ramp, "type", json!("radial")),
+    ];
+    for (node, param, value) in params {
+        edits.push(Edit::SetParam {
+            node,
+            param: param.into(),
+            value: Some(Param::constant(value)),
+        });
+    }
+    engine.edit("pt5", edits).context("building the patch")?;
+
+    let software = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+    let mut t = 0.0;
+    for _ in 0..if software { 3 } else { 60 } {
+        engine.cook(&[out], t)?;
+        let _ = engine.device().poll(wgpu::PollType::wait_indefinitely());
+        t += 1.0 / 60.0;
+    }
+    if let Some(e) = ids.iter().find_map(|id| engine.error(*id)) {
+        anyhow::bail!("a node failed: {e}");
+    }
+    let mut frames = Vec::new();
+    for _ in 0..if software { 3 } else { 300 } {
+        let (cooked, ms) = timed(|| {
+            let n = engine.cook(&[out], t);
+            let _ = engine.device().poll(wgpu::PollType::wait_indefinitely());
+            n
+        });
+        anyhow::ensure!(cooked? >= 2, "the particles and the chain cook every frame");
+        frames.push(ms);
+        t += 1.0 / 60.0;
+    }
+    frames.sort_by(f64::total_cmp);
+    let pct = |p: f64| frames[((frames.len() - 1) as f64 * p).round() as usize];
+    let (p50, p95, max) = (pct(0.5), pct(0.95), frames[frames.len() - 1]);
+    Ok(Case {
+        id: "pt5.composite_500k",
+        status: Status::Ok,
+        ms: Some(p95),
+        note: Some(format!(
+            "500k particles (curl noise, attract, age) as 2-px additive sprites, composited over a ramp, blurred and levelled at {w}×{h}, {} frames: p50 {p50:.2} ms ({:.1} fps), p95 {p95:.2} ms, max {max:.2} ms; target p95 ≤ 16.7 ms (1080p60) on Apple M-series (M2 Pro+); the AI interactive tier (≥ 5 fps local) is not measured here{}",
             frames.len(),
             1000.0 / p50,
             if software { " (software adapter)" } else { "" }
@@ -906,6 +1016,91 @@ fn pt8(gpu: &GpuContext) -> Case {
     }
 }
 
+/// PT-11: cold start to interactive ≤ 5 s (AI Host warm-up excluded).
+/// Launches the `lasair-app` built next to this binary in smoke mode and
+/// times spawn → its `interactive_ms` line (first frame on screen, event
+/// loop taking input), over 5 launches. `ms` is the slowest. The first
+/// launch after a build or reboot is the coldest the disk cache allows
+/// here; a true cold start is the hand check after a reboot.
+fn pt11() -> Case {
+    const ID: &str = "pt11.cold_start";
+    const BUDGET_MS: f64 = 5000.0;
+    const LAUNCHES: usize = 5;
+    let app = std::env::current_exe().ok().and_then(|exe| {
+        let app = exe
+            .parent()?
+            .join(format!("lasair-app{}", std::env::consts::EXE_SUFFIX));
+        app.exists().then_some(app)
+    });
+    let Some(app) = app else {
+        return Case {
+            id: ID,
+            status: Status::Skipped,
+            ms: None,
+            note: Some("no lasair-app next to this binary (cargo build -p lsr-app)".into()),
+        };
+    };
+    let mut times = Vec::with_capacity(LAUNCHES);
+    for _ in 0..LAUNCHES {
+        match launch_to_interactive(&app) {
+            Ok(ms) => times.push(ms),
+            Err(err) => {
+                return Case {
+                    id: ID,
+                    status: Status::Error,
+                    ms: None,
+                    note: Some(format!("{err:#}")),
+                };
+            }
+        }
+    }
+    let slowest = times.iter().copied().fold(0.0, f64::max);
+    Case {
+        id: ID,
+        status: if slowest <= BUDGET_MS {
+            Status::Ok
+        } else {
+            Status::Error
+        },
+        ms: Some(slowest),
+        note: Some(format!(
+            "{LAUNCHES} launches, spawn to first interactive frame (ms): {}; budget {BUDGET_MS} ms",
+            times
+                .iter()
+                .map(|t| format!("{t:.0}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// One smoke launch; milliseconds from spawn to the `interactive_ms` line.
+fn launch_to_interactive(app: &Path) -> anyhow::Result<f64> {
+    use std::io::BufRead as _;
+    let start = Instant::now();
+    let mut child = std::process::Command::new(app)
+        .args(["--smoke", "2"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("starting {}", app.display()))?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let mut seen = None;
+    // Read to the end: closing the pipe early would fail the app's later
+    // prints.
+    for line in std::io::BufReader::new(stdout).lines() {
+        if seen.is_none() && line?.contains("\"interactive_ms\"") {
+            seen = Some(start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let status = child.wait()?;
+    match seen {
+        Some(ms) if status.success() => Ok(ms),
+        Some(_) => anyhow::bail!("lasair-app --smoke 2 exited with {status}"),
+        None => anyhow::bail!("lasair-app exited ({status}) before its first frame"),
+    }
+}
+
 pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
     let mut platform = PlatformInfo::host();
     let mut adapter = None;
@@ -918,6 +1113,20 @@ pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
         ms: Some(ms),
         note: Some(format!("{} operators registered", registry.len())),
     });
+
+    // PT-12 runs the MSH operators on the CPU, so it needs no GPU.
+    cases.push(msh::boolean_100k().unwrap_or_else(|err| Case {
+        id: "pt12.boolean_100k",
+        status: Status::Error,
+        ms: None,
+        note: Some(format!("{err:#}")),
+    }));
+    cases.push(msh::polyreduce_1m().unwrap_or_else(|err| Case {
+        id: "pt12.polyreduce_1m",
+        status: Status::Error,
+        ms: None,
+        note: Some(format!("{err:#}")),
+    }));
 
     if use_gpu {
         let (gpu, ms) = timed(GpuContext::headless);
@@ -949,6 +1158,12 @@ pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
                         note: Some(format!("{err:#}")),
                     },
                 });
+                cases.push(pt5(&gpu).unwrap_or_else(|err| Case {
+                    id: "pt5.composite_500k",
+                    status: Status::Error,
+                    ms: None,
+                    note: Some(format!("{err:#}")),
+                }));
                 cases.push(pt7_launch_cut(&gpu).unwrap_or_else(|err| Case {
                     id: "pt7.launch_cut",
                     status: Status::Error,
@@ -974,6 +1189,9 @@ pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
                     note: Some(format!("{err:#}")),
                 }));
                 cases.push(pt8(&gpu));
+                // The app opens its own device; this one is dropped first.
+                drop(gpu);
+                cases.push(pt11());
             }
             Err(err) => cases.push(Case {
                 id: "startup.gpu_device",

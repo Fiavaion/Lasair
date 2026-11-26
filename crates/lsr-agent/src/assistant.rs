@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 use lsr_ai::models::DownloadOptions;
 use lsr_core::registry::ParamKind;
 
+use crate::assist::{
+    Assist, Assistance, BARE_RULES, FULL_ROUNDS, Hits, REVIEW_ROUNDS, REVIEW_RULES,
+    describe_network, examples_block, network_json, validate_plan,
+};
 use crate::tools::{Agent, Output, output_text};
 use crate::workspace::Workspace;
 
@@ -56,7 +60,15 @@ impl Ollama {
     }
 }
 
-fn post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<Value, String> {
+/// How long a model may take to answer one request: a 4k-token reply from a
+/// dense 27B model on a shared server takes about six minutes.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(900);
+
+pub(crate) fn post_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+) -> Result<Value, String> {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let hostport = rest.split('/').next().unwrap_or_default();
     let (host, port) = match hostport.rsplit_once(':') {
@@ -72,8 +84,8 @@ fn post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<Value,
     let mut req = agent
         .post(url)
         .config()
-        .timeout_global(Some(Duration::from_secs(300)))
-        .timeout_recv_response(Some(Duration::from_secs(300)))
+        .timeout_global(Some(REPLY_TIMEOUT))
+        .timeout_recv_response(Some(REPLY_TIMEOUT))
         .build()
         .header("content-type", "application/json");
     for (k, v) in headers {
@@ -107,6 +119,9 @@ impl Llm for Ollama {
             "messages": messages,
             "tools": tools,
             "stream": false,
+            // Thinking models (qwen3.6, gemma4) otherwise spend the whole
+            // reply budget thinking and answer with nothing.
+            "think": false,
             "options": {"temperature": 0.2, "num_ctx": 32768, "num_predict": 2048},
         });
         let r = post_json(&format!("{}/api/chat", self.base), &[], &body)?;
@@ -135,6 +150,7 @@ impl Llm for Ollama {
             "messages": messages,
             "format": schema,
             "stream": false,
+            "think": false,
             "options": {"temperature": 0.2, "num_ctx": 32768, "num_predict": 4096},
         });
         Some((|| {
@@ -217,6 +233,225 @@ impl Llm for Anthropic {
 
     fn name(&self) -> String {
         format!("anthropic:{}", self.model)
+    }
+}
+
+/// Any OpenAI-compatible Chat Completions server (vLLM, SGLang, llama.cpp
+/// server, LM Studio) at `base_url` (e.g. `http://100.81.126.89:8000/v1`).
+/// Reached through the egress gate like the other providers, so Sovereign
+/// mode allows loopback, LAN and Tailscale hosts and refuses the internet.
+#[derive(Clone)]
+pub struct OpenAiCompat {
+    pub base_url: String,
+    pub key: Option<String>,
+    pub model: String,
+}
+
+// Hand-written so the key can never reach a log or panic message.
+impl std::fmt::Debug for OpenAiCompat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompat")
+            .field("base_url", &self.base_url)
+            .field("key", &self.key.as_ref().map(|_| "…"))
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl OpenAiCompat {
+    /// The server's `host:port`, for reports (never the key).
+    pub fn host(&self) -> &str {
+        let rest = self
+            .base_url
+            .split_once("://")
+            .map_or(self.base_url.as_str(), |(_, r)| r);
+        rest.split('/').next().unwrap_or_default()
+    }
+
+    fn url(&self) -> String {
+        format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
+    }
+
+    fn bearer(&self) -> Option<String> {
+        self.key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .map(|k| format!("Bearer {k}"))
+    }
+
+    fn chat_body(&self, messages: &[Value], tools: &[Value]) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "messages": openai_history(messages),
+            "temperature": 0.2,
+            "max_tokens": 2048,
+            "stream": false,
+            // Thinking models otherwise spend the reply budget thinking.
+            // Qwen and GLM templates read `enable_thinking`, DeepSeek `thinking`.
+            "chat_template_kwargs": {"enable_thinking": false, "thinking": false},
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        body
+    }
+
+    fn json_body(&self, messages: &[Value]) -> Value {
+        json!({
+            "model": self.model,
+            "messages": openai_history(messages),
+            "temperature": 0.2,
+            "max_tokens": 4096,
+            "stream": false,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"enable_thinking": false, "thinking": false},
+        })
+    }
+
+    fn post(&self, body: &Value) -> Result<Value, String> {
+        let auth = self.bearer();
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(a) = &auth {
+            headers.push(("authorization", a));
+        }
+        let started = std::time::Instant::now();
+        let r = post_json(&self.url(), &headers, body);
+        log_request(&self.model, body, r.as_ref(), started.elapsed());
+        let r = r?;
+        if let Some(e) = r.get("error") {
+            return Err(format!("OpenAI-compatible server: {e}"));
+        }
+        Ok(r)
+    }
+}
+
+/// With `LSR_LLM_LOG` set to a file path, appends one JSON line per request
+/// (time, model, thinking setting, tokens, seconds, tokens/s, finish reason,
+/// error) so a benchmark on a shared server keeps its speed evidence. Never
+/// the key or the messages.
+fn log_request(model: &str, body: &Value, r: Result<&Value, &String>, took: Duration) {
+    let Some(path) = std::env::var_os("LSR_LLM_LOG") else {
+        return;
+    };
+    let secs = took.as_secs_f64();
+    let usage = r.ok().and_then(|v| v.get("usage"));
+    let out = usage.and_then(|u| u["completion_tokens"].as_u64());
+    let line = json!({
+        "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        "model": model,
+        "enable_thinking": body["chat_template_kwargs"]["enable_thinking"],
+        "json_mode": body.get("response_format").is_some(),
+        "max_tokens": body["max_tokens"],
+        "prompt_tokens": usage.and_then(|u| u["prompt_tokens"].as_u64()),
+        "completion_tokens": out,
+        "secs": (secs * 100.0).round() / 100.0,
+        "tokens_per_s": out.map(|n| (n as f64 / secs.max(1e-3) * 10.0).round() / 10.0),
+        "finish_reason": r.ok().and_then(|v| v["choices"][0]["finish_reason"].as_str()),
+        "error": match r { Err(e) => Some(e.as_str()), Ok(v) => v.get("error").and_then(|e| e.as_str()) },
+    });
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+/// `text` without `<think>…</think>` blocks (and without a reasoning
+/// prefix whose opening tag the chat template swallowed).
+fn strip_think(text: &str) -> String {
+    let mut s = text.to_owned();
+    while let Some(a) = s.find("<think>") {
+        match s[a..].find("</think>") {
+            Some(e) => s.replace_range(a..a + e + "</think>".len(), ""),
+            None => {
+                s.truncate(a);
+                break;
+            }
+        }
+    }
+    if let Some(e) = s.find("</think>") {
+        s.replace_range(..e + "</think>".len(), "");
+    }
+    s.trim().to_owned()
+}
+
+/// `choices[0].message` in the shape the loop expects.
+/// The loop's history in strict OpenAI form: each earlier tool call as
+/// `{id, type: "function", function: {name, arguments}}` with the arguments
+/// as a JSON string (the history keeps them as an object, as Ollama wants),
+/// and nothing else on the call. vLLM refuses any other shape with a 400.
+fn openai_history(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let Some(calls) = m["tool_calls"].as_array() else {
+                return m.clone();
+            };
+            let mut m = m.clone();
+            m["tool_calls"] = calls
+                .iter()
+                .map(|c| {
+                    let f = &c["function"];
+                    let name = f["name"].as_str().or(c["name"].as_str()).unwrap_or_default();
+                    let args = if f["arguments"].is_null() { &c["arguments"] } else { &f["arguments"] };
+                    let args = match args.as_str() {
+                        Some(t) => t.to_owned(),
+                        None if args.is_null() => "{}".to_owned(),
+                        None => args.to_string(),
+                    };
+                    json!({"id": c["id"], "type": "function", "function": {"name": name, "arguments": args}})
+                })
+                .collect();
+            m
+        })
+        .collect()
+}
+
+fn openai_message(r: &Value) -> Value {
+    let m = &r["choices"][0]["message"];
+    let calls: Vec<Value> = m["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let args = match c["function"]["arguments"].as_str() {
+                Some(t) => serde_json::from_str(t).unwrap_or(json!({})),
+                None => c["function"]["arguments"].clone(),
+            };
+            json!({"id": c["id"], "name": c["function"]["name"], "arguments": args})
+        })
+        .collect();
+    json!({"content": strip_think(m["content"].as_str().unwrap_or_default()), "tool_calls": calls})
+}
+
+impl Llm for OpenAiCompat {
+    fn chat(&mut self, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
+        let r = self.post(&self.chat_body(messages, tools))?;
+        Ok(openai_message(&r))
+    }
+
+    fn name(&self) -> String {
+        format!("openai:{}", self.model)
+    }
+
+    fn json(&mut self, messages: &[Value], _schema: &Value) -> Option<Result<Value, String>> {
+        Some((|| {
+            let r = self.post(&self.json_body(messages))?;
+            let text = openai_message(&r)["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            serde_json::from_str(&text).map_err(|e| {
+                let tail = text.floor_char_boundary(text.len().saturating_sub(300));
+                format!(
+                    "OpenAI-compatible server: not JSON ({e}): …{}",
+                    &text[tail..]
+                )
+            })
+        })())
     }
 }
 
@@ -312,6 +547,14 @@ const CORE_OPS: &[&str] = &[
 /// label and summary), plus [`CORE_OPS`], with their parameters and
 /// sockets written compactly, so a small model needs no schema lookups.
 pub fn relevant_ops(ws: &dyn Workspace, request: &str) -> String {
+    ops_block(&lexical_ops(ws, request), true)
+}
+
+/// The operators [`relevant_ops`] describes, best match first.
+pub(crate) fn lexical_ops<'a>(
+    ws: &'a dyn Workspace,
+    request: &str,
+) -> Vec<&'a lsr_core::registry::OperatorSchema> {
     let asked = words(request);
     let ops: Vec<&lsr_core::registry::OperatorSchema> = ws
         .registry()
@@ -363,9 +606,7 @@ pub fn relevant_ops(ws: &dyn Workspace, request: &str) -> String {
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.type_id.cmp(&b.1.type_id)));
     let best = scored.first().map_or(0.0, |s| s.0);
-    let mut out = String::from(
-        "\nOperators for this request (type: inputs -> outputs, `?` optional; parameters as name kind=default):\n",
-    );
+    let mut picked = Vec::new();
     let mut shown = 0;
     for (score, op) in scored {
         // The clear matches (a fifth of the best score or more), up to 16,
@@ -375,6 +616,18 @@ pub fn relevant_ops(ws: &dyn Workspace, request: &str) -> String {
             continue;
         }
         shown += usize::from(!core);
+        picked.push(op);
+    }
+    picked
+}
+
+/// `ops` written compactly (`cap`: long parameter lists are cut, as the
+/// standard prompt has always done; without it every parameter is listed).
+pub(crate) fn ops_block(ops: &[&lsr_core::registry::OperatorSchema], cap: bool) -> String {
+    let mut out = String::from(
+        "\nOperators for this request (type: inputs -> outputs, `?` optional; parameters as name kind=default):\n",
+    );
+    for op in ops {
         let sockets = |s: &[lsr_core::registry::SocketSchema]| {
             s.iter()
                 .map(|s| {
@@ -427,7 +680,7 @@ pub fn relevant_ops(ws: &dyn Workspace, request: &str) -> String {
                 format!("{name} {kind}={}", p.default)
             })
             .collect();
-        if params.len() > 14 {
+        if cap && params.len() > 14 {
             params.truncate(14);
             params.push("… (get_schema lists the rest)".into());
         }
@@ -508,7 +761,7 @@ Rules:\n\
 
 /// A plan's `params` lists (`[{name, value}]`) as the objects
 /// `build_network` takes.
-fn plan_to_network(plan: &Value) -> Value {
+pub(crate) fn plan_to_network(plan: &Value) -> Value {
     let mut net = plan.clone();
     // `noise1.out` → from noise1, output out; `blur1` alone → input `in`.
     for w in net["wires"].as_array_mut().into_iter().flatten() {
@@ -547,35 +800,124 @@ fn plan_to_network(plan: &Value) -> Value {
 /// Plan-then-build for a model with structured output: the model writes the
 /// whole network as JSON, it is staged afresh (so failed rounds never pile
 /// up nodes), and the errors go back for a corrected plan.
-fn build_planned(
-    llm: &mut dyn Llm,
-    agent: &mut Agent,
-    ws: &mut dyn Workspace,
-    request: &str,
-    rounds: u32,
-    trace: bool,
-) -> Option<Run> {
-    let schema = plan_schema(ws);
+/// The operators for a request: the lexical matches, and at `full` the
+/// semantic hits first, as full schemas.
+fn ops_for(ws: &dyn Workspace, request: &str, hits: Option<&Hits>) -> String {
+    let lexical = lexical_ops(ws, request);
+    let Some(hits) = hits else {
+        return ops_block(&lexical, true);
+    };
+    let mut list: Vec<&lsr_core::registry::OperatorSchema> = hits
+        .ops
+        .iter()
+        .filter_map(|t| ws.registry().get(t))
+        .filter(|op| !op.type_id.starts_with(lsr_core::pack::TYPE_PREFIX))
+        .collect();
+    for op in lexical {
+        if !list.iter().any(|o| o.type_id == op.type_id) {
+            list.push(op);
+        }
+    }
+    ops_block(&list, false)
+}
+
+/// The system prompt of planned mode. The standard text for an empty
+/// workspace is byte-for-byte what it has always been; a workspace with a
+/// network shows it (all assist levels that plan).
+pub(crate) fn plan_system(ws: &dyn Workspace, request: &str, hits: Option<&Hits>) -> String {
     let base = ws.network();
     let existing = if base.is_empty() {
         String::new()
     } else {
         format!(
-            "\nThe project already has these nodes (keep their names to change them): {}\n",
-            base.nodes()
-                .map(|n| format!("{} ({})", n.name, n.type_id))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "\nThe project already has this network (JSON, in the same format as your answer):\n{}\nYour answer is the WHOLE network after your changes: keep every existing node under its exact name and type unless the request says to change it, and add or change only what the request needs.\n",
+            network_json(base)
         )
     };
-    let system = format!("{PLAN_RULES}{existing}{}", relevant_ops(ws, request));
+    let examples = hits.map_or(String::new(), |h| examples_block(&h.examples, true));
+    format!(
+        "{PLAN_RULES}{existing}{}{examples}",
+        ops_for(ws, request, hits)
+    )
+}
+
+/// The system prompt of the tool loop: the bare rules, or the standard
+/// text with the operator list.
+pub(crate) fn tools_system(
+    ws: &dyn Workspace,
+    request: &str,
+    level: Assist,
+    hits: Option<&Hits>,
+) -> String {
+    if level == Assist::Bare {
+        return BARE_RULES.to_owned();
+    }
+    let examples = hits.map_or(String::new(), |h| examples_block(&h.examples, false));
+    // Bare has `get_network`; the others are shown the network they edit.
+    let base = ws.network();
+    let existing = if base.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nThe project already has this network (JSON, to read: parameters as name/value pairs, wires as node.output to node.input; build with the build_network format above):\n{}\nKeep every existing node under its exact name and type unless the request says to change it, and add or change only what the request needs.\n",
+            network_json(base)
+        )
+    };
+    format!(
+        "{}{}{existing}{examples}",
+        system_prompt(ws),
+        ops_for(ws, request, hits)
+    )
+}
+
+/// One reviewer's pass over the network built: what is missing or wrong
+/// against the request, from the request and a plain description alone.
+fn self_review(llm: &mut dyn Llm, ws: &dyn Workspace, request: &str) -> Option<String> {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "complete": {"type": "boolean"},
+            "problems": {"type": "array", "items": {"type": "string", "maxLength": 300}, "maxItems": 6}
+        },
+        "required": ["complete", "problems"]
+    });
+    let messages = [
+        json!({"role": "system", "content": REVIEW_RULES}),
+        json!({"role": "user", "content": format!(
+            "Request:\n{request}\n\nThe network built:\n{}\nWhat is missing or wrong against the request?",
+            describe_network(ws.network()))}),
+    ];
+    let v = llm.json(&messages, &schema)?.ok()?;
+    let problems: Vec<&str> = v["problems"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    (v["complete"].as_bool() != Some(true) && !problems.is_empty()).then(|| problems.join("\n"))
+}
+
+fn build_planned(
+    llm: &mut dyn Llm,
+    agent: &mut Agent,
+    ws: &mut dyn Workspace,
+    request: &str,
+    o: &Opts,
+) -> Option<Run> {
+    let (trace, hits) = (o.trace, o.hits);
+    let schema = plan_schema(ws);
+    let full = o.level == Assist::Full;
+    let system = plan_system(ws, request, hits);
+    let mut limit = o.rounds;
+    let mut reviewed = !full;
     let mut messages = vec![
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": request}),
     ];
     let mut run = Run::default();
     let accept = agent.scopes.contains(&crate::lock::Scope::Accept);
-    while run.steps < rounds {
+    while run.steps < limit {
         run.steps += 1;
         // A degenerate reply (cut off, not JSON) is asked for once more.
         let plan = match llm.json(&messages, &schema)? {
@@ -595,9 +937,31 @@ fn build_planned(
         if trace {
             eprintln!("[{}] plan {plan}", run.steps);
         }
+        // Full: faults a staging run would only half report are named
+        // before anything is staged. On the last round the plan is staged
+        // anyway, so the network the model leaves is its best one.
+        if full {
+            let faults = validate_plan(&plan, ws.network(), ws.registry());
+            // A validated plan is a call, so refused / calls stays a ratio.
+            run.tool_calls += 1;
+            if !faults.is_empty() && run.steps < limit {
+                run.tool_errors += faults.len() as u32;
+                if trace {
+                    eprintln!("[{}] faults {faults:?}", run.steps);
+                }
+                messages.push(json!({"role": "assistant", "content": plan.to_string()}));
+                messages.push(json!({"role": "user", "content": format!(
+                    "That network has problems, found before it was staged:\n{}\nAnswer with the corrected WHOLE network as JSON (same names for nodes you keep).",
+                    faults.iter().take(12).cloned().collect::<Vec<_>>().join("\n"))}));
+                continue;
+            }
+        }
         // Each round restages the whole plan on the network as accepted so far.
         agent.call(ws, "discard_changes", &json!({}));
-        let out = agent.call(ws, "build_network", &plan_to_network(&plan));
+        // The plan is the WHOLE network: what it omits is deleted.
+        let mut staged_plan = plan_to_network(&plan);
+        staged_plan["replace"] = json!(true);
+        let out = agent.call(ws, "build_network", &staged_plan);
         run.tool_calls += 1;
         let mut problems: Vec<String> = match &out {
             Output::Json(v) => v["errors"]
@@ -693,6 +1057,23 @@ fn build_planned(
             eprintln!("[{}] problems {problems:?}", run.steps);
         }
         if problems.is_empty() {
+            // Full: once the network is accepted clean, a reviewer reads
+            // the request and a description of it; what it finds is one
+            // more plan round (and a few to repair it).
+            if !reviewed && run.accepted {
+                reviewed = true;
+                if let Some(notes) = self_review(llm, ws, request) {
+                    if trace {
+                        eprintln!("[{}] review {notes}", run.steps);
+                    }
+                    limit = limit.max(run.steps + REVIEW_ROUNDS);
+                    messages.push(json!({"role": "assistant", "content": plan.to_string()}));
+                    messages.push(json!({"role": "user", "content": format!(
+                        "A review of that network against the request found:\n{notes}\nAnswer with the corrected WHOLE network as JSON (same names for nodes you keep)."
+                    )}));
+                    continue;
+                }
+            }
             break;
         }
         messages.push(json!({"role": "assistant", "content": plan.to_string()}));
@@ -703,9 +1084,10 @@ fn build_planned(
     Some(run)
 }
 
-/// Runs one request to completion (or `max_steps` model turns). A model
-/// with structured output plans the network as JSON ([`build_planned`]);
-/// any other calls the tools turn by turn.
+/// Runs one request to completion (or `max_steps` model turns) at the
+/// standard assist level. A model with structured output plans the
+/// network as JSON ([`build_planned`]); any other calls the tools turn by
+/// turn.
 pub fn build(
     llm: &mut dyn Llm,
     agent: &mut Agent,
@@ -713,11 +1095,53 @@ pub fn build(
     request: &str,
     max_steps: u32,
 ) -> Run {
+    build_with(
+        llm,
+        agent,
+        ws,
+        request,
+        max_steps,
+        &mut Assistance::standard(),
+    )
+}
+
+/// What [`build_planned`] needs besides the request.
+struct Opts<'a> {
+    rounds: u32,
+    trace: bool,
+    level: Assist,
+    hits: Option<&'a Hits>,
+}
+
+/// [`build`] at the assist level of `assist` (`bare`: the plain tool loop;
+/// `full`: standard plus retrieval and the harness, see [`crate::assist`]).
+pub fn build_with(
+    llm: &mut dyn Llm,
+    agent: &mut Agent,
+    ws: &mut dyn Workspace,
+    request: &str,
+    max_steps: u32,
+    assist: &mut Assistance,
+) -> Run {
     let trace = std::env::var("LSR_AGENT_TRACE").is_ok_and(|v| v == "1");
-    if let Some(run) = build_planned(llm, agent, ws, request, max_steps.min(4), trace) {
-        return run;
+    let level = assist.level;
+    let hits = assist.search(request);
+    if level != Assist::Bare {
+        let rounds = match level {
+            Assist::Full => max_steps.min(FULL_ROUNDS),
+            _ => max_steps.min(4),
+        };
+        let opts = Opts {
+            rounds,
+            trace,
+            level,
+            hits: hits.as_ref(),
+        };
+        if let Some(run) = build_planned(llm, agent, ws, request, &opts) {
+            return run;
+        }
     }
-    build_tools(llm, agent, ws, request, max_steps)
+    build_tools(llm, agent, ws, request, max_steps, level, hits.as_ref())
 }
 
 fn build_tools(
@@ -726,6 +1150,8 @@ fn build_tools(
     ws: &mut dyn Workspace,
     request: &str,
     max_steps: u32,
+    level: Assist,
+    hits: Option<&Hits>,
 ) -> Run {
     let tools: Vec<Value> = agent
         .tools()
@@ -735,9 +1161,12 @@ fn build_tools(
     // LSR_AGENT_TRACE=1 prints the operators offered, every tool call and
     // the start of its result.
     let trace = std::env::var("LSR_AGENT_TRACE").is_ok_and(|v| v == "1");
-    let system = format!("{}{}", system_prompt(ws), relevant_ops(ws, request));
-    if trace {
-        eprintln!("{}", relevant_ops(ws, request));
+    // Bare: no operator list, no nudges and no repair prompts; the model
+    // finds operators with the tools and stops when it has no more calls.
+    let bare = level == Assist::Bare;
+    let system = tools_system(ws, request, level, hits);
+    if trace && !bare {
+        eprintln!("{}", ops_for(ws, request, hits));
     }
     let mut messages = vec![
         json!({"role": "system", "content": system}),
@@ -797,7 +1226,7 @@ fn build_tools(
                 eprintln!("[{}] text: {}", run.steps, run.final_text);
             }
             // Built but never accepted: ask once to accept and check.
-            if agent.has_staged() && !nudged {
+            if !bare && agent.has_staged() && !nudged {
                 nudged = true;
                 messages.push(json!({"role": "user", "content": "Call accept_changes now, then fix any errors it reports."}));
                 continue;
@@ -806,7 +1235,7 @@ fn build_tools(
             // a few times before giving up.
             let mut problems = last_failed.clone();
             problems.extend(run.errors.iter().map(|e| format!("node error {e}")));
-            if !problems.is_empty() && repairs < 3 {
+            if !bare && !problems.is_empty() && repairs < 3 {
                 repairs += 1;
                 messages.push(json!({"role": "user", "content": format!(
                     "The request is not done; these failed:\n{}\nFix them with tool calls (use the operator types and node names the errors suggest), then call accept_changes.",
@@ -867,7 +1296,7 @@ fn build_tools(
         }
         // A small model can repeat the same failing calls turn after turn:
         // say so plainly, then give up on the third repeat.
-        if !failed.is_empty() && failed == last_failed {
+        if !bare && !failed.is_empty() && failed == last_failed {
             repeats += 1;
             if repeats >= 3 {
                 break;
@@ -905,6 +1334,191 @@ mod tests {
     use super::*;
     use crate::lock::{Scope, ShowLock};
     use crate::workspace::NetworkWorkspace;
+
+    /// Both Ollama requests turn thinking off: a thinking model would spend
+    /// the reply budget thinking and answer with nothing.
+    #[test]
+    fn ollama_requests_turn_thinking_off() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
+                let reply = r#"{"message":{"content":"{}","tool_calls":[]}}"#;
+                write!(
+                    r.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            bodies
+        });
+        let mut o = Ollama {
+            base: format!("http://127.0.0.1:{port}"),
+            model: "m".into(),
+        };
+        o.chat(&[json!({"role": "user", "content": "hi"})], &[])
+            .unwrap();
+        o.json(
+            &[json!({"role": "user", "content": "hi"})],
+            &json!({"type": "object"}),
+        )
+        .unwrap()
+        .unwrap();
+        for b in server.join().unwrap() {
+            assert_eq!(b["think"], false, "{b}");
+        }
+    }
+
+    /// The OpenAI-compatible requests: tools, thinking off, JSON mode on
+    /// the plan call, the bearer header only when there is a key.
+    #[test]
+    fn openai_history_sends_tool_calls_in_strict_form() {
+        // As the tool loop stores them: arguments an object, name twice.
+        let history = vec![
+            json!({"role": "user", "content": "add noise"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_1_0", "name": "list_operators", "arguments": {"family": "img"},
+                "function": {"name": "list_operators", "arguments": {"family": "img"}}}]}),
+            json!({"role": "tool", "tool_call_id": "call_1_0", "name": "list_operators", "content": "img.noise"}),
+        ];
+        let out = openai_history(&history);
+        assert_eq!(out[0], history[0]);
+        let call = &out[1]["tool_calls"][0];
+        assert_eq!(
+            call,
+            &json!({"id": "call_1_0", "type": "function",
+            "function": {"name": "list_operators", "arguments": "{\"family\":\"img\"}"}})
+        );
+        assert_eq!(out[2]["tool_call_id"], "call_1_0");
+        let body = OpenAiCompat {
+            base_url: "http://h:8000/v1".into(),
+            key: None,
+            model: "m".into(),
+        }
+        .chat_body(&history, &[]);
+        assert!(body["messages"][1]["tool_calls"][0]["function"]["arguments"].is_string());
+    }
+
+    #[test]
+    fn openai_requests_and_replies() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let msgs = [json!({"role": "user", "content": "hi"})];
+        let tool = json!({"type": "function", "function": {"name": "t", "parameters": {}}});
+        let mut o = OpenAiCompat {
+            base_url: "http://h:8000/v1/".into(),
+            key: Some("sekret".into()),
+            model: "m".into(),
+        };
+        assert_eq!(o.url(), "http://h:8000/v1/chat/completions");
+        assert_eq!(o.host(), "h:8000");
+        assert_eq!(o.name(), "openai:m");
+        assert!(!format!("{o:?}").contains("sekret"));
+        assert_eq!(o.bearer().as_deref(), Some("Bearer sekret"));
+        let b = o.chat_body(&msgs, std::slice::from_ref(&tool));
+        assert_eq!(b["model"], "m");
+        assert_eq!(b["tools"][0], tool);
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(b["chat_template_kwargs"]["thinking"], false);
+        assert_eq!(b["max_tokens"], 2048);
+        assert!(b.get("response_format").is_none());
+        let j = o.json_body(&msgs);
+        assert_eq!(j["response_format"]["type"], "json_object");
+        assert_eq!(j["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(j["chat_template_kwargs"]["thinking"], false);
+        assert_eq!(j["max_tokens"], 4096);
+        o.key = None;
+        assert_eq!(o.bearer(), None);
+
+        // Over the wire: the header is sent with a key and omitted without.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s);
+                let (mut len, mut auth, mut path) = (0, None, String::new());
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    if path.is_empty() {
+                        path = line.clone();
+                    }
+                    let l = line.to_ascii_lowercase();
+                    if let Some(v) = l.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if l.starts_with("authorization:") {
+                        auth = Some(line.split_once(':').unwrap().1.trim().to_owned());
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                seen.push((path, auth));
+                let reply = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+                write!(
+                    r.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        for key in [Some("k1".to_owned()), None] {
+            let mut o = OpenAiCompat {
+                base_url: format!("http://127.0.0.1:{port}/v1"),
+                key,
+                model: "m".into(),
+            };
+            assert_eq!(o.chat(&msgs, &[]).unwrap()["content"], "ok");
+        }
+        let seen = server.join().unwrap();
+        assert!(
+            seen[0].0.starts_with("POST /v1/chat/completions"),
+            "{seen:?}"
+        );
+        assert_eq!(seen[0].1.as_deref(), Some("Bearer k1"));
+        assert_eq!(seen[1].1, None);
+
+        // Replies: plain content, string-argument tool calls, think blocks.
+        let plain = openai_message(&json!({"choices": [{"message": {"content": "hello"}}]}));
+        assert_eq!(plain, json!({"content": "hello", "tool_calls": []}));
+        let calls = openai_message(&json!({"choices": [{"message": {
+            "content": null,
+            "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "build_network", "arguments": "{\"nodes\": [1]}"}}]}}]}));
+        assert_eq!(calls["content"], "");
+        assert_eq!(calls["tool_calls"][0]["id"], "c1");
+        assert_eq!(calls["tool_calls"][0]["name"], "build_network");
+        assert_eq!(calls["tool_calls"][0]["arguments"], json!({"nodes": [1]}));
+        let think = openai_message(&json!({"choices": [{"message": {
+            "content": "<think>\nhmm {}\n</think>\n{\"a\": 1}"}}]}));
+        assert_eq!(think["content"], "{\"a\": 1}");
+        assert_eq!(strip_think("reasoning</think>answer"), "answer");
+    }
 
     /// HTTPS gets as far as the TLS handshake and fails as an error: the
     /// agent carries a crypto provider (a bare ureq agent panics here).
@@ -1165,5 +1779,517 @@ mod tests {
         assert!(run.accepted, "nudged to accept");
         assert_eq!(ws.network().len(), 2);
         assert!(system_prompt(&ws).contains("img.noise — "));
+    }
+
+    // ---- assist levels ----
+
+    use crate::assist::testkit::tiny_registry;
+
+    fn accepting_agent() -> Agent {
+        Agent::new(
+            Scope::defaults()
+                .into_iter()
+                .chain([Scope::Accept])
+                .collect(),
+            ShowLock::default(),
+        )
+    }
+
+    /// The standard prompts, byte for byte as they were before assist
+    /// levels (the golden files were written by the code of that day), so
+    /// results stay comparable.
+    #[test]
+    fn standard_prompts_are_unchanged_for_an_empty_workspace() {
+        let ws = NetworkWorkspace::new(tiny_registry());
+        assert_eq!(
+            plan_system(&ws, "a blurred noise", None),
+            include_str!("../tests/golden/standard_plan_system.txt")
+        );
+        assert_eq!(
+            tools_system(&ws, "a blurred noise", Assist::Standard, None),
+            include_str!("../tests/golden/standard_tools_system.txt")
+        );
+    }
+
+    /// A model that records what it is sent and builds one node.
+    struct Spy {
+        systems: Vec<String>,
+        chats: usize,
+        json_calls: usize,
+        script: Vec<Value>,
+    }
+
+    impl Spy {
+        fn new() -> Self {
+            Self {
+                systems: Vec::new(),
+                chats: 0,
+                json_calls: 0,
+                script: vec![
+                    json!({"content": "", "tool_calls": [{"name": "build_network",
+                    "arguments": {"nodes": [{"name": "noise1", "type": "img.noise"}], "wires": []}}]}),
+                ],
+            }
+        }
+    }
+
+    impl Llm for Spy {
+        fn chat(&mut self, messages: &[Value], _: &[Value]) -> Result<Value, String> {
+            self.chats += 1;
+            self.systems
+                .push(messages[0]["content"].as_str().unwrap().to_owned());
+            Ok(if self.script.is_empty() {
+                json!({"content": "done", "tool_calls": []})
+            } else {
+                self.script.remove(0)
+            })
+        }
+        fn name(&self) -> String {
+            "spy".into()
+        }
+        fn json(&mut self, _: &[Value], _: &Value) -> Option<Result<Value, String>> {
+            self.json_calls += 1;
+            None
+        }
+    }
+
+    #[test]
+    fn bare_sends_no_operator_list_and_no_extra_prompts() {
+        let mut ws = NetworkWorkspace::new(tiny_registry());
+        let mut agent = accepting_agent();
+        let mut llm = Spy::new();
+        let run = build_with(
+            &mut llm,
+            &mut agent,
+            &mut ws,
+            "a noise",
+            40,
+            &mut Assistance::new(Assist::Bare),
+        );
+        assert_eq!(llm.json_calls, 0, "no planned mode");
+        assert_eq!(llm.systems[0], BARE_RULES);
+        assert!(!llm.systems[0].contains("img.noise"), "no operator list");
+        assert!(!llm.systems[0].contains("Operators"));
+        // Built, never accepted, the model says it is done: bare stops
+        // there (standard asks it to accept).
+        assert_eq!(llm.chats, 2);
+        assert_eq!(run.steps, 2);
+        assert_eq!(
+            ws.network.len(),
+            1,
+            "what is staged is applied for the record"
+        );
+
+        let mut ws = NetworkWorkspace::new(tiny_registry());
+        let mut agent = accepting_agent();
+        let mut std_llm = Spy::new();
+        build_with(
+            &mut std_llm,
+            &mut agent,
+            &mut ws,
+            "a noise",
+            40,
+            &mut Assistance::standard(),
+        );
+        assert!(
+            std_llm.systems[0].contains("img.noise — "),
+            "standard lists operators"
+        );
+        assert!(std_llm.systems[0].contains("Operators for this request"));
+        assert!(
+            std_llm.chats > 2,
+            "standard nudges to accept: {}",
+            std_llm.chats
+        );
+    }
+
+    fn seeded() -> NetworkWorkspace {
+        let mut ws = NetworkWorkspace::new(tiny_registry());
+        let mut agent = accepting_agent();
+        agent.call(
+            &mut ws,
+            "build_network",
+            &json!({"nodes": [
+                {"name": "noise1", "type": "img.noise", "params": {"scale": "2 + sin(time)"}},
+                {"name": "blur1", "type": "img.blur", "params": {"size": 9}}],
+                "wires": [{"from": "noise1", "to": "blur1", "input": "in"}]}),
+        );
+        agent.accept(&mut ws, "seed").unwrap();
+        ws
+    }
+
+    /// Before assist levels the standard planned prompt named the existing
+    /// nodes and types only: not their parameters, expressions or wires, so
+    /// an edit task ("fix the blur") worked blind. Standard and full now
+    /// show the network.
+    #[test]
+    fn planned_mode_shows_the_current_network_when_there_is_one() {
+        let ws = seeded();
+        for hits in [None, Some(&Hits::default())] {
+            let s = plan_system(&ws, "make the blur softer", hits);
+            assert!(s.contains(r#""name":"noise1""#), "{s}");
+            assert!(s.contains("2 + sin(time)"), "expression shown: {s}");
+            assert!(s.contains(r#""value":9"#), "parameter shown: {s}");
+            assert!(
+                s.contains(r#"{"from":"noise1.out","to":"blur1.in"}"#),
+                "wire shown: {s}"
+            );
+            assert!(
+                s.contains("keep every existing node under its exact name"),
+                "{s}"
+            );
+        }
+        // And it is what the model is sent.
+        let mut ws = seeded();
+        let mut llm = FullLlm::new(vec![json!({"nodes": [], "wires": []})], vec![]);
+        build_with(
+            &mut llm,
+            &mut accepting_agent(),
+            &mut ws,
+            "make the blur softer",
+            40,
+            &mut Assistance::standard(),
+        );
+        let first = &llm.log[0].1[0]["content"];
+        assert!(first.as_str().unwrap().contains("blur1"), "{first}");
+        // An empty workspace shows nothing of the kind.
+        let empty = NetworkWorkspace::new(tiny_registry());
+        assert!(!plan_system(&empty, "x", None).contains("already has"));
+    }
+
+    /// Structured-output model: replays plans, and reviews.
+    struct FullLlm {
+        plans: Vec<Value>,
+        reviews: Vec<Value>,
+        /// (was a review, messages) per call.
+        log: Vec<(bool, Vec<Value>)>,
+    }
+
+    impl FullLlm {
+        fn new(plans: Vec<Value>, reviews: Vec<Value>) -> Self {
+            Self {
+                plans,
+                reviews,
+                log: Vec::new(),
+            }
+        }
+    }
+
+    impl Llm for FullLlm {
+        fn chat(&mut self, _: &[Value], _: &[Value]) -> Result<Value, String> {
+            Err("tools are not used with a planner".into())
+        }
+        fn name(&self) -> String {
+            "full".into()
+        }
+        fn json(&mut self, messages: &[Value], schema: &Value) -> Option<Result<Value, String>> {
+            let review = schema["properties"].get("complete").is_some();
+            self.log.push((review, messages.to_vec()));
+            let queue = if review {
+                &mut self.reviews
+            } else {
+                &mut self.plans
+            };
+            Some(if queue.is_empty() {
+                Err("nothing scripted".into())
+            } else {
+                Ok(queue.remove(0))
+            })
+        }
+    }
+
+    fn user_text(m: &[Value]) -> String {
+        m.last().unwrap()["content"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn full_checks_plans_before_staging_and_reviews_the_result() {
+        let mut ws = NetworkWorkspace::new(tiny_registry());
+        let mut llm = FullLlm::new(
+            vec![
+                // Round 1: a parameter that does not exist, and a blur with
+                // nothing wired into it.
+                json!({"nodes": [{"name": "blur1", "type": "img.blur", "params": [{"name": "radius", "value": 3}]}], "wires": []}),
+                // Round 2: right.
+                json!({"nodes": [{"name": "noise1", "type": "img.noise", "params": []},
+                                 {"name": "blur1", "type": "img.blur", "params": [{"name": "size", "value": 3}]}],
+                       "wires": [{"from": "noise1.out", "to": "blur1.in"}]}),
+                // Round 3, after the review: it moves.
+                json!({"nodes": [{"name": "noise1", "type": "img.noise", "params": []},
+                                 {"name": "blur1", "type": "img.blur", "params": [{"name": "size", "value": 3}]},
+                                 {"name": "lfo1", "type": "sig.lfo", "params": []}],
+                       "wires": [{"from": "noise1.out", "to": "blur1.in"}, {"from": "lfo1.out", "to": "blur1.size"}]}),
+            ],
+            vec![
+                json!({"complete": false, "problems": ["nothing moves; the request asks for motion"]}),
+            ],
+        );
+        let run = build_with(
+            &mut llm,
+            &mut accepting_agent(),
+            &mut ws,
+            "a blurred noise that moves",
+            40,
+            &mut Assistance::new(Assist::Full),
+        );
+        assert!(run.llm_error.is_none(), "{run:?}");
+        assert_eq!(run.steps, 3, "{run:?}");
+        assert!(run.accepted);
+        assert_eq!(ws.network.len(), 3);
+
+        // The repair message after round 1 names the node and the options.
+        let repair = user_text(&llm.log[1].1);
+        assert!(repair.contains("found before it was staged"), "{repair}");
+        assert!(
+            repair.contains("node `blur1` (img.blur): no parameter `radius`"),
+            "{repair}"
+        );
+        assert!(
+            repair.contains("its parameters are: size, mode"),
+            "{repair}"
+        );
+        assert!(repair.contains("required input `in`"), "{repair}");
+
+        // The review saw the request and a description of the network, and
+        // nothing else.
+        let (is_review, msgs) = &llm.log[2];
+        assert!(*is_review);
+        assert_eq!(msgs.len(), 2);
+        let text = user_text(msgs);
+        assert!(text.contains("a blurred noise that moves"), "{text}");
+        assert!(text.contains("- blur1 (img.blur): size = 3"), "{text}");
+        assert!(text.contains("- noise1.out -> blur1.in"), "{text}");
+
+        // What it found went back as one more plan round.
+        let (is_review, msgs) = &llm.log[3];
+        assert!(!*is_review);
+        let text = user_text(msgs);
+        assert!(
+            text.contains("A review of that network") && text.contains("nothing moves"),
+            "{text}"
+        );
+        // Reviewed once: a clean third round ends it.
+        assert_eq!(llm.log.len(), 4);
+    }
+
+    #[test]
+    fn full_allows_six_repair_rounds_and_standard_three() {
+        let bad = json!({"nodes": [{"name": "x", "type": "img.nope", "params": []}], "wires": []});
+        for (level, steps) in [(Assist::Full, FULL_ROUNDS), (Assist::Standard, 4)] {
+            let mut ws = NetworkWorkspace::new(tiny_registry());
+            let mut llm = FullLlm::new(vec![bad.clone(); 12], vec![]);
+            let run = build_with(
+                &mut llm,
+                &mut accepting_agent(),
+                &mut ws,
+                "anything",
+                40,
+                &mut Assistance::new(level),
+            );
+            assert_eq!(run.steps, steps, "{level}");
+        }
+    }
+
+    #[test]
+    fn full_retrieval_goes_into_the_prompt_as_full_schemas_and_examples() {
+        let ws = NetworkWorkspace::new(tiny_registry());
+        let example = crate::assist::Example {
+            id: "demo".into(),
+            description: "Blurred noise.".into(),
+            network: seeded().network,
+        };
+        let hits = Hits {
+            ops: vec!["sig.lfo".into()],
+            examples: vec![example],
+        };
+        let s = plan_system(&ws, "a blurred noise", Some(&hits));
+        // The semantic hit leads, then the lexical ones.
+        let lfo = s.find("sig.lfo:").unwrap();
+        let blur = s.find("img.blur:").unwrap();
+        assert!(lfo < blur, "{s}");
+        assert!(s.contains("Worked examples of similar networks"), "{s}");
+        assert!(s.contains("Example 1 - Blurred noise."), "{s}");
+        assert!(
+            s.contains(r#"{"from":"noise1.out","to":"blur1.in"}"#),
+            "{s}"
+        );
+        // The tool loop gets the examples in the shape build_network takes.
+        let t = tools_system(&ws, "a blurred noise", Assist::Full, Some(&hits));
+        assert!(t.contains(r#""params":{"scale":"2 + sin(time)"}"#), "{t}");
+        // Standard text is a prefix of nothing here: no examples without hits.
+        assert!(!plan_system(&ws, "a blurred noise", None).contains("Worked examples"));
+    }
+
+    /// The tool loop (Anthropic models, models without structured output)
+    /// is shown the network it edits at standard and full, not at bare, and
+    /// nothing of the kind for an empty workspace.
+    #[test]
+    fn the_tool_loop_shows_the_current_network_except_at_bare() {
+        let ws = seeded();
+        for level in [Assist::Standard, Assist::Full] {
+            let s = tools_system(&ws, "make the blur softer", level, None);
+            assert!(s.contains("already has this network"), "{s}");
+            assert!(s.contains(r#""name":"blur1""#), "{s}");
+            assert!(s.contains("2 + sin(time)"), "{s}");
+            assert!(
+                s.contains(r#"{"from":"noise1.out","to":"blur1.in"}"#),
+                "{s}"
+            );
+        }
+        let bare = tools_system(&ws, "make the blur softer", Assist::Bare, None);
+        assert_eq!(bare, BARE_RULES);
+        let empty = NetworkWorkspace::new(tiny_registry());
+        assert!(!tools_system(&empty, "x", Assist::Standard, None).contains("already has"));
+    }
+
+    fn plan_of(nodes: &[(&str, &str)], wires: &[(&str, &str)]) -> Value {
+        json!({
+            "nodes": nodes.iter().map(|(n, t)| json!({"name": n, "type": t, "params": []})).collect::<Vec<_>>(),
+            "wires": wires.iter().map(|(f, t)| json!({"from": f, "to": t})).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Runs `plans` (one round each) over `ws` in planned mode.
+    fn plan_rounds(ws: &mut NetworkWorkspace, plans: Vec<Value>) -> Run {
+        let mut llm = FullLlm::new(plans, vec![]);
+        build_with(
+            &mut llm,
+            &mut accepting_agent(),
+            ws,
+            "change it",
+            1,
+            &mut Assistance::standard(),
+        )
+    }
+
+    /// A plan is the WHOLE network: a node it omits is deleted, a wire it
+    /// drops is removed, and kept nodes keep their ids.
+    #[test]
+    fn a_plan_round_replaces_the_network() {
+        // Omitted node.
+        let mut ws = seeded();
+        let noise = ws.network.node_by_name("noise1").unwrap().id;
+        plan_rounds(&mut ws, vec![plan_of(&[("noise1", "img.noise")], &[])]);
+        assert!(ws.network.node_by_name("blur1").is_none(), "blur1 is gone");
+        assert_eq!(ws.network.node_by_name("noise1").unwrap().id, noise);
+        assert_eq!(ws.network.wires().count(), 0, "its wire went with it");
+        // Dropped wire, node kept.
+        let mut ws = seeded();
+        plan_rounds(
+            &mut ws,
+            vec![plan_of(
+                &[("noise1", "img.noise"), ("blur1", "img.blur")],
+                &[],
+            )],
+        );
+        assert_eq!(ws.network.len(), 2);
+        assert_eq!(ws.network.wires().count(), 0, "the dropped wire is gone");
+        // A wire kept stays.
+        let mut ws = seeded();
+        plan_rounds(
+            &mut ws,
+            vec![plan_of(
+                &[("noise1", "img.noise"), ("blur1", "img.blur")],
+                &[("noise1.out", "blur1.in")],
+            )],
+        );
+        assert_eq!(ws.network.wires().count(), 1);
+    }
+
+    #[test]
+    fn a_plan_round_drops_a_binding_it_does_not_list() {
+        let mut reg = lsr_core::Registry::default();
+        lsr_ops_img::register(&mut reg);
+        lsr_ops_sig::register(&mut reg);
+        let mut ws = NetworkWorkspace::new(reg);
+        let bound = json!({"nodes": [{"name": "lfo1", "type": "sig.lfo"}, {"name": "level1", "type": "img.level"}],
+            "wires": [{"from": "lfo1", "output": "out", "to": "level1", "input": "brightness"}]});
+        let mut agent = accepting_agent();
+        agent.call(&mut ws, "build_network", &bound);
+        agent.accept(&mut ws, "seed").unwrap();
+        assert!(
+            ws.network.node_by_name("level1").unwrap().params["brightness"]
+                .bind
+                .is_some()
+        );
+        plan_rounds(
+            &mut ws,
+            vec![plan_of(
+                &[("lfo1", "sig.lfo"), ("level1", "img.level")],
+                &[],
+            )],
+        );
+        let level = ws.network.node_by_name("level1").unwrap();
+        assert!(
+            level
+                .params
+                .get("brightness")
+                .is_none_or(|p| p.bind.is_none())
+        );
+    }
+
+    /// Round 2 renames a node: round 1's node is not left behind.
+    #[test]
+    fn a_second_round_that_renames_a_node_leaves_no_orphan() {
+        let mut ws = NetworkWorkspace::new(tiny_registry());
+        let mut llm = FullLlm::new(
+            vec![
+                // Round 1: a wrong input name, so a second round follows.
+                plan_of(
+                    &[("noise1", "img.noise"), ("blur1", "img.blur")],
+                    &[("noise1.out", "blur1.image")],
+                ),
+                plan_of(
+                    &[("clouds", "img.noise"), ("soft", "img.blur")],
+                    &[("clouds.out", "soft.in")],
+                ),
+            ],
+            vec![],
+        );
+        let run = build_with(
+            &mut llm,
+            &mut accepting_agent(),
+            &mut ws,
+            "noise, blurred",
+            40,
+            &mut Assistance::standard(),
+        );
+        assert_eq!(run.steps, 2, "{run:?}");
+        let names: Vec<&str> = ws.network.nodes().map(|n| n.name.as_str()).collect();
+        assert_eq!(ws.network.len(), 2, "{names:?}");
+        assert!(ws.network.node_by_name("noise1").is_none());
+        assert!(ws.network.node_by_name("blur1").is_none());
+        assert_eq!(ws.network.wires().count(), 1);
+    }
+
+    /// Full counts each validated plan as a call, so refused / calls is a ratio.
+    #[test]
+    fn full_counts_a_validated_plan_as_a_call() {
+        let mut ws = NetworkWorkspace::new(tiny_registry());
+        let mut llm = FullLlm::new(
+            vec![
+                // Faults found before staging: a blur with nothing wired in.
+                plan_of(&[("blur1", "img.blur")], &[]),
+                plan_of(
+                    &[("noise1", "img.noise"), ("blur1", "img.blur")],
+                    &[("noise1.out", "blur1.in")],
+                ),
+            ],
+            vec![json!({"complete": true, "problems": []})],
+        );
+        let run = build_with(
+            &mut llm,
+            &mut accepting_agent(),
+            &mut ws,
+            "noise, blurred",
+            40,
+            &mut Assistance::new(Assist::Full),
+        );
+        assert!(run.tool_errors >= 1, "{run:?}");
+        assert!(run.tool_calls >= run.tool_errors.min(run.steps), "{run:?}");
+        assert_eq!(
+            run.tool_calls, 3,
+            "two validations and one staging: {run:?}"
+        );
     }
 }

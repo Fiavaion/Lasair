@@ -1455,7 +1455,7 @@ impl LasairApp {
             }
         };
         if let Some(rs) = frame.wgpu_render_state() {
-            p.outputs.present(engine, rs, cooked);
+            p.outputs.present(engine, rs);
         }
         p.outputs.show_windows(ctx, engine, cooked);
         // Something changed or is animating (a playing timeline, a Stage
@@ -1474,16 +1474,17 @@ impl LasairApp {
             }
             return;
         }
-        let (Some(rs), Some(tex)) = (frame.wgpu_render_state(), engine.result(viewed)) else {
-            return;
-        };
-        if cooked > 0 || p.viewer.stale() {
-            let mut renderer = rs.renderer.write();
-            p.viewer.present(&rs.device, &rs.queue, &mut renderer, tex);
+        engine.set_viewer(p.viewer.mode, p.viewer.ev);
+        // The show drew the picture; egui is given it when it is another
+        // texture. One of a node viewed before is left for a frame.
+        if let Some(rs) = frame.wgpu_render_state()
+            && let Some((_, picture)) = engine.viewed_picture().filter(|(n, _)| *n == viewed)
+        {
+            p.viewer
+                .follow(&rs.device, &mut rs.renderer.write(), picture);
         }
-        if p.record.is_recording() {
-            // Every app frame is a frame of the movie.
-            p.record.frame(&rs.device, &rs.queue, tex);
+        if crate::record::RecordPanel::is_recording(engine) {
+            // Every frame is a frame of the movie.
             ctx.request_repaint();
         }
     }
@@ -1623,7 +1624,7 @@ impl Panels {
             return;
         }
         let (Some(engine), Some(viewed), Some(tex)) =
-            (&self.engine, self.viewed, self.viewer.texture_id)
+            (&mut self.engine, self.viewed, self.viewer.texture_id)
         else {
             placeholder(ui, "Select a node to view its output.");
             return;
@@ -1633,13 +1634,16 @@ impl Panels {
             .node(viewed)
             .map_or("?", |n| n.name.as_str());
         // The viewed node's own size (operators may change resolution).
-        let (w, h, format) = engine.result(viewed).map_or_else(
-            || {
-                let c = engine.config();
-                (c.width, c.height, c.format)
-            },
-            |t| (t.width(), t.height(), t.format()),
-        );
+        let (w, h, format) = engine
+            .viewed_picture()
+            .filter(|(n, _)| *n == viewed)
+            .map_or_else(
+                || {
+                    let c = engine.config();
+                    (c.width, c.height, c.format)
+                },
+                |(_, p)| p.source,
+            );
         ui.horizontal(|ui| {
             ui.strong(name);
             ui.weak(format!("{w}×{h} {format:?}"));
@@ -1650,7 +1654,7 @@ impl Panels {
         ui.horizontal(|ui| {
             self.viewer.toolbar(ui);
             ui.separator();
-            self.record.toolbar(ui);
+            self.record.toolbar(ui, engine);
         });
         let avail = ui.available_size();
         let aspect = w as f32 / h.max(1) as f32;

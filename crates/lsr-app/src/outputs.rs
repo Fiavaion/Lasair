@@ -27,7 +27,7 @@ use lsr_ops_cmp::window::TYPE_ID;
 use serde_json::{Value, json};
 
 use crate::theme::Theme;
-use crate::viewer::{Mode, TextureViewer};
+use crate::viewer::TextureViewer;
 
 /// Handle radius in the preview, in points.
 const HANDLE: f32 = 5.0;
@@ -62,9 +62,9 @@ fn in_burst(last: Option<Instant>, now: Instant) -> bool {
     last.is_some_and(|t| now.duration_since(t) < KEY_BURST)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Output {
-    /// The node's image as a display texture (RGB: projectors show no alpha).
+    /// The node's picture as egui has it.
     viewer: TextureViewer,
     /// What the window's own pass reads and reports.
     shared: Arc<Mutex<Shared>>,
@@ -78,17 +78,6 @@ struct Shared {
     display_px: Option<[u32; 2]>,
     /// The window was asked to close.
     close: bool,
-}
-
-impl Default for Output {
-    fn default() -> Self {
-        let mut viewer = TextureViewer::default();
-        viewer.mode = Mode::Rgb;
-        Self {
-            viewer,
-            shared: Default::default(),
-        }
-    }
 }
 
 fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
@@ -151,24 +140,16 @@ impl OutputsPanel {
         &self.cook
     }
 
-    /// Draws each cooked window's image into its display texture.
-    pub fn present(
-        &mut self,
-        engine: &Session,
-        rs: &eframe::egui_wgpu::RenderState,
-        cooked: usize,
-    ) {
+    /// Gives egui each cooked window's picture, as the show drew it.
+    pub fn present(&mut self, engine: &Session, rs: &eframe::egui_wgpu::RenderState) {
         for &id in &self.cook {
-            let Some(tex) = engine.result(id) else {
+            let Some(picture) = engine.output_picture(id) else {
                 continue;
             };
             let out = self.outputs.entry(id).or_default();
-            if cooked > 0 || out.viewer.stale() {
-                let mut renderer = rs.renderer.write();
-                out.viewer
-                    .present(&rs.device, &rs.queue, &mut renderer, tex);
-                lock(&out.shared).texture = out.viewer.texture_id;
-            }
+            out.viewer
+                .follow(&rs.device, &mut rs.renderer.write(), picture);
+            lock(&out.shared).texture = out.viewer.texture_id;
         }
     }
 
@@ -589,8 +570,8 @@ impl OutputsPanel {
         map: &mut OutputMap,
     ) -> bool {
         let (w, h) = engine
-            .result(node)
-            .map_or((16.0, 9.0), |t| (t.width() as f32, t.height() as f32));
+            .output_picture(node)
+            .map_or((16.0, 9.0), |p| (p.source.0 as f32, p.source.1 as f32));
         let avail = ui.available_size();
         let aspect = w / h.max(1.0);
         let size = if avail.x / avail.y.max(1.0) > aspect {

@@ -21,7 +21,10 @@ use lsr_gpu::report::Report;
 use lsr_timeline::{Player, Transport};
 
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
+use crate::pictures::{Pictures, PicturesReport};
+use crate::record::{RecordCommand, RecordReport, RecordRun};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
+use crate::viewer::Mode;
 
 /// What the editor tells the show. Commands take effect in the order
 /// sent, at the start of the show's next frame.
@@ -47,6 +50,10 @@ pub enum Command {
     /// Carried out at the frame's beat.
     Stage(StageCommand),
     Control(ControlCommand),
+    /// How the viewer shows the viewed node's image: its mode and its
+    /// exposure in stops.
+    Viewer(Mode, f32),
+    Record(RecordCommand),
 }
 
 /// What the timeline's transport bar can ask for.
@@ -145,6 +152,8 @@ pub struct ShowReport {
     pub timeline: TimelineReport,
     pub stage: StageReport,
     pub control: ControlReport,
+    pub pictures: PicturesReport,
+    pub record: RecordReport,
 }
 
 /// See the module docs.
@@ -160,6 +169,8 @@ pub struct Show {
     bound: (usize, u64),
     stage: StageRun,
     control: ControlRun,
+    pictures: Pictures,
+    record: RecordRun,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
 }
@@ -191,6 +202,8 @@ impl Show {
             bound: (0, 0),
             stage: StageRun::default(),
             control: ControlRun::default(),
+            pictures: Pictures::default(),
+            record: RecordRun::default(),
             extra: Vec::new(),
         }
     }
@@ -274,6 +287,8 @@ impl Show {
             }
             Command::Stage(command) => self.stage.send(command),
             Command::Control(command) => self.control.run(&mut self.engine, command),
+            Command::Viewer(mode, ev) => self.pictures.set_viewer(mode, ev),
+            Command::Record(command) => self.record.run(command),
         }
     }
 
@@ -283,17 +298,18 @@ impl Show {
     }
 
     /// One frame at `time`: carries out the commands waiting, runs what
-    /// keeps the show's beat, cooks (see [`Engine::cook_frame_with`]) and
-    /// fills the report.
+    /// keeps the show's beat, cooks `viewed` and the `outputs` (see
+    /// [`Engine::cook_frame_with`]), draws their pictures and fills the
+    /// report.
     pub fn frame(
         &mut self,
         viewed: Option<NodeId>,
-        extra: &[NodeId],
+        outputs: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
         self.run_pending();
         self.extra.clear();
-        self.extra.extend_from_slice(extra);
+        self.extra.extend_from_slice(outputs);
         // What arrived on the controls first: the rest of the frame sees it.
         self.control.frame(&mut self.engine);
         if let Some(p) = &mut self.player {
@@ -320,6 +336,15 @@ impl Show {
         }
         self.stage.report(&mut self.report.stage);
         self.control.report(&mut self.report.control);
+        let any = cooked.as_ref().is_ok_and(|n| *n > 0);
+        let pictures = &mut self.report.pictures;
+        self.pictures
+            .frame(&self.engine, viewed, outputs, any, pictures);
+        // Every show frame is a frame of the movie.
+        let image = viewed.and_then(|v| self.engine.result(v));
+        self.record
+            .frame(self.engine.device(), self.engine.queue(), image);
+        self.record.report(&mut self.report.record);
         cooked
     }
 
@@ -327,7 +352,8 @@ impl Show {
         &self.report
     }
 
-    /// The engine, for the parts not yet moved into the show.
+    /// The engine, for tests to compare with the document.
+    #[cfg(test)]
     pub fn engine(&self) -> &Engine {
         &self.engine
     }

@@ -30,8 +30,10 @@ use lsr_gpu::engine::{
 use lsr_gpu::report::Report;
 
 use crate::control_run::{ControlCommand, ControlReport};
+use crate::record::{RecordCommand, RecordReport};
 use crate::show::{Command, Event, Show, ShowReport, TimelineReport, TransportCommand};
 use crate::stage_run::{StageCommand, StageReport};
+use crate::viewer::{Mode, Picture};
 #[cfg(test)]
 use serde_json::Value;
 
@@ -66,6 +68,10 @@ pub struct Session {
     load_sent: u64,
     /// The last Stage command sent ([`Self::stage_settled`]).
     stage_sent: u64,
+    /// The last Record command sent ([`Self::record_settled`]).
+    record_sent: u64,
+    /// The viewer settings the show has.
+    viewer: Option<(Mode, f32)>,
     /// What is read while the show's report is about another network.
     blank: ShowReport,
     show: Show,
@@ -89,6 +95,8 @@ impl Session {
             sent: 0,
             load_sent: 0,
             stage_sent: 0,
+            record_sent: 0,
+            viewer: None,
             blank: ShowReport::default(),
             show: Show::new(engine),
         }
@@ -365,6 +373,40 @@ impl Session {
         self.done(self.stage_sent)
     }
 
+    /// How the viewed node's picture is drawn (sent when it changes).
+    pub fn set_viewer(&mut self, mode: Mode, ev: f32) {
+        if self.viewer != Some((mode, ev)) {
+            self.viewer = Some((mode, ev));
+            self.send(Command::Viewer(mode, ev));
+        }
+    }
+
+    /// The viewed node's picture as of the last frame, with the node it
+    /// is of (which may not be the one viewed now).
+    pub fn viewed_picture(&self) -> Option<&(NodeId, Picture)> {
+        self.show_report().pictures.viewed.as_ref()
+    }
+
+    /// The picture of a node cooked for an output.
+    pub fn output_picture(&self, node: NodeId) -> Option<&Picture> {
+        self.show_report().pictures.output(node)
+    }
+
+    pub fn record(&mut self, command: RecordCommand) {
+        self.record_sent = self.send(Command::Record(command));
+    }
+
+    /// The recording as of the last frame.
+    pub fn record_report(&self) -> &RecordReport {
+        &self.show.report().record
+    }
+
+    /// Whether [`Self::record_report`] has what was last asked for with
+    /// [`Self::record`].
+    pub fn record_settled(&self) -> bool {
+        self.done(self.record_sent)
+    }
+
     /// Tells the mappings' running half something.
     pub fn control(&mut self, command: ControlCommand) {
         self.send(Command::Control(command));
@@ -389,16 +431,17 @@ impl Session {
         self.show.settle();
     }
 
-    /// Cooks one frame; see [`Engine::cook_frame_with`].
+    /// One frame of the show: `viewed` and the `outputs` cook and get
+    /// pictures; see [`Show::frame`].
     pub fn cook_frame_with(
         &mut self,
         viewed: Option<NodeId>,
-        extra: &[NodeId],
+        outputs: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
         self.resync();
         self.send_operators();
-        self.show.frame(viewed, extra, time)
+        self.show.frame(viewed, outputs, time)
     }
 
     /// What the engine cooked last.
@@ -445,12 +488,6 @@ impl Session {
     fn params(&self, node: NodeId, with_live: bool) -> Params<'_> {
         self.report()
             .params(&self.doc.net, &self.registry, node, with_live)
-    }
-
-    /// The node's image. Still the engine's own texture: the viewer, the
-    /// outputs and recording draw from it until they move with the engine.
-    pub fn result(&self, node: NodeId) -> Option<&wgpu::Texture> {
-        self.show.engine().result(node)
     }
 
     pub fn channels(&self, node: NodeId) -> Option<&Channels> {
@@ -664,6 +701,55 @@ mod tests {
         let before = s.sent_registry;
         s.extend(|_, _| {});
         assert_eq!(s.sent_registry, before);
+    }
+
+    /// The show draws the viewed node's picture and each output's and
+    /// reports the textures; a picture is another texture only when its
+    /// size changes.
+    #[test]
+    fn pictures_come_back_in_the_report() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        let add = |s: &mut Session, name: &str| {
+            let id = s.alloc_id();
+            let node = Node::new(id, "img.noise", name);
+            s.edit("add", [Edit::AddNode { node }]).unwrap();
+            id
+        };
+        let (a, b) = (add(&mut s, "a"), add(&mut s, "b"));
+        assert!(s.viewed_picture().is_none());
+        s.cook_frame_with(Some(a), &[b], 0.0).unwrap();
+        let (node, first) = s.viewed_picture().cloned().expect("a picture");
+        let c = s.config();
+        assert_eq!(node, a);
+        assert_eq!(first.source, (c.width, c.height, c.format));
+        assert_eq!(first.texture.width(), c.width);
+        let output = s.output_picture(b).expect("the output's").generation;
+        assert_ne!(output, first.generation, "a texture of its own");
+        assert!(s.output_picture(a).is_none());
+
+        // Frames, and another viewer mode: the same texture, drawn again.
+        s.set_viewer(crate::viewer::Mode::R, 1.0);
+        s.cook_frame_with(Some(a), &[b], 0.1).unwrap();
+        let (_, again) = s.viewed_picture().unwrap();
+        assert_eq!(again.generation, first.generation);
+
+        // Another node viewed: its picture, named as such.
+        s.cook_frame_with(Some(b), &[], 0.2).unwrap();
+        assert_eq!(s.viewed_picture().unwrap().0, b);
+        assert!(s.output_picture(b).is_none(), "no output any more");
+
+        // Another size: another texture.
+        s.set_resolution(c.width / 2, c.height / 2);
+        s.cook_frame_with(Some(b), &[], 0.3).unwrap();
+        let (_, small) = s.viewed_picture().unwrap();
+        assert_eq!(small.texture.width(), c.width / 2);
+        assert_ne!(small.generation, first.generation);
+
+        // Nothing viewed, or a node without an image: no picture.
+        s.cook_frame_with(None, &[], 0.4).unwrap();
+        assert!(s.viewed_picture().is_none());
     }
 
     /// The engine refusing an edit the document committed is a bug; if it

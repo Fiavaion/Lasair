@@ -27,6 +27,7 @@ mod models_panel;
 mod outputs;
 mod params;
 mod patch;
+mod pictures;
 mod project;
 mod quit_stop;
 mod record;

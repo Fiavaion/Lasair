@@ -3,7 +3,10 @@
 //! channel (R, G, B or alpha) as grey. Exposure is in stops. Hovering shows
 //! the pixel under the pointer.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use egui::Ui;
+use lsr_core::graph::NodeId;
 use lsr_gpu::fullscreen::FullscreenPass;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,64 +61,57 @@ const BODY: &str = r#"
     return vec4f(mix(vec3f(checker), rgb, a), 1.0);
 "#;
 
-/// GPU side of the viewer: the display pass and its target.
-pub struct TextureViewer {
-    pub mode: Mode,
-    /// Exposure in stops (multiplies colour by 2^ev).
-    pub ev: f32,
+/// Numbers the display textures: each one made gets its own.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// A node's image as the editor shows it: the show draws it into a
+/// display texture and reports that (PRD A78), and the editor gives the
+/// texture to egui.
+#[derive(Debug, Clone)]
+pub struct Picture {
+    /// The display texture (8-bit RGBA), drawn again as the node cooks.
+    pub texture: wgpu::Texture,
+    /// Another number whenever `texture` is another texture.
+    pub generation: u64,
+    /// The node's own image: width, height and format.
+    pub source: (u32, u32, wgpu::TextureFormat),
+}
+
+/// The show's side of a view: the display pass and its target.
+#[derive(Debug, Default)]
+pub struct Display {
     pass: Option<FullscreenPass>,
-    display: Option<wgpu::Texture>,
-    pub texture_id: Option<egui::TextureId>,
-    /// Settings the display was last rendered with.
-    rendered: Option<(Mode, f32)>,
+    picture: Option<Picture>,
+    /// The node and settings the display was last drawn with.
+    rendered: Option<(NodeId, Mode, f32)>,
 }
 
-impl std::fmt::Debug for TextureViewer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TextureViewer")
-            .field("mode", &self.mode)
-            .field("ev", &self.ev)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for TextureViewer {
-    fn default() -> Self {
-        Self {
-            mode: Mode::Rgba,
-            ev: 0.0,
-            pass: None,
-            display: None,
-            texture_id: None,
-            rendered: None,
-        }
-    }
-}
-
-impl TextureViewer {
-    /// True when the display must be redrawn although nothing cooked.
-    pub fn stale(&self) -> bool {
-        self.rendered != Some((self.mode, self.ev)) || self.texture_id.is_none()
-    }
-
-    /// Draws `source` into the display texture and hands it to egui.
-    pub fn present(
+impl Display {
+    /// The picture of `node`, whose image is `source`: drawn again when
+    /// something cooked (`cooked`) or when it is not what the display
+    /// shows. Allocates only when the image changes size.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        renderer: &mut eframe::egui_wgpu::Renderer,
+        node: NodeId,
         source: &wgpu::Texture,
-    ) {
+        mode: Mode,
+        ev: f32,
+        cooked: bool,
+    ) -> &Picture {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let pass = self
             .pass
             .get_or_insert_with(|| FullscreenPass::new(device, "lsr-viewer", format, 1, "", BODY));
+        let from = (source.width(), source.height(), source.format());
         let resized = self
-            .display
+            .picture
             .as_ref()
-            .is_none_or(|d| d.width() != source.width() || d.height() != source.height());
+            .is_none_or(|p| p.texture.width() != from.0 || p.texture.height() != from.1);
         if resized {
-            self.display = Some(device.create_texture(&wgpu::TextureDescriptor {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("lsr-viewer-display"),
                 size: source.size(),
                 mip_level_count: 1,
@@ -125,41 +121,68 @@ impl TextureViewer {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
-            }));
+            });
+            self.picture = Some(Picture {
+                texture,
+                generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+                source: from,
+            });
         }
-        let display = self.display.as_ref().expect("created above");
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("lsr-viewer"),
-        });
-        pass.draw(
-            device,
-            queue,
-            &mut encoder,
-            &[source],
-            &[
-                [self.mode.index(), 2f32.powf(self.ev), 0.0, 0.0],
-                [source.width() as f32, source.height() as f32, 0.0, 0.0],
-            ],
-            display,
-        );
-        queue.submit([encoder.finish()]);
-        let view = display.create_view(&Default::default());
-        match self.texture_id {
-            Some(id) if !resized => renderer.update_egui_texture_from_wgpu_texture(
+        let picture = self.picture.as_mut().expect("made above");
+        picture.source = from;
+        if cooked || resized || self.rendered != Some((node, mode, ev)) {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("lsr-viewer"),
+            });
+            pass.draw(
                 device,
-                &view,
-                wgpu::FilterMode::Linear,
-                id,
-            ),
-            _ => {
-                if let Some(old) = self.texture_id.take() {
-                    renderer.free_texture(&old);
-                }
-                self.texture_id =
-                    Some(renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear));
-            }
+                queue,
+                &mut encoder,
+                &[source],
+                &[
+                    [mode.index(), 2f32.powf(ev), 0.0, 0.0],
+                    [from.0 as f32, from.1 as f32, 0.0, 0.0],
+                ],
+                &picture.texture,
+            );
+            queue.submit([encoder.finish()]);
+            self.rendered = Some((node, mode, ev));
         }
-        self.rendered = Some((self.mode, self.ev));
+        picture
+    }
+}
+
+/// The editor's side of a view: the settings and the picture as egui has
+/// it.
+#[derive(Debug, Default)]
+pub struct TextureViewer {
+    pub mode: Mode,
+    /// Exposure in stops (multiplies colour by 2^ev).
+    pub ev: f32,
+    pub texture_id: Option<egui::TextureId>,
+    /// The [`Picture::generation`] egui was given.
+    shown: Option<u64>,
+}
+
+impl TextureViewer {
+    /// Hands `picture` to egui, if it is not the texture egui already has.
+    /// The show draws into that texture from then on; nothing is copied.
+    pub fn follow(
+        &mut self,
+        device: &wgpu::Device,
+        renderer: &mut eframe::egui_wgpu::Renderer,
+        picture: &Picture,
+    ) {
+        if self.shown == Some(picture.generation) {
+            return;
+        }
+        let view = picture.texture.create_view(&Default::default());
+        if let Some(old) = self.texture_id.take() {
+            renderer.free_texture(&old);
+        }
+        self.texture_id =
+            Some(renderer.register_native_texture(device, &view, wgpu::FilterMode::Linear));
+        self.shown = Some(picture.generation);
     }
 
     /// The mode and exposure controls.

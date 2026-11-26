@@ -313,6 +313,16 @@ Then, each slice leaving the tree green:
     resend of the whole document if the engine ever refuses an edit, which happens once
     and not again while that resend is on its way. The app asks for another frame while a
     command waits. Tests that look at the engine between frames call `settle()`.
+    *Pictures, built 26 November 2026* (`crates/lsr-app/src/pictures.rs`, `viewer.rs`,
+    `record.rs`). After the cook the show draws the viewed node's image and each output's
+    into display textures and reports the textures with a number that changes only when a
+    texture is another one (a new size). The editor gives a texture to egui when that
+    number changes and does nothing per frame after that: the show draws into the same
+    texture. The viewer's mode and exposure are sent when they change. Recording runs in
+    the show on every show frame; the Record button keeps the file dialog and sends Start
+    and Stop. `Session` has no way to the engine left outside tests. **Slice 3 is
+    complete:** everything that runs is behind `Show`, which is `Send`, takes queued
+    commands and answers with one report and a list of events.
 
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be

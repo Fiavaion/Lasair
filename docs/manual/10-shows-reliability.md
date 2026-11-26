@@ -58,6 +58,13 @@ when Lasair is showing something that moves and a 1/60 s frame slot passes witho
 frame: a 50 ms gap counts 2. Pauses over a second (a hidden window, sleep) are not counted.
 Click the readout to start the count again; point at it for the same explanation.
 
+A node you add while a show runs does not hold the picture up while its shader compiles. For
+a frame or two (longer on Windows, where compiling is slower) an image operator shows its
+first image input unchanged, or nothing if it has none, and then its own picture. The
+operators of a project are compiled when it opens, so a Stage clip is ready before you launch
+it for the first time. This covers image operators; point and mesh operators still compile at
+their first frame.
+
 ### Autosave and recovery
 
 While a project has unsaved changes, Lasair writes a copy of it every 30 seconds, in the

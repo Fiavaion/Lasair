@@ -414,6 +414,8 @@ fn cook(
     );
     engine.set_project_dir(dir.map(Path::to_owned));
     engine.set_python(Box::new(lsr_py::expr::PyExprHost::start()?));
+    // As the app does (audit R7): operators are made on worker threads.
+    engine.set_background_builds(true);
     engine.load(flat.network.clone())?;
     // Network Python (Script DATs, Python expressions): the same flag allows
     // what the project holds as opened.

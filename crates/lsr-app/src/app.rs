@@ -223,6 +223,9 @@ impl LasairApp {
                 Ok(host) => engine.set_python(Box::new(host)),
                 Err(e) => log::warn!("Python expressions unavailable: {e}"),
             }
+            // A node added to a running show does not hold a frame while
+            // its shader compiles (audit R7).
+            engine.set_background_builds(true);
             Session::new(engine)
         });
         let mut viewed = engine.as_mut().and_then(demo_patch);

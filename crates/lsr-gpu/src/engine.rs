@@ -1250,9 +1250,11 @@ pub trait GpuToSigOp: Send {
 /// Creates a GPU→SIG operator instance (IMG or GEO inputs, SIG outputs).
 pub type GpuToSigFactory = Box<dyn Fn(&wgpu::Device) -> Box<dyn GpuToSigOp> + Send + Sync>;
 
-/// Creates an IMG operator instance for the engine's device and output format.
+/// Creates an IMG operator instance for the engine's device and output
+/// format. Shared, and called on a worker thread when the engine makes its
+/// operators in the background ([`Engine::set_background_builds`]).
 pub type OpFactory =
-    Box<dyn Fn(&wgpu::Device, wgpu::TextureFormat) -> Box<dyn GpuOp> + Send + Sync>;
+    std::sync::Arc<dyn Fn(&wgpu::Device, wgpu::TextureFormat) -> Box<dyn GpuOp> + Send + Sync>;
 
 /// Creates a SIG operator instance.
 pub type SigFactory = Box<dyn Fn() -> Box<dyn SigOp> + Send + Sync>;
@@ -1319,7 +1321,8 @@ impl OpLibrary {
         type_id: impl Into<String>,
         factory: impl Fn(&wgpu::Device, wgpu::TextureFormat) -> Box<dyn GpuOp> + Send + Sync + 'static,
     ) {
-        self.factories.insert(type_id.into(), Box::new(factory));
+        self.factories
+            .insert(type_id.into(), std::sync::Arc::new(factory));
     }
 
     /// Registers a SIG (CPU channel) operator implementation.
@@ -1492,6 +1495,10 @@ pub struct Engine {
     py_jobs: Vec<PyJob>,
     py_results: Vec<(u64, Result<ExprValue, String>)>,
     mode: CookMode,
+    /// See [`Engine::set_background_builds`].
+    background: bool,
+    /// The IMG operators being made on worker threads.
+    builds: crate::build::Builds,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1584,6 +1591,63 @@ impl Engine {
             py_jobs: Vec::new(),
             py_results: Vec::new(),
             mode: CookMode::Live,
+            background: false,
+            builds: crate::build::Builds::default(),
+        }
+    }
+
+    /// Makes IMG operators on worker threads instead of in the cook (off
+    /// by default; audit R7). An operator compiles its shader and pipeline
+    /// when it is made, which in the cook holds the frame for as long.
+    /// With this on, a node's operator is asked for as soon as the node
+    /// exists (so a Stage clip shown for the first time is ready), and a
+    /// node that cooks before its operator is there shows its first image
+    /// input, or nothing without one, and cooks again the next frame
+    /// ([`Self::pending`] is true meanwhile). Offline renders make every
+    /// operator in the cook whatever this says.
+    pub fn set_background_builds(&mut self, on: bool) {
+        self.background = on;
+        if on {
+            self.prebuild(None);
+        }
+    }
+
+    /// How many IMG operators are being made on worker threads.
+    pub fn building(&self) -> usize {
+        self.builds.len()
+    }
+
+    /// Asks the workers for the IMG operators of `nodes` (`None`: of every
+    /// node) that have none yet.
+    fn prebuild(&mut self, nodes: Option<&[NodeId]>) {
+        if !self.background || self.mode.is_offline() {
+            return;
+        }
+        let Self {
+            net,
+            registry,
+            library,
+            gpu_ops,
+            builds,
+            device,
+            config,
+            ..
+        } = self;
+        let mut ask = |node: &lsr_core::graph::Node| {
+            if gpu_ops.contains_key(&node.id) {
+                return;
+            }
+            let img = registry.get(&node.type_id).is_some_and(is_img);
+            if let Some(factory) = library.factories.get(&node.type_id).filter(|_| img) {
+                builds.request(node.id, factory, device, config.format);
+            }
+        };
+        match nodes {
+            Some(nodes) => nodes
+                .iter()
+                .filter_map(|id| net.node(*id))
+                .for_each(&mut ask),
+            None => net.nodes().for_each(&mut ask),
         }
     }
 
@@ -1938,6 +2002,12 @@ impl Engine {
             .into_iter()
             .filter(|id| self.net.node(*id).is_some())
             .collect();
+        if self.background {
+            let net = &self.net;
+            self.builds.retain(|id| net.node(id).is_some());
+            // A new node is among the dirty ones.
+            self.prebuild(Some(&dirty));
+        }
         dirty.extend(self.rebuild_exprs());
         self.scheduler.mark_dirty(&self.net, dirty);
         count_consumers(&self.net, &mut self.consumers);
@@ -1947,6 +2017,16 @@ impl Engine {
     /// Returns how many node-cooks it made (0 when everything was cached; a
     /// node in a loop that makes several passes counts once per pass).
     pub fn cook(&mut self, requested: &[NodeId], time: f64) -> Result<usize, EngineError> {
+        if self.builds.len() > 0 {
+            // A node that showed its input meanwhile is in `again` and
+            // cooks with its operator now.
+            let (net, gpu_ops) = (&self.net, &mut self.gpu_ops);
+            self.builds.take(|id, op| {
+                if net.node(id).is_some() {
+                    gpu_ops.entry(id).or_insert(op);
+                }
+            });
+        }
         if !self.again.is_empty() {
             let net = &self.net;
             let again = self
@@ -2020,9 +2100,12 @@ impl Engine {
             py_jobs,
             py_results,
             mode,
+            background,
+            builds,
             ..
         } = self;
         let mode = *mode;
+        let background = *background && !mode.is_offline();
         // The allow-list: each Python expression is offered to the worker
         // only while its exact content is allowed. Checked when the table or
         // the list changed, never per frame.
@@ -2636,8 +2719,13 @@ impl Engine {
                 continue;
             }
 
+            // Its operator is being made on a worker (`build.rs`).
+            let mut building = false;
             if let std::collections::hash_map::Entry::Vacant(slot) = gpu_ops.entry(id) {
                 match library.factories.get(&node.type_id) {
+                    Some(f) if background && builds.request(id, f, device, config.format) => {
+                        building = true;
+                    }
                     Some(f) => {
                         slot.insert(f(device, config.format));
                     }
@@ -2657,8 +2745,9 @@ impl Engine {
             geo_sources.clear();
             mat_sources.clear();
             // Size of the first connected IMG input (feedback inputs carry
-            // last frame's image and do not set the size).
+            // last frame's image and do not set the size), and which it is.
             let mut input_size = None;
+            let mut first_image = None;
             let mut inputs_cooked = false;
             for socket in &schema.inputs {
                 let src = net
@@ -2674,6 +2763,7 @@ impl Engine {
                     && let Some(t) = &tex
                 {
                     input_size = Some((t.width(), t.height()));
+                    first_image = Some(inputs.len());
                 }
                 inputs.push(tex);
                 sig_sources.push(src.filter(|_| socket.wire == WireType::Sig));
@@ -2708,6 +2798,28 @@ impl Engine {
                 height: wanted.1.clamp(1, max),
                 ..key
             });
+            if building {
+                // Until its operator is there the node shows its first
+                // image input (an effect not yet applied), or nothing.
+                let through = first_image
+                    .and_then(|i| inputs[i].as_ref())
+                    .filter(|t| t.size() == output.size());
+                match through {
+                    Some(image) => encoder.copy_texture_to_texture(
+                        image.as_image_copy(),
+                        output.as_image_copy(),
+                        output.size(),
+                    ),
+                    None => clear_texture(&mut encoder, &output),
+                }
+                settle(errors, exprs, id);
+                if let Some(old) = results.insert(id, output) {
+                    released.push(old);
+                }
+                again.push(id);
+                scheduler.record(id, start.elapsed());
+                continue;
+            }
             if mode.is_offline() {
                 // A pooled texture holds whatever it last held. Operators
                 // overwrite their whole output, and offline this guarantees
@@ -2845,6 +2957,8 @@ impl Engine {
         self.released.extend(self.results.drain().map(|(_, t)| t));
         self.exprs = ExprTable::default();
         self.rebuild_exprs();
+        self.builds.clear();
+        self.prebuild(None);
         Ok(())
     }
 
@@ -3313,6 +3427,17 @@ fn reads_from(u: &Unroll<'_>, consumer: NodeId, source: NodeId) -> bool {
 }
 
 /// Counts the wires leaving each node (on edits, not per frame).
+/// Whether the cook runs an operator of `schema` as an IMG operator: its
+/// first output is none of the other kinds.
+fn is_img(schema: &lsr_core::registry::OperatorSchema) -> bool {
+    !schema.outputs.first().is_some_and(|o| {
+        matches!(
+            o.wire,
+            WireType::Sig | WireType::Geo | WireType::Mat | WireType::Dat
+        )
+    })
+}
+
 fn count_consumers(net: &Network, out: &mut HashMap<NodeId, u32>) {
     out.clear();
     for w in net.wires() {

@@ -24,10 +24,12 @@ mod media_bin;
 mod merge;
 mod meta_undo;
 mod models_panel;
+mod output_windows;
 mod outputs;
 mod params;
 mod patch;
 mod pictures;
+mod present;
 mod project;
 mod quit_stop;
 mod record;
@@ -98,7 +100,7 @@ fn main() -> ExitCode {
         Ok(smoke) => smoke,
         Err(e) => {
             eprintln!(
-                "error: {e}\nusage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id]"
+                "error: {e}\nusage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms]"
             );
             return ExitCode::from(2);
         }
@@ -144,27 +146,52 @@ fn main() -> ExitCode {
             .inspect_err(|e| eprintln!("warning: heartbeat: {e}"))
             .ok()
     });
+    let outputs = output_windows::OutputHub::default();
     let shell = app::Shell {
         kiosk,
         heartbeat,
         allow_python,
         settings,
         launched,
+        outputs: outputs.clone(),
     };
-    let result = eframe::run_native(
+    // The event loop is ours, so that the output windows can live beside
+    // eframe's (PRD A78): eframe's handler runs inside one that also
+    // opens and closes them.
+    let event_loop =
+        match winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build() {
+            Ok(event_loop) => event_loop,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    // eframe reports a window or GPU that would not start only to the log.
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let created = started.clone();
+    let eframe = eframe::create_native(
         "Lasair",
         options,
-        Box::new(|cc| {
-            Ok(Box::new(app::LasairApp::new(
-                cc, smoke, open, oscquery, shell,
-            )))
+        Box::new(move |cc| {
+            let app = app::LasairApp::new(cc, smoke, open, oscquery, shell);
+            created.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(app))
         }),
+        &event_loop,
     );
+    let mut host = output_windows::WindowHost::new(eframe, outputs);
+    let result = event_loop.run_app(&mut host);
+    // The windows go here, on the main thread, after the app and the show.
+    drop(host);
     // Share workers stop Syphon/Spout and release the GPU on their own
     // threads; exiting under them can trap on macOS, so give them a moment.
     lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(2));
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) if started.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
+        Ok(()) => {
+            eprintln!("error: the window or the GPU could not be started (see the log above)");
+            ExitCode::FAILURE
+        }
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE

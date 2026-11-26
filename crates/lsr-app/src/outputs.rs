@@ -11,12 +11,15 @@
 //! move it 1% of the output (Shift: 0.1%). Presses less than
 //! [`KEY_BURST`] apart are one undo step, as one drag is.
 //!
-//! 10-bit/HDR: eframe gives every window the same 8-bit surface format
-//! (`egui_wgpu::preferred_framebuffer_format`), so outputs are 8-bit for
-//! now (`docs/outputs.md`).
+//! The windows are not the editor's: this panel says which ones it wants
+//! (`output_windows.rs`), the main thread opens them and the show presents
+//! to them from its own thread (`present.rs`, PRD A78). The panel draws
+//! only the tab, with a picture of the selected output from the show.
+//!
+//! 10-bit/HDR: each window has a surface of its own, which is given the
+//! editor's 8-bit format for now (`present.rs`, `docs/outputs.md`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::session::Session;
@@ -26,6 +29,7 @@ use lsr_gpu::output::{MAX_GRID, MAX_MASK_POINTS, OutputMap, Pattern, Slice, Warp
 use lsr_ops_cmp::window::TYPE_ID;
 use serde_json::{Value, json};
 
+use crate::output_windows::{OutputHub, WindowSpec};
 use crate::theme::Theme;
 use crate::viewer::TextureViewer;
 
@@ -63,35 +67,18 @@ fn in_burst(last: Option<Instant>, now: Instant) -> bool {
 }
 
 #[derive(Debug, Default)]
-struct Output {
-    /// The node's picture as egui has it.
-    viewer: TextureViewer,
-    /// What the window's own pass reads and reports.
-    shared: Arc<Mutex<Shared>>,
-}
-
-/// State shared with a window's (deferred) viewport callback.
-#[derive(Debug, Default)]
-struct Shared {
-    texture: Option<egui::TextureId>,
-    /// The size in pixels of the display under the window, once known.
-    display_px: Option<[u32; 2]>,
-    /// The window was asked to close.
-    close: bool,
-}
-
-fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-#[derive(Debug, Default)]
 pub struct OutputsPanel {
-    /// Window nodes cooked every frame: the enabled ones and the one the
-    /// tab shows.
+    /// Where the windows wanted are left for the main thread.
+    hub: OutputHub,
+    /// The window node cooked every frame for the tab's preview: the
+    /// selected one. (A node with a window open cooks in any case.)
     cook: Vec<NodeId>,
     /// Enabled window nodes (each has a native window).
     open: Vec<NodeId>,
-    outputs: HashMap<NodeId, Output>,
+    /// The windows wanted this frame (reused).
+    specs: Vec<WindowSpec>,
+    /// The previewed nodes' pictures as egui has them.
+    outputs: HashMap<NodeId, TextureViewer>,
     selected: Option<NodeId>,
     slice: usize,
     /// Clicks and drags in the preview edit the mask instead of the warp.
@@ -119,8 +106,15 @@ fn windows(engine: &Session) -> impl Iterator<Item = NodeId> + '_ {
 }
 
 impl OutputsPanel {
+    pub fn new(hub: OutputHub) -> Self {
+        Self {
+            hub,
+            ..Self::default()
+        }
+    }
+
     /// Collects this frame's window nodes; returns those to cook every
-    /// frame along with the viewed node.
+    /// frame for the editor, along with the viewed node.
     pub fn prepare(&mut self, engine: &Session) -> &[NodeId] {
         self.open.clear();
         self.cook.clear();
@@ -131,7 +125,7 @@ impl OutputsPanel {
             if enabled {
                 self.open.push(id);
             }
-            if enabled || self.selected == Some(id) {
+            if self.selected == Some(id) {
                 self.cook.push(id);
             }
         }
@@ -140,31 +134,26 @@ impl OutputsPanel {
         &self.cook
     }
 
-    /// Gives egui each cooked window's picture, as the show drew it.
+    /// Gives egui the previewed window's picture, as the show drew it.
     pub fn present(&mut self, engine: &Session, rs: &eframe::egui_wgpu::RenderState) {
         for &id in &self.cook {
             let Some(picture) = engine.output_picture(id) else {
                 continue;
             };
-            let out = self.outputs.entry(id).or_default();
-            out.viewer
-                .follow(&rs.device, &mut rs.renderer.write(), picture);
-            lock(&out.shared).texture = out.viewer.texture_id;
+            self.outputs.entry(id).or_default().follow(
+                &rs.device,
+                &mut rs.renderer.write(),
+                picture,
+            );
         }
     }
 
-    /// Shows a native window per enabled window node, repainted when
-    /// something cooked. Each is a deferred viewport: it paints in its own
-    /// pass, so a window never waits for the main window's UI. Closing one
-    /// turns its node's Enabled off (an undoable edit).
-    pub fn show_windows(&mut self, ctx: &egui::Context, engine: &mut Session, cooked: usize) {
-        let mut closed = Vec::new();
+    /// Says which windows are wanted: one per enabled window node, as its
+    /// parameters read now. The first paces the show. A window the user
+    /// closed turns its node's Enabled off (an undoable edit).
+    pub fn windows(&mut self, engine: &mut Session) {
+        self.specs.clear();
         for &id in &self.open {
-            let out = self.outputs.entry(id).or_default();
-            if std::mem::take(&mut lock(&out.shared).close) {
-                closed.push(id);
-                continue;
-            }
             let text = |name| {
                 param(engine, id, name)
                     .and_then(Value::as_str)
@@ -178,51 +167,20 @@ impl OutputsPanel {
                 [f(0).unwrap_or(d[0]), f(1).unwrap_or(d[1])]
             };
             let (fullscreen, display) = screen_mode(engine, id);
-            let size = vec2p("window_size", [960.0, 540.0]);
-            let pos = vec2p("position", [80.0, 80.0]);
-            let mut builder = egui::ViewportBuilder::default()
-                .with_title(text("title"))
-                .with_inner_size([size[0].max(64.0), size[1].max(36.0)])
-                .with_position(pos)
-                .with_fullscreen(fullscreen);
-            if fullscreen {
-                builder = builder.with_monitor(display);
-            }
-            let viewport = egui::ViewportId::from_hash_of(("lsr-output", id));
-            let shared = out.shared.clone();
-            ctx.show_viewport_deferred(viewport, builder, move |ui, _class| {
-                let texture = lock(&shared).texture;
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::BLACK))
-                    .show(ui, |ui| {
-                        if let Some(tex) = texture {
-                            ui.painter().image(
-                                tex,
-                                ui.max_rect(),
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        }
-                    });
-                let (close, px) = ui.input(|i| {
-                    let v = i.viewport();
-                    let px = v
-                        .monitor_size
-                        .zip(v.native_pixels_per_point)
-                        .map(|(s, p)| [(s.x * p).round() as u32, (s.y * p).round() as u32]);
-                    (v.close_requested(), px)
-                });
-                let mut s = lock(&shared);
-                s.close |= close;
-                if px.is_some() {
-                    s.display_px = px;
-                }
+            self.specs.push(WindowSpec {
+                node: id,
+                title: text("title"),
+                size: vec2p("window_size", [960.0, 540.0]),
+                position: vec2p("position", [80.0, 80.0]),
+                fullscreen,
+                display,
             });
-            if cooked > 0 {
-                ctx.request_repaint_of(viewport);
-            }
         }
-        for id in closed {
+        self.hub.want(&self.specs);
+        for id in self.hub.take_close_requests() {
+            if engine.network().node(id).is_none() {
+                continue;
+            }
             let edit = Edit::SetParam {
                 node: id,
                 param: "enabled".into(),
@@ -354,10 +312,7 @@ impl OutputsPanel {
             .and_then(Value::as_str)
             .unwrap_or("off")
             .to_owned();
-        let display_px = self
-            .outputs
-            .get(&node)
-            .and_then(|o| lock(&o.shared).display_px);
+        let display_px = self.hub.display_px(node);
         let mut edits: Vec<(&str, Value)> = Vec::new();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -583,7 +538,7 @@ impl OutputsPanel {
         let theme = Theme::of(ui);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme.preview_bg);
-        if let Some(tex) = self.outputs.get(&node).and_then(|o| o.viewer.texture_id) {
+        if let Some(tex) = self.outputs.get(&node).and_then(|o| o.texture_id) {
             painter.image(
                 tex,
                 rect,

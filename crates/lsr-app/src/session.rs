@@ -123,8 +123,8 @@ impl Session {
     }
 
     /// Moves the show to a thread of its own, where it runs a frame every
-    /// [`crate::show_thread::PERIOD`] timed from `start`, whatever this
-    /// thread does. `wake` is called there when a report has something
+    /// display refresh (or as its first output window's display takes
+    /// them), timed from `start`, whatever this thread does. `wake` is called there when a report has something
     /// new. If the thread cannot be started the show stays here and runs a
     /// frame for each [`Self::run_frame`], as before.
     pub fn on_thread(self, start: std::time::Instant, wake: impl Fn() + Send + 'static) -> Self {
@@ -452,6 +452,16 @@ impl Session {
     /// knowledge of what it sent.
     pub fn stage_settled(&self) -> bool {
         self.done(self.stage_sent)
+    }
+
+    /// Where the show gets the output windows' surfaces (once, at start).
+    pub fn set_outputs(&mut self, hub: crate::output_windows::OutputHub) {
+        self.send(Command::Outputs(hub));
+    }
+
+    /// The output windows as of the last frame.
+    pub fn outputs_report(&self) -> &crate::present::OutputsReport {
+        &self.raw_report().outputs
     }
 
     /// How the viewed node's picture is drawn (sent when it changes).

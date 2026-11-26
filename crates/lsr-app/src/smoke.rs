@@ -5,6 +5,11 @@
 //! (M0 AC2). It also prints `interactive_ms` when the second frame starts:
 //! the first frame is on screen and the event loop takes input (PT-11,
 //! timed from outside by `lasair bench`).
+//!
+//! `--block <ms>` proves PRD A78 with real windows: half way through, the
+//! editor's thread sleeps that long, and the report says how many pictures
+//! the show presented to the output windows meanwhile. With output windows
+//! open and none presented, the run fails.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,16 +31,20 @@ pub struct SmokeArgs {
     /// Bring this tab (by its layout id, such as `stage`) to the front and
     /// leave the AI Hosts window closed, so a screenshot shows the tab.
     pub tab: Option<String>,
+    /// Block the editor's thread for this many milliseconds half way
+    /// through.
+    pub block: Option<u64>,
 }
 
 impl SmokeArgs {
-    /// Parses `--smoke [frames]`, `--screenshot <path>` and `--tab <id>`; `None` when
-    /// `--smoke` is absent.
+    /// Parses `--smoke [frames]`, `--screenshot <path>`, `--tab <id>` and
+    /// `--block <ms>`; `None` when `--smoke` is absent.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
         let mut args = args.into_iter().peekable();
         let mut smoke = None;
         let mut screenshot = None;
         let mut tab = None;
+        let mut block = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--smoke" => {
@@ -56,6 +65,10 @@ impl SmokeArgs {
                     screenshot = Some(PathBuf::from(path));
                 }
                 "--tab" => tab = Some(args.next().ok_or("--tab needs a tab id")?),
+                "--block" => {
+                    let ms = args.next().and_then(|s| s.parse::<u64>().ok());
+                    block = Some(ms.ok_or("--block needs a time in milliseconds")?);
+                }
                 other => return Err(format!("unknown argument `{other}`")),
             }
         }
@@ -65,10 +78,14 @@ impl SmokeArgs {
         if tab.is_some() && smoke.is_none() {
             return Err("--tab is only valid with --smoke".into());
         }
+        if block.is_some() && smoke.is_none() {
+            return Err("--block is only valid with --smoke".into());
+        }
         Ok(smoke.map(|frames| SmokeArgs {
             frames,
             screenshot,
             tab,
+            block,
         }))
     }
 }
@@ -80,6 +97,10 @@ pub struct Smoke {
     launched: Instant,
     started: Instant,
     shot: Arc<Mutex<Option<Arc<ColorImage>>>>,
+    /// Pictures presented to the output windows when the block began.
+    blocked_at: Option<u64>,
+    /// Pictures presented during the block.
+    while_blocked: Option<u64>,
 }
 
 impl Smoke {
@@ -91,13 +112,32 @@ impl Smoke {
             launched,
             started: Instant::now(),
             shot: Arc::default(),
+            blocked_at: None,
+            while_blocked: None,
         }
     }
 
-    /// Called once per frame.
-    pub fn tick(&mut self, ctx: &egui::Context) {
+    /// Called once per frame, with the show's frame count, the number of
+    /// output windows open and the pictures the show has presented to them
+    /// so far.
+    pub fn tick(&mut self, ctx: &egui::Context, show_frames: u64, windows: usize, presents: u64) {
         self.frame += 1;
         ctx.request_repaint();
+        if let (Some(before), None) = (self.blocked_at, self.while_blocked) {
+            // The first frame after the block: the show's report is new.
+            let during = presents.saturating_sub(before);
+            self.while_blocked = Some(during);
+            if windows > 0 && during == 0 {
+                fail("no picture reached an output window while the editor was blocked");
+            }
+        }
+        if let Some(ms) = self.args.block
+            && self.blocked_at.is_none()
+            && self.frame == self.args.frames / 2
+        {
+            self.blocked_at = Some(presents);
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         if self.frame == 2 {
             use std::io::Write as _;
             println!(
@@ -132,6 +172,11 @@ impl Smoke {
                     "frames": self.frame,
                     "elapsed_ms": self.started.elapsed().as_millis() as u64,
                     "screenshot_size": image.size,
+                    "show_frames": show_frames,
+                    "output_windows": windows,
+                    "presents": presents,
+                    "blocked_ms": self.args.block,
+                    "presents_while_blocked": self.while_blocked,
                 })
             );
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -180,6 +225,7 @@ mod tests {
                 frames: DEFAULT_FRAMES,
                 screenshot: None,
                 tab: None,
+                block: None,
             }))
         );
         assert_eq!(
@@ -188,6 +234,7 @@ mod tests {
                 frames: 30,
                 screenshot: Some("a.png".into()),
                 tab: None,
+                block: None,
             }))
         );
         assert_eq!(
@@ -196,12 +243,15 @@ mod tests {
                 frames: DEFAULT_FRAMES,
                 screenshot: Some("a.png".into()),
                 tab: None,
+                block: None,
             }))
         );
         assert_eq!(
             parse(&["--smoke", "--tab", "stage"]).unwrap().unwrap().tab,
             Some("stage".into())
         );
+        let blocked = parse(&["--smoke", "60", "--block", "2000"]);
+        assert_eq!(blocked.unwrap().unwrap().block, Some(2000));
     }
 
     #[test]
@@ -212,5 +262,7 @@ mod tests {
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--tab", "stage"]).is_err());
         assert!(parse(&["--smoke", "--tab"]).is_err());
+        assert!(parse(&["--block", "100"]).is_err());
+        assert!(parse(&["--smoke", "--block", "soon"]).is_err());
     }
 }

@@ -364,6 +364,53 @@ Then, each slice leaving the tree green:
     thread on some platform (cameras, windows of other frameworks) now cook on the show
     thread, and only the four smoke examples ran here.
 
+- **Slice 5, built 26 November 2026** (`crates/lsr-app/src/output_windows.rs`,
+  `present.rs`). Output windows are plain windows with a surface each, presented by the
+  show thread.
+  - *Who does what.* The app now runs its own winit event loop: eframe's handler
+    (`eframe::create_native`) runs inside `WindowHost`, which also opens, moves and closes
+    the output windows on the main thread and makes each one's surface there. The
+    Outputs panel says which windows it wants, from the nodes' parameters as before. The
+    show takes each surface, cooks that window's node every frame and draws its image
+    over the window. All three share an `OutputHub`; the surfaces do not travel as
+    commands, because the main thread's handler is not the session. A window is hidden
+    at once when it is no longer wanted and dropped on the main thread after the show
+    has dropped its surface.
+  - *Pacing, and a change to decision 3.* The first enabled window presents in step with
+    its display and the show starts its next frame when that display has taken the
+    picture. The note said the other windows present without waiting. Measured here
+    (release build, two windows on the built-in 120 Hz display), that pulled the first
+    window down to about 100 frames a second: its wait for the display rose from 7.3 ms
+    to 8.7 ms on average, with single waits of two refreshes. With both windows in step,
+    both held 120 and the second window's wait was 35 microseconds. So a window presents
+    without waiting only when its display is slower than the first window's by more than
+    1%; on a display as fast or faster it presents in step. With no window, or while the
+    first is covered, the show runs by timer at the main display's rate (120 Hz here),
+    which replaces slice 4's fixed 60 Hz.
+  - *What the editor still draws.* The Outputs tab's preview of the selected output,
+    from a picture in the report as before. The show no longer draws an editor picture
+    for every enabled output.
+  - *Starting and stopping.* With an event loop of our own, eframe reports a window or
+    GPU that would not start only to the log, so `main` checks that the app was created
+    and exits non-zero if not. On exit eframe drops the app (and with it the show and
+    its surfaces) inside the loop, and the windows are dropped after it on the main
+    thread.
+  - *Format.* Each surface is given an 8-bit format without an sRGB transfer, as the
+    editor's windows have, so a picture looks the same as before (checked by eye: both
+    windows of `examples/two-outputs.lasair` beside the viewer). 10-bit and HDR are now a
+    choice of surface format and no longer blocked by eframe; not done here.
+  - *Proof.* `lasair-app examples/two-outputs.lasair --smoke 480 --block 2000` sleeps the
+    editor's thread for two seconds half way through and fails if no picture reached an
+    output window meanwhile. Release build on the Mac: 480 pictures during the sleep (240
+    per window, 120 a second) in two runs; one window: 240; no window: the show made 721
+    frames in 6 seconds by timer. The numbers are in the smoke run's JSON line
+    (`show_frames`, `output_windows`, `presents`, `presents_while_blocked`).
+  - *Not checked:* a second display, fullscreen, a window dragged by hand, a slower
+    second display (the only case that presents without waiting), Windows, Linux. On
+    Wayland a hidden window never gets a frame from the compositor, so a hidden first
+    window would stop the show's thread there; the heartbeat would then stop too. The
+    spike example is deleted.
+
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
 compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows

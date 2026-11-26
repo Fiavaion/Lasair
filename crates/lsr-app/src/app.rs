@@ -71,6 +71,9 @@ pub struct Shell {
     pub settings: crate::settings::UiSettings,
     /// The first instant of `main`, for smoke mode's start-up time.
     pub launched: Instant,
+    /// Shared with the event handler that opens the output windows
+    /// (`output_windows.rs`).
+    pub outputs: crate::output_windows::OutputHub,
 }
 
 pub struct LasairApp {
@@ -297,8 +300,22 @@ impl LasairApp {
         let start = Instant::now();
         let engine = engine.map(|e| {
             let ctx = cc.egui_ctx.clone();
-            e.on_thread(start, move || ctx.request_repaint())
+            let mut e = e.on_thread(start, move || ctx.request_repaint());
+            // The output windows: the main thread makes their surfaces
+            // from the editor's GPU and the show presents to them.
+            if let Some(rs) = rs {
+                let ctx = cc.egui_ctx.clone();
+                shell.outputs.attach(
+                    rs.instance.clone(),
+                    rs.adapter.clone(),
+                    move || ctx.request_repaint(),
+                    e.show_waker(),
+                );
+                e.set_outputs(shell.outputs.clone());
+            }
+            e
         });
+        let outputs = crate::outputs::OutputsPanel::new(shell.outputs.clone());
         Self {
             shell,
             dock,
@@ -322,7 +339,7 @@ impl LasairApp {
                 meta_undo: Default::default(),
                 extra: Vec::new(),
                 record: Default::default(),
-                outputs: Default::default(),
+                outputs,
                 models: Default::default(),
                 ai_hosts,
                 learn: Default::default(),
@@ -716,7 +733,15 @@ impl eframe::App for LasairApp {
             ui.ctx().request_repaint();
         }
         if let Some(smoke) = &mut self.smoke {
-            smoke.tick(ui.ctx());
+            let outputs = self.panels.engine.as_ref().map(Session::outputs_report);
+            let windows = outputs.map_or(0, |o| o.windows.len());
+            let frames = self.panels.engine.as_ref().map_or(0, Session::frame);
+            smoke.tick(
+                ui.ctx(),
+                frames,
+                windows,
+                outputs.map_or(0, |o| o.presents()),
+            );
         }
     }
 }
@@ -1473,7 +1498,7 @@ impl LasairApp {
         if let Some(rs) = frame.wgpu_render_state() {
             p.outputs.present(engine, rs);
         }
-        p.outputs.show_windows(ctx, engine, cooked);
+        p.outputs.windows(engine);
         // Something changed or is animating (a playing timeline, a Stage
         // one-shot or flash waiting to return, the autopilot): keep frames
         // coming, whether or not anything is viewed.

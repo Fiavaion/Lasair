@@ -11,8 +11,9 @@
 //! allocated to pass a report: each of the three buffers is refilled in
 //! place when its turn comes.
 //!
-//! The show's frames are paced by a timer until an output window paces
-//! them by its display (slice 5). A show with nothing to do
+//! The show's frames are paced by the first output window's display
+//! (`present.rs`), or without one by a timer at the main display's rate
+//! ([`Show::period`]). A show with nothing to do
 //! ([`Show::animating`]) sleeps until it is woken: by a command, by an
 //! editor frame (the pointer and keys it publishes are input), by a
 //! control that arrives ([`Remote::waker`]), or after [`IDLE`] to look at
@@ -24,9 +25,6 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::show::{Command, Event, Show, ShowReport};
-
-/// The time between two frames of the show.
-pub const PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
 /// How long an idle show sleeps when nothing wakes it.
 pub const IDLE: Duration = Duration::from_millis(250);
@@ -164,7 +162,7 @@ impl Drop for Remote {
     }
 }
 
-/// The show's thread: a frame every [`PERIOD`] while it has something to
+/// The show's thread: frames at the show's pace while it has something to
 /// do, until the editor is gone.
 fn run(
     mut show: Show,
@@ -212,8 +210,17 @@ fn run(
         if wake_now {
             wake();
         }
-        if news || show.animating() {
-            next += PERIOD;
+        let period = show.period();
+        if show.paced() {
+            // The first output window's display timed this frame. Should
+            // a display ever take pictures without making the show wait,
+            // frames still do not come faster than four to a period.
+            if let Some(wait) = (began + period / 4).checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            next = Instant::now();
+        } else if news || show.animating() {
+            next += period;
             let now = Instant::now();
             match next.checked_duration_since(now) {
                 Some(wait) => std::thread::sleep(wait),
@@ -227,7 +234,7 @@ fn run(
             std::thread::park_timeout(IDLE);
             // Woken again and again (an editor that draws), frames still
             // come no faster than the period.
-            if let Some(wait) = (began + PERIOD).checked_duration_since(Instant::now()) {
+            if let Some(wait) = (began + period).checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
             next = Instant::now();

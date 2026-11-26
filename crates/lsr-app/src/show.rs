@@ -21,7 +21,9 @@ use lsr_gpu::report::Report;
 use lsr_timeline::{PlayState, Player, Transport};
 
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
+use crate::output_windows::OutputHub;
 use crate::pictures::{Pictures, PicturesReport};
+use crate::present::{OutputsReport, Presenter};
 use crate::record::{RecordCommand, RecordReport, RecordRun, RecordStatus};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 use crate::viewer::Mode;
@@ -54,12 +56,14 @@ pub enum Command {
     /// exposure in stops.
     Viewer(Mode, f32),
     Record(RecordCommand),
-    /// What cooks every frame and gets a picture: the viewed node, and the
-    /// window nodes of the outputs.
+    /// What cooks every frame and gets a picture for the editor: the
+    /// viewed node, and the window nodes the Outputs tab previews.
     View {
         viewed: Option<NodeId>,
         outputs: Vec<NodeId>,
     },
+    /// Where the output windows' surfaces come from (once).
+    Outputs(OutputHub),
 }
 
 /// What the timeline's transport bar can ask for.
@@ -167,6 +171,7 @@ pub struct ShowReport {
     pub control: ControlReport,
     pub pictures: PicturesReport,
     pub record: RecordReport,
+    pub outputs: OutputsReport,
 }
 
 /// See the module docs.
@@ -192,6 +197,10 @@ pub struct Show {
     control: ControlRun,
     pictures: Pictures,
     record: RecordRun,
+    /// The output windows' surfaces.
+    presenter: Presenter,
+    /// The first output window paced the last frame by its display.
+    paced: bool,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
     /// See [`Self::animating`].
@@ -232,6 +241,8 @@ impl Show {
             control: ControlRun::default(),
             pictures: Pictures::default(),
             record: RecordRun::default(),
+            presenter: Presenter::default(),
+            paced: false,
             extra: Vec::new(),
             animating: true,
         }
@@ -322,6 +333,7 @@ impl Show {
                 self.viewed = viewed;
                 self.outputs = outputs;
             }
+            Command::Outputs(hub) => self.presenter.set_hub(hub),
         }
     }
 
@@ -336,8 +348,11 @@ impl Show {
     /// report.
     pub fn frame(&mut self, time: f64) {
         self.run_pending();
+        self.presenter.intake(self.engine.device());
         self.extra.clear();
         self.extra.extend_from_slice(&self.outputs);
+        // A node with a window open cooks whether or not it is viewed.
+        self.extra.extend(self.presenter.nodes());
         // What arrived on the controls first: the rest of the frame sees it.
         self.control.frame(&mut self.engine);
         if let Some(p) = &mut self.player {
@@ -394,6 +409,8 @@ impl Show {
         self.record
             .frame(self.engine.device(), self.engine.queue(), image);
         self.record.report(&mut report.record);
+        // Last: the first window waits here for its display.
+        self.paced = self.presenter.frame(&self.engine, any, &mut report.outputs);
         self.animating = any
             || report.stage.busy
             || report.control.waiting
@@ -409,6 +426,17 @@ impl Show {
     /// until it is told something (`show_thread.rs`).
     pub fn animating(&self) -> bool {
         self.animating
+    }
+
+    /// An output window paced the last frame by its display: the next
+    /// may start at once (`present.rs`).
+    pub fn paced(&self) -> bool {
+        self.paced
+    }
+
+    /// The time between two frames when no window paces them.
+    pub fn period(&self) -> std::time::Duration {
+        self.presenter.period()
     }
 
     pub fn report(&self) -> &ShowReport {

@@ -2,7 +2,7 @@
 //! is written only when the changes are accepted, discarding drops it, its
 //! source has a size limit, and Show Lock refuses it. Also: no tool is
 //! offered that no workspace can run (audit T22). Kernel files are judged
-//! like any other project write (PRD A72): links that lead out of the
+//! like any other project write (PRD A75): links that lead out of the
 //! project are refused before anything is read or written, and several
 //! kernels are written all or none.
 

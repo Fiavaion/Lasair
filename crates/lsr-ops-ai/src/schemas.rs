@@ -112,7 +112,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             params = common("local", 512);
             params.extend([
                 ParamSchema::string("model", "Model", "sd-turbo").help(
-                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder with safetensors weights (pickle-format checkpoints are refused). The project's commercial-safe filter applies.",
+                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder with safetensors weights (pickle-format checkpoints are refused). The project's commercial-safe filter reports a model that is not commercial-safe in the Models panel; the node still runs it.",
                 ),
             ]);
             params.extend(prompt_params());

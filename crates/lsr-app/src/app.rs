@@ -637,7 +637,7 @@ impl eframe::App for LasairApp {
         p.models.window(ui.ctx(), &mut meta.ai, &meta.models);
         p.ai_hosts
             .window(ui.ctx(), &mut meta.ai, &mut self.settings);
-        // A show has nobody to answer: safe AI settings stay on (A73).
+        // A show has nobody to answer: safe AI settings stay on (A76).
         if !self.shell.kiosk && self.smoke.is_none() {
             p.ai_hosts.confirm(ui.ctx(), &mut meta.ai);
         }
@@ -1112,7 +1112,7 @@ impl LasairApp {
     }
 
     /// Asks before a node writes a file outside the project folder (PRD
-    /// A72): operators refuse such a write and list it in
+    /// A75): operators refuse such a write and list it in
     /// `lsr_core::writes`; this shows the list once per new refusal. Never
     /// in kiosk mode, where nobody can answer (`--allow-file-writes`).
     fn writes_frame(&mut self, ctx: &egui::Context) {

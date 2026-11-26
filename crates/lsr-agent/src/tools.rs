@@ -74,7 +74,7 @@ impl StagedKernel {
 const NO_FILES: &str = "this session keeps changes in memory (`--no-save`), and kernels are \
                         files in the project folder: run with saving on to write kernels";
 
-/// Where kernel `file` lands, judged as an operator's write is (PRD A72,
+/// Where kernel `file` lands, judged as an operator's write is (PRD A75,
 /// [`lsr_core::writes::check`]): the file with every link and `..`
 /// followed, which must be inside the project's real folder and, if it
 /// exists, a regular file. Makes file system calls.
@@ -1548,7 +1548,7 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                         .map(|c| json!({"slot": c.slot, "clip": c.label}))
                         .collect();
                     // What plays, as the layer's cook reports it: a Stage
-                    // launch is a live value, not the stored target (A77).
+                    // launch is a live value, not the stored target (A80).
                     let playing = ws
                         .status(l.node)
                         .as_deref()

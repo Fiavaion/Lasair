@@ -39,7 +39,7 @@ registered), `review_changes` lists each staged kernel with its file, operator, 
 replaces and the new text, and `discard_changes` drops it. Because the operator does not exist
 until then, create nodes of a new kernel after accepting. Under Show Lock `write_kernel` is
 refused like any graph edit. A kernel file is judged like any file an operator writes (PRD
-A72): its path is followed through links and `..` when it is staged and again when it is
+A75): its path is followed through links and `..` when it is staged and again when it is
 accepted, and one that leads outside the project folder (a link at the file, or `kernels`
 itself a link) is refused before anything is read or written; a link that stays inside the
 project is written through (the file it leads to changes, the link stays). Only a regular

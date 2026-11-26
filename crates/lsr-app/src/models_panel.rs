@@ -269,7 +269,7 @@ impl ModelsPanel {
             ui.colored_label(
                 crate::theme::Theme::of(ui).warning_text,
                 format!(
-                    "Warning: this project uses {}, which is not commercial-safe. AI nodes will refuse it.",
+                    "Warning: this project uses {}, which is not commercial-safe. AI nodes still run it: the filter only reports.",
                     blocked.join(", ")
                 ),
             );

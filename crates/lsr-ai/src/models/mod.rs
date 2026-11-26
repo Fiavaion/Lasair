@@ -115,10 +115,11 @@ pub fn visible(cat: &Catalogue, commercial_safe_only: bool) -> impl Iterator<Ite
         .filter(move |m| allowed(commercial_safe_only, m.licence.class))
 }
 
-/// Models in the project manifest that a commercial-safe-only project must
-/// not use, by ID (they stay listed, so turning the flag off restores them,
-/// but nodes refuse to load them). The catalogue's class wins over the one
-/// the project file records.
+/// Models in the project manifest that a commercial-safe-only project
+/// should not use, by ID, for the Models panel to report (PRD A87: the
+/// filter reports, nodes still run them; they stay listed, so turning the
+/// flag off restores them). The catalogue's class wins over the one the
+/// project file records.
 pub fn blocked<'a>(
     cat: &Catalogue,
     commercial_safe_only: bool,

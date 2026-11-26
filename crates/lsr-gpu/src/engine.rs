@@ -423,7 +423,7 @@ impl<'a> Params<'a> {
     }
 
     /// The project folder, if the project has one. Operators that write a
-    /// file hand it to [`lsr_core::writes::check`] (PRD A72).
+    /// file hand it to [`lsr_core::writes::check`] (PRD A75).
     pub fn project_dir(&self) -> Option<&'a Path> {
         self.project_dir
     }
@@ -1421,7 +1421,7 @@ pub struct Engine {
     /// Folder of the open project: relative paths are relative to it.
     project_dir: Option<PathBuf>,
     /// [`lsr_core::writes::generation`] at the last cook: when it moves,
-    /// nodes whose write was refused cook again (PRD A72).
+    /// nodes whose write was refused cook again (PRD A75).
     approvals: u64,
     /// Compiled parameter expressions (FR-P2, A22).
     exprs: ExprTable,

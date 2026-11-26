@@ -1,4 +1,4 @@
-# The engine on its own thread (PRD A75)
+# The engine on its own thread (PRD A78)
 
 **Status:** draft for Mark's approval, 2026-11-14. Nothing here is built. Written for audit
 Phase C (`docs/audit-2026-11-14.md`, findings R3, R4, R7).
@@ -97,14 +97,14 @@ Anything that changes the saved project stays an edit on the editor thread. MIDI
 is the one mixed case: the show reports the control it received, and the editor makes the
 mapping edit (one undo step, as now).
 
-This matches A77 (Stage launches are live state). Phase F builds A77 before this phase is
+This matches A80 (Stage launches are live state). Phase F builds A80 before this phase is
 built, so it should put launches behind one small command type from the start; this phase
 then moves the receiver, not the feature.
 
 ### Undo, the agent, Python
 
 - **Undo** stays where the document is. The one undo order across nodes, timeline and
-  mappings (A76) is unchanged.
+  mappings (A79) is unchanged.
 - **Agent edits** (FR-G2) are staged, reviewed and accepted on the editor thread and commit
   to the document like any edit. Tools that read cook results read the report; a tool that
   needs pixels sends a request and gets the readback on a reply channel.

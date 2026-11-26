@@ -11,7 +11,7 @@ pub(crate) fn allow_project_ai(on: bool) {
     ALLOW_PROJECT_AI.store(on, std::sync::atomic::Ordering::Release);
 }
 
-/// The AI settings to apply for the project at `dir` (PRD A73), and a
+/// The AI settings to apply for the project at `dir` (PRD A76), and a
 /// warning when the project's own were held back: a project that turns
 /// Sovereign mode off, sets a spend cap or names a host on another machine
 /// gets that only once the user approved it in the app for this folder, or

@@ -38,7 +38,7 @@ impl Signals for EngineSignals<'_> {
 
 /// What the Stage plays, for Follow-Stage: [`EngineSignals`] with live
 /// values, as Stage launches are live values of the layers' `target`
-/// (A77). While following, the timeline's own cues launch nothing.
+/// (A80). While following, the timeline's own cues launch nothing.
 #[derive(Debug, Clone, Copy)]
 struct StageSignals<'a>(&'a Engine);
 

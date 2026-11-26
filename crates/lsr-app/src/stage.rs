@@ -1,6 +1,6 @@
 //! The Stage tab (M3, FR-S1, FR-S8): the clip grid of the Stage deck, a
 //! view and controller over the graph (decision A54). Launches are live
-//! state (A77): [`lsr_stage::Launcher`] turns presses and the clock into
+//! state (A80): [`lsr_stage::Launcher`] turns presses and the clock into
 //! [`Launch`] commands, which [`StagePanel::launch`] applies as live values
 //! of the layers' `target` parameter. They are no undo steps and do not
 //! mark the project unsaved; Save stores what plays
@@ -163,7 +163,7 @@ impl StagePanel {
     }
 
     /// The one place a [`Launch`] reaches the engine: as the live value of
-    /// the layer's `target` (A77), not an edit. A show thread (A75) would
+    /// the layer's `target` (A80), not an edit. A show thread (A78) would
     /// receive these commands instead.
     fn launch(&mut self, engine: &mut Engine, launches: Vec<Launch>) {
         // Steps committed before this launch are not edits after it.
@@ -234,7 +234,7 @@ impl StagePanel {
     }
 
     /// Edits storing what each layer the Stage launched on plays as its
-    /// `target`, for saving (A77, as mapped values are stored): a held
+    /// `target`, for saving (A80, as mapped values are stored): a held
     /// flash or a one-shot stores the clip it returns to. Layers whose live
     /// target another writer (the timeline, a mapping) has set since are
     /// left to it; a binding or expression stays.
@@ -1052,7 +1052,7 @@ mod tests {
             .clone()
     }
 
-    /// A77: a launch is no undo step and leaves the project saved; Save
+    /// A80: a launch is no undo step and leaves the project saved; Save
     /// stores what plays (one step, as for mapped values), the project
     /// reopens on it, and it keeps playing.
     #[test]

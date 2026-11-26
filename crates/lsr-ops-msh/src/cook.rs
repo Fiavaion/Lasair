@@ -111,7 +111,7 @@ impl Snap {
         }
     }
 
-    /// Whether an operator may write `path` (PRD A72): a project's node
+    /// Whether an operator may write `path` (PRD A75): a project's node
     /// asks [`lsr_core::writes::check`]; a tool or a test that runs an
     /// operator directly chose the path itself. File system calls: worker
     /// threads only.

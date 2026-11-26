@@ -30,19 +30,19 @@ in `session.open`); version strings must match exactly.
   with `python -c "import secrets; print(secrets.token_urlsafe(24))"`; the
   engine's own tokens are 32 hex characters).
   The engine keeps each token per user in `hosts.toml` with the address it
-  was entered for (`addr`), and uses it only with that address (PRD A73); the
+  was entered for (`addr`), and uses it only with that address (PRD A76); the
   client refuses a line over 1 MiB or a payload over 256 MiB, the host's own
   limits.
 - **Frames are not encrypted.** The handshake below keeps the token off the
   wire, but pixels, prompts and results travel in clear. That is acceptable on
-  a LAN; reach a cloud host through an SSH or WireGuard tunnel (PRD A78).
+  a LAN; reach a cloud host through an SSH or WireGuard tunnel (PRD A81).
 - One TCP stream per session. `TCP_NODELAY` on both ends; the host also turns
   on TCP keepalive, so a session whose engine vanished ends within minutes.
 
 ## Handshake
 
 Every session starts with `session.hello` and `session.open`, in that order,
-before any other method (PRD A78). The token never crosses the wire: each
+before any other method (PRD A81). The token never crosses the wire: each
 side proves it knows it with HMAC-SHA-256 (RFC 2104) over two fresh 16-byte
 nonces from the operating system's random source.
 

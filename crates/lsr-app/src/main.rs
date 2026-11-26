@@ -67,7 +67,7 @@ fn main() -> ExitCode {
         .map(|i| args.remove(i))
         .is_some();
     // Let the project's nodes write files outside its folder without asking
-    // (unattended shows, `lasair run --allow-file-writes`; PRD A72).
+    // (unattended shows, `lasair run --allow-file-writes`; PRD A75).
     if args
         .iter()
         .position(|a| a == "--allow-file-writes")

@@ -226,7 +226,7 @@ impl HostClient {
         Ok(client)
     }
 
-    /// `session.hello` (PRD A78): checks the host's proof that it knows
+    /// `session.hello` (PRD A81): checks the host's proof that it knows
     /// `token` and returns this engine's proof for `session.open`. The token
     /// itself never goes on the wire. With a token, a host that does not
     /// prove it (a wrong one, or one that asks for none) is refused before

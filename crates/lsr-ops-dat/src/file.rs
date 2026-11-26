@@ -460,7 +460,7 @@ pub fn create_file_in() -> Box<dyn DatOp> {
 
 struct Job {
     path: PathBuf,
-    /// The project folder: writes inside it need no approval (PRD A72).
+    /// The project folder: writes inside it need no approval (PRD A75).
     project: Option<PathBuf>,
     bytes: Vec<u8>,
     append: bool,

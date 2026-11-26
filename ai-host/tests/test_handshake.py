@@ -1,4 +1,4 @@
-"""The session handshake (PRD A78) and the limits before a session is open."""
+"""The session handshake (PRD A81) and the limits before a session is open."""
 
 import json
 import socket

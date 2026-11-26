@@ -500,7 +500,7 @@ fn launch_next(
     );
     let launches = launcher.column(deck, *next % columns, beat);
     *next += 1;
-    // Launches are live values, as in the app (A77).
+    // Launches are live values, as in the app (A80).
     for l in launches {
         engine.set_live(l.layer, "target", Some(&l.value()));
     }

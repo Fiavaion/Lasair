@@ -621,7 +621,7 @@ mod tests {
 
     /// A project naming the user's host at another address must not get
     /// the engine to use the user's token for it; and the token itself never
-    /// crosses the wire anywhere (PRD A78).
+    /// crosses the wire anywhere (PRD A81).
     #[test]
     fn a_project_address_never_receives_a_token_stored_for_another() {
         let mut tokens = HostTokens::default();

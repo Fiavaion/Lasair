@@ -68,7 +68,7 @@ pub fn file_out(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, St
             .ok_or("use a file ending in .obj, .ply, .gltf or .glb, or choose a format")?,
         f => Format::from_name(f).ok_or("unknown format")?,
     };
-    // Before any work or any change on disk (PRD A72). From here on the
+    // Before any work or any change on disk (PRD A75). From here on the
     // file is the one the check resolved, with no link left in its path.
     let path = s.may_write(path)?;
     let path = path.as_path();

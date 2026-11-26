@@ -261,7 +261,7 @@ pub struct RunOptions {
     /// without the Allow dialog (an unattended show cannot answer it).
     pub allow_python_ops: bool,
     /// Pass `--allow-file-writes` to the app: nodes may write files outside
-    /// the project folder without the dialog (PRD A72).
+    /// the project folder without the dialog (PRD A75).
     pub allow_file_writes: bool,
 }
 

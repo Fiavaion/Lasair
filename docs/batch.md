@@ -99,7 +99,7 @@ A batch run has a supervisor of its own (its hosts are those of the project, wit
 tokens from the per-user `hosts.toml`), so it does not disturb the app's hosts. Hosts on
 other machines, Sovereign mode off and a spend cap apply only if you approved the project's
 AI settings in the app, or pass `--allow-project-ai`; hosts on this computer always apply
-(PRD A73). A token goes only to the address you entered it for.
+(PRD A76). A token goes only to the address you entered it for.
 
 ## Cache (FR-B3)
 

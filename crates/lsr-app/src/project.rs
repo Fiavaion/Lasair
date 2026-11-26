@@ -100,7 +100,7 @@ pub struct ProjectState {
     /// Ask whether to run them (they are not allowed yet).
     pub python_ask: bool,
     /// Ask whether the project may write the files outside its folder that
-    /// its nodes were refused (`lsr_core::writes`, PRD A72).
+    /// its nodes were refused (`lsr_core::writes`, PRD A75).
     pub write_ask: bool,
     /// `lsr_core::writes::asking` when it was last looked at.
     pub writes_seen: u64,
@@ -187,7 +187,7 @@ impl ProjectState {
     /// The window title: project name, a dot when there are unsaved
     /// changes, and "Sovereign" while Sovereign mode is on (FR-A8).
     /// `sovereign` is the mode in force, which is on while the project's
-    /// request to turn it off waits for approval (A73).
+    /// request to turn it off waits for approval (A76).
     pub fn title(&self, engine: Option<&Engine>, sovereign: bool) -> String {
         let dot = if engine.is_some_and(|e| self.dirty(e)) {
             " •"
@@ -728,7 +728,7 @@ pub fn open(engine: &mut Engine, dir: &Path) -> Result<Opened, String> {
     // The new project's Script DATs and Python expressions wait for its own
     // choice. Cleared only once it loaded (nothing cooks in between), so a
     // project that does not open leaves the open one's list as it was.
-    // The same goes for its approved file writes (PRD A72).
+    // The same goes for its approved file writes (PRD A75).
     lsr_py::allow::clear();
     lsr_core::writes::clear();
     engine.set_resolution(project.resolution[0], project.resolution[1]);

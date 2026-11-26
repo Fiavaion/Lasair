@@ -14,7 +14,7 @@
 //!   frame with the clock's beat position, returns one-shots and runs the
 //!   autopilot (FR-S8).
 //!
-//! A launch is live state (decision A77, amending A54): the app applies
+//! A launch is live state (decision A80, amending A54): the app applies
 //! each [`Launch`] as a live value of the layer's `target`, not as an edit,
 //! so it is no undo step and does not mark the project unsaved; Save stores
 //! what plays as the stored `target`. [`Stage::follow_live`] puts the live
@@ -390,8 +390,8 @@ pub fn target_of(value: &Value) -> Option<Option<usize>> {
 
 /// A launch: what plays on a layer from now (`None` stops it). Plain data
 /// a performer action or the clock produces ([`Launcher`]) and the app
-/// applies in one place as the live value of the layer's `target` (A77);
-/// a show thread can receive the same commands over a channel (A75).
+/// applies in one place as the live value of the layer's `target` (A80);
+/// a show thread can receive the same commands over a channel (A78).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Launch {
     pub layer: NodeId,

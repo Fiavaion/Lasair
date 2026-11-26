@@ -60,7 +60,7 @@ CLIENT_LABEL = b"lsr-client"
 
 
 def proof(token: str, label: bytes, client_nonce: bytes, host_nonce: bytes) -> str:
-    """A handshake proof: HMAC-SHA-256(token, label || client nonce || host nonce), in hex (PRD A78)."""
+    """A handshake proof: HMAC-SHA-256(token, label || client nonce || host nonce), in hex (PRD A81)."""
     return hmac.new(token.encode(), label + client_nonce + host_nonce, hashlib.sha256).hexdigest()
 
 

@@ -134,7 +134,7 @@ impl LearnPanel {
             self.packs_for = Some(project.opened);
             self.packs = pack_instances(engine.network(), &project.meta.packs);
         }
-        // With what plays: Stage launches are live values (A77).
+        // With what plays: Stage launches are live values (A80).
         let stage = need_stage.then(|| {
             let mut stage = Stage::read(engine.network(), engine.registry());
             let live = engine.live_values();

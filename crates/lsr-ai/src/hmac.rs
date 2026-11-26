@@ -1,5 +1,5 @@
 //! HMAC-SHA-256 (RFC 2104) over the workspace's `sha2`, and the proofs of
-//! the AI Host handshake (`docs/ai-host-protocol.md`, PRD A78).
+//! the AI Host handshake (`docs/ai-host-protocol.md`, PRD A81).
 //!
 //! Each side proves it knows the session token without sending it: the host
 //! answers `session.hello` with `HMAC(token, "lsr-host" || client_nonce ||

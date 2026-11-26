@@ -373,7 +373,7 @@ fn latest_parameters_win_live() {
     assert!((r - 0.49).abs() < 0.02, "the last radius (0.49) wins: {r}");
 }
 
-/// PRD A72: a project's Mesh File Out writes inside the project folder
+/// PRD A75: a project's Mesh File Out writes inside the project folder
 /// freely and anywhere else only once the user has approved that file.
 #[test]
 fn a_mesh_file_outside_the_project_waits_for_approval() {

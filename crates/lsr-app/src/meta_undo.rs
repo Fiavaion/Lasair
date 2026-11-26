@@ -15,9 +15,9 @@
 //! changes with the same [`Gesture`] merge until the pointer is released
 //! and no text field has focus.
 
+use crate::session::Session;
 use lsr_core::history::next_stamp;
 use lsr_format::{Mappings, Project, TimelineDoc};
-use lsr_gpu::engine::Engine;
 
 use crate::project::ProjectState;
 
@@ -237,7 +237,7 @@ impl MetaHistory {
     /// Once per frame, after the panels: seals a gesture once the pointer
     /// is up and no text field has focus, and keeps the two histories'
     /// redo in step. A few compares while nothing is edited.
-    pub fn end_frame(&mut self, ctx: &egui::Context, engine: &mut Engine) {
+    pub fn end_frame(&mut self, ctx: &egui::Context, engine: &mut Session) {
         if self.undo.last().is_some_and(|s| s.merge.is_some())
             && !ctx.input(|i| i.pointer.any_down())
             && !ctx.text_edit_focused()
@@ -249,7 +249,7 @@ impl MetaHistory {
 
     /// A new engine step discards this history's redo; a new step here
     /// discards the engine's.
-    fn sync(&mut self, engine: &mut Engine) {
+    fn sync(&mut self, engine: &mut Session) {
         if let Some(s) = engine.history().undo_stamp()
             && s > self.seen
         {
@@ -300,7 +300,7 @@ impl MetaHistory {
     }
 
     /// Undoes the newest step, the engine's or this history's.
-    pub fn undo(&mut self, engine: &mut Engine, project: &mut ProjectState) -> bool {
+    pub fn undo(&mut self, engine: &mut Session, project: &mut ProjectState) -> bool {
         self.follow(project.opened, &project.meta.mappings);
         self.sync(engine);
         match newer(
@@ -314,7 +314,7 @@ impl MetaHistory {
     }
 
     /// Redoes the last step undone, the engine's or this history's.
-    pub fn redo(&mut self, engine: &mut Engine, project: &mut ProjectState) -> bool {
+    pub fn redo(&mut self, engine: &mut Session, project: &mut ProjectState) -> bool {
         self.follow(project.opened, &project.meta.mappings);
         self.sync(engine);
         match older(
@@ -328,8 +328,8 @@ impl MetaHistory {
     }
 
     /// Labels of the steps [`Self::undo`] and [`Self::redo`] would run.
-    pub fn labels<'a>(&'a self, engine: Option<&'a Engine>) -> (Option<&'a str>, Option<&'a str>) {
-        let h = engine.map(Engine::history);
+    pub fn labels<'a>(&'a self, engine: Option<&'a Session>) -> (Option<&'a str>, Option<&'a str>) {
+        let h = engine.map(Session::history);
         let (mu, mr) = (self.undo.last(), self.redo.last());
         let undo = match newer(h.and_then(|h| h.undo_stamp()), mu.map(|s| s.stamp)) {
             Some(Which::Engine) => h.and_then(|h| h.undo_label()),
@@ -594,7 +594,7 @@ mod tests {
         assert!(!h.undo_meta(&mut meta));
     }
 
-    fn add_node(e: &mut Engine) -> NodeId {
+    fn add_node(e: &mut Session) -> NodeId {
         let id = e.alloc_id();
         e.edit(
             "Add node",
@@ -606,7 +606,7 @@ mod tests {
         id
     }
 
-    fn move_node(e: &mut Engine, id: NodeId, x: f32) {
+    fn move_node(e: &mut Session, id: NodeId, x: f32) {
         e.edit(
             "Move",
             [Edit::Move {
@@ -628,7 +628,7 @@ mod tests {
         let mut p = ProjectState::untitled(e.network());
         let mut h = MetaHistory::default();
         h.follow(p.opened, &p.meta.mappings);
-        let pos = |e: &Engine, id| e.network().node(id).unwrap().pos[0];
+        let pos = |e: &Session, id| e.network().node(id).unwrap().pos[0];
         let maps = |p: &ProjectState| p.meta.mappings.mappings.len();
 
         let id = add_node(&mut e); // node 1

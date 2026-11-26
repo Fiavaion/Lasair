@@ -13,11 +13,11 @@
 //! redo and Merge replace the project's timeline, and the panel then takes
 //! it back in.
 
+use crate::session::Session;
 use egui::{Align2, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use lsr_core::graph::NodeId;
 use lsr_core::registry::ParamKind;
 use lsr_format::timeline::{Cue, CueAction, Interp, Marker, TimecodeClock, TimelineDoc};
-use lsr_gpu::engine::Engine;
 use lsr_io::timecode::Timecode;
 use lsr_timeline::{ChaseState, ClockSource, PlayState, Player};
 use serde_json::Value;
@@ -82,7 +82,7 @@ impl Default for TimelinePanel {
     }
 }
 
-fn fingerprint(engine: &Engine) -> (usize, u64) {
+fn fingerprint(engine: &Session) -> (usize, u64) {
     let net = engine.network();
     let sum = net.nodes().fold(0u64, |s, n| s.wrapping_add(n.id.0 + 1));
     (net.nodes().count(), sum)
@@ -94,7 +94,7 @@ impl TimelinePanel {
     /// and ticks the player at local time `now` (seconds).
     pub fn frame(
         &mut self,
-        engine: &mut Engine,
+        engine: &mut Session,
         project: &mut Option<TimelineDoc>,
         opened: u64,
         now: f64,
@@ -103,7 +103,7 @@ impl TimelinePanel {
         if self.opened != Some(opened) {
             // Another project: its values go, its timeline comes in.
             if let Some(p) = &mut self.player {
-                p.stop(engine);
+                p.stop(engine.engine_mut());
             }
             *self = Self {
                 doc: project.clone().unwrap_or_default(),
@@ -120,27 +120,34 @@ impl TimelinePanel {
             self.change = None;
             self.selected = None;
             if let Some(p) = &mut self.player {
-                p.rebind(self.doc.clone(), engine);
+                p.rebind(self.doc.clone(), engine.engine_mut());
             }
         }
         if let Some((label, gesture)) = self.change.take() {
             let before = project.replace(self.doc.clone());
             history.timeline_changed(label, gesture, before, project);
             if let Some(p) = &mut self.player {
-                p.rebind(self.doc.clone(), engine);
+                p.rebind(self.doc.clone(), engine.engine_mut());
             }
         }
         let shape = fingerprint(engine);
         match &mut self.player {
-            Some(p) if shape != self.bound => p.rebind(self.doc.clone(), engine),
+            Some(p) if shape != self.bound => p.rebind(self.doc.clone(), engine.engine_mut()),
             Some(_) => {}
-            None => self.player = Some(Player::new(self.doc.clone(), engine)),
+            None => {
+                let mut p = Player::new(self.doc.clone(), engine.engine());
+                // Cue edits are undo steps: the document commits them.
+                p.hand_over_cue_edits();
+                self.player = Some(p);
+            }
         }
         self.bound = shape;
         if let Some(p) = &mut self.player {
-            p.tick(engine, now);
-            if let Some(e) = p.last_error.take() {
-                self.message = Some(e);
+            p.tick(engine.engine_mut(), now);
+            for (label, edits) in p.take_cue_edits() {
+                if let Err(e) = engine.edit(&label, edits) {
+                    self.message = Some(format!("{label}: {e}"));
+                }
             }
         }
     }
@@ -176,7 +183,7 @@ impl TimelinePanel {
     }
 
     /// The tab.
-    pub fn ui(&mut self, ui: &mut Ui, engine: Option<&mut Engine>, selected: Option<NodeId>) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: Option<&mut Session>, selected: Option<NodeId>) {
         let Some(engine) = engine else {
             ui.weak("No GPU device: the engine is unavailable.");
             return;
@@ -206,7 +213,7 @@ impl TimelinePanel {
             });
     }
 
-    fn transport_ui(&mut self, ui: &mut Ui, engine: &mut Engine) {
+    fn transport_ui(&mut self, ui: &mut Ui, engine: &mut Session) {
         let fps = self.doc.fps;
         let Some(p) = &mut self.player else { return };
         ui.horizontal_wrapped(|ui| {
@@ -219,7 +226,7 @@ impl TimelinePanel {
             )
             .clicked()
             {
-                p.stop(engine);
+                p.stop(engine.engine_mut());
             }
             // The shape says what a click does; the label says the state.
             let playing = p.transport.state() == PlayState::Playing;
@@ -397,7 +404,7 @@ impl TimelinePanel {
     }
 
     /// Adding keys, markers and cues at the playhead.
-    fn add_ui(&mut self, ui: &mut Ui, engine: &Engine, selected: Option<NodeId>) {
+    fn add_ui(&mut self, ui: &mut Ui, engine: &Session, selected: Option<NodeId>) {
         let t = self.time();
         ui.horizontal_wrapped(|ui| {
             let node = selected.and_then(|id| engine.network().node(id));
@@ -490,7 +497,7 @@ impl TimelinePanel {
     }
 
     /// Ruler, playhead, marker and cue lanes, and one row per track.
-    fn tracks_ui(&mut self, ui: &mut Ui, engine: &Engine) {
+    fn tracks_ui(&mut self, ui: &mut Ui, engine: &Session) {
         let rows = self.doc.tracks.len().max(1) as f32;
         let height = RULER + 2.0 * LANE + rows * ROW + 4.0;
         let width = ui.available_width();
@@ -943,7 +950,7 @@ impl TimelinePanel {
         }
     }
 
-    fn cues_ui(&mut self, ui: &mut Ui, engine: &Engine, selected: Option<NodeId>) {
+    fn cues_ui(&mut self, ui: &mut Ui, engine: &Session, selected: Option<NodeId>) {
         let mut remove = None;
         let mut change: Option<Change> = None;
         let player = self.player.as_ref();
@@ -1177,7 +1184,7 @@ impl TimelinePanel {
 
 /// The value a new key takes: what the parameter shows now (a live value
 /// if one is set, else the stored one).
-fn current_value(engine: &Engine, node: NodeId, param: &str, comp: Option<usize>) -> f64 {
+fn current_value(engine: &Session, node: NodeId, param: &str, comp: Option<usize>) -> f64 {
     let v = engine
         .live_values()
         .get(node, param)
@@ -1222,6 +1229,52 @@ mod tests {
         assert_eq!(snap(1.0 / 60.0 + 0.003, 60.0), 1.0 / 60.0);
     }
 
+    /// A cue that sets a parameter is one undo step in the document, and
+    /// the engine's network follows it there and back (PRD A78).
+    #[test]
+    fn a_fired_cue_is_an_undo_step_in_the_document() {
+        use lsr_core::graph::{Edit, Node};
+        use lsr_format::timeline::{Cue, CueAction};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let level = e.alloc_id();
+        let node = Node::new(level, "img.level", "level1");
+        e.edit("add", [Edit::AddNode { node }]).unwrap();
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.timeline = Some(TimelineDoc {
+            length: 10.0,
+            cues: vec![Cue {
+                id: 1,
+                name: "Dim".into(),
+                t: Some(0.0),
+                when: None,
+                actions: vec![CueAction::Set {
+                    node: level,
+                    param: "brightness".into(),
+                    value: serde_json::json!(0.25),
+                }],
+            }],
+            ..TimelineDoc::default()
+        });
+        let mut h = MetaHistory::default();
+        let mut panel = TimelinePanel::default();
+        panel.frame(&mut e, &mut state.meta.timeline, state.opened, 0.0, &mut h);
+        let stored = |net: &lsr_core::graph::Network, e: &Session| {
+            net.param_value(e.registry(), level, "brightness").cloned()
+        };
+        let before = stored(e.network(), &e);
+        panel.player.as_mut().unwrap().transport.play();
+        panel.frame(&mut e, &mut state.meta.timeline, state.opened, 0.0, &mut h);
+        let dimmed = Some(serde_json::json!(0.25));
+        assert_eq!(stored(e.network(), &e), dimmed, "the document");
+        assert_eq!(stored(e.engine().network(), &e), dimmed, "the engine");
+        assert_eq!(e.history().undo_label(), Some("Cue Dim"));
+        assert!(e.undo().unwrap());
+        assert_eq!(stored(e.network(), &e), before);
+        assert_eq!(stored(e.engine().network(), &e), before);
+    }
+
     /// Panel edits reach the project as undo steps (a drag as one); undo
     /// and redo reach the panel, and undoing back to the saved state is
     /// clean again.
@@ -1235,7 +1288,7 @@ mod tests {
         h.follow(state.opened, &state.meta.mappings);
         let mut panel = TimelinePanel::default();
         let frame = |panel: &mut TimelinePanel,
-                     e: &mut Engine,
+                     e: &mut Session,
                      state: &mut crate::project::ProjectState,
                      h: &mut MetaHistory| {
             panel.frame(e, &mut state.meta.timeline, state.opened, 0.0, h);

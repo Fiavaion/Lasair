@@ -19,9 +19,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::session::Session;
 use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use lsr_core::graph::{Edit, NodeId, Param};
-use lsr_gpu::engine::Engine;
 use lsr_gpu::output::{MAX_GRID, MAX_MASK_POINTS, OutputMap, Pattern, Slice, Warp};
 use lsr_ops_cmp::window::TYPE_ID;
 use serde_json::{Value, json};
@@ -117,11 +117,11 @@ pub struct OutputsPanel {
     message: Option<String>,
 }
 
-fn param<'a>(engine: &'a Engine, node: NodeId, name: &str) -> Option<&'a Value> {
+fn param<'a>(engine: &'a Session, node: NodeId, name: &str) -> Option<&'a Value> {
     engine.network().param_value(engine.registry(), node, name)
 }
 
-fn windows(engine: &Engine) -> impl Iterator<Item = NodeId> + '_ {
+fn windows(engine: &Session) -> impl Iterator<Item = NodeId> + '_ {
     engine
         .network()
         .nodes()
@@ -132,7 +132,7 @@ fn windows(engine: &Engine) -> impl Iterator<Item = NodeId> + '_ {
 impl OutputsPanel {
     /// Collects this frame's window nodes; returns those to cook every
     /// frame along with the viewed node.
-    pub fn prepare(&mut self, engine: &Engine) -> &[NodeId] {
+    pub fn prepare(&mut self, engine: &Session) -> &[NodeId] {
         self.open.clear();
         self.cook.clear();
         for id in windows(engine) {
@@ -152,7 +152,12 @@ impl OutputsPanel {
     }
 
     /// Draws each cooked window's image into its display texture.
-    pub fn present(&mut self, engine: &Engine, rs: &eframe::egui_wgpu::RenderState, cooked: usize) {
+    pub fn present(
+        &mut self,
+        engine: &Session,
+        rs: &eframe::egui_wgpu::RenderState,
+        cooked: usize,
+    ) {
         for &id in &self.cook {
             let Some(tex) = engine.result(id) else {
                 continue;
@@ -171,7 +176,7 @@ impl OutputsPanel {
     /// something cooked. Each is a deferred viewport: it paints in its own
     /// pass, so a window never waits for the main window's UI. Closing one
     /// turns its node's Enabled off (an undoable edit).
-    pub fn show_windows(&mut self, ctx: &egui::Context, engine: &mut Engine, cooked: usize) {
+    pub fn show_windows(&mut self, ctx: &egui::Context, engine: &mut Session, cooked: usize) {
         let mut closed = Vec::new();
         for &id in &self.open {
             let out = self.outputs.entry(id).or_default();
@@ -248,7 +253,7 @@ impl OutputsPanel {
         }
     }
 
-    fn set(&mut self, engine: &mut Engine, node: NodeId, name: &str, value: Value) {
+    fn set(&mut self, engine: &mut Session, node: NodeId, name: &str, value: Value) {
         let label = engine
             .network()
             .node(node)
@@ -264,7 +269,7 @@ impl OutputsPanel {
     }
 
     /// The Outputs tab.
-    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Engine) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Session) {
         let nodes: Vec<(NodeId, String)> = windows(engine)
             .map(|id| {
                 let name = engine.network().node(id).map_or("?", |n| n.name.as_str());
@@ -351,7 +356,7 @@ impl OutputsPanel {
     }
 
     /// Window settings: enabled, fullscreen, display, pattern, resolution.
-    fn settings(&mut self, ui: &mut Ui, engine: &mut Engine, node: NodeId) {
+    fn settings(&mut self, ui: &mut Ui, engine: &mut Session, node: NodeId) {
         let b = |name| {
             param(engine, node, name)
                 .and_then(Value::as_bool)
@@ -576,7 +581,13 @@ impl OutputsPanel {
     /// The node's image with the slices' control points (and masks) drawn
     /// over it; dragging a point of the selected slice moves it. True when
     /// the map changed.
-    fn preview(&mut self, ui: &mut Ui, engine: &Engine, node: NodeId, map: &mut OutputMap) -> bool {
+    fn preview(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Session,
+        node: NodeId,
+        map: &mut OutputMap,
+    ) -> bool {
         let (w, h) = engine
             .result(node)
             .map_or((16.0, 9.0), |t| (t.width() as f32, t.height() as f32));
@@ -851,7 +862,7 @@ fn set_warp(s: &mut Slice, warp: Warp) {
 
 /// A window node's Fullscreen toggle and Display index as the node reads
 /// them: live, else bound or expression-driven, else stored.
-fn screen_mode(engine: &Engine, id: NodeId) -> (bool, usize) {
+fn screen_mode(engine: &Session, id: NodeId) -> (bool, usize) {
     let fullscreen = engine
         .param_number(id, "fullscreen", true)
         .is_some_and(|v| v >= 0.5);

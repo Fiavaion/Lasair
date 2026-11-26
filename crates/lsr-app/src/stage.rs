@@ -14,9 +14,9 @@
 //! length): ordinary undoable edits of the layer's `slots` text, and no
 //! launch happens while it is on.
 
+use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
-use lsr_gpu::engine::Engine;
 use lsr_stage::ai::{Feeds, LiveValue};
 use lsr_stage::{Deck, Launch, LaunchMode, Launcher, Layer, LayerStatus, SlotSettings, Stage};
 use serde_json::{Value, json};
@@ -76,7 +76,7 @@ fn free_slot(deck: &Deck) -> Option<(NodeId, usize)> {
 
 /// The first deck's beat position (for cues), as [`now`] reads it; seconds
 /// at 120 BPM without a deck.
-pub fn show_beat(engine: &Engine, time: f64) -> f64 {
+pub fn show_beat(engine: &Session, time: f64) -> f64 {
     match Stage::read(engine.network(), engine.registry()).deck() {
         Some(deck) => now(engine, deck, time),
         None => lsr_stage::beat_position(None, None, time),
@@ -85,7 +85,7 @@ pub fn show_beat(engine: &Engine, time: f64) -> f64 {
 
 /// The deck's beat position: its clock's `beat` + `beat_phase`, or
 /// seconds at 120 BPM without one.
-fn now(engine: &Engine, deck: &Deck, time: f64) -> f64 {
+fn now(engine: &Session, deck: &Deck, time: f64) -> f64 {
     let ch = deck.clock().and_then(|c| engine.channels(c));
     lsr_stage::beat_position(
         ch.and_then(|c| c.value("beat")),
@@ -99,7 +99,7 @@ fn now(engine: &Engine, deck: &Deck, time: f64) -> f64 {
 pub fn stored_values(
     control: &crate::mappings::Control,
     stage: &StagePanel,
-    engine: &Engine,
+    engine: &Session,
 ) -> Vec<Edit> {
     let mut store = control.stored_values(engine);
     store.extend(stage.stored_values(engine));
@@ -107,7 +107,7 @@ pub fn stored_values(
 }
 
 /// Puts the layers' live targets on `stage` (allocates nothing).
-fn follow_live(engine: &Engine, stage: &mut Stage) {
+fn follow_live(engine: &Session, stage: &mut Stage) {
     let live = engine.live_values();
     stage.follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
 }
@@ -126,7 +126,7 @@ impl StagePanel {
     /// The Stage model, taken out of the cache (put it back after use),
     /// with what plays now; read again only if the network changed since,
     /// when launches whose layer's `target` was really edited are released.
-    fn take_model(&mut self, engine: &mut Engine) -> (u64, Stage) {
+    fn take_model(&mut self, engine: &mut Session) -> (u64, Stage) {
         if self.generation != engine.generation() {
             self.forget_network(engine.generation());
         }
@@ -165,7 +165,7 @@ impl StagePanel {
     /// The one place a [`Launch`] reaches the engine: as the live value of
     /// the layer's `target` (A80), not an edit. A show thread (A78) would
     /// receive these commands instead.
-    fn launch(&mut self, engine: &mut Engine, launches: Vec<Launch>) {
+    fn launch(&mut self, engine: &mut Session, launches: Vec<Launch>) {
         // Steps committed before this launch are not edits after it.
         if let Some(step) = engine.history().undo_stamp() {
             self.newest_step = self.newest_step.max(step);
@@ -199,7 +199,7 @@ impl StagePanel {
     /// the value it had. Save storing what plays, and undoing or redoing
     /// that step, is not one: the launch stays. Layers that are gone are
     /// forgotten.
-    fn release_edited(&mut self, engine: &mut Engine) {
+    fn release_edited(&mut self, engine: &mut Session) {
         let history = engine.history();
         let (undo, redo) = (history.undo_stamp(), history.redo_stamp());
         // Save's step is the newest thing in the history: just committed
@@ -238,7 +238,7 @@ impl StagePanel {
     /// flash or a one-shot stores the clip it returns to. Layers whose live
     /// target another writer (the timeline, a mapping) has set since are
     /// left to it; a binding or expression stays.
-    pub fn stored_values(&self, engine: &Engine) -> Vec<Edit> {
+    pub fn stored_values(&self, engine: &Session) -> Vec<Edit> {
         let (net, reg) = (engine.network(), engine.registry());
         self.launched
             .iter()
@@ -269,7 +269,7 @@ impl StagePanel {
     /// returns the deck's mixer, which the frame cooks whatever node is
     /// viewed (`Engine::cook_frame_with`). Allocates nothing while the
     /// network does not change and nothing is launched.
-    pub fn frame(&mut self, engine: &mut Engine, time: f64) -> Option<NodeId> {
+    pub fn frame(&mut self, engine: &mut Session, time: f64) -> Option<NodeId> {
         let mut model = self.take_model(engine);
         let deck = model.1.deck();
         if self.deck != deck.map(|d| d.mixer) {
@@ -308,7 +308,7 @@ impl StagePanel {
 
     /// Feeds the Prompt Clips playing on each deck to the AI nodes that
     /// follow it, as live values (AI clips, FR-A5).
-    fn feed_ai(&mut self, engine: &mut Engine, model: &(u64, Stage), time: f64) {
+    fn feed_ai(&mut self, engine: &mut Session, model: &(u64, Stage), time: f64) {
         let mut feeds = match self.feeds.take() {
             Some(f) if f.0 == model.0 => f,
             _ => (
@@ -357,7 +357,7 @@ impl StagePanel {
     }
 
     /// Applies an edit made in the Stage tab (one undo step).
-    fn apply(&mut self, engine: &mut Engine, label: &str, edits: Vec<Edit>) {
+    fn apply(&mut self, engine: &mut Session, label: &str, edits: Vec<Edit>) {
         if edits.is_empty() {
             return;
         }
@@ -366,7 +366,7 @@ impl StagePanel {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Engine, time: f64) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Session, time: f64) {
         let model = self.take_model(engine);
         let free = model.1.deck().and_then(free_slot);
         let bin = &mut self.bin;
@@ -383,7 +383,7 @@ impl StagePanel {
         self.model = Some(model);
     }
 
-    fn deck_ui(&mut self, ui: &mut Ui, engine: &mut Engine, stage: &Stage, time: f64) {
+    fn deck_ui(&mut self, ui: &mut Ui, engine: &mut Session, stage: &Stage, time: f64) {
         let Some(deck) = stage.deck() else {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() / 3.0);
@@ -424,7 +424,14 @@ impl StagePanel {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, engine: &mut Engine, deck: &Deck, stage: &Stage, beat: f64) {
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        engine: &mut Session,
+        deck: &Deck,
+        stage: &Stage,
+        beat: f64,
+    ) {
         ui.horizontal_wrapped(|ui| {
             ui.strong(&deck.name);
             if stage.decks.len() > 1 {
@@ -500,7 +507,7 @@ impl StagePanel {
         });
     }
 
-    fn grid(&mut self, ui: &mut Ui, engine: &mut Engine, deck: &Deck, beat: f64) {
+    fn grid(&mut self, ui: &mut Ui, engine: &mut Session, deck: &Deck, beat: f64) {
         let columns = deck.columns().max(1);
         let mut launches: Option<Vec<Launch>> = None;
         let mut edits: Option<(&str, Vec<Edit>)> = None;
@@ -669,7 +676,7 @@ impl StagePanel {
 }
 
 /// A layer's `slots` text.
-fn slots_text(engine: &Engine, layer: NodeId) -> String {
+fn slots_text(engine: &Session, layer: NodeId) -> String {
     engine
         .network()
         .param_value(engine.registry(), layer, "slots")
@@ -817,7 +824,7 @@ fn clip_fields(
 }
 
 /// The Mixer's first input with nothing wired in, if any.
-fn free_input(engine: &Engine, mixer: NodeId) -> Option<usize> {
+fn free_input(engine: &Session, mixer: NodeId) -> Option<usize> {
     let net = engine.network();
     (0..lsr_stage::SLOTS).find(|i| {
         let socket = format!("layer{i}");
@@ -826,7 +833,7 @@ fn free_input(engine: &Engine, mixer: NodeId) -> Option<usize> {
 }
 
 /// Right of every node on the canvas, so new nodes do not land on others.
-fn free_position(engine: &Engine) -> [f32; 2] {
+fn free_position(engine: &Session) -> [f32; 2] {
     let x = engine
         .network()
         .nodes()
@@ -836,7 +843,7 @@ fn free_position(engine: &Engine) -> [f32; 2] {
 }
 
 /// Edits adding a Layer wired into `mixer`'s input `input`.
-fn add_layer(engine: &mut Engine, mixer: NodeId, input: usize) -> Vec<Edit> {
+fn add_layer(engine: &mut Session, mixer: NodeId, input: usize) -> Vec<Edit> {
     let id = engine.alloc_id();
     let net = engine.network();
     let mut node = Node::new(id, lsr_stage::LAYER, net.unique_name("layer"));
@@ -855,7 +862,7 @@ fn add_layer(engine: &mut Engine, mixer: NodeId, input: usize) -> Vec<Edit> {
 }
 
 /// Edits adding a deck: a Mixer with one Layer wired into its first input.
-fn create_deck(engine: &mut Engine) -> Vec<Edit> {
+fn create_deck(engine: &mut Session) -> Vec<Edit> {
     let [x, y] = free_position(engine);
     let mixer = engine.alloc_id();
     let layer = engine.alloc_id();
@@ -922,7 +929,7 @@ mod tests {
         ALLOCS.with(Cell::get)
     }
 
-    fn node(e: &mut Engine, ty: &str, name: &str, params: &[(&str, Value)]) -> NodeId {
+    fn node(e: &mut Session, ty: &str, name: &str, params: &[(&str, Value)]) -> NodeId {
         let id = e.alloc_id();
         let mut edits = vec![Edit::AddNode {
             node: Node::new(id, ty, name),
@@ -938,7 +945,7 @@ mod tests {
         id
     }
 
-    fn wire(e: &mut Engine, from: NodeId, to: NodeId, input: &str) {
+    fn wire(e: &mut Session, from: NodeId, to: NodeId, input: &str) {
         e.edit(
             "wire",
             [Edit::Connect {
@@ -1015,7 +1022,7 @@ mod tests {
     }
 
     /// A press on `layer`'s clip `slot`, as the grid makes it.
-    fn press(panel: &mut StagePanel, e: &mut Engine, layer: NodeId, slot: usize, beat: f64) {
+    fn press(panel: &mut StagePanel, e: &mut Session, layer: NodeId, slot: usize, beat: f64) {
         let model = panel.take_model(e);
         let l = model.1.deck().unwrap().layer(layer).unwrap().clone();
         panel.model = Some(model);
@@ -1026,7 +1033,7 @@ mod tests {
     /// A deck of one layer (stored target 0) with triggers (0, 3), a
     /// two-beat one-shot (1) and a flash (2); no clock, so the beat is
     /// seconds × 2.
-    fn deck(e: &mut Engine) -> (NodeId, NodeId) {
+    fn deck(e: &mut Session) -> (NodeId, NodeId) {
         let mixer = node(e, "img.mixer", "deck", &[]);
         let layer = node(
             e,
@@ -1045,7 +1052,7 @@ mod tests {
         (mixer, layer)
     }
 
-    fn stored(e: &Engine, layer: NodeId) -> Value {
+    fn stored(e: &Session, layer: NodeId) -> Value {
         e.network()
             .param_value(e.registry(), layer, "target")
             .unwrap()
@@ -1108,7 +1115,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    fn set_target(e: &mut Engine, layer: NodeId, v: i64) {
+    fn set_target(e: &mut Session, layer: NodeId, v: i64) {
         e.edit(
             "target",
             [lsr_stage::set_target(layer, usize::try_from(v).ok())],
@@ -1335,13 +1342,13 @@ mod tests {
             }],
             ..TimelineDoc::default()
         };
-        let mut player = lsr_timeline::Player::new(doc, &e);
+        let mut player = lsr_timeline::Player::new(doc, e.engine());
         player.transport.play();
-        player.tick(&mut e, 0.0);
+        player.tick(e.engine_mut(), 0.0);
         let mut panel = StagePanel::default();
         panel.frame(&mut e, 0.0);
         press(&mut panel, &mut e, layer, 2, 0.0);
-        player.tick(&mut e, 0.1);
+        player.tick(e.engine_mut(), 0.1);
         assert_eq!(
             player.timeline().current(),
             Some(0),

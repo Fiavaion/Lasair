@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use crate::session::Session;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
 use lsr_core::registry::{Availability, OpFamily};
@@ -113,7 +114,7 @@ pub struct LasairApp {
 struct Panels {
     platform: PlatformInfo,
     adapter: Option<lsr_gpu::AdapterReport>,
-    engine: Option<Engine>,
+    engine: Option<Session>,
     patch: PatchEditor,
     /// Node shown in the viewer: the selection, or the last selected node.
     viewed: Option<NodeId>,
@@ -219,7 +220,7 @@ impl LasairApp {
                 Ok(host) => engine.set_python(Box::new(host)),
                 Err(e) => log::warn!("Python expressions unavailable: {e}"),
             }
-            engine
+            Session::new(engine)
         });
         let mut viewed = engine.as_mut().and_then(demo_patch);
         let mut project = ProjectState::untitled(
@@ -343,8 +344,8 @@ impl LasairApp {
 /// A small starting network so a new user sees the engine working:
 /// Noise → Kaleidoscope → Level, animated by two LFOs bound to Noise `z`
 /// and Kaleidoscope `rotation`. Returns the node to view.
-fn demo_patch(engine: &mut Engine) -> Option<NodeId> {
-    let node = |engine: &mut Engine, ty: &str, name: &str, x: f32| {
+fn demo_patch(engine: &mut Session) -> Option<NodeId> {
+    let node = |engine: &mut Session, ty: &str, name: &str, x: f32| {
         let id = engine.alloc_id();
         let mut n = Node::new(id, ty, name);
         n.pos = [x, 80.0];

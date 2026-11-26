@@ -22,13 +22,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_agent::assistant::{self, Anthropic, Llm, Ollama};
 use lsr_agent::cues::{CueContext, CueQueue, apply_move};
 use lsr_agent::{Agent, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Network, NodeId};
-use lsr_gpu::engine::Engine;
 use serde_json::{Value, json};
 
 use crate::canvas::View;
@@ -143,7 +143,7 @@ pub struct Review {
 /// The open patch as Accept sees it: the engine in the app, a network with
 /// a history in tests.
 /// The open show as a cue sees it: moves apply through the engine's undo.
-struct LiveShow<'a>(&'a mut Engine);
+struct LiveShow<'a>(&'a mut Session);
 
 impl Workspace for LiveShow<'_> {
     fn network(&self) -> &Network {
@@ -166,13 +166,13 @@ pub trait Live {
     fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String>;
 }
 
-impl Live for Engine {
+impl Live for Session {
     fn network(&self) -> &Network {
-        Engine::network(self)
+        Session::network(self)
     }
 
     fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {
-        Engine::edit(self, label, edits).map_err(|e| e.to_string())
+        Session::edit(self, label, edits).map_err(|e| e.to_string())
     }
 }
 
@@ -686,7 +686,7 @@ impl AssistantPanel {
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
-        engine: Option<&mut Engine>,
+        engine: Option<&mut Session>,
         dir: Option<&Path>,
         beat: Option<f64>,
     ) {

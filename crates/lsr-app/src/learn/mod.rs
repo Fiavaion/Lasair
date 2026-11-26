@@ -10,10 +10,10 @@ pub mod quest;
 
 use std::path::PathBuf;
 
+use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_core::graph::{Network, NodeId};
 use lsr_core::pack::PackSet;
-use lsr_gpu::engine::Engine;
 use lsr_stage::Stage;
 
 use crate::project::ProjectState;
@@ -126,7 +126,7 @@ impl LearnPanel {
     /// Once per frame: evaluates the open quest's step when it is time.
     /// Reads the project, never writes it, and does nothing while no quest
     /// is open.
-    pub fn frame(&mut self, now: f64, engine: &Engine, project: &ProjectState) {
+    pub fn frame(&mut self, now: f64, engine: &Session, project: &ProjectState) {
         let Some(need_stage) = self.wants_tick(now) else {
             return;
         };
@@ -343,7 +343,7 @@ impl LearnPanel {
 }
 
 /// The engine's cook counts and errors, as checks see them.
-struct EngineCook<'a>(&'a Engine);
+struct EngineCook<'a>(&'a Session);
 
 impl CookInfo for EngineCook<'_> {
     fn cooks(&self, node: NodeId) -> u64 {

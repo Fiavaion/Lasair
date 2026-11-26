@@ -24,12 +24,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_core::registry::ParamSchema;
 use lsr_format::Mappings;
 use lsr_format::mappings::{Curve, Mode, Source, Target};
-use lsr_gpu::engine::Engine;
 use lsr_io::mapping::{self, MappingRuntime, Waker};
 use lsr_io::osc::OscListener;
 use lsr_io::oscquery::{self, OscQueryServer, ServerOptions};
@@ -188,7 +188,7 @@ impl Control {
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
-        engine: &mut Engine,
+        engine: &mut Session,
         maps: &mut Mappings,
         name: &str,
         opened: u64,
@@ -234,7 +234,7 @@ impl Control {
     /// The latest mapped values as live values. A parameter no mapping
     /// drives any more (deleted or retargeted) gets its live value cleared,
     /// unless another writer has set it since.
-    fn apply(&mut self, engine: &mut Engine, maps: &Mappings) {
+    fn apply(&mut self, engine: &mut Session, maps: &Mappings) {
         self.rt.update(
             maps,
             |n, p| {
@@ -261,7 +261,7 @@ impl Control {
     /// where the controls left it. Bindings and expressions stay;
     /// parameters no mapping has written, and live values from the
     /// timeline or OSCQuery, are left alone.
-    pub fn stored_values(&self, engine: &Engine) -> Vec<Edit> {
+    pub fn stored_values(&self, engine: &Session) -> Vec<Edit> {
         store_edits(engine, self.rt.written())
     }
 
@@ -423,7 +423,7 @@ impl Control {
 
     /// Publishes the parameters to OSCQuery when the network changed or a
     /// request asks, and the routes OSC to them takes.
-    fn publish(&mut self, engine: &Engine) {
+    fn publish(&mut self, engine: &Session) {
         let Some(Query {
             state: QueryState::Running(server),
             ..
@@ -534,7 +534,7 @@ impl Control {
     pub fn window(
         &mut self,
         ctx: &egui::Context,
-        engine: Option<&Engine>,
+        engine: Option<&Session>,
         maps: &mut Mappings,
         history: &mut MetaHistory,
         settings: &mut UiSettings,
@@ -561,7 +561,7 @@ impl Control {
     fn window_ui(
         &mut self,
         ui: &mut Ui,
-        engine: Option<&Engine>,
+        engine: Option<&Session>,
         maps: &mut Mappings,
         settings: &mut UiSettings,
     ) -> Option<Change> {
@@ -835,7 +835,7 @@ fn curve_ui(ui: &mut Ui, id: u64, curve: &mut Curve) {
     }
 }
 
-fn param_schema(engine: &Engine, node: NodeId, param: &str) -> Option<ParamSchema> {
+fn param_schema(engine: &Session, node: NodeId, param: &str) -> Option<ParamSchema> {
     let n = engine.network().node(node)?;
     engine
         .registry()
@@ -846,7 +846,7 @@ fn param_schema(engine: &Engine, node: NodeId, param: &str) -> Option<ParamSchem
         .cloned()
 }
 
-fn target_label(engine: Option<&Engine>, t: &Target) -> String {
+fn target_label(engine: Option<&Session>, t: &Target) -> String {
     let node = engine
         .and_then(|e| e.network().node(t.node))
         .map_or_else(|| t.node.to_string(), |n| n.name.clone());
@@ -858,7 +858,10 @@ fn target_label(engine: Option<&Engine>, t: &Target) -> String {
 
 /// Edits setting each target's stored value to what its mapping wrote,
 /// component by component; unchanged values give no edit.
-fn store_edits<'a>(engine: &Engine, written: impl Iterator<Item = (&'a Target, f64)>) -> Vec<Edit> {
+fn store_edits<'a>(
+    engine: &Session,
+    written: impl Iterator<Item = (&'a Target, f64)>,
+) -> Vec<Edit> {
     let (net, reg) = (engine.network(), engine.registry());
     let mut values: Vec<(NodeId, &str, serde_json::Value)> = Vec::new();
     for (t, y) in written {
@@ -958,7 +961,7 @@ mod tests {
         );
     }
 
-    fn add_constant(e: &mut Engine, name: &str) -> NodeId {
+    fn add_constant(e: &mut Session, name: &str) -> NodeId {
         let id = e.alloc_id();
         e.edit(
             "add",
@@ -986,14 +989,14 @@ mod tests {
     }
 
     /// One frame of the mappings, after `x` arrived on `address`.
-    fn osc(c: &mut Control, e: &mut Engine, maps: &Mappings, address: &str, x: f64) {
+    fn osc(c: &mut Control, e: &mut Session, maps: &Mappings, address: &str, x: f64) {
         // The hub matches against the mappings the last update synced.
         c.apply(e, maps);
         c.rt.hub().push_osc(address, &[x]);
         c.apply(e, maps);
     }
 
-    fn colour(e: &Engine, id: NodeId) -> serde_json::Value {
+    fn colour(e: &Session, id: NodeId) -> serde_json::Value {
         e.network()
             .param_value(e.registry(), id, "colour")
             .unwrap()

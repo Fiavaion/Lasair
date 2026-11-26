@@ -1773,6 +1773,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Applies `edits` with no undo step: the network here follows a
+    /// document that keeps the history (the app, PRD A78). All or nothing,
+    /// like [`Self::edit`].
+    pub fn apply(&mut self, edits: impl IntoIterator<Item = Edit>) -> Result<(), EngineError> {
+        let (_, dirty) = lsr_core::history::transact(&mut self.net, &self.registry, edits)?;
+        self.after_change(dirty);
+        Ok(())
+    }
+
     /// Applies `edits`, merging with the previous step while `key` repeats
     /// and the history is not sealed (one undo step per gesture).
     pub fn edit_coalesced(
@@ -3240,6 +3249,12 @@ fn settle(errors: &mut HashMap<NodeId, String>, exprs: &ExprTable, id: NodeId) {
     }
 }
 
+// The app runs the engine on its own thread (PRD A78): it must stay `Send`.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Engine>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3299,9 +3314,3 @@ mod tests {
         assert_eq!(c, Channels::single(&["x"], &[9.0]));
     }
 }
-
-// The app runs the engine on its own thread (PRD A78): it must stay `Send`.
-const _: () = {
-    const fn assert_send<T: Send>() {}
-    assert_send::<Engine>();
-};

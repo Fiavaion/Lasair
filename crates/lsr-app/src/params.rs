@@ -15,19 +15,19 @@
 //! with the operator's status line if it has one (e.g. Share Out's
 //! published name).
 
+use crate::session::Session;
 use egui::{DragValue, Ui};
 use lsr_core::expr::ExprValue;
 use lsr_core::graph::{ChannelRef, Edit, NodeId, Param};
 use lsr_core::registry::WireType;
 use lsr_core::registry::{ParamKind, ParamSchema};
-use lsr_gpu::engine::Engine;
 use serde_json::{Value, json};
 
 /// Shows the parameters of `node`; returns an error message if an edit failed.
 /// Right-clicking a label learns a MIDI/OSC mapping (`control`).
 pub fn ui(
     ui: &mut Ui,
-    engine: &mut Engine,
+    engine: &mut Session,
     node: NodeId,
     control: &mut crate::mappings::Control,
 ) -> Option<String> {
@@ -271,7 +271,7 @@ pub fn ui(
 /// in this panel is added to the allow-list (a direct action in the app,
 /// unlike Python from a file, a paste, a merge or an agent) when what they
 /// changed was already allowed or was not Python.
-fn typed_items(engine: &Engine, node: NodeId, param: &str) -> Vec<lsr_py::allow::Item> {
+fn typed_items(engine: &Session, node: NodeId, param: &str) -> Vec<lsr_py::allow::Item> {
     let Some(n) = engine.network().node(node) else {
         return Vec::new();
     };
@@ -356,7 +356,7 @@ fn expr_widget(
 /// `components` one channel per component: the node has at least as many
 /// channels (else its first channel drives every component; see
 /// `lsr_gpu::engine::Params::vec4`).
-fn per_component(engine: &Engine, sig: NodeId, components: Option<usize>) -> bool {
+fn per_component(engine: &Session, sig: NodeId, components: Option<usize>) -> bool {
     components.is_some_and(|n| n > 1 && engine.channels(sig).is_some_and(|c| c.len() >= n))
 }
 
@@ -364,7 +364,7 @@ fn per_component(engine: &Engine, sig: NodeId, components: Option<usize>) -> boo
 /// `Some(new binding)` when the user changes it.
 fn bind_widget(
     ui: &mut Ui,
-    engine: &Engine,
+    engine: &Session,
     node: NodeId,
     p: &ParamSchema,
     current: Option<&ChannelRef>,

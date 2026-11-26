@@ -28,9 +28,9 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::session::Session;
 use lsr_core::graph::Edit;
 use lsr_format::{AiSettings, Mappings, ModelPin, Project, TimelineDoc};
-use lsr_gpu::engine::Engine;
 
 use crate::project::ProjectState;
 
@@ -481,9 +481,9 @@ impl Autosave {
     pub fn tick(
         &mut self,
         now: Instant,
-        engine: &Engine,
+        engine: &Session,
         project: &mut ProjectState,
-        store: impl FnOnce(&Engine) -> Vec<Edit>,
+        store: impl FnOnce(&Session) -> Vec<Edit>,
     ) -> bool {
         if self.tx.is_none() || now.saturating_duration_since(self.last) < INTERVAL {
             return false;
@@ -986,7 +986,7 @@ mod tests {
         panic!("the autosave worker did not finish");
     }
 
-    fn add_noise(e: &mut Engine, name: &str) {
+    fn add_noise(e: &mut Session, name: &str) {
         let id = e.alloc_id();
         let mut node = Node::new(id, "img.noise", name);
         node.params
@@ -995,7 +995,7 @@ mod tests {
     }
 
     /// A titled project with one node, saved and open.
-    fn saved_project(e: &mut Engine, dir: &Path) -> ProjectState {
+    fn saved_project(e: &mut Session, dir: &Path) -> ProjectState {
         let mut state = ProjectState::untitled(&Network::default());
         add_noise(e, "noise1");
         state.save_to(e, dir, Vec::new());
@@ -1118,7 +1118,7 @@ mod tests {
         let Some(mut e) = engine() else { return };
         let root = temp("wake");
         let t0 = Instant::now();
-        let quiet = |a: &mut Autosave, e: &Engine, state: &mut ProjectState, at: Instant| {
+        let quiet = |a: &mut Autosave, e: &Session, state: &mut ProjectState, at: Instant| {
             settle(a, state);
             assert!(!a.tick(at, e, state, |_| Vec::new()));
             assert_eq!(a.wake(at), Some(INTERVAL));

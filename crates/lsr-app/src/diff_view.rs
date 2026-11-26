@@ -159,7 +159,7 @@ impl DiffView {
     pub fn window(
         &mut self,
         ctx: &egui::Context,
-        engine: Option<&lsr_gpu::engine::Engine>,
+        engine: Option<&crate::session::Session>,
         state: &crate::project::ProjectState,
     ) {
         if self.poll() {
@@ -182,7 +182,7 @@ impl DiffView {
     fn ui(
         &mut self,
         ui: &mut Ui,
-        engine: Option<&lsr_gpu::engine::Engine>,
+        engine: Option<&crate::session::Session>,
         state: &crate::project::ProjectState,
     ) {
         ui.horizontal(|ui| {

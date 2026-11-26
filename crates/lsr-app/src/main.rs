@@ -29,6 +29,7 @@ mod patch;
 mod project;
 mod quit_stop;
 mod record;
+mod session;
 mod settings;
 mod settings_window;
 mod smoke;

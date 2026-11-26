@@ -198,6 +198,63 @@ fn unkeyed_components_follow_a_driven_colour() {
     );
 }
 
+/// A cue's edit is applied to the engine as one undo step, unless the
+/// owner asked for the edits: then they wait for it and the engine's
+/// network is left alone (the app commits them to its document, PRD A78).
+#[test]
+fn cue_edits_are_applied_or_handed_over() {
+    use lsr_format::timeline::{Cue, CueAction};
+    let Some(mut e) = engine() else {
+        return;
+    };
+    let level = add(&mut e, "img.level");
+    let doc = TimelineDoc {
+        length: 10.0,
+        cues: vec![Cue {
+            id: 1,
+            name: "Dim".into(),
+            t: Some(0.0),
+            when: None,
+            actions: vec![CueAction::Set {
+                node: level,
+                param: "brightness".into(),
+                value: json!(0.25),
+            }],
+        }],
+        ..TimelineDoc::default()
+    };
+    let stored = |e: &Engine| {
+        e.network()
+            .param_value(e.registry(), level, "brightness")
+            .cloned()
+    };
+    let before = stored(&e);
+
+    let mut p = Player::new(doc.clone(), &e);
+    p.hand_over_cue_edits();
+    p.transport.play();
+    p.tick(&mut e, 0.0);
+    assert_eq!(stored(&e), before, "the engine's network is untouched");
+    let kept: Vec<_> = p.take_cue_edits().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, "Cue Dim");
+    assert_eq!(
+        kept[0].1,
+        vec![Edit::SetParam {
+            node: level,
+            param: "brightness".into(),
+            value: Some(Param::constant(json!(0.25))),
+        }]
+    );
+    assert_eq!(p.take_cue_edits().count(), 0, "taken once");
+
+    let mut p = Player::new(doc, &e);
+    p.transport.play();
+    p.tick(&mut e, 0.0);
+    assert_eq!(stored(&e), Some(json!(0.25)), "applied directly");
+    assert_eq!(p.take_cue_edits().count(), 0);
+}
+
 /// Stop clears what the timeline set, but not a value another writer (a
 /// mapping) set on the same parameter since.
 #[test]

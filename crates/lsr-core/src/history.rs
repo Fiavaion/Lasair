@@ -210,6 +210,18 @@ impl History {
         })
     }
 
+    /// The edits [`Self::undo`] would apply, in order: a copy of the
+    /// network kept elsewhere (the app's engine, PRD A78) follows an undo
+    /// by applying the same edits.
+    pub fn undo_edits(&self) -> Option<&[Edit]> {
+        self.undo.last().map(|s| s.edits.as_slice())
+    }
+
+    /// The edits [`Self::redo`] would apply, in order.
+    pub fn redo_edits(&self) -> Option<&[Edit]> {
+        self.redo.last().map(|s| s.edits.as_slice())
+    }
+
     /// Drops the redo steps (a new step in another history).
     pub fn clear_redo(&mut self) {
         self.redo.clear();

@@ -208,6 +208,21 @@ Then, each slice leaving the tree green:
 | 5 | Output windows with their own surfaces | The same test counts presents; hand check with a real second display |
 | 6 | Gate, soak run, docs, PRD row | Full suite, `--smoke`, a one-hour soak |
 
+### Progress
+
+- **Slice 1, built 26 November 2026.** `crates/lsr-app/src/session.rs`: a `Session` holds the
+  document (network, undo history, revision counters) and the engine. Every panel takes the
+  session where it took the engine, with the same method names. Edits, undo and redo change
+  the document and are then sent to the engine with the new `Engine::apply` (no history on
+  that side); undo and redo send the edits the history is about to apply
+  (`History::undo_edits`, `redo_edits`). If the engine ever refuses a batch the session
+  logs it and sends the whole network. Two things edited through the engine from outside
+  the panels and were moved: a fired timeline cue (the player now hands its edits to the
+  owner, `Player::hand_over_cue_edits`) and the textport (it edits through a small
+  `Target` interface). Still open for later slices: the operator registry lives in the
+  engine, and the timeline player reaches the engine directly through
+  `Session::engine_mut`. Panel code still calls the session `engine` in parameter names.
+
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
 compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows

@@ -72,6 +72,9 @@ pub struct Player {
     watched: Vec<NodeId>,
     /// Problems from the last edit a cue made.
     pub last_error: Option<String>,
+    /// When set, the edits of fired cues wait here for the owner to commit
+    /// ([`Self::hand_over_cue_edits`]) instead of being applied to the engine.
+    cue_edits: Option<Vec<(String, Vec<Edit>)>>,
 }
 
 impl Player {
@@ -91,6 +94,7 @@ impl Player {
             timecode_node: None,
             watched: Vec::new(),
             last_error: None,
+            cue_edits: None,
         }
         .configured()
     }
@@ -290,6 +294,20 @@ impl Player {
         self.timeline.reset();
     }
 
+    /// From now on the edits of fired cues are kept for
+    /// [`Self::take_cue_edits`] and not applied to the engine: the app
+    /// commits them to its document, where the undo history is (PRD A78).
+    pub fn hand_over_cue_edits(&mut self) {
+        self.cue_edits.get_or_insert_default();
+    }
+
+    /// The label and edits of each cue fired since the last call, oldest
+    /// first: one undo step each. Empty unless
+    /// [`Self::hand_over_cue_edits`] was called.
+    pub fn take_cue_edits(&mut self) -> impl Iterator<Item = (String, Vec<Edit>)> + '_ {
+        self.cue_edits.iter_mut().flat_map(|v| v.drain(..))
+    }
+
     /// Edits for the cues fired this frame (live mode): one undo step each.
     fn edit_fired(&mut self, engine: &mut Engine) {
         if self.offline {
@@ -322,7 +340,9 @@ impl Player {
             } else {
                 format!("Cue {name}")
             };
-            if let Err(e) = engine.edit(&label, edits) {
+            if let Some(kept) = &mut self.cue_edits {
+                kept.push((label, edits));
+            } else if let Err(e) = engine.edit(&label, edits) {
                 self.last_error = Some(format!("{label}: {e}"));
             }
         }

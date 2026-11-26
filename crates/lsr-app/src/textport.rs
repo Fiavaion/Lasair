@@ -9,8 +9,8 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::session::Session;
 use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
-use lsr_gpu::engine::Engine;
 use lsr_py::textport::{Event, Stream, Textport};
 
 /// Lines kept in the output; older ones are dropped.
@@ -157,7 +157,7 @@ impl TextportPanel {
     /// whether an entry is running (keep frames coming).
     pub fn frame(
         &mut self,
-        engine: &mut Engine,
+        engine: &mut Session,
         time: f64,
         opened: u64,
         dir: Option<&Path>,
@@ -205,7 +205,7 @@ impl TextportPanel {
         host.is_busy()
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, engine: Option<&Engine>) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: Option<&Session>) {
         if self.host.is_none() && self.failed.is_none() {
             match Textport::start() {
                 Ok(h) => {

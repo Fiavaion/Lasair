@@ -7,10 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::session::Session;
 use lsr_core::graph::{Edit, Network, NodeId, Param};
 use lsr_core::registry::{ParamKind, WireType};
 use lsr_format::Project;
-use lsr_gpu::engine::Engine;
 use serde_json::Value;
 
 type ModelPins = std::collections::BTreeMap<String, lsr_format::ModelPin>;
@@ -56,7 +56,7 @@ pub fn describe_write(b: &lsr_core::writes::Blocked) -> String {
 }
 
 /// Network Python in `engine` that is not allowed (what the dialog lists).
-pub fn blocked_python(engine: &Engine) -> Vec<lsr_py::allow::Item> {
+pub fn blocked_python(engine: &Session) -> Vec<lsr_py::allow::Item> {
     lsr_py::allow::blocked(engine.network(), engine.registry())
 }
 
@@ -167,7 +167,7 @@ impl ProjectState {
         self.store_step
     }
 
-    pub fn dirty(&self, engine: &Engine) -> bool {
+    pub fn dirty(&self, engine: &Session) -> bool {
         let revision = engine.revision();
         let network = match self.net_dirty.get() {
             Some((at, dirty)) if at == revision => dirty,
@@ -188,7 +188,7 @@ impl ProjectState {
     /// changes, and "Sovereign" while Sovereign mode is on (FR-A8).
     /// `sovereign` is the mode in force, which is on while the project's
     /// request to turn it off waits for approval (A76).
-    pub fn title(&self, engine: Option<&Engine>, sovereign: bool) -> String {
+    pub fn title(&self, engine: Option<&Session>, sovereign: bool) -> String {
         let dot = if engine.is_some_and(|e| self.dirty(e)) {
             " •"
         } else {
@@ -200,7 +200,7 @@ impl ProjectState {
 
     /// Runs `action`, or asks first when it would discard unsaved changes.
     /// Returns the node to view after a load.
-    pub fn request(&mut self, engine: &mut Engine, action: Action) -> Option<NodeId> {
+    pub fn request(&mut self, engine: &mut Session, action: Action) -> Option<NodeId> {
         if self.dirty(engine) {
             self.confirm = Some(action);
             return None;
@@ -209,7 +209,7 @@ impl ProjectState {
     }
 
     /// Runs `action` without asking. Returns the node to view after a load.
-    pub fn run(&mut self, engine: &mut Engine, action: Action) -> Option<NodeId> {
+    pub fn run(&mut self, engine: &mut Session, action: Action) -> Option<NodeId> {
         self.confirm = None;
         match action {
             Action::New => {
@@ -287,7 +287,7 @@ impl ProjectState {
 
     /// Saves to the project folder, or asks for one first. `store` gives
     /// the edits that store mapped values ([`crate::mappings::Control::stored_values`]).
-    pub fn save(&mut self, engine: &mut Engine, store: impl FnOnce(&Engine) -> Vec<Edit>) {
+    pub fn save(&mut self, engine: &mut Session, store: impl FnOnce(&Session) -> Vec<Edit>) {
         match self.dir.clone() {
             Some(dir) => self.save_to(engine, &dir, store(engine)),
             None => self.save_as(),
@@ -330,7 +330,7 @@ impl ProjectState {
     /// Saves with `store` applied to the saved network; only once the files
     /// are written does the patch take them too (one undo step), so a
     /// failed save edits nothing.
-    pub(crate) fn save_to(&mut self, engine: &mut Engine, dir: &Path, store: Vec<Edit>) {
+    pub(crate) fn save_to(&mut self, engine: &mut Session, dir: &Path, store: Vec<Edit>) {
         if !self.meta.packs.is_empty() {
             // The patch shows Pack instances expanded (`open`): saving it
             // would replace them with their insides.
@@ -386,7 +386,7 @@ impl ProjectState {
 
     /// Registers the operators of a finished import, so the new one can be
     /// added to the patch.
-    fn poll_comfy_import(&mut self, engine: &mut Engine) {
+    fn poll_comfy_import(&mut self, engine: &mut Session) {
         let Some(rx) = &self.comfy_import else { return };
         let result = match rx.try_recv() {
             Ok(r) => r,
@@ -420,8 +420,8 @@ impl ProjectState {
     /// `store` is as for [`Self::save`].
     pub fn poll(
         &mut self,
-        engine: &mut Engine,
-        store: impl FnOnce(&Engine) -> Vec<Edit>,
+        engine: &mut Session,
+        store: impl FnOnce(&Session) -> Vec<Edit>,
     ) -> Option<NodeId> {
         self.poll_comfy_import(engine);
         let (rx, open) = match &self.dialog {
@@ -512,7 +512,7 @@ impl ProjectState {
     /// view.
     pub(crate) fn recover(
         &mut self,
-        engine: &mut Engine,
+        engine: &mut Session,
         mut autosaved: Project,
     ) -> Result<Option<NodeId>, String> {
         let net = autosaved
@@ -628,7 +628,7 @@ pub struct Opened {
 }
 
 /// Loads the project at `dir` into `engine`.
-pub fn open(engine: &mut Engine, dir: &Path) -> Result<Opened, String> {
+pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
     let mut project = lsr_format::load(dir).map_err(|e| e.to_string())?;
     let mut net = project
         .networks
@@ -755,7 +755,7 @@ fn can_hold_project(dir: &Path) -> bool {
 /// Saves `engine`'s network as the project at `dir`. Paths to files inside
 /// the folder are written relative to it, with `/`, so the project can be
 /// moved or opened on another OS.
-pub fn save(engine: &Engine, meta: &Project, dir: &Path, store: &[Edit]) -> Result<(), String> {
+pub fn save(engine: &Session, meta: &Project, dir: &Path, store: &[Edit]) -> Result<(), String> {
     let project = snapshot(engine, meta, Some(dir), store)?;
     lsr_format::save(dir, &project).map_err(|e| e.to_string())
 }
@@ -765,7 +765,7 @@ pub fn save(engine: &Engine, meta: &Project, dir: &Path, store: &[Edit]) -> Resu
 /// one), and `store` applied to the copy only. Autosave writes it
 /// elsewhere on a worker thread.
 pub(crate) fn snapshot(
-    engine: &Engine,
+    engine: &Session,
     meta: &Project,
     dir: Option<&Path>,
     store: &[Edit],
@@ -787,7 +787,7 @@ pub(crate) fn snapshot(
 
 /// Edits making relative path parameters absolute (against the current
 /// project folder).
-fn absolute_paths(engine: &Engine) -> Vec<Edit> {
+fn absolute_paths(engine: &Session) -> Vec<Edit> {
     let Some(base) = engine.project_dir() else {
         return Vec::new();
     };
@@ -797,7 +797,7 @@ fn absolute_paths(engine: &Engine) -> Vec<Edit> {
     })
 }
 
-pub(crate) fn portable_paths(engine: &Engine, dir: &Path) -> Network {
+pub(crate) fn portable_paths(engine: &Session, dir: &Path) -> Network {
     let mut net = engine.network().clone();
     let edits = path_edits(engine, &net, |path| {
         let rel = path.strip_prefix(dir).ok().filter(|_| path.is_absolute())?;
@@ -814,7 +814,7 @@ pub(crate) fn portable_paths(engine: &Engine, dir: &Path) -> Network {
 }
 
 /// Edits replacing each path parameter `f` maps to a new path.
-fn path_edits(engine: &Engine, net: &Network, f: impl Fn(&Path) -> Option<String>) -> Vec<Edit> {
+fn path_edits(engine: &Session, net: &Network, f: impl Fn(&Path) -> Option<String>) -> Vec<Edit> {
     let registry = engine.registry();
     let mut edits = Vec::new();
     for node in net.nodes() {
@@ -842,7 +842,7 @@ fn path_edits(engine: &Engine, net: &Network, f: impl Fn(&Path) -> Option<String
 
 /// The node to show first: the last IMG node nothing reads from, else the
 /// last node.
-fn output_node(engine: &Engine) -> Option<NodeId> {
+fn output_node(engine: &Session) -> Option<NodeId> {
     output_of(engine.network(), engine.registry())
 }
 
@@ -909,7 +909,7 @@ pub(crate) mod tests {
         assert_eq!(describe_write(&b), "/home/u/.profile  (not allowed)");
     }
 
-    pub(crate) fn engine() -> Option<Engine> {
+    pub(crate) fn engine() -> Option<Session> {
         let instance = lsr_gpu::primary_instance();
         let adapter =
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()));
@@ -937,10 +937,12 @@ pub(crate) mod tests {
             height: 64,
             format: wgpu::TextureFormat::Rgba8Unorm,
         };
-        Some(Engine::new(device, queue, registry, library, config))
+        Some(Session::new(lsr_gpu::engine::Engine::new(
+            device, queue, registry, library, config,
+        )))
     }
 
-    fn file_param(engine: &Engine, name: &str) -> String {
+    fn file_param(engine: &Session, name: &str) -> String {
         let node = engine.network().node_by_name(name).unwrap();
         node.params["file"].value.as_str().unwrap().to_owned()
     }
@@ -1110,7 +1112,7 @@ pub(crate) mod tests {
         let python = save("python", "[0.25, 0.5][int(time) % 2]");
         let native = save("native", "0.5 + 0.5 * sin(time)");
         let mut state = ProjectState::untitled(&Network::default());
-        let item = |e: &Engine| lsr_py::allow::items(e.network(), e.registry());
+        let item = |e: &Session| lsr_py::allow::items(e.network(), e.registry());
 
         let view = state.run(&mut e, Action::OpenDir(python.clone()));
         assert!(view.is_some(), "{:?}", state.message);
@@ -1198,7 +1200,7 @@ pub(crate) mod tests {
             Some(lsr_core::registry::KERNEL_CUSTOM)
         );
         assert!(grade.params.iter().any(|p| p.name == "vignette"));
-        e.cook_frame(view, 0.0).unwrap();
+        e.cook_frame_with(view, &[], 0.0).unwrap();
         state.run(&mut e, Action::New);
         assert!(e.registry().get("kernel.grade").is_none());
         assert!(state.kernels.is_none());
@@ -1291,7 +1293,7 @@ pub(crate) mod tests {
             Some("aberration1__add_blue"),
             "the viewer shows the Pack's output"
         );
-        e.cook_frame(view, 0.0).unwrap();
+        e.cook_frame_with(view, &[], 0.0).unwrap();
         let before = std::fs::read(dir.join("networks/main.toml")).unwrap();
         state.save(&mut e, |_| Vec::new());
         let (msg, error) = state.message.clone().unwrap();

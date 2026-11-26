@@ -11,11 +11,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::session::Session as ProjectSession;
 use egui::{RichText, Ui};
 use lsr_format::Project;
 use lsr_format::git::Source;
 use lsr_format::merge::{self, Merge, Resolution};
-use lsr_gpu::engine::Engine;
 
 use crate::project::ProjectState;
 
@@ -64,7 +64,7 @@ impl Side {
 /// The open project as saving would write it: the engine's patch with
 /// portable paths, and its settings. A project with Packs is compared as
 /// saved on disk (the engine holds it expanded).
-pub fn open_side(engine: &Engine, state: &ProjectState) -> Result<Side, String> {
+pub fn open_side(engine: &ProjectSession, state: &ProjectState) -> Result<Side, String> {
     if !state.meta.packs.is_empty() {
         let dir = state.dir.clone().ok_or(crate::project::PACKS_READ_ONLY)?;
         return Ok(Side::Source(Source::Folder(dir)));
@@ -182,7 +182,7 @@ impl Session {
 /// ("Merge"), its mappings and timeline as a second one in `history`, the
 /// other settings directly.
 pub fn apply_to_open(
-    engine: &mut Engine,
+    engine: &mut ProjectSession,
     state: &mut ProjectState,
     merged: Project,
     history: &mut crate::meta_undo::MetaHistory,
@@ -301,7 +301,7 @@ impl MergePanel {
     pub fn window(
         &mut self,
         ctx: &egui::Context,
-        engine: Option<&Engine>,
+        engine: Option<&ProjectSession>,
         state: &ProjectState,
     ) -> Option<Project> {
         if self.poll() {
@@ -326,7 +326,7 @@ impl MergePanel {
     fn ui(
         &mut self,
         ui: &mut Ui,
-        engine: Option<&Engine>,
+        engine: Option<&ProjectSession>,
         state: &ProjectState,
     ) -> Option<Project> {
         let dir = state.dir.as_deref();
@@ -457,7 +457,7 @@ impl MergePanel {
 
     fn sides(
         &self,
-        engine: Option<&Engine>,
+        engine: Option<&ProjectSession>,
         state: &ProjectState,
         dir: Option<&Path>,
     ) -> Result<([Side; 3], Target), String> {
@@ -742,7 +742,7 @@ params.gamma = 1.2
         };
         let mut history = crate::meta_undo::MetaHistory::default();
         apply_to_open(&mut engine, &mut state, *p, &mut history).unwrap();
-        let n = |e: &Engine, id| {
+        let n = |e: &ProjectSession, id| {
             e.network()
                 .node(lsr_core::graph::NodeId(id))
                 .cloned()

@@ -41,6 +41,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
+use crate::session::Session;
 use egui::epaint::CubicBezierShape;
 use egui::{
     Align2, Color32, CornerRadius, FontId, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
@@ -50,7 +51,6 @@ use lsr_core::PlatformInfo;
 use lsr_core::fragment::Fragment;
 use lsr_core::graph::{Comment, CommentId, Edit, Endpoint, Network, Node, NodeId, Wire};
 use lsr_core::registry::{OpFamily, OperatorSchema, Registry, WireType};
-use lsr_gpu::engine::Engine;
 
 use crate::canvas::{View, paint_grid};
 use crate::theme::Theme;
@@ -418,7 +418,7 @@ const MIN_COMMENT: Vec2 = Vec2::new(80.0, 40.0);
 /// order) of fragment nodes whose Python, exactly as copied, is already
 /// allowed: the same content keeps running; nothing else is allowed.
 fn copies_of_allowed(
-    engine: &Engine,
+    engine: &Session,
     fragment: &Fragment,
     new: &[NodeId],
 ) -> Vec<lsr_py::allow::Item> {
@@ -489,7 +489,7 @@ impl PatchEditor {
     }
 
     /// Canvas bounds of every node and comment.
-    fn bounds(engine: &Engine) -> Option<Rect> {
+    fn bounds(engine: &Session) -> Option<Rect> {
         let net = engine.network();
         let nodes = net.nodes().filter_map(|n| {
             let schema = engine.registry().get(&n.type_id)?;
@@ -537,7 +537,7 @@ impl PatchEditor {
     /// Edits that paste `fragment` moved by `offset`; selects the copies.
     fn paste_edits(
         &mut self,
-        engine: &mut Engine,
+        engine: &mut Session,
         fragment: &Fragment,
         offset: [f32; 2],
     ) -> (Vec<Edit>, Vec<NodeId>) {
@@ -562,7 +562,7 @@ impl PatchEditor {
     }
 
     /// Adds a node of `type_id` at canvas position `at` and selects it.
-    pub fn add_node(&mut self, engine: &mut Engine, type_id: &str, at: Pos2) {
+    pub fn add_node(&mut self, engine: &mut Session, type_id: &str, at: Pos2) {
         let short = type_id.split_once('.').map_or(type_id, |(_, n)| n);
         let id = engine.alloc_id();
         let mut node = Node::new(id, type_id, engine.network().unique_name(short));
@@ -580,7 +580,7 @@ impl PatchEditor {
 
     /// Draws and edits the patch. `platform` decides which capability
     /// badges show (PRD A19).
-    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Engine, platform: &PlatformInfo) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Session, platform: &PlatformInfo) {
         let (rect, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let origin = rect.min;
         // The canvas is one tab stop; while it has focus the arrows act on
@@ -1420,7 +1420,7 @@ impl PatchEditor {
     /// copies. A copy of Python that is already allowed runs too; anything
     /// else pasted (the clipboard may hold anyone's code) stays blocked until
     /// allowed.
-    fn paste(&mut self, engine: &mut Engine, fragment: &Fragment, offset: [f32; 2]) {
+    fn paste(&mut self, engine: &mut Session, fragment: &Fragment, offset: [f32; 2]) {
         let n = fragment.nodes.len();
         let (edits, new_ids) = self.paste_edits(engine, fragment, offset);
         let copies = copies_of_allowed(engine, fragment, &new_ids);
@@ -1851,7 +1851,7 @@ impl PatchEditor {
     }
 
     /// The comment text editor popup; commits on Ctrl/Cmd+Enter or OK.
-    fn comment_editor(&mut self, ui: &mut Ui, engine: &mut Engine) {
+    fn comment_editor(&mut self, ui: &mut Ui, engine: &mut Session) {
         let Some(edit) = &mut self.editing else {
             return;
         };
@@ -1918,7 +1918,7 @@ impl PatchEditor {
         painter: &egui::Painter,
         rect: Rect,
         origin: Pos2,
-        engine: &Engine,
+        engine: &Session,
         theme: &Theme,
     ) {
         let net = engine.network();
@@ -2413,7 +2413,7 @@ mod tests {
                 },
             ]
         };
-        let frame = |editor: &mut PatchEditor, engine: &mut Engine, events: Vec<egui::Event>| {
+        let frame = |editor: &mut PatchEditor, engine: &mut Session, events: Vec<egui::Event>| {
             let mut last = None;
             for events in [
                 events,
@@ -2564,7 +2564,9 @@ mod tests {
             height: 64,
             format: wgpu::TextureFormat::Rgba8Unorm,
         };
-        let mut engine = Engine::new(device, queue, registry, library, config);
+        let mut engine = Session::new(lsr_gpu::engine::Engine::new(
+            device, queue, registry, library, config,
+        ));
         let (noise, level, blur) = (engine.alloc_id(), engine.alloc_id(), engine.alloc_id());
         let mut edits = Vec::new();
         for (id, ty, name, pos) in [
@@ -2581,40 +2583,41 @@ mod tests {
         let mut editor = PatchEditor::default();
         let platform = PlatformInfo::host();
         let ctx = egui::Context::default();
-        let press =
-            |editor: &mut PatchEditor, engine: &mut Engine, key: Option<(Key, egui::Modifiers)>| {
-                let mut input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
-                    ..Default::default()
-                };
-                if let Some((key, modifiers)) = key {
-                    input.events.push(egui::Event::ModifiersChanged(modifiers));
-                    input.events.push(egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    });
-                }
-                // Another tab stop before the canvas, as in the app.
-                let frame = |ui: &mut Ui| {
-                    let _ = ui.button("before");
-                    editor.ui(ui, engine, &platform);
-                };
-                ctx.run_ui(input, frame).textures_delta.clear();
-                // A quiet frame, as between real key presses.
-                let quiet = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
-                    events: vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
-                    ..Default::default()
-                };
-                let frame = |ui: &mut Ui| {
-                    let _ = ui.button("before");
-                    editor.ui(ui, engine, &platform);
-                };
-                ctx.run_ui(quiet, frame).textures_delta.clear();
+        let press = |editor: &mut PatchEditor,
+                     engine: &mut Session,
+                     key: Option<(Key, egui::Modifiers)>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                ..Default::default()
             };
+            if let Some((key, modifiers)) = key {
+                input.events.push(egui::Event::ModifiersChanged(modifiers));
+                input.events.push(egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            // Another tab stop before the canvas, as in the app.
+            let frame = |ui: &mut Ui| {
+                let _ = ui.button("before");
+                editor.ui(ui, engine, &platform);
+            };
+            ctx.run_ui(input, frame).textures_delta.clear();
+            // A quiet frame, as between real key presses.
+            let quiet = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                events: vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)],
+                ..Default::default()
+            };
+            let frame = |ui: &mut Ui| {
+                let _ = ui.button("before");
+                editor.ui(ui, engine, &platform);
+            };
+            ctx.run_ui(quiet, frame).textures_delta.clear();
+        };
         let none = egui::Modifiers::NONE;
         let shift = egui::Modifiers::SHIFT;
 
@@ -2717,7 +2720,9 @@ mod tests {
             height: 64,
             format: wgpu::TextureFormat::Rgba8Unorm,
         };
-        let mut engine = Engine::new(device, queue, registry, library, config);
+        let mut engine = Session::new(lsr_gpu::engine::Engine::new(
+            device, queue, registry, library, config,
+        ));
 
         // 40 rows of 50: noise → level → level … wired in a chain.
         let mut edits = Vec::new();

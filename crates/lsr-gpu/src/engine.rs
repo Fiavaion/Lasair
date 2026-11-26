@@ -1286,6 +1286,33 @@ impl std::fmt::Debug for OpLibrary {
 }
 
 impl OpLibrary {
+    /// Whether no implementation is registered.
+    pub fn is_empty(&self) -> bool {
+        self.factories.is_empty()
+            && self.sig_factories.is_empty()
+            && self.analysis_factories.is_empty()
+            && self.geo_factories.is_empty()
+            && self.mat_factories.is_empty()
+            && self.dat_factories.is_empty()
+            && self.fuser.is_none()
+    }
+
+    /// Takes every implementation of `other`, replacing its own of the
+    /// same type: how implementations registered away from the engine
+    /// reach it (the app registers a project's operators on its editor
+    /// thread, PRD A78).
+    pub fn absorb(&mut self, other: OpLibrary) {
+        self.factories.extend(other.factories);
+        self.sig_factories.extend(other.sig_factories);
+        self.analysis_factories.extend(other.analysis_factories);
+        self.geo_factories.extend(other.geo_factories);
+        self.mat_factories.extend(other.mat_factories);
+        self.dat_factories.extend(other.dat_factories);
+        if other.fuser.is_some() {
+            self.fuser = other.fuser;
+        }
+    }
+
     /// Registers an IMG (GPU) operator implementation.
     pub fn add(
         &mut self,

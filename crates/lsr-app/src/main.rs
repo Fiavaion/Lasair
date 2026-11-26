@@ -32,6 +32,7 @@ mod record;
 mod session;
 mod settings;
 mod settings_window;
+mod show;
 mod smoke;
 mod stage;
 mod storage_panel;

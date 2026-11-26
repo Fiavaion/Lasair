@@ -1,17 +1,17 @@
 //! The open project as the editor holds it (PRD A78,
 //! `docs/design/engine-thread.md`).
 //!
-//! A [`Session`] is two things. The **document** is the network and its
-//! undo history: every panel reads and edits it, and it never waits for a
-//! cook. The **engine** cooks a copy of that network, which follows the
-//! document edit by edit ([`Engine::apply`]); it keeps no history of its
-//! own here.
+//! A [`Session`] is two things. The **document** is the network, its undo
+//! history and the operator registry: every panel reads and edits it, and
+//! it never waits for a cook. The **show** ([`Show`]) owns the engine,
+//! which cooks a copy of that network; the copy follows the document edit
+//! by edit ([`Command::Apply`]) and keeps no history of its own.
 //!
-//! What the engine cooked comes back as a [`Report`], refilled after each
-//! cook: errors, status lines, timings, channels, tables and expression
-//! values. Panels read that, never the engine, so what they show is as of
-//! the last cook. A parameter "as the node reads it" is worked out here
-//! from the document's network and the report's values.
+//! What the engine cooked comes back in the show's report, refilled after
+//! each cook: errors, status lines, timings, channels, tables and
+//! expression values. Panels read that, never the engine, so what they
+//! show is as of the last cook. A parameter "as the node reads it" is
+//! worked out here from the document's network and the report's values.
 //!
 //! The methods carry the names the engine has, so a panel reads the same
 //! whichever side answers: document methods first in this file, then what
@@ -28,6 +28,8 @@ use lsr_gpu::engine::{
     Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary, Params,
 };
 use lsr_gpu::report::Report;
+
+use crate::show::{Command, Show};
 use serde_json::Value;
 
 /// The network and its undo history: what a save writes.
@@ -41,27 +43,38 @@ struct Document {
     generation: u64,
 }
 
-/// The document and the engine that follows it (see the module docs).
+/// The document and the show that follows it (see the module docs).
 pub struct Session {
     doc: Document,
-    engine: Engine,
-    /// What the engine cooked last.
-    report: Report,
+    /// The operator types, as edits are checked against them. The engine
+    /// has a copy, sent again whenever this one changes.
+    registry: Registry,
+    /// [`Registry::version`] of the copy the engine has.
+    sent_registry: u64,
+    /// Implementations registered since the engine was last sent any.
+    staged: OpLibrary,
+    /// What the engine was told last.
+    project_dir: Option<PathBuf>,
+    config: EngineConfig,
+    show: Show,
 }
 
 impl Session {
     /// A session whose document starts as `engine`'s network. The engine
     /// must not be edited behind the session's back after this.
     pub fn new(engine: Engine) -> Self {
-        let mut report = Report::default();
-        engine.report(&mut report);
+        let registry = engine.registry().clone();
         Self {
             doc: Document {
                 net: engine.network().clone(),
                 ..Document::default()
             },
-            engine,
-            report,
+            sent_registry: registry.version(),
+            registry,
+            staged: OpLibrary::default(),
+            project_dir: engine.project_dir().map(Path::to_owned),
+            config: engine.config(),
+            show: Show::new(engine),
         }
     }
 
@@ -94,7 +107,7 @@ impl Session {
         let edits: Vec<Edit> = edits.into_iter().collect();
         self.doc.history.commit(
             &mut self.doc.net,
-            self.engine.registry(),
+            &self.registry,
             label,
             edits.iter().cloned(),
         )?;
@@ -113,7 +126,7 @@ impl Session {
         let edits: Vec<Edit> = edits.into_iter().collect();
         self.doc.history.commit_coalesced(
             &mut self.doc.net,
-            self.engine.registry(),
+            &self.registry,
             label,
             key,
             edits.iter().cloned(),
@@ -131,9 +144,7 @@ impl Session {
         let Some(edits) = self.doc.history.undo_edits().map(<[Edit]>::to_vec) else {
             return Ok(false);
         };
-        self.doc
-            .history
-            .undo(&mut self.doc.net, self.engine.registry())?;
+        self.doc.history.undo(&mut self.doc.net, &self.registry)?;
         self.changed(edits);
         Ok(true)
     }
@@ -142,9 +153,7 @@ impl Session {
         let Some(edits) = self.doc.history.redo_edits().map(<[Edit]>::to_vec) else {
             return Ok(false);
         };
-        self.doc
-            .history
-            .redo(&mut self.doc.net, self.engine.registry())?;
+        self.doc.history.redo(&mut self.doc.net, &self.registry)?;
         self.changed(edits);
         Ok(true)
     }
@@ -172,74 +181,99 @@ impl Session {
     /// the registry. The undo history starts afresh; on error the current
     /// network is kept.
     pub fn load(&mut self, net: Network) -> Result<(), EngineError> {
-        self.engine.load(net)?;
-        // The engine's copy is the validated one.
-        self.doc.net = self.engine.network().clone();
+        let net = net.validated(&self.registry)?;
+        self.doc.net = net.clone();
         self.doc.history = History::default();
         self.doc.revision += 1;
         self.doc.generation += 1;
-        // Node IDs start again: what the old network's nodes cooked must
-        // not be read as the new ones'.
-        self.engine.report(&mut self.report);
+        self.send(Command::Load(net));
         Ok(())
     }
 
     /// The document changed by `edits`: the engine follows.
     fn changed(&mut self, edits: Vec<Edit>) {
         self.doc.revision += 1;
-        if let Err(e) = self.engine.apply(edits) {
-            // Both sides apply the same edits to the same network, so this
-            // is a bug. The document is the truth: send all of it.
-            log::error!("the engine lost step with the document ({e}); sending the whole network");
-            if let Err(e) = self.engine.load(self.doc.net.clone()) {
-                log::error!("the engine refused the document's network: {e}");
-            }
+        self.send(Command::Apply(edits));
+        if self.show.report().lost_step {
+            // The document is the truth: send all of it.
+            self.send(Command::Load(self.doc.net.clone()));
         }
     }
 
-    // What the engine is told.
+    /// Sends `command` to the show, after the operator types if they
+    /// changed: what follows may use them.
+    fn send(&mut self, command: Command) {
+        self.send_operators();
+        self.show.run(command);
+    }
+
+    /// Gives the show the operator types if they changed since it last
+    /// had them.
+    fn send_operators(&mut self) {
+        if self.sent_registry != self.registry.version() || !self.staged.is_empty() {
+            self.sent_registry = self.registry.version();
+            let library = std::mem::take(&mut self.staged);
+            self.show
+                .run(Command::Operators(self.registry.clone(), library));
+        }
+    }
 
     pub fn registry(&self) -> &Registry {
-        self.engine.registry()
+        &self.registry
     }
 
-    /// Adds operator types (a project's own shaders); see [`Engine::extend`].
+    /// Adds or removes operator types (a project's own shaders, kernels
+    /// and Python operators): `f` changes the registry and registers the
+    /// implementations, which then go to the engine. Operators in use
+    /// must not be removed; load the network after extending.
     pub fn extend<R>(&mut self, f: impl FnOnce(&mut Registry, &mut OpLibrary) -> R) -> R {
-        self.engine.extend(f)
+        let mut library = OpLibrary::default();
+        let result = f(&mut self.registry, &mut library);
+        self.staged.absorb(library);
+        // Called every frame to poll for reloads: nothing is sent unless
+        // something changed.
+        self.send_operators();
+        result
     }
 
-    /// Operator types changed after [`Self::extend`] (a hot reload).
+    /// Operator types changed after [`Self::extend`] (a hot reload): views
+    /// that cache something derived from the operator list read it again.
     pub fn operators_changed(&mut self) {
         self.doc.revision += 1;
-        self.engine.operators_changed();
     }
 
+    // What the show is told.
+
     pub fn set_live(&mut self, node: NodeId, param: &str, value: Option<&Value>) {
-        self.engine.set_live(node, param, value);
+        self.show.engine_mut().set_live(node, param, value);
     }
 
     pub fn clear_live_if(&mut self, node: NodeId, param: &str, value: &Value) -> bool {
-        self.engine.clear_live_if(node, param, value)
+        self.show.engine_mut().clear_live_if(node, param, value)
     }
 
     pub fn clear_live(&mut self) {
-        self.engine.clear_live();
+        self.show.engine_mut().clear_live();
     }
 
     pub fn set_project_dir(&mut self, dir: Option<PathBuf>) {
-        self.engine.set_project_dir(dir);
+        self.project_dir.clone_from(&dir);
+        self.send(Command::ProjectDir(dir));
     }
 
     pub fn project_dir(&self) -> Option<&Path> {
-        self.engine.project_dir()
+        self.project_dir.as_deref()
     }
 
     pub fn set_resolution(&mut self, width: u32, height: u32) {
-        self.engine.set_resolution(width, height);
+        self.config.width = width;
+        self.config.height = height;
+        self.send(Command::Resolution(width, height));
     }
 
+    /// The engine's settings as it was last told.
     pub fn config(&self) -> EngineConfig {
-        self.engine.config()
+        self.config
     }
 
     /// Cooks one frame; see [`Engine::cook_frame_with`].
@@ -249,27 +283,31 @@ impl Session {
         extra: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
-        let cooked = self.engine.cook_frame_with(viewed, extra, time);
-        self.engine.report(&mut self.report);
-        cooked
+        self.send_operators();
+        self.show.frame(viewed, extra, time)
+    }
+
+    /// What the engine cooked last.
+    fn report(&self) -> &Report {
+        &self.show.report().cook
     }
 
     /// The live values as they are now. Still read from the engine: the
     /// Stage, the mappings and the timeline set one and read it back in
     /// the same frame, until their running halves move with the engine.
     pub fn live_values(&self) -> &LiveValues {
-        self.engine.live_values()
+        self.show.engine().live_values()
     }
 
     // What is read back: results of the last cook, from the report.
 
     /// The frame cooked last.
     pub fn frame(&self) -> u64 {
-        self.report.frame
+        self.report().frame
     }
 
     pub fn expression_value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
-        self.report.expression_value(node, param)
+        self.report().expression_value(node, param)
     }
 
     /// Component `i` of a vector or colour parameter as `node` read it at
@@ -304,46 +342,46 @@ impl Session {
     /// The document's parameters of `node` with what drove them at the
     /// last cook.
     fn params(&self, node: NodeId, with_live: bool) -> Params<'_> {
-        self.report
-            .params(&self.doc.net, self.engine.registry(), node, with_live)
+        self.report()
+            .params(&self.doc.net, &self.registry, node, with_live)
     }
 
     /// The node's image. Still the engine's own texture: the viewer, the
     /// outputs and recording draw from it until they move with the engine.
     pub fn result(&self, node: NodeId) -> Option<&wgpu::Texture> {
-        self.engine.result(node)
+        self.show.engine().result(node)
     }
 
     pub fn channels(&self, node: NodeId) -> Option<&Channels> {
-        self.report.channels(node)
+        self.report().channels(node)
     }
 
     pub fn dat(&self, node: NodeId) -> Option<&Dat> {
-        self.report.dat(node)
+        self.report().dat(node)
     }
 
     pub fn error(&self, node: NodeId) -> Option<&str> {
-        self.report.error(node)
+        self.report().error(node)
     }
 
     pub fn status(&self, node: NodeId) -> Option<&str> {
-        self.report.status(node)
+        self.report().status(node)
     }
 
     pub fn stat(&self, node: NodeId) -> Option<&CookStat> {
-        self.report.stat(node)
+        self.report().stat(node)
     }
 
     /// The engine itself, for the parts that run the show and move with it
     /// to the show thread: the timeline player, outputs and recording.
     pub fn engine(&self) -> &Engine {
-        &self.engine
+        self.show.engine()
     }
 
     /// See [`Self::engine`]. Never edit, undo or load through this: the
     /// document would not know.
     pub fn engine_mut(&mut self) -> &mut Engine {
-        &mut self.engine
+        self.show.engine_mut()
     }
 }
 
@@ -488,6 +526,36 @@ mod tests {
         assert!(applied > 200, "{applied} applied");
         assert!(refused > 20, "{refused} refused");
         assert!(undone > 40, "{undone} undone");
+    }
+
+    /// Operator types registered through the session reach the engine
+    /// with their implementations, before anything that uses them.
+    #[test]
+    fn extended_operators_reach_the_engine() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        assert!(s.registry().get("dat.text").is_none());
+        s.extend(|r, l| {
+            lsr_ops_dat::register(r);
+            lsr_ops_dat::library(l);
+        });
+        assert!(s.registry().get("dat.text").is_some(), "the editor's copy");
+        assert!(
+            s.engine().registry().get("dat.text").is_some(),
+            "the engine's copy"
+        );
+        let id = s.alloc_id();
+        let node = Node::new(id, "dat.text", "text1");
+        s.edit("add", [Edit::AddNode { node }]).unwrap();
+        assert_eq!(text(s.network()), text(s.engine().network()));
+        s.cook_frame_with(Some(id), &[], 0.0).unwrap();
+        assert_eq!(s.error(id), None);
+        assert!(s.dat(id).is_some(), "the engine had the implementation");
+        // Polling with nothing new sends nothing.
+        let before = s.sent_registry;
+        s.extend(|_, _| {});
+        assert_eq!(s.sent_registry, before);
     }
 
     #[test]

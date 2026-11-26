@@ -16,6 +16,7 @@ pub mod isf;
 pub mod mat;
 pub mod output;
 pub mod pool;
+pub mod report;
 pub mod timer;
 
 use lsr_core::{GpuVendor, PlatformInfo};

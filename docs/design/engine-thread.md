@@ -203,8 +203,8 @@ Then, each slice leaving the tree green:
 |---|---|---|
 | 1 | A document type in `lsr-app` and `Engine::apply(edits)`; panels edit the document, the engine follows. Still one thread. | Random edit, undo and redo sequences give the same network text on both sides |
 | 2 | The report and the watch list; panels read the report. Still one thread. | Existing app tests; no allocation in the report path once warm |
-| 3 | The engine, clock and display pass move to the show thread | A test hook blocks the editor thread for two seconds: the frame counter and an OSC Out to loopback keep their rate |
-| 4 | Timeline player, Stage state, mapping input and recording move | The same test with a playing timeline and a Stage one-shot |
+| 3 | (reordered, see Progress) One `Show` value: the engine, the timeline player and the running halves of the Stage, mappings, recording and outputs, behind commands and the report. Still one thread. | Existing app tests; panels no longer reach the engine |
+| 4 | The `Show` moves to the show thread, with the clock and the display pass | A test hook blocks the editor thread for two seconds: the frame counter, an OSC Out to loopback, a playing timeline and a Stage one-shot keep their rate |
 | 5 | Output windows with their own surfaces | The same test counts presents; hand check with a real second display |
 | 6 | Gate, soak run, docs, PRD row | Full suite, `--smoke`, a one-hour soak |
 
@@ -222,6 +222,31 @@ Then, each slice leaving the tree green:
   `Target` interface). Still open for later slices: the operator registry lives in the
   engine, and the timeline player reaches the engine directly through
   `Session::engine_mut`. Panel code still calls the session `engine` in parameter names.
+
+- **Slice 2, built 26 November 2026.** `crates/lsr-gpu/src/report.rs`: after each cook the
+  engine fills a `Report` (`Engine::report`): per node the error, status line and cook
+  timing; every SIG node's channels and DAT node's value; every expression's value; the
+  live values. It is refilled in place: 120 frames with channels, an expression and live
+  values changing allocate nothing (test in `crates/lsr-timeline/tests/player.rs`). The
+  session answers `error`, `status`, `stat`, `channels`, `dat`, `expression_value` and the
+  parameter readers from the report, so panels show values as of the last cook.
+  - **No watch list.** The design above had panels ask for the nodes they show. It was not
+    needed: the values are small, tables are shared and not copied, and a parameter "as the
+    node read it" is worked out on the editor's side from the document's network and the
+    report (`Report::params`; `Params` now reads expression values through the
+    `ExprValues` interface). To watch in the soak run: a show with many audio-rate SIG
+    nodes copies their blocks every frame.
+  - Left on the engine for now, read through the session: live values (the Stage, the
+    mappings and the timeline set one and read it back in the same frame) and result
+    textures (viewer, outputs, recording).
+- **Order changed for what is left.** The note had the engine move first (slice 3) and the
+  timeline player, Stage state and mapping input after it (slice 4). Moving the engine
+  alone would leave those three setting live values across a thread and reading them back
+  a frame late, and the player would need a second interface that slice 4 then throws
+  away. So the split comes first, on one thread: slice 3 puts the engine, the player and
+  the running halves of the Stage, the mappings, recording and the outputs behind one
+  `Show` value that takes commands and returns the report; slice 4 moves that value to its
+  own thread with the display pass; slice 5 is the output windows as before.
 
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be

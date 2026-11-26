@@ -45,11 +45,12 @@ use lsr_core::history::History;
 use lsr_core::registry::{Registry, WireType};
 use serde_json::Value;
 
-use crate::expr::ExprTable;
+use crate::expr::{ExprTable, ExprValues};
 
 use crate::geo::{AttrType, Attribute, BufferPool, Geometry};
 use crate::mat::Material;
 use crate::pool::{TexKey, TexturePool};
+use crate::report::Report;
 
 /// Usage of every engine texture: render target, sampled, copyable.
 pub const ENGINE_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -342,6 +343,25 @@ impl LiveValues {
         self.nodes.drain().map(|(n, _)| n).collect()
     }
 
+    /// Makes this a copy of `other`. Allocates only when the set of
+    /// parameters with a value changed (or a value changed shape).
+    pub fn copy_from(&mut self, other: &LiveValues) {
+        self.nodes.retain(|id, _| other.nodes.contains_key(id));
+        for (id, src) in &other.nodes {
+            let dst = self.nodes.entry(*id).or_default();
+            let same = dst.len() == src.len() && dst.iter().zip(src).all(|((a, _), (b, _))| a == b);
+            if same {
+                for ((_, a), (_, b)) in dst.iter_mut().zip(src) {
+                    if a != b {
+                        assign_value(a, b);
+                    }
+                }
+            } else {
+                dst.clone_from(src);
+            }
+        }
+    }
+
     /// Every (node, parameter, value), in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &str, &Value)> {
         self.nodes
@@ -362,7 +382,7 @@ pub struct Params<'a> {
     /// Project folder that relative paths are relative to.
     project_dir: Option<&'a Path>,
     /// Expression values this frame (FR-P2).
-    exprs: Option<&'a ExprTable>,
+    exprs: Option<&'a dyn ExprValues>,
     /// Live values (MIDI/OSC mappings, timeline), above everything else.
     live: Option<&'a LiveValues>,
     mode: CookMode,
@@ -392,6 +412,12 @@ impl<'a> Params<'a> {
     /// The same parameters with `live` values on top (for tests and tools).
     pub fn with_live(mut self, live: &'a LiveValues) -> Self {
         self.live = Some(live);
+        self
+    }
+
+    /// The same parameters reading expression values from `exprs`.
+    pub fn with_exprs(mut self, exprs: &'a dyn ExprValues) -> Self {
+        self.exprs = Some(exprs);
         self
     }
 
@@ -2882,6 +2908,59 @@ impl Engine {
 
     pub fn stat(&self, node: NodeId) -> Option<&CookStat> {
         self.scheduler.stat(node)
+    }
+
+    /// Copies what an editor shows of the last cook into `out`
+    /// ([`Report`]). Once `out` has been filled for this network it is
+    /// refilled in place: a frame that changes values but not their shape
+    /// allocates nothing.
+    pub fn report(&self, out: &mut Report) {
+        out.frame = self.frame;
+        out.config = self.config;
+        if out.revision != Some(self.revision) {
+            // Nodes come and go only with the revision.
+            out.revision = Some(self.revision);
+            let net = &self.net;
+            out.errors.retain(|id, _| net.node(*id).is_some());
+            out.status.retain(|id, _| net.node(*id).is_some());
+            out.stats.retain(|id, _| net.node(*id).is_some());
+            out.sig.retain(|id, _| self.sig.contains_key(id));
+            out.dat.retain(|id, _| self.dat.contains_key(id));
+        }
+        for (set, _) in out.errors.values_mut().chain(out.status.values_mut()) {
+            *set = false;
+        }
+        for (id, e) in &self.errors {
+            let (set, text) = out.errors.entry(*id).or_default();
+            *set = true;
+            text.clear();
+            text.push_str(e);
+        }
+        for n in self.net.nodes() {
+            if let Some(s) = self.status(n.id) {
+                let (set, text) = out.status.entry(n.id).or_default();
+                *set = true;
+                text.clear();
+                text.push_str(s);
+            }
+            if let Some(s) = self.scheduler.stat(n.id) {
+                out.stats.insert(n.id, *s);
+            }
+        }
+        for (id, ch) in &self.sig {
+            out.sig.entry(*id).or_default().copy_from(ch);
+        }
+        for (id, dat) in &self.dat {
+            match out.dat.get_mut(id) {
+                Some(old) if Dat::ptr_eq(old, dat) => {}
+                Some(old) => *old = dat.clone(),
+                None => {
+                    out.dat.insert(*id, dat.clone());
+                }
+            }
+        }
+        self.exprs.copy_values(&mut out.exprs);
+        out.live.copy_from(&self.live);
     }
 
     pub fn frame(&self) -> u64 {

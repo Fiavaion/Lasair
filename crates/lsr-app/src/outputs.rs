@@ -945,6 +945,8 @@ mod tests {
         assert_eq!(screen_mode(&e, id), (false, 0));
         e.set_live(id, "fullscreen", Some(&json!(true)));
         e.set_live(id, "display", Some(&json!(2)));
+        // Driven values are read as of the last cook.
+        e.cook_frame_with(None, &[], 0.0).unwrap();
         assert_eq!(screen_mode(&e, id), (true, 2));
     }
 

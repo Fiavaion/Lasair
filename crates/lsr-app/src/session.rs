@@ -7,9 +7,15 @@
 //! document edit by edit ([`Engine::apply`]); it keeps no history of its
 //! own here.
 //!
+//! What the engine cooked comes back as a [`Report`], refilled after each
+//! cook: errors, status lines, timings, channels, tables and expression
+//! values. Panels read that, never the engine, so what they show is as of
+//! the last cook. A parameter "as the node reads it" is worked out here
+//! from the document's network and the report's values.
+//!
 //! The methods carry the names the engine has, so a panel reads the same
 //! whichever side answers: document methods first in this file, then what
-//! the engine is told, then what is read back from it.
+//! the engine is told, then what is read back.
 
 use std::path::{Path, PathBuf};
 
@@ -18,7 +24,10 @@ use lsr_core::expr::ExprValue;
 use lsr_core::graph::{CommentId, Edit, Network, NodeId};
 use lsr_core::history::History;
 use lsr_core::registry::Registry;
-use lsr_gpu::engine::{Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary};
+use lsr_gpu::engine::{
+    Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary, Params,
+};
+use lsr_gpu::report::Report;
 use serde_json::Value;
 
 /// The network and its undo history: what a save writes.
@@ -36,18 +45,23 @@ struct Document {
 pub struct Session {
     doc: Document,
     engine: Engine,
+    /// What the engine cooked last.
+    report: Report,
 }
 
 impl Session {
     /// A session whose document starts as `engine`'s network. The engine
     /// must not be edited behind the session's back after this.
     pub fn new(engine: Engine) -> Self {
+        let mut report = Report::default();
+        engine.report(&mut report);
         Self {
             doc: Document {
                 net: engine.network().clone(),
                 ..Document::default()
             },
             engine,
+            report,
         }
     }
 
@@ -164,6 +178,9 @@ impl Session {
         self.doc.history = History::default();
         self.doc.revision += 1;
         self.doc.generation += 1;
+        // Node IDs start again: what the old network's nodes cooked must
+        // not be read as the new ones'.
+        self.engine.report(&mut self.report);
         Ok(())
     }
 
@@ -232,19 +249,31 @@ impl Session {
         extra: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
-        self.engine.cook_frame_with(viewed, extra, time)
+        let cooked = self.engine.cook_frame_with(viewed, extra, time);
+        self.engine.report(&mut self.report);
+        cooked
     }
 
-    // What is read back from the engine: results of the last cook.
-
+    /// The live values as they are now. Still read from the engine: the
+    /// Stage, the mappings and the timeline set one and read it back in
+    /// the same frame, until their running halves move with the engine.
     pub fn live_values(&self) -> &LiveValues {
         self.engine.live_values()
     }
 
-    pub fn expression_value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
-        self.engine.expression_value(node, param)
+    // What is read back: results of the last cook, from the report.
+
+    /// The frame cooked last.
+    pub fn frame(&self) -> u64 {
+        self.report.frame
     }
 
+    pub fn expression_value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
+        self.report.expression_value(node, param)
+    }
+
+    /// Component `i` of a vector or colour parameter as `node` read it at
+    /// the last cook; see [`Engine::param_component`].
     pub fn param_component(
         &self,
         node: NodeId,
@@ -252,39 +281,57 @@ impl Session {
         i: usize,
         with_live: bool,
     ) -> Option<f64> {
-        self.engine.param_component(node, param, i, with_live)
+        self.params(node, with_live).component(param, i)
     }
 
+    /// A number, integer or toggle parameter as `node` read it at the last
+    /// cook; see [`Engine::param_number`].
     pub fn param_number(&self, node: NodeId, param: &str, with_live: bool) -> Option<f64> {
-        self.engine.param_number(node, param, with_live)
+        self.params(node, with_live).number(param)
     }
 
+    /// Component `i` of a vector or colour parameter as its binding or
+    /// expression drove it at the last cook, ignoring live values; `None`
+    /// when neither drives it. See [`Engine::driven_component`].
     pub fn driven_component(&self, node: NodeId, param: &str, i: usize) -> Option<f64> {
-        self.engine.driven_component(node, param, i)
+        let p = self.doc.net.node(node)?.params.get(param)?;
+        if p.bind.is_none() && p.expr.is_none() {
+            return None;
+        }
+        self.param_component(node, param, i, false)
     }
 
+    /// The document's parameters of `node` with what drove them at the
+    /// last cook.
+    fn params(&self, node: NodeId, with_live: bool) -> Params<'_> {
+        self.report
+            .params(&self.doc.net, self.engine.registry(), node, with_live)
+    }
+
+    /// The node's image. Still the engine's own texture: the viewer, the
+    /// outputs and recording draw from it until they move with the engine.
     pub fn result(&self, node: NodeId) -> Option<&wgpu::Texture> {
         self.engine.result(node)
     }
 
     pub fn channels(&self, node: NodeId) -> Option<&Channels> {
-        self.engine.channels(node)
+        self.report.channels(node)
     }
 
     pub fn dat(&self, node: NodeId) -> Option<&Dat> {
-        self.engine.dat(node)
+        self.report.dat(node)
     }
 
     pub fn error(&self, node: NodeId) -> Option<&str> {
-        self.engine.error(node)
+        self.report.error(node)
     }
 
     pub fn status(&self, node: NodeId) -> Option<&str> {
-        self.engine.status(node)
+        self.report.status(node)
     }
 
     pub fn stat(&self, node: NodeId) -> Option<&CookStat> {
-        self.engine.stat(node)
+        self.report.stat(node)
     }
 
     /// The engine itself, for the parts that run the show and move with it
@@ -302,7 +349,7 @@ impl Session {
 
 impl lsr_py::textport::Target for Session {
     fn frame(&self) -> u64 {
-        self.engine.frame()
+        Session::frame(self)
     }
 
     fn network(&self) -> &Network {

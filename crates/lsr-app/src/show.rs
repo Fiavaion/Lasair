@@ -15,6 +15,8 @@ use lsr_gpu::engine::{Engine, EngineError, OpLibrary};
 use lsr_gpu::report::Report;
 use lsr_timeline::{Player, Transport};
 
+use crate::stage_run::{StageCommand, StageReport, StageRun};
+
 /// What the editor tells the show. Commands take effect in the order sent.
 pub enum Command {
     /// The document committed these edits: the engine's network follows.
@@ -35,6 +37,8 @@ pub enum Command {
         fresh: bool,
     },
     Transport(TransportCommand),
+    /// Carried out at the start of the next frame, at its beat.
+    Stage(StageCommand),
 }
 
 /// What the timeline's transport bar can ask for.
@@ -128,6 +132,7 @@ pub struct ShowReport {
     /// is no longer the document's, and the editor must send all of it.
     pub lost_step: bool,
     pub timeline: TimelineReport,
+    pub stage: StageReport,
 }
 
 /// See the module docs.
@@ -139,6 +144,7 @@ pub struct Show {
     player: Option<Player>,
     /// The network shape the player was bound at.
     bound: (usize, u64),
+    stage: StageRun,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
 }
@@ -160,6 +166,7 @@ impl Show {
             events: Vec::new(),
             player: None,
             bound: (0, 0),
+            stage: StageRun::default(),
             extra: Vec::new(),
         }
     }
@@ -181,8 +188,10 @@ impl Show {
                     Err(e) => log::error!("the engine refused the document's network: {e}"),
                 }
                 // Node IDs start again: what the old network's nodes cooked
-                // must not be read as the new ones'.
+                // or played must not be read as the new ones'.
                 self.engine.report(&mut self.report.cook);
+                self.stage.forget_network();
+                self.stage.report(&mut self.report.stage);
             }
             Command::Operators(operators) => {
                 let (registry, library) = *operators;
@@ -219,6 +228,7 @@ impl Show {
                     TransportCommand::Looping(on) => p.transport.looping = on,
                 }
             }
+            Command::Stage(command) => self.stage.send(command),
         }
     }
 
@@ -252,11 +262,14 @@ impl Show {
             // What cue conditions and the chased clock read cooks too.
             self.extra.extend_from_slice(p.watched());
         }
+        // The Stage's deck cooks whatever node is viewed.
+        self.extra.extend(self.stage.frame(&mut self.engine, time));
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
         self.engine.report(&mut self.report.cook);
         if let Some(p) = &self.player {
             self.report.timeline.fill(p);
         }
+        self.stage.report(&mut self.report.stage);
         cooked
     }
 

@@ -30,6 +30,7 @@ use lsr_gpu::engine::{
 use lsr_gpu::report::Report;
 
 use crate::show::{Command, Event, Show, TimelineReport, TransportCommand};
+use crate::stage_run::{StageCommand, StageReport};
 use serde_json::Value;
 
 /// The network and its undo history: what a save writes.
@@ -56,6 +57,8 @@ pub struct Session {
     /// What the engine was told last.
     project_dir: Option<PathBuf>,
     config: EngineConfig,
+    /// How many Stage commands were sent ([`Self::stage_settled`]).
+    stage_sent: u64,
     show: Show,
 }
 
@@ -74,6 +77,7 @@ impl Session {
             staged: OpLibrary::default(),
             project_dir: engine.project_dir().map(Path::to_owned),
             config: engine.config(),
+            stage_sent: 0,
             show: Show::new(engine),
         }
     }
@@ -299,6 +303,24 @@ impl Session {
             .take_events()
             .map(|Event::CueEdit(label, edits)| (label, edits))
             .collect()
+    }
+
+    /// Tells the running Stage something; it happens at the next frame.
+    pub fn stage(&mut self, command: StageCommand) {
+        self.stage_sent += 1;
+        self.send(Command::Stage(command));
+    }
+
+    /// The running Stage as of the last frame.
+    pub fn stage_report(&self) -> &StageReport {
+        &self.show.report().stage
+    }
+
+    /// Whether [`Self::stage_report`] has everything asked for with
+    /// [`Self::stage`]: until then it is older than the editor's own
+    /// knowledge of what it sent.
+    pub fn stage_settled(&self) -> bool {
+        self.stage_report().commands == self.stage_sent
     }
 
     /// Cooks one frame; see [`Engine::cook_frame_with`].

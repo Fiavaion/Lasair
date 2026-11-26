@@ -1440,9 +1440,8 @@ impl LasairApp {
         let (tl, opened) = (&mut self.project.meta.timeline, self.project.opened);
         p.timeline.frame(engine, tl, opened, &mut p.meta_undo);
         p.meta_undo.end_frame(ctx, engine);
-        let deck = p.stage.frame(engine, p.time);
+        p.stage.frame(engine);
         p.extra.clear();
-        p.extra.extend(deck);
         p.extra.extend_from_slice(p.outputs.prepare(engine));
         let cooked = match engine.cook_frame_with(viewed, &p.extra, p.time) {
             Ok(n) => n,
@@ -1459,7 +1458,7 @@ impl LasairApp {
         // one-shot or flash waiting to return, the autopilot): keep frames
         // coming, whether or not anything is viewed.
         let playing = crate::timeline::TimelinePanel::playing(engine);
-        if cooked > 0 || playing || p.stage.wants_frames() {
+        if cooked > 0 || playing || crate::stage::StagePanel::wants_frames(engine) {
             ctx.request_repaint();
         }
         let Some(viewed) = viewed else {

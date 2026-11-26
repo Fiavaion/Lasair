@@ -261,6 +261,35 @@ Then, each slice leaving the tree green:
   session: the Stage, the mappings (live values), the viewer, outputs and recording
   (textures).
 
+- **Slice 3, what is left and how it is split.**
+  - *Stage (part 3).* The show gets the launcher, the deck it belongs to, the timed
+    returns, the AI clip feeds and the list of layers it launched on with the live value
+    it set. The Stage tab sends `Press`, `Release`, `Stop`, `StopAll`, `Column` and
+    `LetGo` (a layer whose `target` was really edited); they take effect at the show's
+    next frame, at that frame's beat. The report lists each launched layer with its live
+    value and the clip it returns to. The tab keeps what needs the document: the model
+    read from the document's network with the report's live targets on it, the stored
+    `target` each launch started from, and the undo stamps that tell a real edit from the
+    Stage's own playing (A80). It learns of a launch one frame late, so an edit of
+    `target` committed in that same frame is taken as made before the launch.
+    **Built 26 November 2026** (`crates/lsr-app/src/stage_run.rs`, `stage.rs`). Two things
+    the plan did not have: the report counts the Stage commands carried out and the session
+    counts those sent, and the tab takes launches in only from a report that has them all,
+    so a report older than a `LetGo` cannot bring the launch back; and a layer told to let
+    go is marked in the tab until that report arrives, so a save in between does not store
+    the launch over the edit. Both are for the two-thread case; on one thread the gap is
+    the part of a frame between the tab's turn and the cook. A one-shot returns with no
+    Stage tab frame at all (test `a_one_shot_returns_without_the_tab`).
+  - *Mappings (part 4).* The show gets the OSC and MIDI input, the mapping runtime that
+    turns it into live values, and the OSCQuery server. The Control window sends the
+    mappings document and learn on or off; the report carries the last control received
+    (for learn and the monitor) and the listening state. After this part live values are
+    read from the report everywhere.
+  - *Pictures (part 5).* The viewer's display pass, the output panel's present and
+    recording move into the show; the report carries the display texture and a generation
+    number. After this part the session has no way to the engine at all, and commands are
+    queued and run at the start of the show's frame instead of at once.
+
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
 compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows

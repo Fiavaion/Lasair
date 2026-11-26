@@ -1,58 +1,57 @@
 //! The Stage tab (M3, FR-S1, FR-S8): the clip grid of the Stage deck, a
 //! view and controller over the graph (decision A54). Launches are live
-//! state (A80): [`lsr_stage::Launcher`] turns presses and the clock into
-//! [`Launch`] commands, which [`StagePanel::launch`] applies as live values
-//! of the layers' `target` parameter. They are no undo steps and do not
-//! mark the project unsaved; Save stores what plays
-//! ([`StagePanel::stored_values`]). A real edit of a layer's stored
+//! state (A80) and run in the show (A78, `stage_run.rs`): the tab sends
+//! [`StageCommand`]s and reads what plays from the show's report. They are
+//! no undo steps and do not mark the project unsaved; Save stores what
+//! plays ([`StagePanel::stored_values`]). A real edit of a layer's stored
 //! `target` (the Parameters panel, undo, the agent, a cue) hands the layer
-//! back to it. The layers switch, quantise and fade inside their own cooks.
-//! The autopilot, one-shot returns and flash releases are app behaviour
-//! (not run by `lasair render`).
+//! back to it: the tab, which has the undo history, tells the show to let
+//! go. The layers switch, quantise and fade inside their own cooks. The
+//! autopilot, one-shot returns and flash releases are app behaviour (not
+//! run by `lasair render`).
+//!
+//! The tab learns of a launch from the report, a frame or two after it was
+//! asked for: an edit of the layer's `target` committed in between is not
+//! seen as an edit after the launch, and the launch plays on.
 //!
 //! **Edit clips** turns each clip into its fields (label, launch mode,
 //! length): ordinary undoable edits of the layer's `slots` text, and no
 //! launch happens while it is on.
 
 use crate::session::Session;
+use crate::stage_run::StageCommand;
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
-use lsr_stage::ai::{Feeds, LiveValue};
-use lsr_stage::{Deck, Launch, LaunchMode, Launcher, Layer, LayerStatus, SlotSettings, Stage};
+use lsr_stage::{Deck, Launch, LaunchMode, Layer, LayerStatus, SlotSettings, Stage};
 use serde_json::{Value, json};
 
 /// Grid cell size.
 const CELL: egui::Vec2 = egui::vec2(96.0, 40.0);
 
-/// A launch the Stage applied: the live `target` it set on a layer, and the
+/// A layer the show's Stage launched on, as the tab follows it: the
 /// layer's stored `target` parameter as last seen (to tell a real edit of
 /// it from the Stage's own playing).
 #[derive(Debug)]
 struct Launched {
     layer: NodeId,
-    value: Value,
     base: Option<Param>,
+    /// The show was told to let go of it; it leaves with the report that
+    /// has done so.
+    let_go: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct StagePanel {
-    launcher: Launcher,
-    /// The deck the launcher's state belongs to.
-    deck: Option<NodeId>,
     /// A flash clip held down: (layer, slot).
     held: Option<(NodeId, usize)>,
     message: Option<String>,
-    /// The Stage model and the engine revision it was read at: read again
-    /// only when the network changes, so a frame allocates nothing. The
-    /// live targets are put on it every time it is taken.
+    /// The Stage model and the document revision it was read at: read
+    /// again only when the network changes, so a frame allocates nothing.
+    /// The live targets are put on it every time it is taken.
     model: Option<(u64, Stage)>,
-    /// AI clip feeds (FR-A5) for the model's revision.
-    feeds: Option<(u64, Feeds)>,
-    /// Crossfaders this frame, by mixer (keeps its capacity).
-    crossfaders: Vec<(NodeId, f64)>,
-    /// What the Stage launched, one entry per layer.
+    /// The layers the show's Stage launched on, one entry each.
     launched: Vec<Launched>,
-    /// The engine's [`Engine::generation`] all of the above belongs to.
+    /// The session's [`Session::generation`] all of the above belongs to.
     generation: u64,
     /// The undo step in which the last save stored what plays
     /// ([`crate::project::ProjectState::store_step`]).
@@ -83,8 +82,8 @@ pub fn show_beat(engine: &Session, time: f64) -> f64 {
     }
 }
 
-/// The deck's beat position: its clock's `beat` + `beat_phase`, or
-/// seconds at 120 BPM without one.
+/// The deck's beat position: its clock's `beat` + `beat_phase` at the last
+/// cook, or seconds at 120 BPM without one.
 fn now(engine: &Session, deck: &Deck, time: f64) -> f64 {
     let ch = deck.clock().and_then(|c| engine.channels(c));
     lsr_stage::beat_position(
@@ -143,15 +142,13 @@ impl StagePanel {
     }
 
     /// Another network was loaded: node IDs start again there, so nothing
-    /// remembered about launches, pending returns or the deck applies.
+    /// remembered about launches applies (the show forgot its own half
+    /// when it loaded the network).
     fn forget_network(&mut self, generation: u64) {
         self.generation = generation;
-        self.launcher = Launcher::default();
-        self.deck = None;
         self.held = None;
         self.message = None;
         self.model = None;
-        self.feeds = None;
         self.launched.clear();
         self.store_step = None;
     }
@@ -160,35 +157,6 @@ impl StagePanel {
     /// (call it after every save, before the Stage is next shown or run).
     pub fn saved_in(&mut self, store_step: Option<u64>) {
         self.store_step = store_step;
-    }
-
-    /// The one place a [`Launch`] reaches the engine: as the live value of
-    /// the layer's `target` (A80), not an edit. A show thread (A78) would
-    /// receive these commands instead.
-    fn launch(&mut self, engine: &mut Session, launches: Vec<Launch>) {
-        // Steps committed before this launch are not edits after it.
-        if let Some(step) = engine.history().undo_stamp() {
-            self.newest_step = self.newest_step.max(step);
-        }
-        for l in launches {
-            let value = l.value();
-            engine.set_live(l.layer, "target", Some(&value));
-            match self.launched.iter_mut().find(|x| x.layer == l.layer) {
-                Some(x) => x.value = value,
-                None => {
-                    let base = engine
-                        .network()
-                        .node(l.layer)
-                        .and_then(|n| n.params.get("target"))
-                        .cloned();
-                    self.launched.push(Launched {
-                        layer: l.layer,
-                        value,
-                        base,
-                    });
-                }
-            }
-        }
     }
 
     /// After the network changed: the Stage lets go of a layer whose
@@ -210,12 +178,13 @@ impl StagePanel {
         if let Some(step) = undo {
             self.newest_step = self.newest_step.max(step);
         }
-        let launcher = &mut self.launcher;
         self.launched.retain_mut(|l| {
             let Some(node) = engine.network().node(l.layer) else {
-                launcher.forget(l.layer);
                 return false;
             };
+            if l.let_go {
+                return true;
+            }
             let now = node.params.get("target");
             let changed = now != l.base.as_ref();
             if by_save {
@@ -227,24 +196,71 @@ impl StagePanel {
             if !changed && !(committed && engine.history().undo_step_sets(l.layer, "target")) {
                 return true;
             }
-            engine.clear_live_if(l.layer, "target", &l.value);
-            launcher.forget(l.layer);
-            false
+            engine.stage(StageCommand::LetGo { layer: l.layer });
+            l.let_go = true;
+            true
         });
+    }
+
+    /// Takes in the layers the show's Stage launched on, from a report
+    /// that has everything this tab asked for. A layer new here starts
+    /// from the document as it is now: the steps committed so far are not
+    /// edits after its launch.
+    fn follow_show(&mut self, engine: &Session) {
+        if !engine.stage_settled() {
+            return;
+        }
+        let launched = &engine.stage_report().launched;
+        // The steady case: the same layers, nothing to do or allocate.
+        if launched.len() == self.launched.len()
+            && launched
+                .iter()
+                .zip(&self.launched)
+                .all(|(a, b)| a.layer == b.layer && !b.let_go)
+        {
+            return;
+        }
+        self.launched
+            .retain(|l| launched.iter().any(|r| r.layer == l.layer));
+        for r in launched {
+            match self.launched.iter_mut().find(|l| l.layer == r.layer) {
+                // Launched on again after it was let go.
+                Some(l) => l.let_go = false,
+                None => {
+                    let base = engine
+                        .network()
+                        .node(r.layer)
+                        .and_then(|n| n.params.get("target"))
+                        .cloned();
+                    self.launched.push(Launched {
+                        layer: r.layer,
+                        base,
+                        let_go: false,
+                    });
+                }
+            }
+        }
+        if let Some(step) = engine.history().undo_stamp() {
+            self.newest_step = self.newest_step.max(step);
+        }
     }
 
     /// Edits storing what each layer the Stage launched on plays as its
     /// `target`, for saving (A80, as mapped values are stored): a held
     /// flash or a one-shot stores the clip it returns to. Layers whose live
     /// target another writer (the timeline, a mapping) has set since are
-    /// left to it; a binding or expression stays.
+    /// left to it, and so are layers a real edit has taken back; a binding
+    /// or expression stays.
     pub fn stored_values(&self, engine: &Session) -> Vec<Edit> {
         let (net, reg) = (engine.network(), engine.registry());
-        self.launched
+        engine
+            .stage_report()
+            .launched
             .iter()
+            .filter(|l| !self.launched.iter().any(|x| x.layer == l.layer && x.let_go))
             .filter(|l| engine.live_values().get(l.layer, "target") == Some(&l.value))
             .filter_map(|l| {
-                let value = match self.launcher.resting(l.layer) {
+                let value = match l.resting {
                     Some(target) => Launch {
                         layer: l.layer,
                         target,
@@ -265,95 +281,21 @@ impl StagePanel {
             .collect()
     }
 
-    /// Advances the Stage one frame (autopilot, one-shot returns) and
-    /// returns the deck's mixer, which the frame cooks whatever node is
-    /// viewed (`Engine::cook_frame_with`). Allocates nothing while the
-    /// network does not change and nothing is launched.
-    pub fn frame(&mut self, engine: &mut Session, time: f64) -> Option<NodeId> {
-        let mut model = self.take_model(engine);
-        let deck = model.1.deck();
-        if self.deck != deck.map(|d| d.mixer) {
-            // Another deck is shown: a flash or one-shot still out on the
-            // old one returns now, as nothing will time it any more.
-            let launcher = &self.launcher;
-            let returns: Vec<Launch> = self
-                .launched
-                .iter()
-                .filter_map(|l| {
-                    let target = launcher.resting(l.layer)?;
-                    Some(Launch {
-                        layer: l.layer,
-                        target,
-                    })
-                })
-                .collect();
-            self.launcher = Launcher::default();
-            self.held = None;
-            self.deck = deck.map(|d| d.mixer);
-            if !returns.is_empty() {
-                self.launch(engine, returns);
-            }
-        }
-        if let Some(deck) = deck {
-            let launches = self.launcher.tick(deck, now(engine, deck, time));
-            if !launches.is_empty() {
-                self.launch(engine, launches);
-                follow_live(engine, &mut model.1);
-            }
-        }
-        self.feed_ai(engine, &model, time);
+    /// The tab's part of a frame, shown or not: lets go of launches a real
+    /// edit has overridden, then takes in what the show's Stage launched.
+    /// Allocates nothing while the network does not change and nothing is
+    /// launched.
+    pub fn frame(&mut self, engine: &mut Session) {
+        let model = self.take_model(engine);
         self.model = Some(model);
-        self.deck
-    }
-
-    /// Feeds the Prompt Clips playing on each deck to the AI nodes that
-    /// follow it, as live values (AI clips, FR-A5).
-    fn feed_ai(&mut self, engine: &mut Session, model: &(u64, Stage), time: f64) {
-        let mut feeds = match self.feeds.take() {
-            Some(f) if f.0 == model.0 => f,
-            _ => (
-                model.0,
-                Feeds::read(engine.network(), engine.registry(), &model.1),
-            ),
-        };
-        if !feeds.1.feeds.is_empty() {
-            self.crossfaders.clear();
-            for f in &feeds.1.feeds {
-                if let Some(x) = engine
-                    .live_values()
-                    .get(f.mixer, "crossfader")
-                    .and_then(|v| v.as_f64())
-                {
-                    self.crossfaders.push((f.mixer, x));
-                }
-            }
-            let beat = model.1.deck().map_or(time * 2.0, |d| now(engine, d, time));
-            let stage = &model.1;
-            let crossfaders = &self.crossfaders;
-            feeds.1.frame(
-                beat,
-                |m| crossfaders.iter().find(|c| c.0 == m).map(|c| c.1),
-                |layer| {
-                    stage
-                        .decks
-                        .iter()
-                        .find_map(|d| d.layer(layer))
-                        .and_then(|l| l.target)
-                },
-                |node, param, v| match v {
-                    LiveValue::Value(v) => engine.set_live(node, param, Some(v)),
-                    LiveValue::Float(f) => engine.set_live(node, param, Some(&json!(f))),
-                    LiveValue::Int(i) => engine.set_live(node, param, Some(&json!(i))),
-                },
-            );
-        }
-        self.feeds = Some(feeds);
+        self.follow_show(engine);
     }
 
     /// Whether the Stage needs frames although nothing changes on screen:
-    /// a one-shot or flash waiting to return, or the autopilot on.
-    pub fn wants_frames(&self) -> bool {
-        self.launcher.busy()
+    /// a one-shot or flash waiting to return, the autopilot on, or a
+    /// command the show has yet to carry out.
+    pub fn wants_frames(engine: &Session) -> bool {
+        engine.stage_report().busy || !engine.stage_settled()
     }
 
     /// Applies an edit made in the Stage tab (one undo step).
@@ -411,16 +353,13 @@ impl StagePanel {
             ui.colored_label(ui.visuals().error_fg_color, msg);
         }
         ui.separator();
-        egui::ScrollArea::both().show(ui, |ui| self.grid(ui, engine, deck, beat));
+        egui::ScrollArea::both().show(ui, |ui| self.grid(ui, engine, deck));
         // A held flash returns when the button is let go anywhere.
         if let Some((layer, slot)) = self.held
             && !ui.input(|i| i.pointer.primary_down())
         {
             self.held = None;
-            if let Some(l) = deck.layer(layer) {
-                let launches = self.launcher.release(l, slot);
-                self.launch(engine, launches);
-            }
+            engine.stage(StageCommand::Release { layer, slot });
         }
     }
 
@@ -448,8 +387,7 @@ impl StagePanel {
                 .clicked()
             {
                 self.message = None;
-                let launches = self.launcher.stop_all(deck);
-                self.launch(engine, launches);
+                engine.stage(StageCommand::StopAll);
             }
             ui.toggle_value(&mut self.editing, "Edit clips")
                 .on_hover_text(
@@ -507,9 +445,9 @@ impl StagePanel {
         });
     }
 
-    fn grid(&mut self, ui: &mut Ui, engine: &mut Session, deck: &Deck, beat: f64) {
+    fn grid(&mut self, ui: &mut Ui, engine: &mut Session, deck: &Deck) {
         let columns = deck.columns().max(1);
-        let mut launches: Option<Vec<Launch>> = None;
+        let mut launch: Option<StageCommand> = None;
         let mut edits: Option<(&str, Vec<Edit>)> = None;
         let mut clip_change: Option<ClipChange> = None;
         let mut seal = false;
@@ -527,7 +465,7 @@ impl StagePanel {
                         .on_disabled_hover_text("Turn Edit clips off to launch")
                         .clicked()
                     {
-                        launches = Some(self.launcher.column(deck, col, beat));
+                        launch = Some(StageCommand::Column(col));
                     }
                 }
                 ui.end_row();
@@ -542,7 +480,7 @@ impl StagePanel {
                             .on_disabled_hover_text("Turn Edit clips off to launch and stop")
                             .clicked()
                         {
-                            launches = Some(self.launcher.stop(layer));
+                            launch = Some(StageCommand::Stop { layer: layer.node });
                         }
                         for w in &layer.warnings {
                             ui.colored_label(ui.visuals().warn_fg_color, w);
@@ -642,18 +580,24 @@ impl StagePanel {
                         if clip.mode == LaunchMode::Flash {
                             if r.is_pointer_button_down_on() && self.held.is_none() {
                                 self.held = Some((layer.node, col));
-                                launches = Some(self.launcher.press(layer, col, beat));
+                                launch = Some(StageCommand::Press {
+                                    layer: layer.node,
+                                    slot: col,
+                                });
                             }
                         } else if r.clicked() {
-                            launches = Some(self.launcher.press(layer, col, beat));
+                            launch = Some(StageCommand::Press {
+                                layer: layer.node,
+                                slot: col,
+                            });
                         }
                     }
                     ui.end_row();
                 }
             });
-        if let Some(l) = launches {
+        if let Some(command) = launch {
             self.message = None;
-            self.launch(engine, l);
+            engine.stage(command);
         }
         if let Some((label, e)) = edits {
             self.message = None;
@@ -891,6 +835,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::stage_run::{StageReport, StageRun};
 
     /// Counts allocations on the thread that turned counting on, so other
     /// tests running in parallel do not disturb the count.
@@ -955,9 +900,17 @@ mod tests {
         .unwrap();
     }
 
+    /// One app frame at `time`: the tab's part, then the show's, which
+    /// carries out what was asked for and cooks.
+    fn step(panel: &mut StagePanel, e: &mut Session, time: f64) {
+        panel.frame(e);
+        e.cook_frame_with(None, &[], time).unwrap();
+    }
+
     /// A deck with a clock, two clips and the autopilot on (waiting long
     /// enough not to launch while measured): after warm-up, frames
-    /// allocate nothing, and an edit is still seen.
+    /// allocate nothing in the tab or in the show, and an edit is still
+    /// seen.
     #[test]
     fn steady_stage_frames_allocate_nothing() {
         let Some(mut e) = crate::project::tests::engine() else {
@@ -983,51 +936,74 @@ mod tests {
 
         let mut panel = StagePanel::default();
         for f in 0..30 {
-            let t = f64::from(f) / 60.0;
-            let deck = panel.frame(&mut e, t);
-            assert_eq!(deck, Some(mixer));
-            e.cook_frame_with(None, &[mixer], t).unwrap();
+            step(&mut panel, &mut e, f64::from(f) / 60.0);
         }
-        assert!(panel.wants_frames(), "the autopilot runs");
+        assert!(e.stat(mixer).is_some(), "the deck cooks, viewed or not");
+        assert!(StagePanel::wants_frames(&e), "the autopilot runs");
         let n = count(|| {
-            for f in 30..150 {
-                std::hint::black_box(panel.frame(&mut e, f64::from(f) / 60.0));
+            for _ in 0..120 {
+                panel.frame(&mut e);
             }
         });
-        assert_eq!(n, 0, "allocations in 120 Stage frames");
+        assert_eq!(n, 0, "allocations in 120 frames of the tab");
+
+        // The show's half, as a runner of its own on the same engine: the
+        // cook that follows it in a show frame is not what is measured.
+        let mut run = StageRun::default();
+        let mut report = StageReport::default();
+        let frames = |run: &mut StageRun,
+                      report: &mut StageReport,
+                      e: &mut Session,
+                      frames: std::ops::Range<u32>| {
+            for f in frames {
+                let deck = run.frame(e.engine_mut(), f64::from(f) / 60.0);
+                assert_eq!(deck, Some(mixer));
+                run.report(report);
+            }
+        };
+        frames(&mut run, &mut report, &mut e, 30..60);
+        let n = count(|| frames(&mut run, &mut report, &mut e, 60..180));
+        assert_eq!(n, 0, "allocations in 120 frames of the running Stage");
 
         // A live launch, then steady frames again.
-        press(&mut panel, &mut e, layer, 1, 2.5);
-        panel.frame(&mut e, 2.5);
+        press(&mut e, layer, 1);
+        for f in 180..183 {
+            step(&mut panel, &mut e, f64::from(f) / 60.0);
+        }
+        assert_eq!(panel.launched.len(), 1, "the tab follows the launch");
         let n = count(|| {
-            for f in 151..271 {
-                std::hint::black_box(panel.frame(&mut e, f64::from(f) / 60.0));
+            for _ in 0..120 {
+                panel.frame(&mut e);
             }
         });
-        assert_eq!(n, 0, "allocations in 120 Stage frames after a launch");
-        assert_eq!(target(&panel, layer), Some(1), "the model sees the launch");
+        assert_eq!(n, 0, "allocations in 120 frames of the tab after a launch");
+        run.send(StageCommand::Press { layer, slot: 1 });
+        frames(&mut run, &mut report, &mut e, 183..186);
+        let n = count(|| frames(&mut run, &mut report, &mut e, 186..306));
+        assert_eq!(n, 0, "allocations in 120 running frames after a launch");
+        assert_eq!(report.launched.len(), 1);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(1), "the launch");
 
         // The cached model follows edits (a real edit of target wins).
         set_target(&mut e, layer, -1);
-        panel.frame(&mut e, 5.0);
+        step(&mut panel, &mut e, 5.0);
         let (rev, _) = panel.model.as_ref().unwrap();
         assert_eq!(*rev, e.revision());
-        assert_eq!(target(&panel, layer), None);
+        assert_eq!(target(&mut panel, &mut e, layer), None);
     }
 
-    /// What `layer` plays in the panel's model.
-    fn target(panel: &StagePanel, layer: NodeId) -> Option<usize> {
-        let (_, stage) = panel.model.as_ref().unwrap();
-        stage.deck().unwrap().layer(layer).unwrap().target
-    }
-
-    /// A press on `layer`'s clip `slot`, as the grid makes it.
-    fn press(panel: &mut StagePanel, e: &mut Session, layer: NodeId, slot: usize, beat: f64) {
+    /// What `layer` plays in the panel's model, as the grid shows it now.
+    fn target(panel: &mut StagePanel, e: &mut Session, layer: NodeId) -> Option<usize> {
         let model = panel.take_model(e);
-        let l = model.1.deck().unwrap().layer(layer).unwrap().clone();
+        let target = model.1.deck().unwrap().layer(layer).unwrap().target;
         panel.model = Some(model);
-        let launches = panel.launcher.press(&l, slot, beat);
-        panel.launch(e, launches);
+        target
+    }
+
+    /// A press on `layer`'s clip `slot`, as the grid sends it: it happens
+    /// at the next [`step`], at that frame's beat.
+    fn press(e: &mut Session, layer: NodeId, slot: usize) {
+        e.stage(StageCommand::Press { layer, slot });
     }
 
     /// A deck of one layer (stored target 0) with triggers (0, 3), a
@@ -1069,13 +1045,13 @@ mod tests {
         };
         let (_, layer) = deck(&mut e);
         let mut state = crate::project::ProjectState::untitled(e.network());
-        let undo = e.history().undo_label().map(str::to_owned);
         let rev = e.revision();
+        let undo = e.history().undo_label().map(str::to_owned);
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 3, 0.0);
-        panel.frame(&mut e, 0.1);
-        assert_eq!(target(&panel, layer), Some(3), "playing, live");
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        step(&mut panel, &mut e, 0.1);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(3), "playing, live");
         assert_eq!(e.revision(), rev, "no edit");
         assert_eq!(
             e.history().undo_label().map(str::to_owned),
@@ -1102,16 +1078,25 @@ mod tests {
         let project = lsr_format::load(&dir).unwrap();
         let saved = project.main().unwrap().node(layer).unwrap();
         assert_eq!(saved.params["target"].value, json!(3), "the file has it");
-        panel.frame(&mut e, 0.2);
-        assert_eq!(target(&panel, layer), Some(3), "still playing after saving");
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(3),
+            "still playing after saving"
+        );
+        assert_eq!(
+            e.live_values().get(layer, "target"),
+            Some(&json!(3)),
+            "as a launch still"
+        );
         assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
 
         // Reopened, the layer plays what was saved.
         crate::project::open(&mut e, &dir).unwrap();
         e.clear_live();
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        assert_eq!(target(&panel, layer), Some(3));
+        step(&mut panel, &mut e, 0.0);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(3));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1133,13 +1118,18 @@ mod tests {
         };
         let (mixer, layer) = deck(&mut e);
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 1, 0.0);
-        panel.frame(&mut e, 0.1);
-        assert_eq!(target(&panel, layer), Some(1), "the one-shot plays");
-        assert!(panel.wants_frames());
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 1);
+        step(&mut panel, &mut e, 0.1);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(1),
+            "the one-shot plays"
+        );
+        assert!(StagePanel::wants_frames(&e));
 
         // An unrelated edit (and its undo) keeps the launch.
+        step(&mut panel, &mut e, 0.15);
         e.edit(
             "master",
             [Edit::SetParam {
@@ -1149,25 +1139,45 @@ mod tests {
             }],
         )
         .unwrap();
-        panel.frame(&mut e, 0.2);
+        step(&mut panel, &mut e, 0.2);
         e.undo().unwrap();
-        panel.frame(&mut e, 0.3);
-        assert_eq!(target(&panel, layer), Some(1), "still the one-shot");
+        step(&mut panel, &mut e, 0.3);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(1),
+            "still the one-shot"
+        );
 
         set_target(&mut e, layer, 2);
-        panel.frame(&mut e, 0.4);
-        assert_eq!(target(&panel, layer), Some(2), "the edit plays");
+        // The tab tells the show to let go; a save before the show has
+        // done so must not store the launch over the edit.
+        panel.frame(&mut e);
+        assert!(!e.stage_settled());
+        assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
+        e.cook_frame_with(None, &[], 0.4).unwrap();
+        assert_eq!(target(&mut panel, &mut e, layer), Some(2), "the edit plays");
         assert_eq!(e.live_values().get(layer, "target"), None, "released");
-        assert!(!panel.wants_frames(), "the one-shot's return is dropped");
-        panel.frame(&mut e, 10.0);
-        assert_eq!(target(&panel, layer), Some(2), "and does not come back");
+        assert!(
+            !StagePanel::wants_frames(&e),
+            "the one-shot's return is dropped"
+        );
+        step(&mut panel, &mut e, 10.0);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(2),
+            "and does not come back"
+        );
+        assert!(panel.launched.is_empty(), "the tab let go of it too");
 
         // Undo is a real edit too: the stored 0 plays again.
-        press(&mut panel, &mut e, layer, 0, 11.0);
-        panel.frame(&mut e, 11.0);
+        press(&mut e, layer, 3);
+        step(&mut panel, &mut e, 11.0);
+        step(&mut panel, &mut e, 11.05);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(3));
         e.undo().unwrap();
-        panel.frame(&mut e, 11.1);
-        assert_eq!(target(&panel, layer), Some(0));
+        step(&mut panel, &mut e, 11.1);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(0));
+        assert_eq!(e.live_values().get(layer, "target"), None, "released");
         assert_eq!(stored(&e, layer), json!(0));
     }
 
@@ -1180,15 +1190,39 @@ mod tests {
         };
         let (_, layer) = deck(&mut e);
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 3, 0.0);
-        panel.frame(&mut e, 0.1);
-        assert_eq!(target(&panel, layer), Some(3));
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.15);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(3));
         set_target(&mut e, layer, 0);
-        panel.frame(&mut e, 0.2);
+        step(&mut panel, &mut e, 0.2);
         assert_eq!(stored(&e, layer), json!(0));
-        assert_eq!(target(&panel, layer), Some(0), "the edit plays");
+        assert_eq!(target(&mut panel, &mut e, layer), Some(0), "the edit plays");
         assert_eq!(e.live_values().get(layer, "target"), None, "released");
+    }
+
+    /// The tab hears of a launch from the show's report. An edit of the
+    /// layer's `target` committed before it has (the frame of the press)
+    /// is not an edit after the launch: the launch plays on.
+    #[test]
+    fn an_edit_before_the_tab_hears_of_a_launch_does_not_end_it() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        set_target(&mut e, layer, 2);
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(stored(&e, layer), json!(2));
+        assert_eq!(target(&mut panel, &mut e, layer), Some(3));
+        // The next real edit ends it as usual.
+        set_target(&mut e, layer, 0);
+        step(&mut panel, &mut e, 0.3);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(0));
     }
 
     /// Undo straight after a save takes back the step that stored what
@@ -1201,9 +1235,10 @@ mod tests {
         let (_, layer) = deck(&mut e);
         let mut state = crate::project::ProjectState::untitled(e.network());
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 3, 0.0);
-        panel.frame(&mut e, 0.1);
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.15);
         let dir =
             std::env::temp_dir().join(format!("lsr-app-stage-undo-{}.lasair", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1212,23 +1247,35 @@ mod tests {
         panel.saved_in(state.store_step());
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(e.history().undo_label(), Some("Store mapped values"));
-        panel.frame(&mut e, 0.2);
+        step(&mut panel, &mut e, 0.2);
 
         assert!(e.undo().unwrap());
-        panel.frame(&mut e, 0.3);
+        step(&mut panel, &mut e, 0.3);
         assert_eq!(stored(&e, layer), json!(0), "the stored value went back");
-        assert_eq!(target(&panel, layer), Some(3), "the launch plays on");
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(3),
+            "the launch plays on"
+        );
         assert!(e.redo().unwrap());
-        panel.frame(&mut e, 0.4);
-        assert_eq!(target(&panel, layer), Some(3));
+        step(&mut panel, &mut e, 0.4);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(3));
 
         // An earlier, real edit of the layer undone after that is an edit.
         assert!(e.undo().unwrap());
-        panel.frame(&mut e, 0.5);
-        assert_eq!(target(&panel, layer), Some(3), "only Save's step so far");
+        step(&mut panel, &mut e, 0.5);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(3),
+            "only Save's step so far"
+        );
         set_target(&mut e, layer, 2);
-        panel.frame(&mut e, 0.6);
-        assert_eq!(target(&panel, layer), Some(2), "a real edit after it plays");
+        step(&mut panel, &mut e, 0.6);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(2),
+            "a real edit after it plays"
+        );
     }
 
     /// Loading a network forgets launches and pending returns: node IDs
@@ -1240,23 +1287,31 @@ mod tests {
         };
         let (_, layer) = deck(&mut e);
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 3, 0.0);
-        press(&mut panel, &mut e, layer, 1, 0.0);
-        panel.frame(&mut e, 0.1);
-        assert!(panel.wants_frames(), "a one-shot is out");
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        press(&mut e, layer, 1);
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.15);
+        assert!(StagePanel::wants_frames(&e), "a one-shot is out");
+        assert_eq!(panel.launched.len(), 1);
 
-        // The same network again, as a project with the same IDs would be.
+        // The same network again, as a project with the same IDs would be;
+        // a press still on its way was meant for the old one.
         let mut net = e.network().clone();
         net.apply(e.registry(), lsr_stage::set_target(layer, Some(1)))
             .unwrap();
+        press(&mut e, layer, 3);
         e.load(net).unwrap();
-        panel.frame(&mut e, 0.2);
-        assert!(!panel.wants_frames(), "no return is pending here");
+        assert!(!StagePanel::wants_frames(&e), "no return is pending here");
+        step(&mut panel, &mut e, 0.2);
         assert!(panel.launched.is_empty());
-        panel.frame(&mut e, 10.0);
+        step(&mut panel, &mut e, 10.0);
         assert_eq!(e.live_values().get(layer, "target"), None, "nothing fired");
-        assert_eq!(target(&panel, layer), Some(1), "the loaded project's clip");
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(1),
+            "the loaded project's clip"
+        );
         assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
     }
 
@@ -1271,11 +1326,15 @@ mod tests {
         set_target(&mut e, layer, -1);
         let mut state = crate::project::ProjectState::untitled(e.network());
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 0, 0.0);
-        press(&mut panel, &mut e, layer, 2, 0.0);
-        panel.frame(&mut e, 0.1);
-        assert_eq!(target(&panel, layer), Some(2), "the flash is held");
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 0);
+        press(&mut e, layer, 2);
+        step(&mut panel, &mut e, 0.1);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(2),
+            "the flash is held"
+        );
         let dir =
             std::env::temp_dir().join(format!("lsr-app-stage-flash-{}.lasair", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1285,38 +1344,53 @@ mod tests {
         panel.saved_in(state.store_step());
         assert!(!state.dirty(&e), "{:?}", state.message);
         assert_eq!(stored(&e, layer), json!(0), "the clip it returns to");
-        panel.frame(&mut e, 0.2);
-        assert_eq!(target(&panel, layer), Some(2), "the flash still plays");
-        let l = panel
-            .model
-            .as_ref()
-            .unwrap()
-            .1
-            .deck()
-            .unwrap()
-            .layer(layer)
-            .unwrap()
-            .clone();
-        let back = panel.launcher.release(&l, 2);
-        panel.launch(&mut e, back);
-        panel.frame(&mut e, 0.3);
-        assert_eq!(target(&panel, layer), Some(0), "released");
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(2),
+            "the flash still plays"
+        );
+        e.stage(StageCommand::Release { layer, slot: 2 });
+        step(&mut panel, &mut e, 0.3);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(0), "released");
         assert!(
             stored_values(&control, &panel, &e).is_empty(),
             "nothing new to store"
         );
 
         // A one-shot pending (two beats = one second here).
-        press(&mut panel, &mut e, layer, 1, 0.6);
-        panel.frame(&mut e, 0.3);
-        assert_eq!(target(&panel, layer), Some(1));
+        press(&mut e, layer, 1);
+        step(&mut panel, &mut e, 0.3);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(1));
         assert!(
             stored_values(&control, &panel, &e).is_empty(),
             "returns to the stored 0"
         );
-        panel.frame(&mut e, 1.4);
-        assert_eq!(target(&panel, layer), Some(0), "returned after its length");
+        step(&mut panel, &mut e, 1.2);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(1), "not yet");
+        step(&mut panel, &mut e, 1.4);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(0),
+            "returned after its length"
+        );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The show's Stage keeps time without the tab: a one-shot returns
+    /// though the tab's frames stop (the editor is busy, A78).
+    #[test]
+    fn a_one_shot_returns_without_the_tab() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        press(&mut e, layer, 1);
+        for f in 0..90 {
+            e.cook_frame_with(None, &[], f64::from(f) / 60.0).unwrap();
+        }
+        assert_eq!(e.live_values().get(layer, "target"), Some(&json!(0)));
+        assert!(!e.stage_report().busy);
     }
 
     /// The timeline's Follow-Stage sees a live launch and jumps to the cue
@@ -1342,18 +1416,19 @@ mod tests {
             }],
             ..TimelineDoc::default()
         };
-        let mut player = lsr_timeline::Player::new(doc, e.engine());
-        player.transport.play();
-        player.tick(e.engine_mut(), 0.0);
+        e.set_timeline(doc, true);
+        e.transport(crate::show::TransportCommand::Toggle);
         let mut panel = StagePanel::default();
-        panel.frame(&mut e, 0.0);
-        press(&mut panel, &mut e, layer, 2, 0.0);
-        player.tick(e.engine_mut(), 0.1);
-        assert_eq!(
-            player.timeline().current(),
-            Some(0),
-            "the Stage launched the cue"
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 2);
+        // The launch happens in this frame, the player sees it in the next.
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.2);
+        let timeline = e.timeline_report();
+        assert_eq!(timeline.current, Some(0), "the Stage launched the cue");
+        assert!(
+            timeline.transport.time() >= 8.0,
+            "the playhead jumped to it"
         );
-        assert!(player.transport.time() >= 8.0, "the playhead jumped to it");
     }
 }

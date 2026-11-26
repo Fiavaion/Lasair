@@ -35,6 +35,7 @@ mod settings_window;
 mod show;
 mod smoke;
 mod stage;
+mod stage_run;
 mod storage_panel;
 mod suggest;
 mod textport;

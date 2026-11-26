@@ -21,7 +21,7 @@ pub enum Command {
     Load(Network),
     /// The operator types changed (a project opened, a hot reload): the
     /// registry as it is now and the implementations registered since.
-    Operators(Registry, OpLibrary),
+    Operators(Box<(Registry, OpLibrary)>),
     ProjectDir(Option<PathBuf>),
     Resolution(u32, u32),
 }
@@ -69,7 +69,8 @@ impl Show {
                 // must not be read as the new ones'.
                 self.engine.report(&mut self.report.cook);
             }
-            Command::Operators(registry, library) => {
+            Command::Operators(operators) => {
+                let (registry, library) = *operators;
                 self.engine.extend(|r, l| {
                     *r = registry;
                     l.absorb(library);

@@ -213,8 +213,8 @@ impl Session {
         if self.sent_registry != self.registry.version() || !self.staged.is_empty() {
             self.sent_registry = self.registry.version();
             let library = std::mem::take(&mut self.staged);
-            self.show
-                .run(Command::Operators(self.registry.clone(), library));
+            let operators = Box::new((self.registry.clone(), library));
+            self.show.run(Command::Operators(operators));
         }
     }
 

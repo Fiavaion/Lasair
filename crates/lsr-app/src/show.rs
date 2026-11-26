@@ -84,8 +84,14 @@ pub enum TransportCommand {
 #[derive(Debug)]
 pub enum Event {
     /// A cue fired that sets parameters: its label and edits, for the
-    /// document to commit as one undo step.
-    CueEdit(String, Vec<Edit>),
+    /// document to commit as one undo step. `commands`: how many commands
+    /// the show had carried out when it fired, so the editor can tell a
+    /// cue of the project it has since replaced.
+    CueEdit {
+        commands: u64,
+        label: String,
+        edits: Vec<Edit>,
+    },
 }
 
 /// One cue as the player has it.
@@ -363,10 +369,13 @@ impl Show {
                 p.rebind(doc, &mut self.engine);
             }
             p.tick(&mut self.engine, time);
-            self.events.extend(
-                p.take_cue_edits()
-                    .map(|(label, edits)| Event::CueEdit(label, edits)),
-            );
+            let commands = self.commands;
+            self.events
+                .extend(p.take_cue_edits().map(|(label, edits)| Event::CueEdit {
+                    commands,
+                    label,
+                    edits,
+                }));
             // What cue conditions and the chased clock read cooks too.
             self.extra.extend_from_slice(p.watched());
         }

@@ -726,8 +726,11 @@ pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
         return Err(format!("{}: {e}", dir.display()));
     }
     // The new project's Script DATs and Python expressions wait for its own
-    // choice. Cleared only once it loaded (nothing cooks in between), so a
-    // project that does not open leaves the open one's list as it was.
+    // choice. Cleared only once the document took it, so a project that
+    // does not open leaves the open one's list as it was; and before the
+    // show hears of the load (commands go at the end of the editor's
+    // frame, `Session::run_frame`), so the new network never cooks with
+    // the old list.
     // The same goes for its approved file writes (PRD A75).
     lsr_py::allow::clear();
     lsr_core::writes::clear();

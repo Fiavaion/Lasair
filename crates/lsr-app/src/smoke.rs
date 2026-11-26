@@ -9,7 +9,10 @@
 //! `--block <ms>` proves PRD A78 with real windows: half way through, the
 //! editor's thread sleeps that long, and the report says how many pictures
 //! the show presented to the output windows meanwhile. With output windows
-//! open and none presented, the run fails.
+//! open, fewer than ten a second for each fails the run.
+//!
+//! A run also fails if the show's thread ends or makes no frame for
+//! [`STALL`], so a long run doubles as a soak of the show.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -23,6 +26,25 @@ const DEFAULT_FRAMES: u32 = 120;
 /// about one frame a second on WARP: 120 frames took 103, 107 and 120 s in
 /// three CI runs, so the limit leaves room for a slow one.
 const TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The show made no frame for this long: it is stuck.
+const STALL: Duration = Duration::from_secs(30);
+/// Pictures a second each output window must get while the editor is
+/// blocked: far below any display's rate, far above the one or two a
+/// show that waited for the editor would present after it.
+const BLOCKED_RATE: u64 = 10;
+
+/// The show as the editor sees it at a frame.
+#[derive(Debug, Clone, Copy)]
+pub struct ShowState {
+    /// Frames the show has made.
+    pub frames: u64,
+    /// Its thread ended.
+    pub stopped: bool,
+    /// Output windows open, and pictures presented to them so far.
+    pub windows: usize,
+    pub presents: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmokeArgs {
@@ -101,6 +123,8 @@ pub struct Smoke {
     blocked_at: Option<u64>,
     /// Pictures presented during the block.
     while_blocked: Option<u64>,
+    /// The show's frame count when it last moved, and when that was.
+    show_moved: (u64, Instant),
 }
 
 impl Smoke {
@@ -114,6 +138,7 @@ impl Smoke {
             shot: Arc::default(),
             blocked_at: None,
             while_blocked: None,
+            show_moved: (0, Instant::now()),
         }
     }
 
@@ -125,18 +150,32 @@ impl Smoke {
         TIMEOUT.max(frames) + Duration::from_millis(self.args.block.unwrap_or(0))
     }
 
-    /// Called once per frame, with the show's frame count, the number of
-    /// output windows open and the pictures the show has presented to them
-    /// so far.
-    pub fn tick(&mut self, ctx: &egui::Context, show_frames: u64, windows: usize, presents: u64) {
+    /// Called once per frame, with the show as it is now (`None` without a
+    /// GPU: there is no show).
+    pub fn tick(&mut self, ctx: &egui::Context, show: Option<ShowState>) {
         self.frame += 1;
         ctx.request_repaint();
+        let (windows, presents) = show.map_or((0, 0), |s| (s.windows, s.presents));
+        if let Some(show) = show {
+            if show.stopped {
+                fail("the show's thread ended");
+            }
+            if show.frames != self.show_moved.0 {
+                self.show_moved = (show.frames, Instant::now());
+            } else if self.show_moved.1.elapsed() > STALL {
+                fail(&format!("the show made no frame for {STALL:?}"));
+            }
+        }
         if let (Some(before), None) = (self.blocked_at, self.while_blocked) {
             // The first frame after the block: the show's report is new.
             let during = presents.saturating_sub(before);
             self.while_blocked = Some(during);
-            if windows > 0 && during == 0 {
-                fail("no picture reached an output window while the editor was blocked");
+            let wanted = windows as u64 * self.args.block.unwrap_or(0) * BLOCKED_RATE / 1000;
+            if during < wanted {
+                fail(&format!(
+                    "{during} pictures reached the output windows while the editor was \
+                     blocked; a show that keeps running presents at least {wanted}"
+                ));
             }
         }
         if let Some(ms) = self.args.block
@@ -145,6 +184,8 @@ impl Smoke {
         {
             self.blocked_at = Some(presents);
             std::thread::sleep(Duration::from_millis(ms));
+            // The show had no editor frame to tell it apart from stuck.
+            self.show_moved.1 = Instant::now();
         }
         if self.frame == 2 {
             use std::io::Write as _;
@@ -180,7 +221,7 @@ impl Smoke {
                     "frames": self.frame,
                     "elapsed_ms": self.started.elapsed().as_millis() as u64,
                     "screenshot_size": image.size,
-                    "show_frames": show_frames,
+                    "show_frames": show.map(|s| s.frames),
                     "output_windows": windows,
                     "presents": presents,
                     "blocked_ms": self.args.block,

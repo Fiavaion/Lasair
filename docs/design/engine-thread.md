@@ -411,6 +411,38 @@ Then, each slice leaving the tree green:
     window would stop the show's thread there; the heartbeat would then stop too. The
     spike example is deleted.
 
+- **Review, 26 November 2026.** One fresh-context review of the whole phase, findings
+  fixed in one pass. No blocker; one high, six medium, eight low.
+  - *High, fixed.* The heartbeat's new "is the show alive" check asked when the editor
+    last took a report, which measures the editor's own frames: a covered editor with two
+    seconds between frames would have stopped the beats of a healthy show and had
+    `lasair run` restart it. The show's thread now counts its frames in a counter the
+    editor reads directly, and the editor still asks for a frame twice a second when the
+    show is not alive, so it notices when it is again.
+  - *Medium, fixed.* (1) Commands of one editor frame reached the show one by one, so a
+    show frame could cook a newly loaded project with the old project's timeline and
+    mappings still in place. The session now keeps a frame's commands and sends them
+    together from `run_frame`; a cue that fired before a load is dropped by the editor
+    (its event carries the show's command count), and a save stores no mapped values
+    while the report is about the project before. (2) After a load, a node that shared
+    its ID with a node of the old project showed that node's cook timing until it
+    cooked; the report now prunes timings by the scheduler's own list (a test fails
+    without it). (3) The `--block` smoke check passed if a single picture was
+    presented; it now wants ten a second for each window. (4) A smoke run passed with
+    the show's thread dead; it now fails if the thread ends or makes no frame for 30
+    seconds. (5) `docs/outputs.md` said the other outputs never wait and that the first
+    Window node paces; corrected to what is built.
+  - *Low, fixed.* A refused resend of the whole document is not repeated every frame;
+    quitting wakes an idle show instead of waiting out its sleep; a misplaced doc
+    comment; `docs/run.md`; wider bounds in the two-second test for a software GPU.
+  - *Left as it is.* The test of the idle show does not prove that a hub (a control
+    arriving, a window message) wakes the show, only that an editor frame does; the hub
+    paths need a device or a window. After a load, a window stays open for the frames it
+    takes the main thread to close it and shows the new project's node of the same ID.
+    After a panic of the show's thread, closed output windows are hidden but not
+    dropped. No allocation test covers a whole show frame, the presenter or the rotating
+    reports (the parts are tested one by one).
+
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
 compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows

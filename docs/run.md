@@ -43,10 +43,11 @@ write. The supervisor polls the file and treats any change of its content as a b
 clock is compared. A frozen UI thread stops the beats; the render thread never waits on the
 disk (CLAUDE.md rule 1). An idle show still draws twice a second, so it keeps beating.
 
-The show (the cook and the output windows) runs on a thread of its own (PRD A78). The UI
-thread counts a frame only while that thread is alive and has reported within the last two
-seconds, so a show that has stopped or is stuck in a cook stops the beats too, although the
-editor still draws.
+The show (the cook and the output windows) runs on a thread of its own (PRD A78) and counts
+its own frames. The UI thread counts one of its frames as a beat only while the show's
+thread is alive and its count has moved within the last two seconds (an idle show still
+makes four frames a second), so a show that has stopped or is stuck in a cook stops the
+beats too, although the editor still draws.
 
 Not covered: a hang inside a worker (the UI keeps drawing and beating) and a window the system
 has stopped drawing (a minimised or covered window can pause repaints; kiosk mode is full

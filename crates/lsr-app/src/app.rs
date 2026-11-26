@@ -452,8 +452,8 @@ impl eframe::App for LasairApp {
         self.frame_stats.tick(now, animating);
         // A show that died or is stuck no longer beats: the supervisor
         // restarts it, as it does a frozen editor.
-        let engine = self.panels.engine.as_ref();
-        let stopped = engine.is_some_and(Session::show_stopped);
+        let engine = self.panels.engine.as_mut();
+        let stopped = engine.as_ref().is_some_and(|e| e.show_stopped());
         let alive = engine.is_none_or(Session::show_alive);
         if stopped {
             self.panels.patch.status(
@@ -461,9 +461,12 @@ impl eframe::App for LasairApp {
                     .to_owned(),
             );
         }
-        if let Some(hb) = self.shell.heartbeat.as_ref().filter(|_| alive) {
-            hb.tick();
-            // An idle show still draws, so it keeps beating.
+        if let Some(hb) = &self.shell.heartbeat {
+            if alive {
+                hb.tick();
+            }
+            // An idle show still draws, so it keeps beating; and a show
+            // that was not alive is looked at again.
             ui.ctx()
                 .request_repaint_after(crate::heartbeat::Heartbeat::IDLE_WAKE);
         }
@@ -733,15 +736,16 @@ impl eframe::App for LasairApp {
             ui.ctx().request_repaint();
         }
         if let Some(smoke) = &mut self.smoke {
-            let outputs = self.panels.engine.as_ref().map(Session::outputs_report);
-            let windows = outputs.map_or(0, |o| o.windows.len());
-            let frames = self.panels.engine.as_ref().map_or(0, Session::frame);
-            smoke.tick(
-                ui.ctx(),
-                frames,
-                windows,
-                outputs.map_or(0, |o| o.presents()),
-            );
+            let show = self.panels.engine.as_ref().map(|e| {
+                let outputs = e.outputs_report();
+                crate::smoke::ShowState {
+                    frames: e.frame(),
+                    stopped: e.show_stopped(),
+                    windows: outputs.windows.len(),
+                    presents: outputs.presents(),
+                }
+            });
+            smoke.tick(ui.ctx(), show);
         }
     }
 }

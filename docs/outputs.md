@@ -88,11 +88,13 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).
 - **Frame rate.** The show cooks and presents on a thread of its own (PRD A78), so an
-  output keeps moving while the editor is busy: a menu held open, a file dialog, a window
-  being dragged, an editor window covered by a fullscreen output. The first enabled output
-  sets the pace: the show makes one frame for each refresh of that output's display. The
-  other outputs are given the same frames without waiting for their displays, so an output
-  on a slower display skips frames and one on a faster display repeats them. Put the
-  display that matters most first (the first Window node in the project that is enabled).
-  With no output open the show runs at the main display's rate.
+  output keeps moving while the editor is busy: a menu held open, a file dialog, an editor
+  window covered by a fullscreen output. One output sets the pace: the show makes one frame
+  for each refresh of that output's display. It is the output whose window opened first;
+  when a project opens, that is the first enabled Window node in the project. Turning an
+  output off and on again puts it last. The other outputs are given the same frames: one on
+  a slower display takes the newest without holding the show up and so skips frames, one on
+  a display as fast or faster shows every frame (and repeats some, on a faster display).
+  Open the output that matters most first. With no output open the show runs at the main
+  display's rate.
 - An output window takes no keyboard or mouse input; closing it turns the node's Enabled off.

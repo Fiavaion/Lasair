@@ -598,7 +598,7 @@ fn target_label(engine: Option<&Session>, t: &Target) -> String {
 /// mapping has written, and live values from the timeline or OSCQuery,
 /// are left alone.
 pub fn stored_values(engine: &Session) -> Vec<Edit> {
-    let written = &engine.control_report().written;
+    let written = engine.control_written();
     store_edits(engine, written.iter().map(|(t, y)| (t, *y)))
 }
 

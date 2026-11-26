@@ -88,9 +88,12 @@ pub struct Session {
     cooked_seen: u64,
     /// What is read while the show's report is about another network.
     blank: ShowReport,
-    /// When a show on its own thread last had a new report
-    /// ([`Self::show_alive`]).
-    heard: std::time::Instant,
+    /// The show's frame count when [`Self::show_alive`] last saw it move,
+    /// and when that was.
+    beat: (u64, std::time::Instant),
+    /// The document revision at which the whole document was last resent
+    /// ([`Self::resync`]).
+    resent: Option<u64>,
     link: Link,
 }
 
@@ -117,7 +120,8 @@ impl Session {
             view: (None, Vec::new()),
             cooked_seen: 0,
             blank: ShowReport::default(),
-            heard: std::time::Instant::now(),
+            beat: (0, std::time::Instant::now()),
+            resent: None,
             link: Link::Inline(Box::new(Show::new(engine))),
         }
     }
@@ -158,15 +162,24 @@ impl Session {
         }
     }
 
-    /// Whether the show still makes frames: its thread runs and a report
-    /// came from it lately (an idle show makes one every
+    /// Whether the show still makes frames: its thread runs and its frame
+    /// count moved since this was last asked, or stood still for less
+    /// than two seconds (an idle show makes a frame every
     /// [`crate::show_thread::IDLE`]). A show stuck in a cook is not alive,
-    /// and the heartbeat stops for it as for a frozen editor (FR-H2).
-    pub fn show_alive(&self) -> bool {
-        const LATELY: std::time::Duration = std::time::Duration::from_secs(2);
+    /// and the heartbeat stops for it as for a frozen editor (FR-H2). The
+    /// count is the show's own, so an editor that was itself held up for
+    /// seconds still finds a healthy show alive.
+    pub fn show_alive(&mut self) -> bool {
+        const STILL: std::time::Duration = std::time::Duration::from_secs(2);
         match &self.link {
             Link::Inline(_) => true,
-            Link::Thread(remote) => !remote.stopped() && self.heard.elapsed() < LATELY,
+            Link::Thread(remote) => {
+                let beats = remote.beats();
+                if beats != self.beat.0 {
+                    self.beat = (beats, std::time::Instant::now());
+                }
+                !remote.stopped() && self.beat.1.elapsed() < STILL
+            }
         }
     }
 
@@ -336,7 +349,13 @@ impl Session {
     /// sides apply the same edits to the same network). The document is
     /// the truth: send all of it, once.
     fn resync(&mut self) {
-        if self.raw_report().lost_step && self.done(self.load_sent) {
+        // Once for each state of the document: if the engine refuses the
+        // whole network too, sending it again changes nothing.
+        if self.raw_report().lost_step
+            && self.done(self.load_sent)
+            && self.resent != Some(self.doc.revision)
+        {
+            self.resent = Some(self.doc.revision);
             self.load_sent = self.send(Command::Load(self.doc.net.clone()));
         }
     }
@@ -430,10 +449,20 @@ impl Session {
     /// The label and edits of each cue that fired and sets parameters,
     /// oldest first, for the caller to commit: one undo step each.
     pub fn take_cue_edits(&mut self) -> Vec<(String, Vec<Edit>)> {
-        let edits = |Event::CueEdit(label, edits)| (label, edits);
+        // A cue that fired before the show loaded the network the document
+        // has now belongs to the project before: its edits name that
+        // project's nodes.
+        let loaded = self.load_sent;
+        let edits = |e| match e {
+            Event::CueEdit {
+                commands,
+                label,
+                edits,
+            } => (commands >= loaded).then_some((label, edits)),
+        };
         match &mut self.link {
-            Link::Inline(show) => show.take_events().map(edits).collect(),
-            Link::Thread(remote) => remote.take_events().map(edits).collect(),
+            Link::Inline(show) => show.take_events().filter_map(edits).collect(),
+            Link::Thread(remote) => remote.take_events().filter_map(edits).collect(),
         }
     }
 
@@ -508,6 +537,12 @@ impl Session {
         &self.raw_report().control
     }
 
+    /// What the mappings last wrote, for a save to store: nothing while
+    /// the show's report is still about the project before.
+    pub fn control_written(&self) -> &[(lsr_format::mappings::Target, f64)] {
+        &self.show_report().control.written
+    }
+
     /// Whether the show has yet to carry out something sent to it: it
     /// needs a frame.
     pub fn waiting(&self) -> bool {
@@ -549,9 +584,9 @@ impl Session {
         match &mut self.link {
             Link::Inline(show) => show.frame(time),
             Link::Thread(remote) => {
-                if remote.refresh() {
-                    self.heard = std::time::Instant::now();
-                }
+                // Everything sent since the last frame goes together.
+                remote.flush();
+                remote.refresh();
                 // An editor frame is input (it publishes the pointer and
                 // the keys): a show that is asleep takes a frame too.
                 remote.wake();
@@ -918,6 +953,50 @@ mod tests {
         assert_eq!(s.sent, sent, "and only once");
     }
 
+    /// A cue that fired in the show just before another project was
+    /// loaded names the old project's nodes: its edits are not committed
+    /// to the new document.
+    #[test]
+    fn a_cue_of_the_project_before_is_dropped() {
+        use lsr_format::timeline::{Cue, CueAction, TimelineDoc};
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        let level = s.alloc_id();
+        let node = Node::new(level, "img.level", "level1");
+        s.edit("add", [Edit::AddNode { node }]).unwrap();
+        let doc = TimelineDoc {
+            length: 10.0,
+            cues: vec![Cue {
+                id: 1,
+                name: "Dim".into(),
+                t: Some(0.0),
+                when: None,
+                actions: vec![CueAction::Set {
+                    node: level,
+                    param: "brightness".into(),
+                    value: serde_json::json!(0.25),
+                }],
+            }],
+            ..TimelineDoc::default()
+        };
+        let fire = |s: &mut Session, time: f64| {
+            s.set_timeline(doc.clone(), true);
+            s.transport(TransportCommand::Toggle);
+            s.cook_frame_with(None, &[], time).unwrap();
+            assert!(s.timeline_report().cues[0].fired);
+        };
+        fire(&mut s, 0.0);
+        assert_eq!(s.take_cue_edits().len(), 1, "the cue of the open project");
+        fire(&mut s, 1.0);
+        let mut net = Network::default();
+        let other = net.alloc_id();
+        let node = Node::new(other, "img.level", "b");
+        net.apply(s.registry(), Edit::AddNode { node }).unwrap();
+        s.load(net).unwrap();
+        assert!(s.take_cue_edits().is_empty(), "fired before the load");
+    }
+
     #[test]
     fn a_load_starts_both_sides_afresh() {
         let Some(mut s) = crate::project::tests::engine() else {
@@ -944,11 +1023,16 @@ mod tests {
         )
         .unwrap();
         s.load(net).unwrap();
+        assert_eq!(id, other, "the new node has the old one's ID");
         // Until the show has loaded it, its report is about the old
         // network, whose nodes may share IDs with the new one's.
         assert!(s.waiting());
         assert!(s.stat(id).is_none() && s.stat(other).is_none());
         assert_eq!(s.frame(), 0, "a blank report");
+        // Loaded but not cooked yet: not the old node's timing.
+        s.cook_frame_with(None, &[], 0.05).unwrap();
+        assert!(!s.waiting());
+        assert!(s.stat(other).is_none(), "the old node's cook");
         s.cook_frame_with(Some(other), &[], 0.1).unwrap();
         assert!(!s.waiting());
         assert!(s.stat(other).is_some(), "the new network's results");

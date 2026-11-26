@@ -2950,7 +2950,9 @@ impl Engine {
             let net = &self.net;
             out.errors.retain(|id, _| net.node(*id).is_some());
             out.status.retain(|id, _| net.node(*id).is_some());
-            out.stats.retain(|id, _| net.node(*id).is_some());
+            // By the scheduler's own list, not by ID: after a load the
+            // new network's nodes share IDs with the old one's.
+            out.stats.retain(|id, _| self.scheduler.stat(*id).is_some());
             out.sig.retain(|id, _| self.sig.contains_key(id));
             out.dat.retain(|id, _| self.dat.contains_key(id));
         }

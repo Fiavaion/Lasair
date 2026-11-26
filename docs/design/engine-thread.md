@@ -1,7 +1,8 @@
 # The engine on its own thread (PRD A78)
 
-**Status:** draft for Mark's approval, 2026-11-14. Nothing here is built. Written for audit
-Phase C (`docs/audit-2026-11-14.md`, findings R3, R4, R7).
+**Status:** approved by Mark on 2026-11-26 with the four recommended options under
+"Decisions"; the build is in progress. Written for audit Phase C
+(`docs/audit-2026-11-14.md`, findings R3, R4, R7).
 **Covers:** what runs where, what crosses between the two threads, how undo, the agent's
 staged edits and the viewer keep working, the order to build it in, and four decisions that
 are Mark's.
@@ -167,6 +168,34 @@ Two spikes first, each a day or less, because the design depends on them:
    on macOS and on Windows. If this fails, output windows stay in egui and the phase delivers
    less (see decision 2).
 2. **`Engine: Send`.** A compile-time assertion, and a fix for whatever fails it.
+
+### Spike results, 26 November 2026
+
+Both ran on the Mac (Apple silicon, 120 Hz built-in display). Neither has run on Windows.
+
+1. **Surfaces beside eframe: works.** `crates/lsr-app/examples/spike_output_surface.rs` wraps
+   eframe's handler, opens one plain window, makes its surface on the main thread from
+   eframe's GPU instance and device, and presents it from a second thread.
+   - With the editor thread asleep for five seconds the output presented 595 frames at a
+     mean of 8.40 ms (p99 9.16 ms, one frame of 35.6 ms); with the editor running, 8.30 ms.
+     Two screenshots taken 1.2 s apart during the sleep show different colours in the
+     output window, so the compositor shows the frames and does not just accept them.
+   - **The covered-editor stall is reproduced.** With the output window placed over the
+     editor (`SPIKE_COVER=1`), the editor's `ui` ran 6 times in 12 seconds while the output
+     kept 8.33 ms. Lasair cooks inside `ui`, so this is the mechanism behind R4. It was
+     seen in the spike, not yet in Lasair itself.
+   - A new window reports `Occluded` for its first few frames. The show thread must treat
+     that as "no picture wanted" and keep its beat by timer, not reconfigure.
+   - `Surface::configure` waits for the shared device to go idle and can time out
+     ("Failed to wait for GPU to come idle") when called repeatedly while the editor is
+     also presenting. Configure only when the size really changes, and catch the error in
+     an error scope: wgpu's default is to panic.
+   - Not tried: a window drag by hand, a second display, fullscreen, Windows. To try it on
+     Windows: `cargo run -p lsr-app --example spike_output_surface`; it prints the frame
+     times and ends by itself after 9 to 12 seconds. The example is deleted when slice 5
+     replaces it.
+2. **`Engine: Send`: already true.** A compile-time assertion at the end of
+   `crates/lsr-gpu/src/engine.rs` keeps it so.
 
 Then, each slice leaving the tree green:
 

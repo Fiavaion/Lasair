@@ -3299,3 +3299,9 @@ mod tests {
         assert_eq!(c, Channels::single(&["x"], &[9.0]));
     }
 }
+
+// The app runs the engine on its own thread (PRD A78): it must stay `Send`.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Engine>();
+};

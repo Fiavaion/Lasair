@@ -2477,6 +2477,7 @@ dependencies = [
  "serde_json",
  "toml_edit",
  "wgpu",
+ "winit",
  "winresource",
 ]
 

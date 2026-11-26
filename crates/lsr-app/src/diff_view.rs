@@ -18,10 +18,6 @@ use crate::canvas::{self, View};
 use crate::merge::Side;
 use crate::patch::{HEADER, NODE_W};
 
-const ADDED: Color32 = Color32::from_rgb(60, 170, 90);
-const REMOVED: Color32 = Color32::from_rgb(220, 70, 70);
-const CHANGED: Color32 = Color32::from_rgb(235, 165, 40);
-
 /// How a node is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -214,7 +210,10 @@ impl DiffView {
         });
         if let Some((msg, error)) = &self.status {
             if *error {
-                ui.colored_label(REMOVED, format!("Error: {msg}"));
+                ui.colored_label(
+                    crate::theme::Theme::of(ui).views.diff_removed,
+                    format!("Error: {msg}"),
+                );
             } else {
                 ui.label(msg.as_str());
             }
@@ -230,12 +229,13 @@ impl DiffView {
 /// and the selected node's changes. Shared with the Assistant's review.
 pub(crate) fn compared_ui(ui: &mut Ui, c: &mut Compared, view: &mut View, fitted: &mut bool) {
     ui.weak(&c.label);
+    let theme = crate::theme::Theme::of(ui);
     ui.horizontal_wrapped(|ui| {
         for (mark, colour, text) in [
-            (Mark::Added, ADDED, "added"),
-            (Mark::Removed, REMOVED, "removed"),
-            (Mark::Changed, CHANGED, "changed"),
-            (Mark::Moved, CHANGED, "moved"),
+            (Mark::Added, theme.views.diff_added, "added"),
+            (Mark::Removed, theme.views.diff_removed, "removed"),
+            (Mark::Changed, theme.views.diff_changed, "changed"),
+            (Mark::Moved, theme.views.diff_changed, "moved"),
         ] {
             ui.label(RichText::new(format!("{}{text}", mark.sign())).color(colour));
         }
@@ -254,12 +254,12 @@ fn side_label(s: &Side) -> String {
     }
 }
 
-fn colour(mark: Mark) -> Color32 {
+fn colour(theme: &crate::theme::Theme, mark: Mark) -> Color32 {
     match mark {
-        Mark::Same => Color32::from_gray(140),
-        Mark::Added => ADDED,
-        Mark::Removed => REMOVED,
-        Mark::Changed | Mark::Moved => CHANGED,
+        Mark::Same => theme.views.diff_same,
+        Mark::Added => theme.views.diff_added,
+        Mark::Removed => theme.views.diff_removed,
+        Mark::Changed | Mark::Moved => theme.views.diff_changed,
     }
 }
 
@@ -300,7 +300,10 @@ fn canvas_ui(ui: &mut Ui, c: &mut Compared, view: &mut View, fitted: &mut bool) 
             screen(w.from.node).right_center(),
             screen(w.to.node).left_center(),
         );
-        painter.line_segment([a, b], Stroke::new(1.5, Color32::from_gray(150)));
+        painter.line_segment(
+            [a, b],
+            Stroke::new(1.5, crate::theme::Theme::of(ui).views.diff_line),
+        );
     }
     for w in c.old.wires().filter(|w| !new_wires.contains(w)) {
         let (a, b) = (
@@ -309,7 +312,7 @@ fn canvas_ui(ui: &mut Ui, c: &mut Compared, view: &mut View, fitted: &mut bool) 
         );
         painter.extend(Shape::dashed_line(
             &[a, b],
-            Stroke::new(1.5, REMOVED),
+            Stroke::new(1.5, crate::theme::Theme::of(ui).views.diff_removed),
             6.0,
             4.0,
         ));
@@ -317,7 +320,7 @@ fn canvas_ui(ui: &mut Ui, c: &mut Compared, view: &mut View, fitted: &mut bool) 
     let mut hit = None;
     for (&id, &mark) in &marks {
         let r = screen(id);
-        let col = colour(mark);
+        let col = colour(crate::theme::Theme::of(ui), mark);
         let fill = match mark {
             Mark::Removed => ui.visuals().window_fill.gamma_multiply(0.4),
             _ => ui.visuals().window_fill,
@@ -400,7 +403,7 @@ fn change_list(ui: &mut Ui, c: &mut Compared) {
                         d.name,
                         d.type_id
                     ))
-                    .color(colour(mark));
+                    .color(colour(crate::theme::Theme::of(ui), mark));
                     let main = net.id == lsr_format::MAIN;
                     if ui
                         .selectable_label(main && c.selected == Some(d.id), text)

@@ -44,6 +44,9 @@ pub struct UiSettings {
     /// The Mappings window's OSC input and OSCQuery listen on 127.0.0.1
     /// ("this computer only") instead of every network interface.
     pub osc_local: bool,
+    /// A stepped mouse wheel pans the canvases instead of zooming them: for
+    /// touchpads that report wheel steps (most on Windows).
+    pub wheel_pans: bool,
     /// The main window as last left; `None` opens it at the default size.
     pub window: Option<WindowGeometry>,
     /// The dock as last left; `None` is the default layout.
@@ -87,6 +90,7 @@ impl Default for UiSettings {
             ai_assist: None,
             recent: Vec::new(),
             osc_local: false,
+            wheel_pans: false,
             window: None,
             dock: None,
             path: None,
@@ -180,6 +184,9 @@ impl UiSettings {
                 if let Some(v) = doc.get("osc_local").and_then(|v| v.as_bool()) {
                     s.osc_local = v;
                 }
+                if let Some(v) = doc.get("wheel_pans").and_then(|v| v.as_bool()) {
+                    s.wheel_pans = v;
+                }
                 let recent = doc.get("recent").and_then(|v| v.as_array());
                 for dir in recent.into_iter().flatten().filter_map(|v| v.as_str()) {
                     let dir = PathBuf::from(dir);
@@ -214,6 +221,7 @@ impl UiSettings {
         doc["scale"] = value(f64::from((self.scale * 100.0).round() / 100.0));
         doc["wire_labels"] = value(self.wire_labels);
         doc["osc_local"] = value(self.osc_local);
+        doc["wheel_pans"] = value(self.wheel_pans);
         if let Some(on) = self.ai_assist {
             doc["ai_assist"] = value(on);
         }
@@ -363,6 +371,7 @@ mod tests {
         assert!(!s.osc_local, "every interface by default");
         s.wire_labels = true;
         s.osc_local = true;
+        s.wheel_pans = true;
         assert!(s.follow_zoom(1.5));
         assert!(!s.follow_zoom(1.5), "unchanged zoom is not saved again");
         // The write runs on a thread.
@@ -376,6 +385,7 @@ mod tests {
         assert_eq!(back.scale, 1.5);
         assert!(back.wire_labels);
         assert!(back.osc_local);
+        assert!(back.wheel_pans);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -468,6 +478,7 @@ mod tests {
         s.scale = 1.25;
         s.wire_labels = true;
         s.osc_local = true;
+        s.wheel_pans = true;
         s.ai_assist = Some(false);
         s.recent = vec![std::env::temp_dir().join("a.lasair")];
         s.window = Some(window);

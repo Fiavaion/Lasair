@@ -276,7 +276,16 @@ impl LasairApp {
             // Storage section too (closed by default), so CI proves they
             // render over a live engine.
             dock.open(Area::Left, Tab::Assistant);
-            ai_hosts.show_storage();
+            match smoke.as_ref().and_then(|s| s.tab.as_deref()) {
+                // A screenshot of one tab, with no window over it.
+                Some(name) => {
+                    if !dock.focus(|t| crate::layout::tab_id(t) == name) {
+                        eprintln!("error: --tab {name}: no open tab has that id");
+                        std::process::exit(2);
+                    }
+                }
+                None => ai_hosts.show_storage(),
+            }
         }
         Self {
             shell,
@@ -555,7 +564,7 @@ impl eframe::App for LasairApp {
                             let short: String = msg.chars().take(80).collect();
                             ui.separator();
                             let label = if error {
-                                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), short)
+                                ui.colored_label(crate::theme::Theme::of(ui).error_text, short)
                             } else {
                                 ui.weak(short)
                             };
@@ -573,7 +582,7 @@ impl eframe::App for LasairApp {
                             ui.separator();
                             if ui
                                 .colored_label(
-                                    egui::Color32::from_rgb(230, 80, 80),
+                                    crate::theme::Theme::of(ui).error_text,
                                     format!("GPU error: {short}"),
                                 )
                                 .on_hover_text(format!("{e}\n\nClick to dismiss."))
@@ -591,6 +600,7 @@ impl eframe::App for LasairApp {
         }
         self.panels.image_rect = None;
         self.panels.patch.wire_labels = self.settings.wire_labels;
+        crate::canvas::set_wheel_pans(ui.ctx(), self.settings.wheel_pans);
         if self.shell.kiosk {
             egui::CentralPanel::default().show(ui, |ui| self.panels.viewer_ui(ui));
         } else {
@@ -1050,7 +1060,7 @@ impl LasairApp {
             if note {
                 ui.add_space(4.0);
                 ui.colored_label(
-                    egui::Color32::from_rgb(230, 160, 60),
+                    crate::theme::Theme::of(ui).warning_text,
                     "The ops/ files changed while this was open. Check them, then choose again.",
                 );
             }
@@ -1625,7 +1635,7 @@ impl Panels {
             ui.strong(name);
             ui.weak(format!("{w}×{h} {format:?}"));
             if let Some(e) = engine.error(viewed) {
-                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e);
+                ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
             }
         });
         ui.horizontal(|ui| {

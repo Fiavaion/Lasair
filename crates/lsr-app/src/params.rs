@@ -47,7 +47,7 @@ pub fn ui(
     });
     ui.label(&schema.summary);
     if let Some(e) = engine.error(node) {
-        ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e);
+        ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
         if e.contains(lsr_core::expr::PYTHON_NOT_ALLOWED) {
             ui.weak(
                 "This Python expression came with the project, a paste, a merge or an agent and \
@@ -70,6 +70,13 @@ pub fn ui(
 
     let mut error = None;
     let mut active = false;
+    // Whether this panel has a gesture open in the undo history. Only then
+    // does it seal the history: sealing on every idle frame would cut a
+    // drag in another view (a Stage crossfader, a warp point) into one
+    // undo step per frame.
+    let open_id = egui::Id::unique("lsr-params-open-gesture");
+    let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    let was_open = open;
     egui::Grid::new(("lsr-params", node.0))
         .num_columns(4)
         .striped(true)
@@ -235,7 +242,9 @@ pub fn ui(
                     let ours = typed_items(engine, node, &p.name)
                         .iter()
                         .all(lsr_py::allow::allows);
-                    match engine.edit_coalesced(&label, &key, [edit]) {
+                    let result = engine.edit_coalesced(&label, &key, [edit]);
+                    open |= result.is_ok();
+                    match result {
                         Ok(()) if ours => {
                             lsr_py::allow::allow(typed_items(engine, node, &p.name));
                         }
@@ -248,8 +257,12 @@ pub fn ui(
     if schema.params.is_empty() {
         ui.weak("No parameters.");
     }
-    if !active {
+    if !active && open {
         engine.seal_history();
+        open = false;
+    }
+    if open != was_open {
+        ui.data_mut(|d| d.insert_temp(open_id, open));
     }
     error
 }
@@ -572,5 +585,53 @@ fn widget(ui: &mut Ui, p: &ParamSchema, v: &Value) -> (Option<Value>, bool) {
                 (commit.then(|| json!(s)), false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lsr_core::graph::Node;
+
+    use super::*;
+
+    /// A drag in another view (here the Stage's crossfader) stays one undo
+    /// step while the Parameters panel shows a node and nothing in it is
+    /// being edited.
+    #[test]
+    fn an_idle_panel_does_not_cut_another_views_gesture() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let mixer = e.alloc_id();
+        e.edit(
+            "add",
+            [Edit::AddNode {
+                node: Node::new(mixer, "img.mixer", "deck"),
+            }],
+        )
+        .unwrap();
+        let mut control = crate::mappings::Control::new(false);
+        let ctx = egui::Context::default();
+        let key = format!("{mixer}:crossfader");
+        for step in 1..=5 {
+            let edit = Edit::SetParam {
+                node: mixer,
+                param: "crossfader".into(),
+                value: Some(Param::constant(json!(f64::from(step) / 10.0))),
+            };
+            e.edit_coalesced("deck.crossfader", &key, [edit]).unwrap();
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(super::ui(ui, &mut e, mixer, &mut control), None);
+            })
+            .textures_delta
+            .clear();
+        }
+        assert_eq!(e.history().undo_label(), Some("deck.crossfader"));
+        assert!(e.undo().unwrap());
+        assert_eq!(
+            e.history().undo_label(),
+            Some("add"),
+            "the drag was one step"
+        );
     }
 }

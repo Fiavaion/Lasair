@@ -21,15 +21,19 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 pub struct SmokeArgs {
     pub frames: u32,
     pub screenshot: Option<PathBuf>,
+    /// Bring this tab (by its layout id, such as `stage`) to the front and
+    /// leave the AI Hosts window closed, so a screenshot shows the tab.
+    pub tab: Option<String>,
 }
 
 impl SmokeArgs {
-    /// Parses `--smoke [frames]` and `--screenshot <path>`; `None` when
+    /// Parses `--smoke [frames]`, `--screenshot <path>` and `--tab <id>`; `None` when
     /// `--smoke` is absent.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
         let mut args = args.into_iter().peekable();
         let mut smoke = None;
         let mut screenshot = None;
+        let mut tab = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--smoke" => {
@@ -49,13 +53,21 @@ impl SmokeArgs {
                     let path = args.next().ok_or("--screenshot needs a path")?;
                     screenshot = Some(PathBuf::from(path));
                 }
+                "--tab" => tab = Some(args.next().ok_or("--tab needs a tab id")?),
                 other => return Err(format!("unknown argument `{other}`")),
             }
         }
         if screenshot.is_some() && smoke.is_none() {
             return Err("--screenshot is only valid with --smoke".into());
         }
-        Ok(smoke.map(|frames| SmokeArgs { frames, screenshot }))
+        if tab.is_some() && smoke.is_none() {
+            return Err("--tab is only valid with --smoke".into());
+        }
+        Ok(smoke.map(|frames| SmokeArgs {
+            frames,
+            screenshot,
+            tab,
+        }))
     }
 }
 
@@ -151,22 +163,29 @@ mod tests {
             parse(&["--smoke"]),
             Ok(Some(SmokeArgs {
                 frames: DEFAULT_FRAMES,
-                screenshot: None
+                screenshot: None,
+                tab: None,
             }))
         );
         assert_eq!(
             parse(&["--smoke", "30", "--screenshot", "a.png"]),
             Ok(Some(SmokeArgs {
                 frames: 30,
-                screenshot: Some("a.png".into())
+                screenshot: Some("a.png".into()),
+                tab: None,
             }))
         );
         assert_eq!(
             parse(&["--screenshot", "a.png", "--smoke"]),
             Ok(Some(SmokeArgs {
                 frames: DEFAULT_FRAMES,
-                screenshot: Some("a.png".into())
+                screenshot: Some("a.png".into()),
+                tab: None,
             }))
+        );
+        assert_eq!(
+            parse(&["--smoke", "--tab", "stage"]).unwrap().unwrap().tab,
+            Some("stage".into())
         );
     }
 
@@ -176,5 +195,7 @@ mod tests {
         assert!(parse(&["--screenshot"]).is_err());
         assert!(parse(&["--screenshot", "a.png"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
+        assert!(parse(&["--tab", "stage"]).is_err());
+        assert!(parse(&["--smoke", "--tab"]).is_err());
     }
 }

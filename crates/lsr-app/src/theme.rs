@@ -14,7 +14,6 @@ use lsr_core::registry::{OpFamily, WireType};
 /// Colours of the views other files paint. They are named here so the
 /// whole app reads one theme; the views move to them after the Phase F
 /// merge (until then they are not read).
-#[allow(dead_code, reason = "read by other views after the Phase F merge")]
 #[derive(Debug, Clone, Copy)]
 pub struct ViewColours {
     /// Channel plot lines (`channels.rs`), in order.
@@ -61,8 +60,7 @@ pub struct Theme {
     pub weak_text: Color32,
     /// Error text on the canvas or a panel (the canvas status line).
     pub error_text: Color32,
-    /// Warning text on a panel (`app.rs`, `merge.rs`, `timeline.rs`).
-    #[allow(dead_code, reason = "read by other views after the Phase F merge")]
+    /// Warning text and outlines on a panel or a badge.
     pub warning_text: Color32,
 
     /// Node body, outline and the text on the body.
@@ -85,13 +83,6 @@ pub struct Theme {
     /// A node in error: outline and mark; the mark's text.
     pub error: Color32,
     pub on_error: Color32,
-    /// A warning mark; its text. Nodes have no warning state of their
-    /// own; the capability badge (`ai_badges.rs`) takes these after the
-    /// Phase F merge.
-    #[allow(dead_code, reason = "read by ai_badges.rs after the Phase F merge")]
-    pub warning: Color32,
-    #[allow(dead_code, reason = "read by ai_badges.rs after the Phase F merge")]
-    pub on_warning: Color32,
 
     /// Wire and socket colour by type, in `crate::wires::ALL` order.
     pub wires: [Color32; 6],
@@ -123,8 +114,6 @@ pub struct Theme {
     pub warp_mask: Color32,
     pub warp_outline: Color32,
     pub warp_focus: Color32,
-
-    #[allow(dead_code, reason = "read by other views after the Phase F merge")]
     pub views: ViewColours,
 }
 
@@ -186,8 +175,6 @@ pub const DARK: Theme = Theme {
     active: Color32::WHITE,
     error: Color32::from_rgb(215, 50, 50),
     on_error: Color32::WHITE,
-    warning: Color32::from_rgb(230, 159, 0),
-    on_warning: Color32::BLACK,
 
     wires: WIRES,
     wire_casing: Color32::TRANSPARENT,
@@ -275,8 +262,6 @@ pub const LIGHT: Theme = Theme {
     active: Color32::BLACK,
     error: Color32::from_rgb(200, 30, 30),
     on_error: Color32::WHITE,
-    warning: Color32::from_rgb(180, 110, 0),
-    on_warning: Color32::BLACK,
 
     wires: WIRES,
     wire_casing: Color32::from_black_alpha(150),
@@ -403,7 +388,6 @@ mod tests {
                 ("socket names on node", t.node_text, t.node_body),
                 ("operator on node", t.node_weak_text, t.node_body),
                 ("error mark", t.on_error, t.error),
-                ("warning mark", t.on_warning, t.warning),
                 ("comment title", t.comment_text, comment_title),
                 ("comment body", t.comment_weak_text, comment),
                 ("key hint", t.hint_text, over(t.canvas, t.hint_bg)),

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use lsr_ai::hosts::{self, Approvals, Binding, HostTokens};
 use lsr_ai::models::Job;
 use lsr_ai::router;
@@ -410,11 +410,15 @@ impl AiHostsPanel {
     /// While the project's settings wait for approval, Sovereign mode is on
     /// whatever the project says, and a click opens the question again.
     pub fn badge(&mut self, ui: &mut Ui, ai: &mut AiSettings) {
+        let theme = crate::theme::Theme::of(ui);
         if self.held && !ai.sovereign {
-            let button =
-                egui::Button::new(RichText::new("SOVEREIGN").color(Color32::WHITE).strong())
-                    .fill(Color32::from_rgb(40, 90, 170))
-                    .corner_radius(8.0);
+            let button = egui::Button::new(
+                RichText::new("SOVEREIGN")
+                    .color(theme.views.on_route)
+                    .strong(),
+            )
+            .fill(theme.views.route_local)
+            .corner_radius(8.0);
             if ui
                 .add(button)
                 .on_hover_text(
@@ -430,19 +434,19 @@ impl AiHostsPanel {
         let (text, fill, hover) = if ai.sovereign {
             (
                 "SOVEREIGN",
-                Color32::from_rgb(40, 90, 170),
+                theme.views.route_local,
                 "Sovereign mode is on: AI traffic stays on this machine and the LAN; \
                  cloud hosts are never contacted.\nClick to allow cloud hosts.",
             )
         } else {
             (
                 "CLOUD ALLOWED",
-                Color32::from_rgb(170, 100, 20),
+                theme.views.route_cloud,
                 "Sovereign mode is off: AI nodes may send frames to cloud hosts on their \
                  routes, within the spend cap.\nClick to turn Sovereign mode on.",
             )
         };
-        let button = egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+        let button = egui::Button::new(RichText::new(text).color(theme.views.on_route).strong())
             .fill(fill)
             .corner_radius(8.0);
         if ui.add(button).on_hover_text(hover).clicked() {

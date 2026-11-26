@@ -14,15 +14,12 @@
 //! length): ordinary undoable edits of the layer's `slots` text, and no
 //! launch happens while it is on.
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
 use lsr_gpu::engine::Engine;
 use lsr_stage::ai::{Feeds, LiveValue};
 use lsr_stage::{Deck, Launch, LaunchMode, Launcher, Layer, LayerStatus, SlotSettings, Stage};
 use serde_json::{Value, json};
-
-const PLAYING: Color32 = Color32::from_rgb(40, 120, 60);
-const QUEUED: Color32 = Color32::from_rgb(150, 110, 20);
 
 /// Grid cell size.
 const CELL: egui::Vec2 = egui::vec2(96.0, 40.0);
@@ -551,9 +548,9 @@ impl StagePanel {
                                 .min_size(CELL)
                                 .sense(egui::Sense::click_and_drag());
                         if playing {
-                            button = button.fill(PLAYING);
+                            button = button.fill(crate::theme::Theme::of(ui).views.clip_playing);
                         } else if queued {
-                            button = button.fill(QUEUED);
+                            button = button.fill(crate::theme::Theme::of(ui).views.clip_queued);
                         }
                         let mode = match clip.mode {
                             LaunchMode::Trigger => "trigger",

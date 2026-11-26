@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use lsr_agent::assistant::{self, Anthropic, Llm, Ollama};
 use lsr_agent::cues::{CueContext, CueQueue, apply_move};
 use lsr_agent::{Agent, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
@@ -34,7 +34,6 @@ use serde_json::{Value, json};
 use crate::canvas::View;
 use crate::diff_view::{Compared, compared_ui};
 
-const ERROR: Color32 = Color32::from_rgb(230, 80, 80);
 /// Model turns per request (as `lasair agent ask`).
 const MAX_STEPS: u32 = 40;
 /// Lines kept in the progress log.
@@ -804,7 +803,7 @@ impl AssistantPanel {
         });
         let refused = self.provider.refused();
         if let Some(why) = refused {
-            ui.colored_label(ERROR, why);
+            ui.colored_label(crate::theme::Theme::of(ui).error_text, why);
         }
         ui.add(
             egui::TextEdit::multiline(&mut self.prompt)
@@ -854,14 +853,14 @@ impl AssistantPanel {
             && lock.engaged
         {
             ui.colored_label(
-                ERROR,
+                crate::theme::Theme::of(ui).error_text,
                 "Show Lock is engaged (agent.toml): graph edits are refused during the show, \
                  so the assistant's changes cannot be accepted.",
             );
         }
         if let Some((msg, error)) = &self.status {
             if *error {
-                ui.colored_label(ERROR, msg.as_str());
+                ui.colored_label(crate::theme::Theme::of(ui).error_text, msg.as_str());
             } else {
                 ui.label(msg.as_str());
             }
@@ -917,7 +916,7 @@ impl AssistantPanel {
                 ui.label(match line {
                     Line::Note => t.weak(),
                     Line::Tool => t.monospace(),
-                    Line::Error => t.color(ERROR),
+                    Line::Error => t.color(crate::theme::Theme::of(ui).error_text),
                     Line::Model => t,
                 });
             }

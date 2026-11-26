@@ -106,12 +106,11 @@ fn wheel_pans_id() -> egui::Id {
 /// The user's choice that a line-step wheel pans every canvas instead of
 /// zooming (for Windows touchpads, which report line steps); off unless
 /// set. The app sets it from its settings.
-#[allow(
-    dead_code,
-    reason = "app.rs sets it from the user's settings after the Phase F merge"
-)]
 pub fn set_wheel_pans(ctx: &egui::Context, pans: bool) {
-    ctx.data_mut(|d| d.insert_temp(wheel_pans_id(), pans));
+    // Called every frame: stored only when it changes (storing allocates).
+    if wheel_pans(ctx) != pans {
+        ctx.data_mut(|d| d.insert_temp(wheel_pans_id(), pans));
+    }
 }
 
 fn wheel_pans(ctx: &egui::Context) -> bool {

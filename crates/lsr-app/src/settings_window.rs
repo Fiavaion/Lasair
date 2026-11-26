@@ -78,6 +78,16 @@ impl SettingsWindow {
         {
             settings.save();
         }
+        if ui
+            .checkbox(&mut settings.wheel_pans, "Mouse wheel pans the canvas")
+            .on_hover_text(
+                "For touchpads that scroll like a wheel (most on Windows): a two-finger scroll \
+                 then pans instead of zooming. Ctrl + scroll and a pinch still zoom.",
+            )
+            .changed()
+        {
+            settings.save();
+        }
         ui.add_space(8.0);
 
         ui.heading("Network");

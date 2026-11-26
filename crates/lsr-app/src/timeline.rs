@@ -13,7 +13,7 @@
 //! redo and Merge replace the project's timeline, and the panel then takes
 //! it back in.
 
-use egui::{Align2, Color32, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use lsr_core::graph::NodeId;
 use lsr_core::registry::ParamKind;
 use lsr_format::timeline::{Cue, CueAction, Interp, Marker, TimecodeClock, TimelineDoc};
@@ -29,9 +29,6 @@ const RULER: f32 = 22.0;
 const LANE: f32 = 18.0;
 const ROW: f32 = 22.0;
 const KEY_R: f32 = 5.0;
-const PLAYHEAD: Color32 = Color32::from_rgb(240, 90, 70);
-const MARKER: Color32 = Color32::from_rgb(240, 190, 70);
-const CUE: Color32 = Color32::from_rgb(90, 180, 240);
 
 /// An edit waiting to be written to the project: its undo label, and the
 /// gesture it belongs to.
@@ -188,11 +185,11 @@ impl TimelinePanel {
         self.add_ui(ui, engine, selected);
         if let Some(p) = &self.player {
             for e in p.timeline().problems() {
-                ui.colored_label(Color32::from_rgb(230, 160, 60), e);
+                ui.colored_label(crate::theme::Theme::of(ui).warning_text, e);
             }
         }
         if let Some(m) = &self.message {
-            ui.colored_label(Color32::from_rgb(230, 80, 80), m);
+            ui.colored_label(crate::theme::Theme::of(ui).error_text, m);
         }
         ui.separator();
         self.tracks_ui(ui, engine);
@@ -572,7 +569,7 @@ impl TimelinePanel {
             painter.rect_filled(
                 Rect::from_min_max(Pos2::new(end.max(left), rect.top()), rect.max),
                 0.0,
-                Color32::from_black_alpha(80),
+                crate::theme::Theme::of(ui).views.shadow,
             );
         }
         if let Some([a, b]) = self.doc.loop_region {
@@ -580,7 +577,7 @@ impl TimelinePanel {
                 x_of(a).max(left)..=x_of(b).max(left),
                 ruler.top()..=ruler.top() + 4.0,
             );
-            painter.rect_filled(r, 0.0, Color32::from_rgb(120, 200, 120));
+            painter.rect_filled(r, 0.0, crate::theme::Theme::of(ui).views.meter);
         }
         let ruler_r = ui.interact(
             ruler,
@@ -617,13 +614,17 @@ impl TimelinePanel {
                 continue;
             }
             let r = lane(0.0);
-            painter.vline(x, r.y_range(), Stroke::new(2.0, MARKER));
+            painter.vline(
+                x,
+                r.y_range(),
+                Stroke::new(2.0, crate::theme::Theme::of(ui).views.marker),
+            );
             painter.text(
                 Pos2::new(x + 3.0, r.center().y),
                 Align2::LEFT_CENTER,
                 &m.name,
                 FontId::proportional(11.0),
-                MARKER,
+                crate::theme::Theme::of(ui).views.marker,
             );
         }
         let mut cue_clicked = None;
@@ -638,7 +639,7 @@ impl TimelinePanel {
             let colour = if fired {
                 visuals.weak_text_color()
             } else {
-                CUE
+                crate::theme::Theme::of(ui).views.cue
             };
             let hit = Rect::from_center_size(Pos2::new(x, r.center().y), Vec2::new(10.0, LANE));
             painter.add(egui::Shape::convex_polygon(
@@ -693,7 +694,7 @@ impl TimelinePanel {
             let colour = if name.is_some() {
                 visuals.text_color()
             } else {
-                Color32::from_rgb(230, 80, 80)
+                crate::theme::Theme::of(ui).error_text
             };
             painter.text(
                 Pos2::new(rect.left() + 6.0, row.center().y),
@@ -772,7 +773,7 @@ impl TimelinePanel {
                 painter.add(egui::Shape::convex_polygon(
                     shape,
                     fill,
-                    Stroke::new(1.0, Color32::BLACK),
+                    Stroke::new(1.0, crate::theme::Theme::of(ui).views.keyframe_outline),
                 ));
                 if k.interp == Interp::Bezier {
                     painter.circle_stroke(c, KEY_R + 2.0, Stroke::new(1.0, fill));
@@ -864,7 +865,11 @@ impl TimelinePanel {
         // Playhead.
         let x = x_of(self.time());
         if x >= left {
-            painter.vline(x, rect.y_range(), Stroke::new(1.5, PLAYHEAD));
+            painter.vline(
+                x,
+                rect.y_range(),
+                Stroke::new(1.5, crate::theme::Theme::of(ui).views.playhead),
+            );
         }
         if self.playing() {
             ui.ctx().request_repaint();
@@ -1005,7 +1010,7 @@ impl TimelinePanel {
                     change = Some(("Cue condition", Some(("cue when", c.id))));
                 }
                 if let Some(e) = player.and_then(|p| p.timeline().cue_error(i)) {
-                    ui.colored_label(Color32::from_rgb(230, 80, 80), e);
+                    ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
                 }
                 ui.weak(format!("{} action(s)", c.actions.len()));
                 if ui

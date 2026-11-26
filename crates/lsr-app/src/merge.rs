@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use lsr_format::Project;
 use lsr_format::git::Source;
 use lsr_format::merge::{self, Merge, Resolution};
@@ -388,7 +388,10 @@ impl MergePanel {
         });
         if let Some((msg, error)) = &self.status {
             if *error {
-                ui.colored_label(Color32::from_rgb(230, 80, 80), format!("Error: {msg}"));
+                ui.colored_label(
+                    crate::theme::Theme::of(ui).error_text,
+                    format!("Error: {msg}"),
+                );
             } else {
                 ui.label(msg.as_str());
             }
@@ -429,9 +432,9 @@ impl MergePanel {
                     for (i, c) in session.merge.conflicts.iter().enumerate() {
                         // A sign as well as colour: ✔ resolved, ● open.
                         let (mark, colour) = if c.is_resolved() {
-                            ("✔", Color32::from_rgb(90, 170, 110))
+                            ("✔", crate::theme::Theme::of(ui).views.ok)
                         } else {
-                            ("●", Color32::from_rgb(230, 160, 40))
+                            ("●", crate::theme::Theme::of(ui).warning_text)
                         };
                         let text = RichText::new(format!("{mark} [{}] {}", c.kind.name(), c.label))
                             .color(colour);
@@ -531,7 +534,7 @@ fn conflict_editor(ui: &mut Ui, s: &mut Session) {
         }
     });
     if let Some(e) = &s.edit_error {
-        ui.colored_label(Color32::from_rgb(230, 80, 80), e.as_str());
+        ui.colored_label(crate::theme::Theme::of(ui).error_text, e.as_str());
     }
 }
 

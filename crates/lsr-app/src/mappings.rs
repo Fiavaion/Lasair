@@ -468,10 +468,12 @@ impl Control {
             .collect();
         let ui_painter = label.ctx.layer_painter(label.layer_id);
         if armed.is_some() || !mapped.is_empty() {
+            let theme =
+                crate::theme::Theme::for_dark_mode(label.ctx.global_style().visuals.dark_mode);
             let colour = if armed.is_some() {
-                egui::Color32::from_rgb(240, 170, 40)
+                theme.views.learn_active
             } else {
-                egui::Color32::from_rgb(90, 170, 240)
+                theme.views.learn_mapped
             };
             ui_painter.circle_filled(label.rect.left_center() - egui::vec2(5.0, 0.0), 2.5, colour);
         }
@@ -568,7 +570,7 @@ impl Control {
         if let Some(t) = self.armed() {
             ui.horizontal(|ui| {
                 ui.colored_label(
-                    egui::Color32::from_rgb(240, 170, 40),
+                    crate::theme::Theme::of(ui).views.learn_active,
                     format!("Learning {}: move a control…", target_label(engine, &t)),
                 );
                 if ui.button("Cancel").clicked() {
@@ -591,7 +593,7 @@ impl Control {
                             let missing =
                                 engine.is_some_and(|e| e.network().node(m.target.node).is_none());
                             if missing {
-                                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), target)
+                                ui.colored_label(crate::theme::Theme::of(ui).error_text, target)
                                     .on_hover_text("This node is not in the patch");
                             } else {
                                 ui.label(target);
@@ -657,7 +659,7 @@ impl Control {
         maps: &mut Mappings,
         settings: &mut UiSettings,
     ) -> Option<Change> {
-        let red = egui::Color32::from_rgb(230, 80, 80);
+        let red = crate::theme::Theme::of(ui).error_text;
         let mut change = None;
         ui.horizontal(|ui| {
             ui.label("OSC port");
@@ -749,7 +751,7 @@ impl Control {
             for (name, error) in &inputs {
                 match error {
                     Some(e) => ui
-                        .colored_label(egui::Color32::from_rgb(230, 80, 80), name)
+                        .colored_label(crate::theme::Theme::of(ui).error_text, name)
                         .on_hover_text(e),
                     None => ui.label(name),
                 };

@@ -145,7 +145,9 @@ impl RecordPanel {
             }
             State::Starting(_) | State::Recording(_) => {
                 if ui
-                    .button(egui::RichText::new("Stop").color(egui::Color32::from_rgb(230, 80, 80)))
+                    .button(
+                        egui::RichText::new("Stop").color(crate::theme::Theme::of(ui).error_text),
+                    )
                     .on_hover_text("Stop recording and close the file")
                     .clicked()
                 {
@@ -155,7 +157,7 @@ impl RecordPanel {
                     let frames = live.recorder.submitted();
                     let dropped = live.recorder.dropped() + live.capture.skipped;
                     ui.colored_label(
-                        egui::Color32::from_rgb(230, 80, 80),
+                        crate::theme::Theme::of(ui).error_text,
                         format!(
                             "REC {:.1} s, {frames} frames{}",
                             frames as f64 / f64::from(FPS),
@@ -174,7 +176,7 @@ impl RecordPanel {
         }
         if let Some((m, error)) = &self.message {
             if *error {
-                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), m);
+                ui.colored_label(crate::theme::Theme::of(ui).error_text, m);
             } else {
                 ui.weak(m);
             }

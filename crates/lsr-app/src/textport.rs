@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
+use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use lsr_gpu::engine::Engine;
 use lsr_py::textport::{Event, Stream, Textport};
 
@@ -17,7 +17,6 @@ use lsr_py::textport::{Event, Stream, Textport};
 const MAX_LINES: usize = 5000;
 /// Entries kept in the input history.
 const MAX_HISTORY: usize = 500;
-const ERROR: Color32 = Color32::from_rgb(230, 80, 80);
 
 /// What a line of output is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,7 +221,10 @@ impl TextportPanel {
         }
         let Some(host) = &mut self.host else {
             let msg = self.failed.as_deref().unwrap_or_default();
-            ui.colored_label(ERROR, format!("The Python console could not start: {msg}"));
+            ui.colored_label(
+                crate::theme::Theme::of(ui).error_text,
+                format!("The Python console could not start: {msg}"),
+            );
             return;
         };
         let busy = host.is_busy();
@@ -279,7 +281,7 @@ impl TextportPanel {
                     let text = RichText::new(text).monospace();
                     ui.label(match kind {
                         Kind::Input | Kind::Out => text,
-                        Kind::Err => text.color(ERROR),
+                        Kind::Err => text.color(crate::theme::Theme::of(ui).error_text),
                         Kind::Result => text.color(ui.visuals().hyperlink_color),
                         Kind::Note => text.weak().italics(),
                     });

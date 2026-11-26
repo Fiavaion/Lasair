@@ -871,7 +871,7 @@ pub(crate) mod tests {
         ALLOCS.with(Cell::get)
     }
 
-    fn node(e: &mut Session, ty: &str, name: &str, params: &[(&str, Value)]) -> NodeId {
+    pub(crate) fn node(e: &mut Session, ty: &str, name: &str, params: &[(&str, Value)]) -> NodeId {
         let id = e.alloc_id();
         let mut edits = vec![Edit::AddNode {
             node: Node::new(id, ty, name),
@@ -887,7 +887,7 @@ pub(crate) mod tests {
         id
     }
 
-    fn wire(e: &mut Session, from: NodeId, to: NodeId, input: &str) {
+    pub(crate) fn wire(e: &mut Session, from: NodeId, to: NodeId, input: &str) {
         e.edit(
             "wire",
             [Edit::Connect {
@@ -999,14 +999,14 @@ pub(crate) mod tests {
 
     /// A press on `layer`'s clip `slot`, as the grid sends it: it happens
     /// at the next [`step`], at that frame's beat.
-    fn press(e: &mut Session, layer: NodeId, slot: usize) {
+    pub(crate) fn press(e: &mut Session, layer: NodeId, slot: usize) {
         e.stage(StageCommand::Press { layer, slot });
     }
 
     /// A deck of one layer (stored target 0) with triggers (0, 3), a
     /// two-beat one-shot (1) and a flash (2); no clock, so the beat is
     /// seconds × 2.
-    fn deck(e: &mut Session) -> (NodeId, NodeId) {
+    pub(crate) fn deck(e: &mut Session) -> (NodeId, NodeId) {
         let mixer = node(e, "img.mixer", "deck", &[]);
         let layer = node(
             e,

@@ -32,6 +32,7 @@ use lsr_gpu::report::Report;
 use crate::control_run::{ControlCommand, ControlReport};
 use crate::record::{RecordCommand, RecordReport};
 use crate::show::{Command, Event, Show, ShowReport, TimelineReport, TransportCommand};
+use crate::show_thread::Remote;
 use crate::stage_run::{StageCommand, StageReport};
 use crate::viewer::{Mode, Picture};
 #[cfg(test)]
@@ -46,6 +47,15 @@ struct Document {
     revision: u64,
     /// Bumped by every load ([`Session::generation`]).
     generation: u64,
+}
+
+/// Where the show runs.
+enum Link {
+    /// Here, one frame for each [`Session::run_frame`]: tests, and a
+    /// session whose show has no thread (yet).
+    Inline(Box<Show>),
+    /// On its own thread ([`Session::on_thread`]).
+    Thread(Box<Remote>),
 }
 
 /// The document and the show that follows it (see the module docs).
@@ -78,7 +88,10 @@ pub struct Session {
     cooked_seen: u64,
     /// What is read while the show's report is about another network.
     blank: ShowReport,
-    show: Show,
+    /// When a show on its own thread last had a new report
+    /// ([`Self::show_alive`]).
+    heard: std::time::Instant,
+    link: Link,
 }
 
 impl Session {
@@ -104,7 +117,65 @@ impl Session {
             view: (None, Vec::new()),
             cooked_seen: 0,
             blank: ShowReport::default(),
-            show: Show::new(engine),
+            heard: std::time::Instant::now(),
+            link: Link::Inline(Box::new(Show::new(engine))),
+        }
+    }
+
+    /// Moves the show to a thread of its own, where it runs a frame every
+    /// [`crate::show_thread::PERIOD`] timed from `start`, whatever this
+    /// thread does. `wake` is called there when a report has something
+    /// new. If the thread cannot be started the show stays here and runs a
+    /// frame for each [`Self::run_frame`], as before.
+    pub fn on_thread(self, start: std::time::Instant, wake: impl Fn() + Send + 'static) -> Self {
+        let link = match self.link {
+            Link::Inline(show) => match Remote::start(show, start, wake) {
+                Ok(remote) => Link::Thread(Box::new(remote)),
+                Err((show, e)) => {
+                    log::error!("the show has no thread of its own: {e}");
+                    Link::Inline(show)
+                }
+            },
+            thread @ Link::Thread(_) => thread,
+        };
+        Self { link, ..self }
+    }
+
+    /// The show's last report as it is, whatever network it is about.
+    fn raw_report(&self) -> &ShowReport {
+        match &self.link {
+            Link::Inline(show) => show.report(),
+            Link::Thread(remote) => remote.report(),
+        }
+    }
+
+    /// The show's thread ended on its own (it panicked): nothing runs any
+    /// more. The document is whole and can be saved.
+    pub fn show_stopped(&self) -> bool {
+        match &self.link {
+            Link::Inline(_) => false,
+            Link::Thread(remote) => remote.stopped(),
+        }
+    }
+
+    /// Whether the show still makes frames: its thread runs and a report
+    /// came from it lately (an idle show makes one every
+    /// [`crate::show_thread::IDLE`]). A show stuck in a cook is not alive,
+    /// and the heartbeat stops for it as for a frozen editor (FR-H2).
+    pub fn show_alive(&self) -> bool {
+        const LATELY: std::time::Duration = std::time::Duration::from_secs(2);
+        match &self.link {
+            Link::Inline(_) => true,
+            Link::Thread(remote) => !remote.stopped() && self.heard.elapsed() < LATELY,
+        }
+    }
+
+    /// The show's thread, if it has one, for a source of input to wake it
+    /// with [`std::thread::Thread::unpark`] when something arrives.
+    pub fn show_waker(&self) -> Option<std::thread::Thread> {
+        match &self.link {
+            Link::Inline(_) => None,
+            Link::Thread(remote) => remote.waker(),
         }
     }
 
@@ -236,7 +307,10 @@ impl Session {
 
     fn post(&mut self, command: Command) -> u64 {
         self.sent += 1;
-        self.show.send(command);
+        match &mut self.link {
+            Link::Inline(show) => show.send(command),
+            Link::Thread(remote) => remote.send(command),
+        }
         self.sent
     }
 
@@ -244,7 +318,7 @@ impl Session {
     /// command with this number: until then the report is older than what
     /// the editor asked for.
     fn done(&self, command: u64) -> bool {
-        self.show.report().commands >= command
+        self.raw_report().commands >= command
     }
 
     /// The show's report, or a blank one while it is still about the
@@ -252,7 +326,7 @@ impl Session {
     /// results of nodes that share an ID.
     fn show_report(&self) -> &ShowReport {
         if self.done(self.load_sent) {
-            self.show.report()
+            self.raw_report()
         } else {
             &self.blank
         }
@@ -262,7 +336,7 @@ impl Session {
     /// sides apply the same edits to the same network). The document is
     /// the truth: send all of it, once.
     fn resync(&mut self) {
-        if self.show.report().lost_step && self.done(self.load_sent) {
+        if self.raw_report().lost_step && self.done(self.load_sent) {
             self.load_sent = self.send(Command::Load(self.doc.net.clone()));
         }
     }
@@ -356,10 +430,11 @@ impl Session {
     /// The label and edits of each cue that fired and sets parameters,
     /// oldest first, for the caller to commit: one undo step each.
     pub fn take_cue_edits(&mut self) -> Vec<(String, Vec<Edit>)> {
-        self.show
-            .take_events()
-            .map(|Event::CueEdit(label, edits)| (label, edits))
-            .collect()
+        let edits = |Event::CueEdit(label, edits)| (label, edits);
+        match &mut self.link {
+            Link::Inline(show) => show.take_events().map(edits).collect(),
+            Link::Thread(remote) => remote.take_events().map(edits).collect(),
+        }
     }
 
     /// Tells the running Stage something; it happens at the next frame.
@@ -404,7 +479,7 @@ impl Session {
 
     /// The recording as of the last frame.
     pub fn record_report(&self) -> &RecordReport {
-        &self.show.report().record
+        &self.raw_report().record
     }
 
     /// Whether [`Self::record_report`] has what was last asked for with
@@ -420,13 +495,13 @@ impl Session {
 
     /// The mappings' running half as of the last frame.
     pub fn control_report(&self) -> &ControlReport {
-        &self.show.report().control
+        &self.raw_report().control
     }
 
     /// Whether the show has yet to carry out something sent to it: it
     /// needs a frame.
     pub fn waiting(&self) -> bool {
-        !self.done(self.sent)
+        !self.done(self.sent) && !self.show_stopped()
     }
 
     /// Carries out what was sent without cooking a frame, for tests that
@@ -434,13 +509,23 @@ impl Session {
     #[cfg(test)]
     pub fn settle(&mut self) {
         self.send_operators();
-        self.show.settle();
+        self.inline().settle();
+    }
+
+    /// The show, in a test that runs it inline.
+    #[cfg(test)]
+    fn inline(&mut self) -> &mut Show {
+        match &mut self.link {
+            Link::Inline(show) => show,
+            Link::Thread(_) => panic!("the show runs on its own thread"),
+        }
     }
 
     /// The editor's turn of a frame: tells the show what to cook and
     /// picture every frame (`viewed` and the `outputs`) when that changed,
-    /// lets it run one frame at `time`, and returns how many nodes cooked
-    /// since the last call.
+    /// takes its newest report, and returns how many nodes cooked since
+    /// the last call. A show without a thread runs one frame at `time`
+    /// here first; one with a thread keeps its own time.
     pub fn run_frame(&mut self, viewed: Option<NodeId>, outputs: &[NodeId], time: f64) -> usize {
         self.resync();
         self.send_operators();
@@ -451,8 +536,18 @@ impl Session {
                 outputs: outputs.to_vec(),
             });
         }
-        self.show.frame(time);
-        let total = self.show.report().cooked;
+        match &mut self.link {
+            Link::Inline(show) => show.frame(time),
+            Link::Thread(remote) => {
+                if remote.refresh() {
+                    self.heard = std::time::Instant::now();
+                }
+                // An editor frame is input (it publishes the pointer and
+                // the keys): a show that is asleep takes a frame too.
+                remote.wake();
+            }
+        }
+        let total = self.raw_report().cooked;
         let cooked = total.saturating_sub(self.cooked_seen);
         self.cooked_seen = total;
         usize::try_from(cooked).unwrap_or(usize::MAX)
@@ -460,7 +555,7 @@ impl Session {
 
     /// Why the last frame's cook failed, if it did.
     pub fn cook_error(&self) -> Option<&str> {
-        let error = self.show.report().error.as_str();
+        let error = self.raw_report().error.as_str();
         (!error.is_empty()).then_some(error)
     }
 
@@ -550,7 +645,10 @@ impl Session {
     /// see it.
     #[cfg(test)]
     pub fn engine(&self) -> &Engine {
-        self.show.engine()
+        match &self.link {
+            Link::Inline(show) => show.engine(),
+            Link::Thread(_) => panic!("the show runs on its own thread"),
+        }
     }
 
     /// The engine, with everything sent so far carried out, for tests to
@@ -558,7 +656,7 @@ impl Session {
     #[cfg(test)]
     pub fn engine_mut(&mut self) -> &mut Engine {
         self.settle();
-        self.show.engine_mut()
+        self.inline().engine_mut()
     }
 }
 

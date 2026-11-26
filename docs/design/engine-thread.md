@@ -324,6 +324,46 @@ Then, each slice leaving the tree green:
     complete:** everything that runs is behind `Show`, which is `Send`, takes queued
     commands and answers with one report and a list of events.
 
+- **Slice 4, built 26 November 2026** (`crates/lsr-app/src/show_thread.rs`). The show runs
+  on a thread of its own, started by the app once the project is open
+  (`Session::on_thread`); tests, and a session whose thread could not be started, run it
+  inline as before.
+  - *What crosses.* Commands and events on channels. The report by swapping three buffers
+    under a lock held only for the swap: the show fills its own, swaps it with the middle
+    one, and the editor swaps the middle one with the one it reads at its next frame. What
+    the show cooks every frame (the viewed node and the outputs) became a command, sent
+    when it changes, and the show keeps its own counts, so any buffer can be filled.
+  - *Pacing.* A timer at 60 Hz, from the same start instant as the editor's clock. This
+    is less than the note's "timer at the display rate": the editor does not know the
+    display's rate until slice 5 gives it the window, so on a 120 Hz display the show
+    runs at half the rate it had until then. A frame that overruns is not made up with a
+    burst.
+  - *Idle.* A show with nothing to do (nothing cooked at the last frame, no timeline
+    playing, no Stage return or autopilot waiting, no recording, no control server
+    starting) sleeps. It wakes for a command, for an editor frame (the pointer and keys
+    the editor publishes are input), for a control that arrives (the mapping hub's waker
+    now wakes both threads), or after 250 ms to look at what nobody announces, such as a
+    worker's result.
+  - *Waking the editor.* The show asks egui for a repaint when a report has news (a
+    command was carried out, something cooked, an event), and only once until the editor
+    has taken a report: 120 reports while the editor sleeps are one wake.
+  - *When it goes wrong.* Less than the note says. A panic on the show thread is not
+    caught and the engine is not restarted in place: the thread ends, the editor says so
+    in the status line and asks for a save and a restart, and the document is intact. The
+    heartbeat for `lasair run` (FR-H2) now also stops when the show's thread has ended or
+    has made no report for two seconds, so the supervisor restarts a show that is stuck
+    in a cook as it restarts a frozen editor.
+  - *Proof.* `the_show_keeps_its_rate_while_the_editor_is_blocked`: the editor's thread
+    sleeps for two seconds; the show makes 90 to 130 frames, an OSC Out sends to this
+    computer with no gap of 200 ms, a playing timeline advances two seconds, a Stage
+    one-shot of one second returns, and the editor is woken once. Removing the
+    wake-once rule fails it (121 wakes). `an_idle_show_sleeps_until_it_is_told_something`:
+    2 to 12 frames in an idle second, and a command sent in the middle of a sleep is
+    done well before the sleep would end.
+  - *Not checked:* anything on Windows or Linux; operators that may need the main
+    thread on some platform (cameras, windows of other frameworks) now cook on the show
+    thread, and only the four smoke examples ran here.
+
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be
 compiled and unit-tested from CI but the window behaviour needs a hand check on a Windows

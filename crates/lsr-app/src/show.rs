@@ -18,11 +18,11 @@ use lsr_core::registry::Registry;
 use lsr_format::timeline::TimelineDoc;
 use lsr_gpu::engine::{Engine, OpLibrary};
 use lsr_gpu::report::Report;
-use lsr_timeline::{Player, Transport};
+use lsr_timeline::{PlayState, Player, Transport};
 
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
 use crate::pictures::{Pictures, PicturesReport};
-use crate::record::{RecordCommand, RecordReport, RecordRun};
+use crate::record::{RecordCommand, RecordReport, RecordRun, RecordStatus};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 use crate::viewer::Mode;
 
@@ -194,6 +194,8 @@ pub struct Show {
     record: RecordRun,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
+    /// See [`Self::animating`].
+    animating: bool,
 }
 
 // The show moves to a thread of its own (A78): everything in it must be
@@ -231,6 +233,7 @@ impl Show {
             pictures: Pictures::default(),
             record: RecordRun::default(),
             extra: Vec::new(),
+            animating: true,
         }
     }
 
@@ -391,10 +394,32 @@ impl Show {
         self.record
             .frame(self.engine.device(), self.engine.queue(), image);
         self.record.report(&mut report.record);
+        self.animating = any
+            || report.stage.busy
+            || report.control.waiting
+            || report.record.status != RecordStatus::Idle
+            || report.timeline.transport.state() == PlayState::Playing;
+    }
+
+    /// Whether the next frame has something to do without the show being
+    /// told anything: something cooked at the last one (what cooks by
+    /// itself cooks again), the timeline plays, the Stage waits for a
+    /// return or runs its autopilot, a recording runs or closes, or a
+    /// control server is starting. A show that is not animating may sleep
+    /// until it is told something (`show_thread.rs`).
+    pub fn animating(&self) -> bool {
+        self.animating
     }
 
     pub fn report(&self) -> &ShowReport {
         &self.report
+    }
+
+    /// Hands over the report of the last frame and takes `other` to fill
+    /// at the next one: every frame writes all of a report, so any buffer
+    /// will do.
+    pub fn swap_report(&mut self, other: &mut ShowReport) {
+        std::mem::swap(&mut self.report, other);
     }
 
     /// The engine, for tests to compare with the document.

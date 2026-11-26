@@ -35,6 +35,7 @@ mod session;
 mod settings;
 mod settings_window;
 mod show;
+mod show_thread;
 mod smoke;
 mod stage;
 mod stage_run;

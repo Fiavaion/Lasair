@@ -88,10 +88,15 @@ impl Control {
         local: bool,
     ) {
         if !self.attached {
-            // A control that arrives asks for a frame.
-            let c = ctx.clone();
-            self.hub
-                .set_waker(Some(Waker(Arc::new(move || c.request_repaint()))));
+            // A control that arrives asks for a frame, of the show (which
+            // may be asleep with nothing to do) and of the editor.
+            let (c, show) = (ctx.clone(), engine.show_waker());
+            self.hub.set_waker(Some(Waker(Arc::new(move || {
+                if let Some(show) = &show {
+                    show.unpark();
+                }
+                c.request_repaint();
+            }))));
         }
         let fresh = self.opened != Some(opened);
         if fresh {

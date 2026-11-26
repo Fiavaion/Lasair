@@ -291,6 +291,14 @@ impl LasairApp {
             }
         }
         let launched = shell.launched;
+        // The show runs on its own thread from here on (A78), timed from
+        // the same instant as the editor's clock; it wakes the editor when
+        // a report has news.
+        let start = Instant::now();
+        let engine = engine.map(|e| {
+            let ctx = cc.egui_ctx.clone();
+            e.on_thread(start, move || ctx.request_repaint())
+        });
         Self {
             shell,
             dock,
@@ -323,7 +331,7 @@ impl LasairApp {
                 assistant: Default::default(),
             },
             smoke: smoke.map(|args| Smoke::new(args, launched)),
-            start: Instant::now(),
+            start,
             project,
             title: String::new(),
             quitting: false,
@@ -425,7 +433,18 @@ impl eframe::App for LasairApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let (now, animating) = (ui.input(|i| i.time), ui.ctx().requested_repaint_last_pass());
         self.frame_stats.tick(now, animating);
-        if let Some(hb) = &self.shell.heartbeat {
+        // A show that died or is stuck no longer beats: the supervisor
+        // restarts it, as it does a frozen editor.
+        let engine = self.panels.engine.as_ref();
+        let stopped = engine.is_some_and(Session::show_stopped);
+        let alive = engine.is_none_or(Session::show_alive);
+        if stopped {
+            self.panels.patch.status(
+                "The show stopped after an internal error. Save the project and restart Lasair."
+                    .to_owned(),
+            );
+        }
+        if let Some(hb) = self.shell.heartbeat.as_ref().filter(|_| alive) {
             hb.tick();
             // An idle show still draws, so it keeps beating.
             ui.ctx()

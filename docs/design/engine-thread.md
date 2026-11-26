@@ -351,8 +351,9 @@ Then, each slice leaving the tree green:
     caught and the engine is not restarted in place: the thread ends, the editor says so
     in the status line and asks for a save and a restart, and the document is intact. The
     heartbeat for `lasair run` (FR-H2) now also stops when the show's thread has ended or
-    has made no report for two seconds, so the supervisor restarts a show that is stuck
-    in a cook as it restarts a frozen editor.
+    has made no frame for two seconds (first built as "no report", which the review
+    below found wrong), so the supervisor restarts a show that is stuck in a cook as it
+    restarts a frozen editor.
   - *Proof.* `the_show_keeps_its_rate_while_the_editor_is_blocked`: the editor's thread
     sleeps for two seconds; the show makes 90 to 130 frames, an OSC Out sends to this
     computer with no gap of 200 ms, a playing timeline advances two seconds, a Stage
@@ -442,6 +443,11 @@ Then, each slice leaving the tree green:
     After a panic of the show's thread, closed output windows are hidden but not
     dropped. No allocation test covers a whole show frame, the presenter or the rotating
     reports (the parts are tested one by one).
+- **Gate and soak, 26 November 2026.** The phase gate passed on macOS: 1497 tests, lint,
+  format, docs check, 69 examples and the smoke runs. The one-hour soak with two output
+  windows ran at 119.7 frames a second throughout with no growth in memory. The records
+  are in `docs/audit-2026-11-14.md` under "Phase C", with the list of what is left open.
+  Nothing was run on Windows or Linux.
 
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be

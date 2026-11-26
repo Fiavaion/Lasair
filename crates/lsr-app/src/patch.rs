@@ -995,8 +995,11 @@ impl PatchEditor {
                     };
                     painter.rect_stroke(screen, 1.0, Stroke::new(1.5, colour), StrokeKind::Outside);
                 }
-                if error.is_some() {
+                if let Some(e) = error {
                     error_mark(&painter, screen.right_top(), 5.0, theme);
+                    if resp.hovered() {
+                        resp.clone().on_hover_text(format!("Error: {e}"));
+                    }
                 }
                 for (i, s) in schema.inputs.iter().enumerate() {
                     input_targets.push((

@@ -26,6 +26,16 @@ targets = [
 [advisories]
 version = 2
 yanked = "deny"
+# "Unmaintained" notices, not vulnerabilities: these three crates were
+# merged into zbus 6.0. They reach us only on Linux, through eframe's
+# `accesskit` feature (accesskit_unix speaks AT-SPI over zbus 5), which
+# lsr-app turns on so screen readers can read the app. Remove each entry
+# when eframe's accesskit moves to zbus 6.
+ignore = [
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; Linux-only, via accesskit_unix" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; Linux-only, via accesskit_unix" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; Linux-only, via accesskit_unix" },
+]
 
 [licenses]
 version = 2

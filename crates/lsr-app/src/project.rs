@@ -77,6 +77,9 @@ pub struct ProjectState {
     /// the comparison walks the whole network, so it runs once per change,
     /// not once per frame. Cleared whenever `saved` is replaced.
     net_dirty: std::cell::Cell<Option<(u64, bool)>>,
+    /// The undo step in which the last save stored live values
+    /// ([`lsr_core::history::History::undo_stamp`]); see [`Self::store_step`].
+    store_step: Option<u64>,
     /// The mappings as last opened or saved.
     saved_mappings: lsr_format::Mappings,
     /// The timeline as last opened or saved.
@@ -137,6 +140,7 @@ impl ProjectState {
             meta: Project::new("Untitled"),
             saved: net.clone(),
             net_dirty: Default::default(),
+            store_step: None,
             saved_mappings: Default::default(),
             saved_timeline: None,
             saved_ai: Default::default(),
@@ -154,6 +158,13 @@ impl ProjectState {
             opened: 0,
             saves: 0,
         }
+    }
+
+    /// The stamp of the undo step in which the last save stored live values
+    /// into the patch, if it stored any. The Stage tells that step, its
+    /// undo and its redo from a real edit of a layer by it.
+    pub fn store_step(&self) -> Option<u64> {
+        self.store_step
     }
 
     pub fn dirty(&self, engine: &Engine) -> bool {
@@ -330,11 +341,12 @@ impl ProjectState {
             Ok(()) => {
                 // Mapped parameters keep what the controls set
                 // (docs/mappings.md).
-                if !store.is_empty()
-                    && let Err(e) = engine.edit("Store mapped values", store)
-                {
-                    self.message = Some((e.to_string(), true));
-                    return;
+                if !store.is_empty() {
+                    if let Err(e) = engine.edit("Store mapped values", store) {
+                        self.message = Some((e.to_string(), true));
+                        return;
+                    }
+                    self.store_step = engine.history().undo_stamp();
                 }
                 self.saved = engine.network().clone();
                 self.net_dirty.set(None);

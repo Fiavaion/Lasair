@@ -50,8 +50,10 @@ struct Move {
 
 /// The left, right and bottom panels' sizes before the user resizes them.
 pub const DEFAULT_SIZES: [f32; 3] = [260.0, 300.0, 220.0];
-/// The panel sizes a saved layout may set (smaller or larger is damage).
-const SIZE_RANGE: std::ops::RangeInclusive<f32> = 96.0..=4000.0;
+/// The panel sizes a saved layout may set. The user can drag a panel
+/// smaller than is useful; a saved size outside the range is brought into
+/// it, not treated as damage.
+const SIZE_RANGE: std::ops::RangeInclusive<f32> = 20.0..=4000.0;
 
 /// Tabs per area plus the active tab of each area.
 #[derive(Debug, Clone)]
@@ -128,7 +130,7 @@ impl<Tab> DockState<Tab> {
         if areas.iter().flatten().any(|t| count(t) > 1) || required.iter().any(|t| count(t) != 1) {
             return None;
         }
-        if !layout.sizes.iter().all(|s| SIZE_RANGE.contains(s)) {
+        if !layout.sizes.iter().all(|s| s.is_finite()) {
             return None;
         }
         let active =
@@ -136,7 +138,9 @@ impl<Tab> DockState<Tab> {
         Some(Self {
             areas,
             active,
-            sizes: layout.sizes,
+            sizes: layout
+                .sizes
+                .map(|s| s.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end())),
             ..Self::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())
         })
     }
@@ -482,15 +486,21 @@ mod tests {
             !with(&|l| l.areas[3].retain(|t| t != "d")),
             "a required tab missing"
         );
-        assert!(!with(&|l| l.sizes[1] = 5.0), "a panel too small to see");
+        assert!(
+            !with(&|l| l.sizes[1] = f32::NAN),
+            "a size that is no number"
+        );
         assert!(
             with(&|l| l.areas[0].retain(|t| t != "b")),
             "an optional tab may go"
         );
-        // An active index past the end is pulled back, not refused.
+        // An active index past the end is pulled back, not refused, and so
+        // is a panel dragged smaller than is useful (the user can do that).
         let mut l = good.clone();
         l.active = [9, 9, 9, 9];
+        l.sizes = [5.0, 300.0, 90_000.0];
         let s = DockState::from_layout(&l, parse, &[]).unwrap();
+        assert_eq!(s.sizes(), [20.0, 300.0, 4000.0]);
         assert_eq!(s.active(Area::Center), Some(&"f"));
         assert_eq!(s.active(Area::Bottom), None);
     }

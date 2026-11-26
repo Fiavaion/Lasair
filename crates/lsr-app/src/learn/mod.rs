@@ -10,7 +10,7 @@ pub mod quest;
 
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 use lsr_core::graph::{Network, NodeId};
 use lsr_core::pack::PackSet;
 use lsr_gpu::engine::Engine;
@@ -296,7 +296,7 @@ impl LearnPanel {
             }
         });
         if let Some(note) = &self.note {
-            ui.colored_label(Color32::from_rgb(230, 160, 60), note);
+            ui.colored_label(crate::theme::Theme::of(ui).warning_text, note);
         }
         ui.separator();
         for (i, step) in quest.steps.iter().enumerate() {
@@ -393,8 +393,7 @@ fn mark(ui: &mut Ui, kind: Mark) {
     let size = ui.text_style_height(&egui::TextStyle::Body);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let (label, colour) = match kind {
-        Mark::Done if ui.visuals().dark_mode => ("done", Color32::from_rgb(110, 200, 120)),
-        Mark::Done => ("done", Color32::from_rgb(30, 130, 50)),
+        Mark::Done => ("done", crate::theme::Theme::of(ui).views.ok),
         Mark::Now => ("current step", ui.visuals().strong_text_color()),
         Mark::Todo => ("not yet", ui.visuals().weak_text_color()),
     };

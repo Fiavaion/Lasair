@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 const CELL: egui::Vec2 = egui::vec2(96.0, 40.0);
 
 /// A launch the Stage applied: the live `target` it set on a layer, and the
-/// layer's stored `target` parameter when it did (to tell a real edit of
+/// layer's stored `target` parameter as last seen (to tell a real edit of
 /// it from the Stage's own playing).
 #[derive(Debug)]
 struct Launched {
@@ -52,6 +52,14 @@ pub struct StagePanel {
     crossfaders: Vec<(NodeId, f64)>,
     /// What the Stage launched, one entry per layer.
     launched: Vec<Launched>,
+    /// The engine's [`Engine::generation`] all of the above belongs to.
+    generation: u64,
+    /// The undo step in which the last save stored what plays
+    /// ([`crate::project::ProjectState::store_step`]).
+    store_step: Option<u64>,
+    /// The newest undo step seen on top of the history (stamps only grow):
+    /// a newer one was committed since.
+    newest_step: u64,
     /// Edit clips: the grid shows each clip's fields instead of launching.
     editing: bool,
     /// Batch results to use as clips (FR-B3).
@@ -119,6 +127,9 @@ impl StagePanel {
     /// with what plays now; read again only if the network changed since,
     /// when launches whose layer's `target` was really edited are released.
     fn take_model(&mut self, engine: &mut Engine) -> (u64, Stage) {
+        if self.generation != engine.generation() {
+            self.forget_network(engine.generation());
+        }
         let rev = engine.revision();
         let mut model = match self.model.take() {
             Some(m) if m.0 == rev => m,
@@ -131,10 +142,34 @@ impl StagePanel {
         model
     }
 
+    /// Another network was loaded: node IDs start again there, so nothing
+    /// remembered about launches, pending returns or the deck applies.
+    fn forget_network(&mut self, generation: u64) {
+        self.generation = generation;
+        self.launcher = Launcher::default();
+        self.deck = None;
+        self.held = None;
+        self.message = None;
+        self.model = None;
+        self.feeds = None;
+        self.launched.clear();
+        self.store_step = None;
+    }
+
+    /// Tells the Stage which undo step the last save stored live values in
+    /// (call it after every save, before the Stage is next shown or run).
+    pub fn saved_in(&mut self, store_step: Option<u64>) {
+        self.store_step = store_step;
+    }
+
     /// The one place a [`Launch`] reaches the engine: as the live value of
     /// the layer's `target` (A77), not an edit. A show thread (A75) would
     /// receive these commands instead.
     fn launch(&mut self, engine: &mut Engine, launches: Vec<Launch>) {
+        // Steps committed before this launch are not edits after it.
+        if let Some(step) = engine.history().undo_stamp() {
+            self.newest_step = self.newest_step.max(step);
+        }
         for l in launches {
             let value = l.value();
             engine.set_live(l.layer, "target", Some(&value));
@@ -156,39 +191,40 @@ impl StagePanel {
         }
     }
 
-    /// After the network changed: a layer whose stored `target` was really
-    /// edited since the Stage launched on it (the Parameters panel, undo or
-    /// redo, the agent, a cue) plays that edit; the Stage lets go of it and
-    /// forgets its pending return. Save storing what plays (or what it
-    /// returns to) is not such an edit. Layers that are gone are forgotten.
+    /// After the network changed: the Stage lets go of a layer whose
+    /// `target` was really edited since it launched on it (the Parameters
+    /// panel, undo or redo, the agent, a cue), so the edit plays, and
+    /// forgets the layer's pending return. A real edit is one that changed
+    /// the stored parameter, or a newly committed step that set it, even to
+    /// the value it had. Save storing what plays, and undoing or redoing
+    /// that step, is not one: the launch stays. Layers that are gone are
+    /// forgotten.
     fn release_edited(&mut self, engine: &mut Engine) {
+        let history = engine.history();
+        let (undo, redo) = (history.undo_stamp(), history.redo_stamp());
+        // Save's step is the newest thing in the history: just committed
+        // or redone (undo would revert it), or just undone.
+        let by_save =
+            self.store_step.is_some() && (undo == self.store_step || redo == self.store_step);
+        let committed = undo.is_some_and(|step| step > self.newest_step);
+        if let Some(step) = undo {
+            self.newest_step = self.newest_step.max(step);
+        }
         let launcher = &mut self.launcher;
         self.launched.retain_mut(|l| {
             let Some(node) = engine.network().node(l.layer) else {
+                launcher.forget(l.layer);
                 return false;
             };
-            let now = node.params.get("target").cloned();
-            if now == l.base {
+            let now = node.params.get("target");
+            let changed = now != l.base.as_ref();
+            if by_save {
+                if changed {
+                    l.base = now.cloned();
+                }
                 return true;
             }
-            let resting = launcher.resting(l.layer).map(|target| {
-                Launch {
-                    layer: l.layer,
-                    target,
-                }
-                .value()
-            });
-            // Save sets the value only (a schema default is not written out,
-            // so compare what the layer reads).
-            let drive = |p: Option<&Param>| p.map(|p| (p.bind.clone(), p.expr.clone()));
-            let value = engine
-                .network()
-                .param_value(engine.registry(), l.layer, "target");
-            let stored_by_save = drive(now.as_ref()).unwrap_or_default()
-                == drive(l.base.as_ref()).unwrap_or_default()
-                && (value == Some(&l.value) || value.is_some_and(|v| resting.as_ref() == Some(v)));
-            if stored_by_save {
-                l.base = now;
+            if !changed && !(committed && engine.history().undo_step_sets(l.layer, "target")) {
                 return true;
             }
             engine.clear_live_if(l.layer, "target", &l.value);
@@ -237,9 +273,26 @@ impl StagePanel {
         let mut model = self.take_model(engine);
         let deck = model.1.deck();
         if self.deck != deck.map(|d| d.mixer) {
+            // Another deck is shown: a flash or one-shot still out on the
+            // old one returns now, as nothing will time it any more.
+            let launcher = &self.launcher;
+            let returns: Vec<Launch> = self
+                .launched
+                .iter()
+                .filter_map(|l| {
+                    let target = launcher.resting(l.layer)?;
+                    Some(Launch {
+                        layer: l.layer,
+                        target,
+                    })
+                })
+                .collect();
             self.launcher = Launcher::default();
             self.held = None;
             self.deck = deck.map(|d| d.mixer);
+            if !returns.is_empty() {
+                self.launch(engine, returns);
+            }
         }
         if let Some(deck) = deck {
             let launches = self.launcher.tick(deck, now(engine, deck, time));
@@ -428,7 +481,9 @@ impl StagePanel {
                         self.message = Some(e.to_string());
                     }
                 }
-                if r.drag_stopped() {
+                // A drag, or a run of key presses while the slider has
+                // focus, is one undo step.
+                if r.drag_stopped() || r.lost_focus() {
                     engine.seal_history();
                 }
             }
@@ -543,14 +598,24 @@ impl StagePanel {
                             }
                             continue;
                         }
-                        let mut button =
-                            egui::Button::new(RichText::new(format!("{mark}{}", clip.label)))
-                                .min_size(CELL)
-                                .sense(egui::Sense::click_and_drag());
-                        if playing {
-                            button = button.fill(crate::theme::Theme::of(ui).views.clip_playing);
+                        let colours = &crate::theme::Theme::of(ui).views;
+                        let fill = if playing {
+                            Some(colours.clip_playing)
                         } else if queued {
-                            button = button.fill(crate::theme::Theme::of(ui).views.clip_queued);
+                            Some(colours.clip_queued)
+                        } else {
+                            None
+                        };
+                        let mut label = RichText::new(format!("{mark}{}", clip.label));
+                        if fill.is_some() {
+                            // The label keeps its contrast on the fill.
+                            label = label.color(colours.on_clip);
+                        }
+                        let mut button = egui::Button::new(label)
+                            .min_size(CELL)
+                            .sense(egui::Sense::click_and_drag());
+                        if let Some(fill) = fill {
+                            button = button.fill(fill);
                         }
                         let mode = match clip.mode {
                             LaunchMode::Trigger => "trigger",
@@ -1018,6 +1083,7 @@ mod tests {
         let store = stored_values(&crate::mappings::Control::new(false), &panel, &e);
         assert_eq!(store.len(), 1, "{store:?}");
         state.save_to(&mut e, &dir, store);
+        panel.saved_in(state.store_step());
         assert_eq!(
             state.message.as_ref().map(|m| m.1),
             Some(false),
@@ -1098,6 +1164,95 @@ mod tests {
         assert_eq!(stored(&e, layer), json!(0));
     }
 
+    /// An agent's or a cue's launch of the clip that is already stored
+    /// changes no value, but it is a real edit and plays.
+    #[test]
+    fn setting_the_stored_clip_again_wins_over_a_launch() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let mut panel = StagePanel::default();
+        panel.frame(&mut e, 0.0);
+        press(&mut panel, &mut e, layer, 3, 0.0);
+        panel.frame(&mut e, 0.1);
+        assert_eq!(target(&panel, layer), Some(3));
+        set_target(&mut e, layer, 0);
+        panel.frame(&mut e, 0.2);
+        assert_eq!(stored(&e, layer), json!(0));
+        assert_eq!(target(&panel, layer), Some(0), "the edit plays");
+        assert_eq!(e.live_values().get(layer, "target"), None, "released");
+    }
+
+    /// Undo straight after a save takes back the step that stored what
+    /// plays, not the launch: the stage does not change, nor on redo.
+    #[test]
+    fn undoing_saves_store_step_keeps_the_launch() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        let mut panel = StagePanel::default();
+        panel.frame(&mut e, 0.0);
+        press(&mut panel, &mut e, layer, 3, 0.0);
+        panel.frame(&mut e, 0.1);
+        let dir =
+            std::env::temp_dir().join(format!("lsr-app-stage-undo-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = stored_values(&crate::mappings::Control::new(false), &panel, &e);
+        state.save_to(&mut e, &dir, store);
+        panel.saved_in(state.store_step());
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(e.history().undo_label(), Some("Store mapped values"));
+        panel.frame(&mut e, 0.2);
+
+        assert!(e.undo().unwrap());
+        panel.frame(&mut e, 0.3);
+        assert_eq!(stored(&e, layer), json!(0), "the stored value went back");
+        assert_eq!(target(&panel, layer), Some(3), "the launch plays on");
+        assert!(e.redo().unwrap());
+        panel.frame(&mut e, 0.4);
+        assert_eq!(target(&panel, layer), Some(3));
+
+        // An earlier, real edit of the layer undone after that is an edit.
+        assert!(e.undo().unwrap());
+        panel.frame(&mut e, 0.5);
+        assert_eq!(target(&panel, layer), Some(3), "only Save's step so far");
+        set_target(&mut e, layer, 2);
+        panel.frame(&mut e, 0.6);
+        assert_eq!(target(&panel, layer), Some(2), "a real edit after it plays");
+    }
+
+    /// Loading a network forgets launches and pending returns: node IDs
+    /// start again, so the old project's one-shot must not fire in it.
+    #[test]
+    fn a_loaded_project_starts_with_no_launches() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let mut panel = StagePanel::default();
+        panel.frame(&mut e, 0.0);
+        press(&mut panel, &mut e, layer, 3, 0.0);
+        press(&mut panel, &mut e, layer, 1, 0.0);
+        panel.frame(&mut e, 0.1);
+        assert!(panel.wants_frames(), "a one-shot is out");
+
+        // The same network again, as a project with the same IDs would be.
+        let mut net = e.network().clone();
+        net.apply(e.registry(), lsr_stage::set_target(layer, Some(1)))
+            .unwrap();
+        e.load(net).unwrap();
+        panel.frame(&mut e, 0.2);
+        assert!(!panel.wants_frames(), "no return is pending here");
+        assert!(panel.launched.is_empty());
+        panel.frame(&mut e, 10.0);
+        assert_eq!(e.live_values().get(layer, "target"), None, "nothing fired");
+        assert_eq!(target(&panel, layer), Some(1), "the loaded project's clip");
+        assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
+    }
+
     /// Save during a held flash or a one-shot stores the clip the layer
     /// returns to, and the passing clip plays on until it returns.
     #[test]
@@ -1120,6 +1275,7 @@ mod tests {
         let control = crate::mappings::Control::new(false);
         let store = stored_values(&control, &panel, &e);
         state.save_to(&mut e, &dir, store);
+        panel.saved_in(state.store_step());
         assert!(!state.dirty(&e), "{:?}", state.message);
         assert_eq!(stored(&e, layer), json!(0), "the clip it returns to");
         panel.frame(&mut e, 0.2);

@@ -810,6 +810,7 @@ impl LasairApp {
             let (control, stage) = (&self.panels.control, &self.panels.stage);
             self.project
                 .save(engine, |e| crate::stage::stored_values(control, stage, e));
+            self.panels.stage.saved_in(self.project.store_step());
         }
     }
 
@@ -835,10 +836,12 @@ impl LasairApp {
             return;
         };
         let (control, stage) = (&self.panels.control, &self.panels.stage);
-        if let Some(view) = self
+        let view = self
             .project
-            .poll(engine, |e| crate::stage::stored_values(control, stage, e))
-        {
+            .poll(engine, |e| crate::stage::stored_values(control, stage, e));
+        // A Save As may just have stored what plays.
+        self.panels.stage.saved_in(self.project.store_step());
+        if let Some(view) = view {
             self.show_loaded(Some(view));
         }
         // An untitled project was saved first: now do what was asked.

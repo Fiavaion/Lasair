@@ -63,8 +63,9 @@ never takes back a launch. What plays is the live value of each layer's `target`
 **Save** stores what plays into `target` (as it stores mapped values), so the project reopens on
 the same clips; during a held flash or a one-shot it stores the clip the layer returns to. If you
 change a layer's `target` yourself (in Parameters, with Undo or Redo, or through the assistant
-or a cue), your change plays and the Stage lets go of that layer. An edit that leaves `target`
-as it was stored does not change what plays.
+or a cue), your change plays and the Stage lets go of that layer, also when it sets the clip
+that was already stored. Save's own step is listed in Undo as "Store mapped values"; undoing it
+puts the stored values back and does not change what plays.
 
 The crossfader and master sliders are ordinary edits of the Mixer: one undo step per drag.
 

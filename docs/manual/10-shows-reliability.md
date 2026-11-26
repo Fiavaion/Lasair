@@ -28,7 +28,8 @@ Recent** at the end of the list empties it.
 ### Settings and the window layout
 
 **File, Settings** (Cmd/Ctrl+,) holds what Lasair keeps for your user account, not in any
-project: the interface scale (applied when you let go of the slider), wire type labels, whether
+project: the interface scale (applied when you let go of the slider), wire type labels, whether a mouse
+wheel pans the canvas instead of zooming it (for touchpads that scroll like a wheel), whether
 OSC and OSCQuery listen on this computer only, the AI assist state (changed in the AI Hosts
 window), and the recent projects (remove one, or clear them all). Each change applies at once.
 They are kept in `ui.toml` in your Lasair settings folder, which the window names at the bottom.

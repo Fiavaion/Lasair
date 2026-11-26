@@ -92,7 +92,8 @@ the point.
 
 macOS tells a trackpad from a wheel. Windows reports a precision touchpad's two-finger scroll as
 wheel steps, so on Windows a touchpad scroll zooms like a wheel, and its pinch arrives as Ctrl +
-wheel and zooms. Linux trackpads that report pixel deltas pan.
+wheel and zooms. Turn on **Mouse wheel pans the canvas** in File, Settings to make that scroll pan
+instead (Ctrl + scroll and the pinch still zoom). Linux trackpads that report pixel deltas pan.
 
 ## Screen readers
 
@@ -114,9 +115,10 @@ readers read it. A node whose operator runs in a reduced form on this machine al
 
 ## Light and dark
 
-The canvas, nodes, comments and the output editor's handles follow the interface's dark or light
-mode, from one set of named colours (`crates/lsr-app/src/theme.rs`). Every text colour there is
-tested against the fill it is drawn on for at least 4.5:1 contrast in both sets.
+The canvas, nodes, comments, the output editor's handles and the coloured text of the other views
+follow the interface's dark or light mode, from one set of named colours
+(`crates/lsr-app/src/theme.rs`). Every text colour there is tested against the fill it is drawn on
+for at least 4.5:1 contrast in both sets. The light set has not yet been checked by eye.
 
 ## Wire colours
 

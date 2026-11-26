@@ -200,6 +200,16 @@ impl History {
         self.redo.last().map(|s| s.stamp)
     }
 
+    /// Whether the step [`Self::undo`] would revert set `param` of `node`,
+    /// to whatever value (its inverse sets it back).
+    pub fn undo_step_sets(&self, node: NodeId, param: &str) -> bool {
+        self.undo.last().is_some_and(|s| {
+            s.edits.iter().any(|e| {
+                matches!(e, Edit::SetParam { node: n, param: p, .. } if *n == node && p == param)
+            })
+        })
+    }
+
     /// Drops the redo steps (a new step in another history).
     pub fn clear_redo(&mut self) {
         self.redo.clear();

@@ -55,10 +55,12 @@ host (A60).
    `LSR_AI_HOST_TOKEN` (saved under `[runpod.tokens]`), then polls the pod
    until it has a public IP and a public port mapped to 7420 (Runpod picks a
    random port, which changes when the pod restarts), and prints
-   `cloud:studio ready at <ip>:<port>` with the hourly price. In the app the
-   same steps run on a worker thread (`lsr_ai::cloud::runpod::spawn_up`) and
-   register `cloud:studio` with the supervisor, with the spend meter's rate
-   set from the pod's `costPerHr`.
+   `cloud:studio ready at <ip>:<port>` with the hourly price. The app does
+   not bring pods up yet: the library can run the same steps on a worker
+   thread (`lsr_ai::cloud::runpod::spawn_up`) and register `cloud:studio`
+   with the supervisor, with the spend meter's rate set from the pod's
+   `costPerHr`, but nothing in the app calls it. Start pods with the command
+   above.
 
 3. **Model weights** are not in the image (rule 4, A61). Attach a Runpod
    network volume at `/models` and copy the model folders from your local

@@ -119,13 +119,16 @@ pub fn window(ctx: &Context, open: &mut bool, settings: &mut UiSettings) {
                 for w in crate::wires::ALL {
                     let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 14.0), Sense::hover());
                     let p = ui.painter();
-                    p.line_segment(
-                        [
-                            rect.left_center(),
-                            rect.right_center() - Vec2::new(8.0, 0.0),
-                        ],
-                        egui::Stroke::new(2.5, theme.wire(w)),
-                    );
+                    let line = [
+                        rect.left_center(),
+                        rect.right_center() - Vec2::new(8.0, 0.0),
+                    ];
+                    // As on the canvas: a casing where the set has one, so
+                    // a pale wire shows on a pale panel.
+                    if theme.wire_casing != egui::Color32::TRANSPARENT {
+                        p.line_segment(line, egui::Stroke::new(4.5, theme.wire_casing));
+                    }
+                    p.line_segment(line, egui::Stroke::new(2.5, theme.wire(w)));
                     p.add(crate::wires::socket(
                         rect.right_center() - Vec2::new(5.0, 0.0),
                         5.0,

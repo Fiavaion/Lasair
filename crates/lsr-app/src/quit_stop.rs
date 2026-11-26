@@ -368,11 +368,14 @@ impl QuitStop {
 
     /// The dialog, while a close is put off (not in unattended runs).
     pub fn dialog(&mut self, ctx: &egui::Context, now: Instant) {
-        if self.unattended || !self.flow.holds_close() {
+        if !self.flow.holds_close() {
             return;
         }
-        // Keep polling the workers while the dialog shows.
+        // Keep polling the workers while the close is put off.
         ctx.request_repaint_after(Duration::from_millis(100));
+        if self.unattended {
+            return;
+        }
         let failed = self.flow.phase == Phase::Failed;
         let left = match self.flow.phase {
             Phase::Stopping { until } => until.saturating_duration_since(now).as_secs(),

@@ -747,7 +747,7 @@ impl OutputsPanel {
         painter.rect_stroke(
             rect.shrink(1.0),
             0.0,
-            Stroke::new(2.0, theme.selection),
+            Stroke::new(2.0, theme.warp_focus),
             egui::StrokeKind::Inside,
         );
         let (arrow, shift, next) = ui.input(|i| {

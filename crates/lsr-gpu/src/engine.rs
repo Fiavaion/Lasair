@@ -1429,6 +1429,8 @@ pub struct Engine {
     live: LiveValues,
     /// Bumped by every change to the network (see [`Engine::revision`]).
     revision: u64,
+    /// Bumped by every [`Engine::load`].
+    generation: u64,
     /// The Python worker for expressions outside the native subset.
     python: Option<Box<dyn PythonHost>>,
     /// The allow-list generation the expressions were last checked against
@@ -1523,6 +1525,7 @@ impl Engine {
             exprs: ExprTable::default(),
             live: LiveValues::default(),
             revision: 0,
+            generation: 0,
             python: None,
             py_checked: None,
             py_jobs: Vec::new(),
@@ -1817,6 +1820,13 @@ impl Engine {
     /// network (the Stage) re-read it only when this moves.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// A counter bumped by every load: node IDs, the undo history and the
+    /// live values start again, so anything a view remembered about the
+    /// network before it belongs to another network.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn after_change(&mut self, dirty: Vec<NodeId>) {
@@ -2745,6 +2755,7 @@ impl Engine {
         let net = net.validated(&self.registry)?;
         self.net = net;
         self.revision += 1;
+        self.generation += 1;
         self.history = History::default();
         self.scheduler = Scheduler::default();
         self.gpu_ops.clear();

@@ -1,6 +1,7 @@
 //! Named colours for what the app paints itself (the Patch canvas, wires,
-//! comments, the output mapping editor), in a dark and a light set chosen
-//! from `ui.visuals().dark_mode`. Widgets keep egui's own visuals.
+//! comments, the output mapping editor, and the coloured text and marks of
+//! the other views), in a dark and a light set chosen from
+//! `ui.visuals().dark_mode`. Widgets keep egui's own visuals.
 //!
 //! Every text colour here is checked against the fill it is drawn on for
 //! WCAG 2 contrast (4.5:1 for normal text) in both sets; see the tests.
@@ -11,9 +12,8 @@
 use egui::{Color32, Ui};
 use lsr_core::registry::{OpFamily, WireType};
 
-/// Colours of the views other files paint. They are named here so the
-/// whole app reads one theme; the views move to them after the Phase F
-/// merge (until then they are not read).
+/// Colours of the views other files paint, named here so the whole app
+/// reads one theme.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewColours {
     /// Channel plot lines (`channels.rs`), in order.
@@ -41,6 +41,8 @@ pub struct ViewColours {
     /// Stage clip states (`stage.rs`).
     pub clip_playing: Color32,
     pub clip_queued: Color32,
+    /// A clip's label on either fill.
+    pub on_clip: Color32,
     /// Timeline (`timeline.rs`).
     pub playhead: Color32,
     pub marker: Color32,
@@ -209,7 +211,7 @@ pub const DARK: Theme = Theme {
         ],
         ok: Color32::from_rgb(90, 170, 110),
         diff_added: Color32::from_rgb(60, 170, 90),
-        diff_removed: Color32::from_rgb(220, 70, 70),
+        diff_removed: Color32::from_rgb(226, 92, 92),
         diff_changed: Color32::from_rgb(235, 165, 40),
         diff_same: Color32::from_gray(140),
         diff_line: Color32::from_gray(150),
@@ -224,6 +226,7 @@ pub const DARK: Theme = Theme {
         on_licence: Color32::BLACK,
         clip_playing: Color32::from_rgb(40, 120, 60),
         clip_queued: Color32::from_rgb(150, 110, 20),
+        on_clip: Color32::WHITE,
         playhead: Color32::from_rgb(240, 90, 70),
         marker: Color32::from_rgb(240, 190, 70),
         cue: Color32::from_rgb(90, 180, 240),
@@ -287,11 +290,11 @@ pub const LIGHT: Theme = Theme {
 
     views: ViewColours {
         channels: [
-            Color32::from_rgb(30, 140, 70),
-            Color32::from_rgb(190, 110, 0),
+            Color32::from_rgb(26, 125, 62),
+            Color32::from_rgb(160, 92, 0),
             Color32::from_rgb(30, 100, 210),
             Color32::from_rgb(200, 40, 100),
-            Color32::from_rgb(130, 130, 30),
+            Color32::from_rgb(112, 112, 26),
             Color32::from_rgb(110, 60, 200),
         ],
         ok: Color32::from_rgb(30, 120, 60),
@@ -300,7 +303,7 @@ pub const LIGHT: Theme = Theme {
         diff_changed: Color32::from_rgb(160, 95, 0),
         diff_same: Color32::from_gray(100),
         diff_line: Color32::from_gray(120),
-        learn_active: Color32::from_rgb(170, 100, 0),
+        learn_active: Color32::from_rgb(158, 92, 0),
         learn_mapped: Color32::from_rgb(20, 100, 180),
         route_local: Color32::from_rgb(40, 90, 170),
         route_cloud: Color32::from_rgb(150, 85, 10),
@@ -311,8 +314,9 @@ pub const LIGHT: Theme = Theme {
         on_licence: Color32::BLACK,
         clip_playing: Color32::from_rgb(140, 210, 150),
         clip_queued: Color32::from_rgb(235, 205, 120),
+        on_clip: Color32::from_gray(20),
         playhead: Color32::from_rgb(210, 50, 30),
-        marker: Color32::from_rgb(190, 130, 0),
+        marker: Color32::from_rgb(148, 100, 0),
         cue: Color32::from_rgb(20, 110, 190),
         meter: Color32::from_rgb(40, 150, 40),
         shadow: Color32::from_black_alpha(40),
@@ -405,6 +409,60 @@ mod tests {
             for (what, text, fill) in pairs {
                 let r = contrast(text, fill);
                 assert!(r >= 4.5, "{name}: {what}: {r:.2}:1");
+            }
+        }
+    }
+
+    /// The coloured text of the other views reaches 4.5:1 on the panel
+    /// and on the darkest and lightest backgrounds views paint (timeline
+    /// tracks, channel plots), and labels on coloured fills on their fill.
+    #[test]
+    fn view_text_is_legible() {
+        for (name, t, v) in [
+            ("dark", &DARK, egui::Visuals::dark()),
+            ("light", &LIGHT, egui::Visuals::light()),
+        ] {
+            let c = &t.views;
+            let mut text = vec![
+                ("ok", c.ok),
+                ("diff added", c.diff_added),
+                ("diff removed", c.diff_removed),
+                ("diff changed", c.diff_changed),
+                ("diff same", c.diff_same),
+                ("learning", c.learn_active),
+                ("mapped", c.learn_mapped),
+                ("marker name", c.marker),
+                ("cue name", c.cue),
+                ("error text", t.error_text),
+                ("warning text", t.warning_text),
+            ];
+            text.extend(c.channels.iter().map(|ch| ("channel name", *ch)));
+            for (what, colour) in text {
+                for (on, bg) in [("panel", v.panel_fill), ("track", v.extreme_bg_color)] {
+                    let r = contrast(colour, bg);
+                    assert!(r >= 4.5, "{name}: {what} on {on}: {r:.2}:1");
+                }
+            }
+            for (what, on, fill) in [
+                ("local route", c.on_route, c.route_local),
+                ("cloud route", c.on_route, c.route_cloud),
+                ("safe licence", c.on_licence, c.licence_safe),
+                ("restricted licence", c.on_licence, c.licence_restricted),
+                (
+                    "non-commercial licence",
+                    c.on_licence,
+                    c.licence_noncommercial,
+                ),
+                ("playing clip", c.on_clip, c.clip_playing),
+                ("queued clip", c.on_clip, c.clip_queued),
+            ] {
+                let r = contrast(on, fill);
+                assert!(r >= 4.5, "{name}: {what}: {r:.2}:1");
+            }
+            // The preview's focus ring and handles, on the preview.
+            for (what, mark) in [("focus ring", t.warp_focus), ("handle", t.warp_selected)] {
+                let r = contrast(mark, t.preview_bg);
+                assert!(r >= 3.0, "{name}: {what}: {r:.2}:1");
             }
         }
     }

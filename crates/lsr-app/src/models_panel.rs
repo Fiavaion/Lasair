@@ -267,7 +267,7 @@ impl ModelsPanel {
         let blocked = models::blocked(cat, ai.commercial_safe_only, manifest);
         if !blocked.is_empty() {
             ui.colored_label(
-                crate::theme::Theme::of(ui).error_text,
+                crate::theme::Theme::of(ui).warning_text,
                 format!(
                     "Warning: this project uses {}, which is not commercial-safe. AI nodes will refuse it.",
                     blocked.join(", ")

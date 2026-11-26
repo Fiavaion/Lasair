@@ -15,6 +15,7 @@ use lsr_gpu::engine::{Engine, EngineError, OpLibrary};
 use lsr_gpu::report::Report;
 use lsr_timeline::{Player, Transport};
 
+use crate::control_run::{ControlCommand, ControlReport, ControlRun};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 
 /// What the editor tells the show. Commands take effect in the order sent.
@@ -39,6 +40,7 @@ pub enum Command {
     Transport(TransportCommand),
     /// Carried out at the start of the next frame, at its beat.
     Stage(StageCommand),
+    Control(ControlCommand),
 }
 
 /// What the timeline's transport bar can ask for.
@@ -133,6 +135,7 @@ pub struct ShowReport {
     pub lost_step: bool,
     pub timeline: TimelineReport,
     pub stage: StageReport,
+    pub control: ControlReport,
 }
 
 /// See the module docs.
@@ -145,9 +148,17 @@ pub struct Show {
     /// The network shape the player was bound at.
     bound: (usize, u64),
     stage: StageRun,
+    control: ControlRun,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
 }
+
+// The show moves to a thread of its own (A78): everything in it must be
+// free to go there.
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Show>();
+};
 
 /// A network's node count and ID sum: it moves when nodes come or go, and
 /// the timeline then binds its tracks and cues again.
@@ -167,6 +178,7 @@ impl Show {
             player: None,
             bound: (0, 0),
             stage: StageRun::default(),
+            control: ControlRun::default(),
             extra: Vec::new(),
         }
     }
@@ -229,6 +241,7 @@ impl Show {
                 }
             }
             Command::Stage(command) => self.stage.send(command),
+            Command::Control(command) => self.control.run(&mut self.engine, command),
         }
     }
 
@@ -247,6 +260,8 @@ impl Show {
     ) -> Result<usize, EngineError> {
         self.extra.clear();
         self.extra.extend_from_slice(extra);
+        // What arrived on the controls first: the rest of the frame sees it.
+        self.control.frame(&mut self.engine);
         if let Some(p) = &mut self.player {
             let now = shape(self.engine.network());
             if now != self.bound {
@@ -270,6 +285,7 @@ impl Show {
             self.report.timeline.fill(p);
         }
         self.stage.report(&mut self.report.stage);
+        self.control.report(&mut self.report.control);
         cooked
     }
 
@@ -282,7 +298,8 @@ impl Show {
         &self.engine
     }
 
-    /// See [`Self::engine`].
+    /// The engine, for tests to act as a writer inside the show.
+    #[cfg(test)]
     pub fn engine_mut(&mut self) -> &mut Engine {
         &mut self.engine
     }

@@ -403,9 +403,69 @@ impl ControlHub {
         }
     }
 
+    /// The waker set with [`Self::set_waker`].
+    pub fn waker(&self) -> Option<Waker> {
+        self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Messages received since start.
     pub fn received(&self) -> u64 {
         self.lock().received
+    }
+
+    /// Arms `target`: the next control that arrives becomes its mapping
+    /// (collect it with [`Self::take_learned`]).
+    pub fn arm(&self, target: Target) {
+        let mut st = self.lock();
+        st.armed = Some(target);
+        st.learned = None;
+    }
+
+    pub fn cancel_learn(&self) {
+        self.lock().armed = None;
+    }
+
+    /// The parameter waiting for a control.
+    pub fn armed(&self) -> Option<Target> {
+        self.lock().armed.clone()
+    }
+
+    /// Whether a parameter waits for a control (allocates nothing).
+    pub fn learning(&self) -> bool {
+        self.lock().armed.is_some()
+    }
+
+    /// A learned (target, source), once.
+    pub fn take_learned(&self) -> Option<(Target, Source)> {
+        self.lock().learned.take()
+    }
+
+    /// Learns into `maps` if a control arrived: adds a mapping with an
+    /// output range and mode fitting the parameter (`kind`, from the
+    /// caller's registry) and returns its ID.
+    pub fn learn_into(
+        &self,
+        maps: &mut Mappings,
+        kind: impl FnOnce(&Target) -> Option<ParamKind>,
+    ) -> Option<u64> {
+        let (target, source) = self.take_learned()?;
+        let kind = kind(&target)?;
+        let id = maps.add(source, target, output_range(&kind));
+        let m = maps.mappings.last_mut().expect("just added");
+        match kind {
+            ParamKind::Toggle => m.mode = Mode::Toggle,
+            ParamKind::Pulse => m.mode = Mode::Momentary,
+            ParamKind::Menu { options } if options.len() >= 2 => {
+                m.curve = Curve::Step(options.len() as u32);
+            }
+            _ => {}
+        }
+        Some(id)
+    }
+
+    /// The last messages, oldest first.
+    pub fn monitor(&self) -> Vec<MonitorEntry> {
+        self.lock().monitor.iter().cloned().collect()
     }
 }
 
@@ -642,6 +702,16 @@ impl MappingRuntime {
         Self::default()
     }
 
+    /// A runtime fed through `hub`, which the caller shares: whoever holds
+    /// a clone can arm a learn, collect it and read the monitor from
+    /// another thread than the one that runs [`Self::update`].
+    pub fn with_hub(hub: ControlHub) -> Self {
+        Self {
+            hub,
+            ..Self::default()
+        }
+    }
+
     pub fn hub(&self) -> &ControlHub {
         &self.hub
     }
@@ -693,54 +763,44 @@ impl MappingRuntime {
             .collect()
     }
 
-    /// Arms `target`: the next control that arrives becomes its mapping
-    /// (collect it with [`Self::take_learned`]).
+    /// Each open MIDI input and its error, without allocating.
+    pub fn each_midi_input(&self, mut f: impl FnMut(&str, Option<&str>)) {
+        for m in &self.midi {
+            f(&m.name, m.error.get().map(String::as_str));
+        }
+    }
+
+    /// See [`ControlHub::arm`].
     pub fn arm(&self, target: Target) {
-        let mut st = self.hub.lock();
-        st.armed = Some(target);
-        st.learned = None;
+        self.hub.arm(target);
     }
 
     pub fn cancel_learn(&self) {
-        self.hub.lock().armed = None;
+        self.hub.cancel_learn();
     }
 
     /// The parameter waiting for a control.
     pub fn armed(&self) -> Option<Target> {
-        self.hub.lock().armed.clone()
+        self.hub.armed()
     }
 
     /// A learned (target, source), once.
     pub fn take_learned(&self) -> Option<(Target, Source)> {
-        self.hub.lock().learned.take()
+        self.hub.take_learned()
     }
 
-    /// Learns into `maps` if a control arrived: adds a mapping with an
-    /// output range and mode fitting the parameter (`kind`, from the
-    /// caller's registry) and returns its ID.
+    /// See [`ControlHub::learn_into`].
     pub fn learn_into(
         &self,
         maps: &mut Mappings,
         kind: impl FnOnce(&Target) -> Option<ParamKind>,
     ) -> Option<u64> {
-        let (target, source) = self.take_learned()?;
-        let kind = kind(&target)?;
-        let id = maps.add(source, target, output_range(&kind));
-        let m = maps.mappings.last_mut().expect("just added");
-        match kind {
-            ParamKind::Toggle => m.mode = Mode::Toggle,
-            ParamKind::Pulse => m.mode = Mode::Momentary,
-            ParamKind::Menu { options } if options.len() >= 2 => {
-                m.curve = Curve::Step(options.len() as u32);
-            }
-            _ => {}
-        }
-        Some(id)
+        self.hub.learn_into(maps, kind)
     }
 
     /// The last messages, oldest first.
     pub fn monitor(&self) -> Vec<MonitorEntry> {
-        self.hub.lock().monitor.iter().cloned().collect()
+        self.hub.monitor()
     }
 
     /// Sets the OSCQuery routes: OSC to these addresses sets the parameter

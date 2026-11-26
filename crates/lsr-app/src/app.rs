@@ -811,9 +811,9 @@ impl LasairApp {
 
     fn save(&mut self) {
         if let Some(engine) = &mut self.panels.engine {
-            let (control, stage) = (&self.panels.control, &self.panels.stage);
+            let stage = &self.panels.stage;
             self.project
-                .save(engine, |e| crate::stage::stored_values(control, stage, e));
+                .save(engine, |e| crate::stage::stored_values(stage, e));
             self.panels.stage.saved_in(self.project.store_step());
         }
     }
@@ -839,10 +839,10 @@ impl LasairApp {
         let Some(engine) = &mut self.panels.engine else {
             return;
         };
-        let (control, stage) = (&self.panels.control, &self.panels.stage);
+        let stage = &self.panels.stage;
         let view = self
             .project
-            .poll(engine, |e| crate::stage::stored_values(control, stage, e));
+            .poll(engine, |e| crate::stage::stored_values(stage, e));
         // A Save As may just have stored what plays.
         self.panels.stage.saved_in(self.project.store_step());
         if let Some(view) = view {
@@ -1207,9 +1207,9 @@ impl LasairApp {
             return;
         };
         self.autosave.poll(&mut self.project);
-        let (control, stage) = (&self.panels.control, &self.panels.stage);
+        let stage = &self.panels.stage;
         self.autosave.tick(now, engine, &mut self.project, |e| {
-            crate::stage::stored_values(control, stage, e)
+            crate::stage::stored_values(stage, e)
         });
         if let Some(wake) = self.autosave.wake(now) {
             ctx.request_repaint_after(wake);

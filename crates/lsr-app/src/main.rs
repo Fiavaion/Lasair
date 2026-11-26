@@ -9,6 +9,7 @@ mod assistant;
 mod autosave;
 mod canvas;
 mod channels;
+mod control_run;
 mod dat_view;
 mod diff_view;
 mod dock;

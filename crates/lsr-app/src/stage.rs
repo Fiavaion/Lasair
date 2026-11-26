@@ -95,12 +95,8 @@ fn now(engine: &Session, deck: &Deck, time: f64) -> f64 {
 
 /// The edits a save applies to store live state (`ProjectState::save`'s
 /// `store`): mapped values, then what the Stage plays.
-pub fn stored_values(
-    control: &crate::mappings::Control,
-    stage: &StagePanel,
-    engine: &Session,
-) -> Vec<Edit> {
-    let mut store = control.stored_values(engine);
+pub fn stored_values(stage: &StagePanel, engine: &Session) -> Vec<Edit> {
+    let mut store = crate::mappings::stored_values(engine);
     store.extend(stage.stored_values(engine));
     store
 }
@@ -825,7 +821,7 @@ fn create_deck(engine: &mut Session) -> Vec<Edit> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! CLAUDE.md rule 2 for the Stage's per-frame work.
 
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -866,7 +862,8 @@ mod tests {
     #[global_allocator]
     static GLOBAL: Counting = Counting;
 
-    fn count(f: impl FnOnce()) -> usize {
+    /// The allocations `f` makes on this thread.
+    pub(crate) fn count(f: impl FnOnce()) -> usize {
         ALLOCS.with(|n| n.set(0));
         COUNTING.with(|c| c.set(true));
         f();
@@ -1063,7 +1060,7 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("lsr-app-stage-{}.lasair", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = stored_values(&crate::mappings::Control::new(false), &panel, &e);
+        let store = stored_values(&panel, &e);
         assert_eq!(store.len(), 1, "{store:?}");
         state.save_to(&mut e, &dir, store);
         panel.saved_in(state.store_step());
@@ -1089,7 +1086,7 @@ mod tests {
             Some(&json!(3)),
             "as a launch still"
         );
-        assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
+        assert!(stored_values(&panel, &e).is_empty());
 
         // Reopened, the layer plays what was saved.
         crate::project::open(&mut e, &dir).unwrap();
@@ -1153,7 +1150,7 @@ mod tests {
         // done so must not store the launch over the edit.
         panel.frame(&mut e);
         assert!(!e.stage_settled());
-        assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
+        assert!(stored_values(&panel, &e).is_empty());
         e.cook_frame_with(None, &[], 0.4).unwrap();
         assert_eq!(target(&mut panel, &mut e, layer), Some(2), "the edit plays");
         assert_eq!(e.live_values().get(layer, "target"), None, "released");
@@ -1242,7 +1239,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("lsr-app-stage-undo-{}.lasair", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = stored_values(&crate::mappings::Control::new(false), &panel, &e);
+        let store = stored_values(&panel, &e);
         state.save_to(&mut e, &dir, store);
         panel.saved_in(state.store_step());
         std::fs::remove_dir_all(&dir).ok();
@@ -1312,7 +1309,7 @@ mod tests {
             Some(1),
             "the loaded project's clip"
         );
-        assert!(stored_values(&crate::mappings::Control::new(false), &panel, &e).is_empty());
+        assert!(stored_values(&panel, &e).is_empty());
     }
 
     /// Save during a held flash or a one-shot stores the clip the layer
@@ -1338,8 +1335,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("lsr-app-stage-flash-{}.lasair", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let control = crate::mappings::Control::new(false);
-        let store = stored_values(&control, &panel, &e);
+        let store = stored_values(&panel, &e);
         state.save_to(&mut e, &dir, store);
         panel.saved_in(state.store_step());
         assert!(!state.dirty(&e), "{:?}", state.message);
@@ -1353,17 +1349,14 @@ mod tests {
         e.stage(StageCommand::Release { layer, slot: 2 });
         step(&mut panel, &mut e, 0.3);
         assert_eq!(target(&mut panel, &mut e, layer), Some(0), "released");
-        assert!(
-            stored_values(&control, &panel, &e).is_empty(),
-            "nothing new to store"
-        );
+        assert!(stored_values(&panel, &e).is_empty(), "nothing new to store");
 
         // A one-shot pending (two beats = one second here).
         press(&mut e, layer, 1);
         step(&mut panel, &mut e, 0.3);
         assert_eq!(target(&mut panel, &mut e, layer), Some(1));
         assert!(
-            stored_values(&control, &panel, &e).is_empty(),
+            stored_values(&panel, &e).is_empty(),
             "returns to the stored 0"
         );
         step(&mut panel, &mut e, 1.2);

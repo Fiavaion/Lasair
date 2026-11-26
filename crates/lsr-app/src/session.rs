@@ -29,8 +29,10 @@ use lsr_gpu::engine::{
 };
 use lsr_gpu::report::Report;
 
+use crate::control_run::{ControlCommand, ControlReport};
 use crate::show::{Command, Event, Show, TimelineReport, TransportCommand};
 use crate::stage_run::{StageCommand, StageReport};
+#[cfg(test)]
 use serde_json::Value;
 
 /// The network and its undo history: what a save writes.
@@ -248,14 +250,15 @@ impl Session {
 
     // What the show is told.
 
+    /// Sets a live value on the engine directly, as a writer inside the
+    /// show does (tests only: the editor sets none itself).
+    #[cfg(test)]
     pub fn set_live(&mut self, node: NodeId, param: &str, value: Option<&Value>) {
         self.show.engine_mut().set_live(node, param, value);
     }
 
-    pub fn clear_live_if(&mut self, node: NodeId, param: &str, value: &Value) -> bool {
-        self.show.engine_mut().clear_live_if(node, param, value)
-    }
-
+    /// See [`Self::set_live`].
+    #[cfg(test)]
     pub fn clear_live(&mut self) {
         self.show.engine_mut().clear_live();
     }
@@ -323,6 +326,16 @@ impl Session {
         self.stage_report().commands == self.stage_sent
     }
 
+    /// Tells the mappings' running half something.
+    pub fn control(&mut self, command: ControlCommand) {
+        self.send(Command::Control(command));
+    }
+
+    /// The mappings' running half as of the last frame.
+    pub fn control_report(&self) -> &ControlReport {
+        &self.show.report().control
+    }
+
     /// Cooks one frame; see [`Engine::cook_frame_with`].
     pub fn cook_frame_with(
         &mut self,
@@ -339,11 +352,9 @@ impl Session {
         &self.show.report().cook
     }
 
-    /// The live values as they are now. Still read from the engine: the
-    /// Stage, the mappings and the timeline set one and read it back in
-    /// the same frame, until their running halves move with the engine.
+    /// The live values at the last cook.
     pub fn live_values(&self) -> &LiveValues {
-        self.show.engine().live_values()
+        self.report().live_values()
     }
 
     // What is read back: results of the last cook, from the report.
@@ -373,17 +384,6 @@ impl Session {
     /// cook; see [`Engine::param_number`].
     pub fn param_number(&self, node: NodeId, param: &str, with_live: bool) -> Option<f64> {
         self.params(node, with_live).number(param)
-    }
-
-    /// Component `i` of a vector or colour parameter as its binding or
-    /// expression drove it at the last cook, ignoring live values; `None`
-    /// when neither drives it. See [`Engine::driven_component`].
-    pub fn driven_component(&self, node: NodeId, param: &str, i: usize) -> Option<f64> {
-        let p = self.doc.net.node(node)?.params.get(param)?;
-        if p.bind.is_none() && p.expr.is_none() {
-            return None;
-        }
-        self.param_component(node, param, i, false)
     }
 
     /// The document's parameters of `node` with what drove them at the

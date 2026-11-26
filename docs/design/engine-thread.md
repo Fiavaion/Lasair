@@ -285,6 +285,20 @@ Then, each slice leaving the tree green:
     mappings document and learn on or off; the report carries the last control received
     (for learn and the monitor) and the listening state. After this part live values are
     read from the report everywhere.
+    **Built 26 November 2026** (`crates/lsr-app/src/control_run.rs`, `mappings.rs`). One
+    change from the plan: learn and the input monitor are not reported. The inputs already
+    deliver to a hub behind a lock (`lsr_io::mapping::ControlHub`) that their own threads
+    share; the editor makes that hub, gives the show a clone, and arms a learn, collects
+    what was learned and reads the monitor on it directly. A learned control becomes a
+    mapping in the editor, where the mappings document and its undo history are, and
+    reaches the show with the next send of the document. The report carries where OSC
+    listens, the OSCQuery state, the MIDI inputs and what each mapping last wrote (which
+    Save stores). The editor now sets no live value at all and reads them from the report.
+    `Show` is checked to be `Send` at compile time, MIDI and OSC included.
+    *Found on the way:* the mapping runtime builds a new list for every value it writes to
+    a vector or colour parameter (`lsr_io::mapping::live_value`), one allocation per moved
+    control per frame. It is older than this phase and against rule 2; the new allocation
+    test measures a number parameter and says so. To fix with the audit follow-ups.
   - *Pictures (part 5).* The viewer's display pass, the output panel's present and
     recording move into the show; the report carries the display texture and a generation
     number. After this part the session has no way to the engine at all, and commands are

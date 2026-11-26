@@ -4,6 +4,11 @@
 //! must keep their beat whatever the editor does. The editor tells it
 //! things with [`Command`]s and reads back one [`ShowReport`] per frame;
 //! it shares nothing else with it, so the show can run on its own thread.
+//!
+//! Commands wait for the show's next frame and are carried out at its
+//! start, in the order sent. The report counts them
+//! ([`ShowReport::commands`]), so the editor can tell whether a report
+//! was made after something it sent.
 
 use std::path::PathBuf;
 
@@ -18,7 +23,8 @@ use lsr_timeline::{Player, Transport};
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 
-/// What the editor tells the show. Commands take effect in the order sent.
+/// What the editor tells the show. Commands take effect in the order
+/// sent, at the start of the show's next frame.
 pub enum Command {
     /// The document committed these edits: the engine's network follows.
     Apply(Vec<Edit>),
@@ -38,7 +44,7 @@ pub enum Command {
         fresh: bool,
     },
     Transport(TransportCommand),
-    /// Carried out at the start of the next frame, at its beat.
+    /// Carried out at the frame's beat.
     Stage(StageCommand),
     Control(ControlCommand),
 }
@@ -128,6 +134,9 @@ impl TimelineReport {
 /// What the show did last frame, as the editor reads it.
 #[derive(Debug, Default)]
 pub struct ShowReport {
+    /// How many commands the show had carried out when it made this
+    /// report: it knows of everything sent up to that one.
+    pub commands: u64,
     /// What the engine cooked.
     pub cook: Report,
     /// The engine refused edits the document had committed: its network
@@ -143,6 +152,8 @@ pub struct Show {
     engine: Engine,
     report: ShowReport,
     events: Vec<Event>,
+    /// Commands waiting for the next frame.
+    pending: Vec<Command>,
     /// The timeline player, from the first [`Command::Timeline`] on.
     player: Option<Player>,
     /// The network shape the player was bound at.
@@ -175,6 +186,7 @@ impl Show {
             engine,
             report,
             events: Vec::new(),
+            pending: Vec::new(),
             player: None,
             bound: (0, 0),
             stage: StageRun::default(),
@@ -183,8 +195,30 @@ impl Show {
         }
     }
 
+    /// Queues `command` for the start of the next frame.
+    pub fn send(&mut self, command: Command) {
+        self.pending.push(command);
+    }
+
+    /// Carries out the commands waiting (keeping the queue's capacity).
+    fn run_pending(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending);
+        for command in pending.drain(..) {
+            self.run(command);
+            self.report.commands += 1;
+        }
+        self.pending = pending;
+    }
+
+    /// Carries out the commands waiting without cooking a frame, for
+    /// tests that look at the engine between frames.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.run_pending();
+    }
+
     /// Carries out one command.
-    pub fn run(&mut self, command: Command) {
+    fn run(&mut self, command: Command) {
         match command {
             Command::Apply(edits) => {
                 if let Err(e) = self.engine.apply(edits) {
@@ -199,11 +233,9 @@ impl Show {
                     Ok(()) => self.report.lost_step = false,
                     Err(e) => log::error!("the engine refused the document's network: {e}"),
                 }
-                // Node IDs start again: what the old network's nodes cooked
-                // or played must not be read as the new ones'.
-                self.engine.report(&mut self.report.cook);
+                // Node IDs start again: what played on the old network's
+                // nodes must not play on the new ones.
                 self.stage.forget_network();
-                self.stage.report(&mut self.report.stage);
             }
             Command::Operators(operators) => {
                 let (registry, library) = *operators;
@@ -250,7 +282,8 @@ impl Show {
         self.events.drain(..)
     }
 
-    /// Cooks one frame at `time` (see [`Engine::cook_frame_with`]) and
+    /// One frame at `time`: carries out the commands waiting, runs what
+    /// keeps the show's beat, cooks (see [`Engine::cook_frame_with`]) and
     /// fills the report.
     pub fn frame(
         &mut self,
@@ -258,6 +291,7 @@ impl Show {
         extra: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
+        self.run_pending();
         self.extra.clear();
         self.extra.extend_from_slice(extra);
         // What arrived on the controls first: the rest of the frame sees it.

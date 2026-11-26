@@ -1299,8 +1299,9 @@ pub(crate) mod tests {
             .unwrap();
         press(&mut e, layer, 3);
         e.load(net).unwrap();
-        assert!(!StagePanel::wants_frames(&e), "no return is pending here");
+        assert!(!e.stage_report().busy, "the old report is not read");
         step(&mut panel, &mut e, 0.2);
+        assert!(!StagePanel::wants_frames(&e), "no return is pending here");
         assert!(panel.launched.is_empty());
         step(&mut panel, &mut e, 10.0);
         assert_eq!(e.live_values().get(layer, "target"), None, "nothing fired");

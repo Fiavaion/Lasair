@@ -1238,10 +1238,12 @@ mod tests {
         panel.frame(&mut e, &mut state.meta.timeline, state.opened, &mut h);
         let dimmed = Some(serde_json::json!(0.25));
         assert_eq!(stored(e.network(), &e), dimmed, "the document");
+        e.settle();
         assert_eq!(stored(e.engine().network(), &e), dimmed, "the engine");
         assert_eq!(e.history().undo_label(), Some("Cue Dim"));
         assert!(e.undo().unwrap());
         assert_eq!(stored(e.network(), &e), before);
+        e.settle();
         assert_eq!(stored(e.engine().network(), &e), before);
     }
 

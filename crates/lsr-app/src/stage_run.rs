@@ -55,10 +55,6 @@ pub struct LaunchedLayer {
 /// The running Stage as of the last frame.
 #[derive(Debug, Default)]
 pub struct StageReport {
-    /// How many [`StageCommand`]s the show has carried out. The editor
-    /// counts what it sent: while the two differ, this report is older
-    /// than something the editor asked for.
-    pub commands: u64,
     /// A one-shot or flash is waiting to return, or the autopilot is on.
     pub busy: bool,
     pub launched: Vec<LaunchedLayer>,
@@ -70,7 +66,6 @@ pub struct StageRun {
     /// Commands not yet carried out: they wait for the frame, which knows
     /// the beat.
     pending: Vec<StageCommand>,
-    commands: u64,
     launcher: Launcher,
     /// The deck the launcher's state belongs to.
     deck: Option<NodeId>,
@@ -112,7 +107,6 @@ impl StageRun {
     /// remembered about launches, pending returns or the deck applies, and
     /// commands still waiting were meant for the old one.
     pub fn forget_network(&mut self) {
-        self.commands += self.pending.len() as u64;
         self.pending.clear();
         self.launcher = Launcher::default();
         self.deck = None;
@@ -210,7 +204,6 @@ impl StageRun {
         }
         // In the order sent; each sees what the one before launched.
         for i in 0..self.pending.len() {
-            self.commands += 1;
             let Some(deck) = model.1.deck() else { continue };
             let beat = now(engine, deck, time);
             let launches = self.carry_out(engine, deck, self.pending[i], beat);
@@ -277,7 +270,6 @@ impl StageRun {
     /// Refills `out` in place: a launch's value is a number, so nothing is
     /// allocated once the list has its capacity.
     pub fn report(&self, out: &mut StageReport) {
-        out.commands = self.commands;
         out.busy = self.launcher.busy();
         out.launched.clear();
         out.launched

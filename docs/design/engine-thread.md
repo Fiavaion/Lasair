@@ -303,6 +303,16 @@ Then, each slice leaving the tree green:
     recording move into the show; the report carries the display texture and a generation
     number. After this part the session has no way to the engine at all, and commands are
     queued and run at the start of the show's frame instead of at once.
+    *Queued commands, built 26 November 2026, before the pictures.* A command now waits
+    for the show's next frame and is carried out at its start, in the order sent. The
+    report counts the commands carried out and the session numbers the ones it sends, so
+    the editor can ask whether a report was made after a given command. Three things use
+    that: the Stage tab (in place of its own count from part 3); a load, after which the
+    session reads a blank report until the show has loaded the network, so the old
+    network's results are never read as the results of nodes that share an ID; and the
+    resend of the whole document if the engine ever refuses an edit, which happens once
+    and not again while that resend is on its way. The app asks for another frame while a
+    command waits. Tests that look at the engine between frames call `settle()`.
 
 Slices 1 and 2 are refactors with no change in behaviour and carry most of the diff. Size:
 two sessions, the first ending after slice 4, the second for slices 5 and 6. Windows can be

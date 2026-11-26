@@ -30,7 +30,7 @@ use lsr_gpu::engine::{
 use lsr_gpu::report::Report;
 
 use crate::control_run::{ControlCommand, ControlReport};
-use crate::show::{Command, Event, Show, TimelineReport, TransportCommand};
+use crate::show::{Command, Event, Show, ShowReport, TimelineReport, TransportCommand};
 use crate::stage_run::{StageCommand, StageReport};
 #[cfg(test)]
 use serde_json::Value;
@@ -59,8 +59,15 @@ pub struct Session {
     /// What the engine was told last.
     project_dir: Option<PathBuf>,
     config: EngineConfig,
-    /// How many Stage commands were sent ([`Self::stage_settled`]).
+    /// How many commands were sent to the show ([`Self::done`]).
+    sent: u64,
+    /// The last [`Command::Load`] sent, by that count: reports made before
+    /// the show carried it out are about another network.
+    load_sent: u64,
+    /// The last Stage command sent ([`Self::stage_settled`]).
     stage_sent: u64,
+    /// What is read while the show's report is about another network.
+    blank: ShowReport,
     show: Show,
 }
 
@@ -79,7 +86,10 @@ impl Session {
             staged: OpLibrary::default(),
             project_dir: engine.project_dir().map(Path::to_owned),
             config: engine.config(),
+            sent: 0,
+            load_sent: 0,
             stage_sent: 0,
+            blank: ShowReport::default(),
             show: Show::new(engine),
         }
     }
@@ -192,7 +202,7 @@ impl Session {
         self.doc.history = History::default();
         self.doc.revision += 1;
         self.doc.generation += 1;
-        self.send(Command::Load(net));
+        self.load_sent = self.send(Command::Load(net));
         Ok(())
     }
 
@@ -200,17 +210,47 @@ impl Session {
     fn changed(&mut self, edits: Vec<Edit>) {
         self.doc.revision += 1;
         self.send(Command::Apply(edits));
-        if self.show.report().lost_step {
-            // The document is the truth: send all of it.
-            self.send(Command::Load(self.doc.net.clone()));
-        }
     }
 
     /// Sends `command` to the show, after the operator types if they
-    /// changed: what follows may use them.
-    fn send(&mut self, command: Command) {
+    /// changed: what follows may use them. Returns its number, for
+    /// [`Self::done`].
+    fn send(&mut self, command: Command) -> u64 {
         self.send_operators();
-        self.show.run(command);
+        self.post(command)
+    }
+
+    fn post(&mut self, command: Command) -> u64 {
+        self.sent += 1;
+        self.show.send(command);
+        self.sent
+    }
+
+    /// Whether the show's report was made after it carried out the
+    /// command with this number: until then the report is older than what
+    /// the editor asked for.
+    fn done(&self, command: u64) -> bool {
+        self.show.report().commands >= command
+    }
+
+    /// The show's report, or a blank one while it is still about the
+    /// network loaded before: its nodes' results must not be read as the
+    /// results of nodes that share an ID.
+    fn show_report(&self) -> &ShowReport {
+        if self.done(self.load_sent) {
+            self.show.report()
+        } else {
+            &self.blank
+        }
+    }
+
+    /// The engine refused edits the document had committed (a bug: both
+    /// sides apply the same edits to the same network). The document is
+    /// the truth: send all of it, once.
+    fn resync(&mut self) {
+        if self.show.report().lost_step && self.done(self.load_sent) {
+            self.load_sent = self.send(Command::Load(self.doc.net.clone()));
+        }
     }
 
     /// Gives the show the operator types if they changed since it last
@@ -220,7 +260,7 @@ impl Session {
             self.sent_registry = self.registry.version();
             let library = std::mem::take(&mut self.staged);
             let operators = Box::new((self.registry.clone(), library));
-            self.show.run(Command::Operators(operators));
+            self.post(Command::Operators(operators));
         }
     }
 
@@ -254,13 +294,13 @@ impl Session {
     /// show does (tests only: the editor sets none itself).
     #[cfg(test)]
     pub fn set_live(&mut self, node: NodeId, param: &str, value: Option<&Value>) {
-        self.show.engine_mut().set_live(node, param, value);
+        self.engine_mut().set_live(node, param, value);
     }
 
     /// See [`Self::set_live`].
     #[cfg(test)]
     pub fn clear_live(&mut self) {
-        self.show.engine_mut().clear_live();
+        self.engine_mut().clear_live();
     }
 
     pub fn set_project_dir(&mut self, dir: Option<PathBuf>) {
@@ -296,7 +336,7 @@ impl Session {
 
     /// The timeline player as of the last frame.
     pub fn timeline_report(&self) -> &TimelineReport {
-        &self.show.report().timeline
+        &self.show_report().timeline
     }
 
     /// The label and edits of each cue that fired and sets parameters,
@@ -310,20 +350,19 @@ impl Session {
 
     /// Tells the running Stage something; it happens at the next frame.
     pub fn stage(&mut self, command: StageCommand) {
-        self.stage_sent += 1;
-        self.send(Command::Stage(command));
+        self.stage_sent = self.send(Command::Stage(command));
     }
 
     /// The running Stage as of the last frame.
     pub fn stage_report(&self) -> &StageReport {
-        &self.show.report().stage
+        &self.show_report().stage
     }
 
     /// Whether [`Self::stage_report`] has everything asked for with
     /// [`Self::stage`]: until then it is older than the editor's own
     /// knowledge of what it sent.
     pub fn stage_settled(&self) -> bool {
-        self.stage_report().commands == self.stage_sent
+        self.done(self.stage_sent)
     }
 
     /// Tells the mappings' running half something.
@@ -336,6 +375,20 @@ impl Session {
         &self.show.report().control
     }
 
+    /// Whether the show has yet to carry out something sent to it: it
+    /// needs a frame.
+    pub fn waiting(&self) -> bool {
+        !self.done(self.sent)
+    }
+
+    /// Carries out what was sent without cooking a frame, for tests that
+    /// look at the engine between frames.
+    #[cfg(test)]
+    pub fn settle(&mut self) {
+        self.send_operators();
+        self.show.settle();
+    }
+
     /// Cooks one frame; see [`Engine::cook_frame_with`].
     pub fn cook_frame_with(
         &mut self,
@@ -343,13 +396,14 @@ impl Session {
         extra: &[NodeId],
         time: f64,
     ) -> Result<usize, EngineError> {
+        self.resync();
         self.send_operators();
         self.show.frame(viewed, extra, time)
     }
 
     /// What the engine cooked last.
     fn report(&self) -> &Report {
-        &self.show.report().cook
+        &self.show_report().cook
     }
 
     /// The live values at the last cook.
@@ -419,16 +473,19 @@ impl Session {
         self.report().stat(node)
     }
 
-    /// The engine itself, for tests to compare with the document. Panels
-    /// never see it.
+    /// The engine itself, for tests to compare with the document
+    /// ([`Self::settle`] first: it follows at its next frame). Panels never
+    /// see it.
     #[cfg(test)]
     pub fn engine(&self) -> &Engine {
         self.show.engine()
     }
 
-    /// See [`Self::engine`].
+    /// The engine, with everything sent so far carried out, for tests to
+    /// act as a writer inside the show.
     #[cfg(test)]
     pub fn engine_mut(&mut self) -> &mut Engine {
+        self.settle();
         self.show.engine_mut()
     }
 }
@@ -560,6 +617,7 @@ mod tests {
                 Ok(false) => {}
                 Err(_) => refused += 1,
             }
+            s.settle();
             assert_eq!(
                 text(s.network()),
                 text(s.engine().network()),
@@ -589,6 +647,7 @@ mod tests {
             lsr_ops_dat::library(l);
         });
         assert!(s.registry().get("dat.text").is_some(), "the editor's copy");
+        s.settle();
         assert!(
             s.engine().registry().get("dat.text").is_some(),
             "the engine's copy"
@@ -596,6 +655,7 @@ mod tests {
         let id = s.alloc_id();
         let node = Node::new(id, "dat.text", "text1");
         s.edit("add", [Edit::AddNode { node }]).unwrap();
+        s.settle();
         assert_eq!(text(s.network()), text(s.engine().network()));
         s.cook_frame_with(Some(id), &[], 0.0).unwrap();
         assert_eq!(s.error(id), None);
@@ -604,6 +664,29 @@ mod tests {
         let before = s.sent_registry;
         s.extend(|_, _| {});
         assert_eq!(s.sent_registry, before);
+    }
+
+    /// The engine refusing an edit the document committed is a bug; if it
+    /// happens, the show says so and is sent the whole document, once.
+    #[test]
+    fn an_engine_that_lost_step_gets_the_whole_document() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        let id = s.alloc_id();
+        let node = Node::new(id, "img.noise", "a");
+        s.edit("add", [Edit::AddNode { node }]).unwrap();
+        // Behind the session's back, as a bug would.
+        s.engine_mut().apply([Edit::RemoveNode { id }]).unwrap();
+        let pos = [1.0, 2.0];
+        s.edit("move", [Edit::Move { node: id, pos }]).unwrap();
+        let _ = s.cook_frame_with(None, &[], 0.0);
+        assert_ne!(text(s.network()), text(s.engine().network()), "refused");
+        let _ = s.cook_frame_with(None, &[], 0.1);
+        assert_eq!(text(s.network()), text(s.engine().network()), "resent");
+        let sent = s.sent;
+        let _ = s.cook_frame_with(None, &[], 0.2);
+        assert_eq!(s.sent, sent, "and only once");
     }
 
     #[test]
@@ -619,6 +702,8 @@ mod tests {
             }],
         )
         .unwrap();
+        s.cook_frame_with(Some(id), &[], 0.0).unwrap();
+        assert!(s.stat(id).is_some(), "cooked, and reported");
         let (revision, generation) = (s.revision(), s.generation());
         let mut net = Network::default();
         let other = net.alloc_id();
@@ -630,6 +715,14 @@ mod tests {
         )
         .unwrap();
         s.load(net).unwrap();
+        // Until the show has loaded it, its report is about the old
+        // network, whose nodes may share IDs with the new one's.
+        assert!(s.waiting());
+        assert!(s.stat(id).is_none() && s.stat(other).is_none());
+        assert_eq!(s.frame(), 0, "a blank report");
+        s.cook_frame_with(Some(other), &[], 0.1).unwrap();
+        assert!(!s.waiting());
+        assert!(s.stat(other).is_some(), "the new network's results");
         assert_eq!(text(s.network()), text(s.engine().network()));
         assert!(s.network().node_by_name("b").is_some());
         assert!(!s.history().can_undo(), "the history starts afresh");

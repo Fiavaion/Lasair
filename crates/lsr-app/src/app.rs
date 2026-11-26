@@ -692,6 +692,10 @@ impl eframe::App for LasairApp {
         );
         self.cook_and_present(ui.ctx(), frame);
         self.textport_frame(ui.ctx());
+        // Something was sent to the show after its frame: it needs another.
+        if self.panels.engine.as_ref().is_some_and(Session::waiting) {
+            ui.ctx().request_repaint();
+        }
         if let Some(smoke) = &mut self.smoke {
             smoke.tick(ui.ctx());
         }

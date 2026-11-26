@@ -549,11 +549,34 @@ pub struct Launcher {
     /// The column the autopilot launched last and the beat it did.
     autopilot: Option<(Option<usize>, f64)>,
     rng: u64,
+    /// The beat position last seen ([`Self::clock`]).
+    seen: Option<f64>,
 }
 
 impl Launcher {
+    /// Takes in the beat position `now`. Returns and the autopilot wait
+    /// for a beat position, and a clock may jump back (it is reset, a Link
+    /// session is joined, the deck gets another clock): what waits is
+    /// moved back as far, so it still waits the beats it had left and not
+    /// until the clock has caught up.
+    fn clock(&mut self, now: f64) {
+        if let Some(seen) = self.seen
+            && now < seen
+        {
+            let back = seen - now;
+            for at in self.returns.iter_mut().filter_map(|r| r.at.as_mut()) {
+                *at -= back;
+            }
+            if let Some((_, since)) = &mut self.autopilot {
+                *since -= back;
+            }
+        }
+        self.seen = Some(now);
+    }
+
     /// A clip pressed at beat position `now`: what its launch mode does.
     pub fn press(&mut self, layer: &Layer, slot: usize, now: f64) -> Vec<Launch> {
+        self.clock(now);
         let Some(clip) = layer.clip(slot) else {
             return Vec::new();
         };
@@ -628,6 +651,7 @@ impl Launcher {
     /// already there are left alone; layers whose target follows a channel
     /// are skipped.
     pub fn column(&mut self, deck: &Deck, column: usize, now: f64) -> Vec<Launch> {
+        self.clock(now);
         self.autopilot = Some((Some(column), now));
         let mut launches = Vec::new();
         for l in deck.layers.iter().filter(|l| !l.target_driven) {
@@ -666,6 +690,7 @@ impl Launcher {
     /// One frame at beat position `now`: one-shots whose length has passed
     /// return, and the autopilot launches its next column when due.
     pub fn tick(&mut self, deck: &Deck, now: f64) -> Vec<Launch> {
+        self.clock(now);
         let mut launches = Vec::new();
         self.returns.retain(|r| {
             let Some(at) = r.at else { return true };
@@ -1072,6 +1097,48 @@ mod tests {
         let edits = launch.press(&deck.layers[0], 0, 21.0);
         f.apply(edits);
         assert!(launch.tick(&f.deck(), 30.0).is_empty());
+    }
+
+    /// A clock that jumps back (audit R10) does not make a one-shot or
+    /// the autopilot wait until it has caught up: they wait the beats they
+    /// had left.
+    #[test]
+    fn a_clock_that_jumps_back_does_not_stall_returns_or_the_autopilot() {
+        let (mut f, [mixer, l0, _]) = two_layers();
+        let mut launch = Launcher::default();
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 0, 99.0));
+        // One-shot (slot 1, 2 beats) at beat 100; a beat later the clock
+        // is reset.
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 1, 100.0));
+        assert!(launch.tick(&f.deck(), 101.0).is_empty());
+        assert!(launch.tick(&f.deck(), 0.25).is_empty(), "a beat is left");
+        assert!(launch.tick(&f.deck(), 1.0).is_empty());
+        let edits = launch.tick(&f.deck(), 1.25);
+        f.apply(edits);
+        assert_eq!(f.deck().layer(l0).unwrap().target, Some(0));
+        assert!(!launch.busy());
+
+        // The autopilot, every four beats: two have passed at the reset.
+        f.set(mixer, "autopilot", json!("next"));
+        f.set(mixer, "autopilot_beats", json!(4));
+        let column = f.deck().current_column();
+        assert!(launch.tick(&f.deck(), 200.0).is_empty(), "starts counting");
+        assert!(launch.tick(&f.deck(), 202.0).is_empty());
+        assert!(launch.tick(&f.deck(), 1.0).is_empty());
+        assert!(launch.tick(&f.deck(), 2.9).is_empty());
+        let edits = launch.tick(&f.deck(), 3.0);
+        assert!(!edits.is_empty(), "two beats after the reset");
+        f.apply(edits);
+        assert_ne!(f.deck().current_column(), column);
+        // A press with the clock already back counts from the new clock.
+        f.set(mixer, "autopilot", json!("off"));
+        launch.tick(&f.deck(), 300.0);
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 1, 10.0));
+        assert!(launch.tick(&f.deck(), 11.9).is_empty());
+        assert!(!launch.tick(&f.deck(), 12.0).is_empty());
     }
 
     #[test]

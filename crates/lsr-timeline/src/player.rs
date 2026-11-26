@@ -10,9 +10,10 @@
 
 use lsr_core::graph::{Edit, NodeId, Param, assign_value};
 use lsr_format::timeline::TimelineDoc;
-use lsr_gpu::engine::Engine;
+use lsr_gpu::engine::{Channels, Engine};
 use serde_json::Value;
 
+use crate::chase::Chase;
 use crate::eval::{OpKind, Signals, Timeline};
 use crate::transport::{ClockSource, Motion, PlayState, Transport};
 
@@ -55,6 +56,22 @@ impl Signals for StageSignals<'_> {
     }
 }
 
+/// Gives `chase` what a Timecode In node's channels said at its last
+/// cook, which was at local time `cooked_at`. The player ticks before the
+/// frame's cook, so the channels are a frame old: taken as true now, the
+/// playhead ran a frame behind the code and a single slow frame cost the
+/// lock (audit R11). The node's `fps` goes with the reading: it is what
+/// the chase counts a frame by.
+fn code_reading(chase: &mut Chase, ch: &Channels, cooked_at: Option<f64>) {
+    let (Some(at), Some(time)) = (cooked_at, ch.value("time")) else {
+        return;
+    };
+    if ch.value("locked").is_some_and(|l| l > 0.5) {
+        let fps = ch.value("fps").map_or(0.0, f64::from);
+        chase.reading(f64::from(time), at, fps);
+    }
+}
+
 /// A timeline driving an engine (see the module docs).
 #[derive(Debug)]
 pub struct Player {
@@ -67,6 +84,9 @@ pub struct Player {
     offline: bool,
     /// The Timecode In node chased (the document's `clock`).
     timecode_node: Option<NodeId>,
+    /// The local time of the tick before this one: the engine cooked
+    /// then, so that is when the chased node's channels were true.
+    cooked_at: Option<f64>,
     /// Nodes to cook every frame: condition references and the Timecode
     /// In node.
     watched: Vec<NodeId>,
@@ -92,6 +112,7 @@ impl Player {
             rendered: None,
             offline: false,
             timecode_node: None,
+            cooked_at: None,
             watched: Vec::new(),
             last_error: None,
             cue_edits: None,
@@ -210,11 +231,10 @@ impl Player {
         if self.transport.clock == ClockSource::Timecode
             && let Some(node) = self.timecode_node
             && let Some(ch) = engine.channels(node)
-            && ch.value("locked").is_some_and(|l| l > 0.5)
-            && let Some(time) = ch.value("time")
         {
-            self.transport.chase.reading(f64::from(time), now, 0.0);
+            code_reading(&mut self.transport.chase, ch, self.cooked_at);
         }
+        self.cooked_at = Some(now);
         let motion = self.transport.advance(now);
         if self.transport.state() == PlayState::Stopped {
             self.clear(engine);
@@ -372,5 +392,49 @@ impl Player {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chase::ChaseConfig;
+
+    /// Frames as the app makes them: the player ticks, then the engine
+    /// cooks at the same local time and the Timecode In node says where
+    /// the code is then. The playhead is where the code is, not a frame
+    /// behind, and a slow frame does not cost the lock.
+    #[test]
+    fn the_chase_is_on_the_code_and_keeps_its_lock_through_a_slow_frame() {
+        let mut chase = Chase::new(ChaseConfig::default());
+        let mut ch = Channels::default();
+        let mut cooked_at = None;
+        let mut now = 0.0;
+        for frame in 0..24 {
+            now += if frame == 12 { 0.08 } else { 1.0 / 60.0 };
+            code_reading(&mut chase, &ch, cooked_at);
+            // Two readings lock it; the first frame has none to give.
+            if frame >= 3 {
+                let at = chase
+                    .position(now)
+                    .unwrap_or_else(|| panic!("frame {frame}: {:?}", chase.state()));
+                assert!((at - (100.0 + now)).abs() < 1e-3, "frame {frame}: {at}");
+            }
+            // The code runs in step with the local clock, 100 s ahead.
+            ch.set_single(
+                &["time", "fps", "locked"],
+                &[(100.0 + now) as f32, 30.0, 1.0],
+            );
+            cooked_at = Some(now);
+        }
+        assert_eq!(chase.fps(), 30.0, "the code's own frame rate");
+
+        // An unlocked node gives no readings.
+        let mut chase = Chase::new(ChaseConfig::default());
+        ch.set_single(&["time", "fps", "locked"], &[100.0, 30.0, 0.0]);
+        for frame in 0..4 {
+            code_reading(&mut chase, &ch, Some(f64::from(frame) / 60.0));
+        }
+        assert_eq!(chase.position(4.0 / 60.0), None);
     }
 }

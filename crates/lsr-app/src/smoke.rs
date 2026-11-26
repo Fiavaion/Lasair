@@ -117,6 +117,14 @@ impl Smoke {
         }
     }
 
+    /// When to give up: [`TIMEOUT`], or longer for a long run (an hour's
+    /// soak asks for hundreds of thousands of frames) at the same slowest
+    /// rate, plus the time the run is asked to block.
+    fn timeout(&self) -> Duration {
+        let frames = Duration::from_millis(u64::from(self.args.frames) * 2500);
+        TIMEOUT.max(frames) + Duration::from_millis(self.args.block.unwrap_or(0))
+    }
+
     /// Called once per frame, with the show's frame count, the number of
     /// output windows open and the pictures the show has presented to them
     /// so far.
@@ -180,10 +188,11 @@ impl Smoke {
                 })
             );
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if self.started.elapsed() > TIMEOUT {
+        } else if self.started.elapsed() > self.timeout() {
             fail(&format!(
-                "no screenshot after {} frames in {TIMEOUT:?}",
-                self.frame
+                "no screenshot after {} frames in {:?}",
+                self.frame,
+                self.timeout()
             ));
         }
     }
@@ -252,6 +261,22 @@ mod tests {
         );
         let blocked = parse(&["--smoke", "60", "--block", "2000"]);
         assert_eq!(blocked.unwrap().unwrap().block, Some(2000));
+    }
+
+    #[test]
+    fn a_long_run_is_given_longer() {
+        let smoke = |frames, block| {
+            let args = SmokeArgs {
+                frames,
+                screenshot: None,
+                tab: None,
+                block,
+            };
+            Smoke::new(args, Instant::now()).timeout()
+        };
+        assert_eq!(smoke(DEFAULT_FRAMES, None), TIMEOUT);
+        assert_eq!(smoke(2, Some(2000)), TIMEOUT + Duration::from_secs(2));
+        assert_eq!(smoke(432_000, None), Duration::from_secs(1_080_000));
     }
 
     #[test]

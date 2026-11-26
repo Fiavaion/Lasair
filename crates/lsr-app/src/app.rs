@@ -1447,13 +1447,10 @@ impl LasairApp {
         p.stage.frame(engine);
         p.extra.clear();
         p.extra.extend_from_slice(p.outputs.prepare(engine));
-        let cooked = match engine.cook_frame_with(viewed, &p.extra, p.time) {
-            Ok(n) => n,
-            Err(e) => {
-                p.patch.status(e.to_string());
-                0
-            }
-        };
+        let cooked = engine.run_frame(viewed, &p.extra, p.time);
+        if let Some(e) = engine.cook_error() {
+            p.patch.status(e.to_owned());
+        }
         if let Some(rs) = frame.wgpu_render_state() {
             p.outputs.present(engine, rs);
         }

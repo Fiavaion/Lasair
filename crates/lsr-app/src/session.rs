@@ -72,6 +72,10 @@ pub struct Session {
     record_sent: u64,
     /// The viewer settings the show has.
     viewer: Option<(Mode, f32)>,
+    /// What the show was last told to cook every frame ([`Command::View`]).
+    view: (Option<NodeId>, Vec<NodeId>),
+    /// [`ShowReport::cooked`] when [`Self::run_frame`] last looked.
+    cooked_seen: u64,
     /// What is read while the show's report is about another network.
     blank: ShowReport,
     show: Show,
@@ -97,6 +101,8 @@ impl Session {
             stage_sent: 0,
             record_sent: 0,
             viewer: None,
+            view: (None, Vec::new()),
+            cooked_seen: 0,
             blank: ShowReport::default(),
             show: Show::new(engine),
         }
@@ -431,17 +437,46 @@ impl Session {
         self.show.settle();
     }
 
-    /// One frame of the show: `viewed` and the `outputs` cook and get
-    /// pictures; see [`Show::frame`].
+    /// The editor's turn of a frame: tells the show what to cook and
+    /// picture every frame (`viewed` and the `outputs`) when that changed,
+    /// lets it run one frame at `time`, and returns how many nodes cooked
+    /// since the last call.
+    pub fn run_frame(&mut self, viewed: Option<NodeId>, outputs: &[NodeId], time: f64) -> usize {
+        self.resync();
+        self.send_operators();
+        if self.view.0 != viewed || self.view.1 != outputs {
+            self.view = (viewed, outputs.to_vec());
+            self.send(Command::View {
+                viewed,
+                outputs: outputs.to_vec(),
+            });
+        }
+        self.show.frame(time);
+        let total = self.show.report().cooked;
+        let cooked = total.saturating_sub(self.cooked_seen);
+        self.cooked_seen = total;
+        usize::try_from(cooked).unwrap_or(usize::MAX)
+    }
+
+    /// Why the last frame's cook failed, if it did.
+    pub fn cook_error(&self) -> Option<&str> {
+        let error = self.show.report().error.as_str();
+        (!error.is_empty()).then_some(error)
+    }
+
+    /// [`Self::run_frame`], with the cook's error as a test wants it.
+    #[cfg(test)]
     pub fn cook_frame_with(
         &mut self,
         viewed: Option<NodeId>,
         outputs: &[NodeId],
         time: f64,
-    ) -> Result<usize, EngineError> {
-        self.resync();
-        self.send_operators();
-        self.show.frame(viewed, outputs, time)
+    ) -> Result<usize, String> {
+        let cooked = self.run_frame(viewed, outputs, time);
+        match self.cook_error() {
+            Some(e) => Err(e.to_owned()),
+            None => Ok(cooked),
+        }
     }
 
     /// What the engine cooked last.

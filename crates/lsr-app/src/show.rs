@@ -16,7 +16,7 @@ use lsr_core::expr::EvalError;
 use lsr_core::graph::{Edit, Network, NodeId};
 use lsr_core::registry::Registry;
 use lsr_format::timeline::TimelineDoc;
-use lsr_gpu::engine::{Engine, EngineError, OpLibrary};
+use lsr_gpu::engine::{Engine, OpLibrary};
 use lsr_gpu::report::Report;
 use lsr_timeline::{Player, Transport};
 
@@ -54,6 +54,12 @@ pub enum Command {
     /// exposure in stops.
     Viewer(Mode, f32),
     Record(RecordCommand),
+    /// What cooks every frame and gets a picture: the viewed node, and the
+    /// window nodes of the outputs.
+    View {
+        viewed: Option<NodeId>,
+        outputs: Vec<NodeId>,
+    },
 }
 
 /// What the timeline's transport bar can ask for.
@@ -144,6 +150,13 @@ pub struct ShowReport {
     /// How many commands the show had carried out when it made this
     /// report: it knows of everything sent up to that one.
     pub commands: u64,
+    /// The show's time at this frame, in seconds.
+    pub time: f64,
+    /// How many node cooks the show has done since it started: more than
+    /// in the report before means something cooked since.
+    pub cooked: u64,
+    /// Why the frame's cook failed (empty when it did not).
+    pub error: String,
     /// What the engine cooked.
     pub cook: Report,
     /// The engine refused edits the document had committed: its network
@@ -163,6 +176,14 @@ pub struct Show {
     events: Vec<Event>,
     /// Commands waiting for the next frame.
     pending: Vec<Command>,
+    /// See [`ShowReport`], which is given these every frame: the report
+    /// itself may be another buffer each frame, so nothing is kept in it.
+    commands: u64,
+    lost_step: bool,
+    cooked: u64,
+    /// See [`Command::View`].
+    viewed: Option<NodeId>,
+    outputs: Vec<NodeId>,
     /// The timeline player, from the first [`Command::Timeline`] on.
     player: Option<Player>,
     /// The network shape the player was bound at.
@@ -198,6 +219,11 @@ impl Show {
             report,
             events: Vec::new(),
             pending: Vec::new(),
+            commands: 0,
+            lost_step: false,
+            cooked: 0,
+            viewed: None,
+            outputs: Vec::new(),
             player: None,
             bound: (0, 0),
             stage: StageRun::default(),
@@ -218,7 +244,7 @@ impl Show {
         let mut pending = std::mem::take(&mut self.pending);
         for command in pending.drain(..) {
             self.run(command);
-            self.report.commands += 1;
+            self.commands += 1;
         }
         self.pending = pending;
     }
@@ -238,12 +264,12 @@ impl Show {
                     // Both sides apply the same edits to the same network,
                     // so this is a bug. The document is the truth.
                     log::error!("the engine lost step with the document: {e}");
-                    self.report.lost_step = true;
+                    self.lost_step = true;
                 }
             }
             Command::Load(net) => {
                 match self.engine.load(net) {
-                    Ok(()) => self.report.lost_step = false,
+                    Ok(()) => self.lost_step = false,
                     Err(e) => log::error!("the engine refused the document's network: {e}"),
                 }
                 // Node IDs start again: what played on the old network's
@@ -289,6 +315,10 @@ impl Show {
             Command::Control(command) => self.control.run(&mut self.engine, command),
             Command::Viewer(mode, ev) => self.pictures.set_viewer(mode, ev),
             Command::Record(command) => self.record.run(command),
+            Command::View { viewed, outputs } => {
+                self.viewed = viewed;
+                self.outputs = outputs;
+            }
         }
     }
 
@@ -298,18 +328,13 @@ impl Show {
     }
 
     /// One frame at `time`: carries out the commands waiting, runs what
-    /// keeps the show's beat, cooks `viewed` and the `outputs` (see
+    /// keeps the show's beat, cooks the viewed node and the outputs (see
     /// [`Engine::cook_frame_with`]), draws their pictures and fills the
     /// report.
-    pub fn frame(
-        &mut self,
-        viewed: Option<NodeId>,
-        outputs: &[NodeId],
-        time: f64,
-    ) -> Result<usize, EngineError> {
+    pub fn frame(&mut self, time: f64) {
         self.run_pending();
         self.extra.clear();
-        self.extra.extend_from_slice(outputs);
+        self.extra.extend_from_slice(&self.outputs);
         // What arrived on the controls first: the rest of the frame sees it.
         self.control.frame(&mut self.engine);
         if let Some(p) = &mut self.player {
@@ -329,23 +354,43 @@ impl Show {
         }
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
+        let viewed = self.viewed;
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
-        self.engine.report(&mut self.report.cook);
+        let report = &mut self.report;
+        report.error.clear();
+        let any = match &cooked {
+            Ok(n) => {
+                self.cooked += *n as u64;
+                *n > 0
+            }
+            Err(e) => {
+                use std::fmt::Write as _;
+                let _ = write!(report.error, "{e}");
+                false
+            }
+        };
+        report.commands = self.commands;
+        report.lost_step = self.lost_step;
+        report.time = time;
+        report.cooked = self.cooked;
+        self.engine.report(&mut report.cook);
         if let Some(p) = &self.player {
-            self.report.timeline.fill(p);
+            report.timeline.fill(p);
         }
-        self.stage.report(&mut self.report.stage);
-        self.control.report(&mut self.report.control);
-        let any = cooked.as_ref().is_ok_and(|n| *n > 0);
-        let pictures = &mut self.report.pictures;
-        self.pictures
-            .frame(&self.engine, viewed, outputs, any, pictures);
+        self.stage.report(&mut report.stage);
+        self.control.report(&mut report.control);
+        self.pictures.frame(
+            &self.engine,
+            viewed,
+            &self.outputs,
+            any,
+            &mut report.pictures,
+        );
         // Every show frame is a frame of the movie.
         let image = viewed.and_then(|v| self.engine.result(v));
         self.record
             .frame(self.engine.device(), self.engine.queue(), image);
-        self.record.report(&mut self.report.record);
-        cooked
+        self.record.report(&mut report.record);
     }
 
     pub fn report(&self) -> &ShowReport {

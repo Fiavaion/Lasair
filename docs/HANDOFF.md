@@ -1,6 +1,12 @@
 # Handoff: continuing M1 locally
 
-> **2026-11-26 (newest; read this first):** the audit of 14 November and its fixes. Everything is in [`docs/audit-2026-11-14.md`](audit-2026-11-14.md): the findings, what each phase changed, the gates, what is open.
+> **2026-11-27 (newest; read this first):** Mark accepted PRD A88 and set the order of work: the application is finished on macOS first and ported to Windows afterwards (PRD A89; Windows checks hold nothing until the port).
+> - R7 is done for every operator that compiles (points, meshes, operators that read into channels, the 3D render and its splats): `docs/audit-2026-11-14.md`, section "27 November". Commits `cdebcf7` (code) and `3669de8` (PRD). One review; its blocker is fixed and is a test.
+> - Gate on `cdebcf7`: `cargo test --workspace --no-fail-fast` 1517 passed, 0 failed; clippy, fmt, `docs --check` clean; `check --gpu` 69/69; FFmpeg tests 225 passed; release smoke runs ok.
+> - For Mark: the holding rule in A88 point 6, and "Hand checks for Mark, on the Mac" at the end of the audit document. Open: R14, and the audit's other open findings.
+> - **Nothing is pushed**, as before.
+
+> **2026-11-26:** the audit of 14 November and its fixes. Everything is in [`docs/audit-2026-11-14.md`](audit-2026-11-14.md): the findings, what each phase changed, the gates, what is open.
 > - Phases A, B, D, E, F and C are built on this branch, with main merged in. Phase C (PRD A78) moved the cook and the output windows to a show thread, so nothing the editor does holds an output. Built and gated on macOS only.
 > - Night of 26 November: R7 for image operators (PRD A88, **Proposed**, for Mark), R10 to R13 and R16 fixed, R9 found already fixed, R14 measured and left open. One review, findings fixed. Gate on `01c43db`: `cargo test --workspace --no-fail-fast` 1509 passed, 0 failed; clippy, fmt, `docs --check` clean; `check --gpu` 69/69; FFmpeg tests 225 passed; release smoke runs ok.
 > - **Start with "Hand checks for Mark" at the end of the audit document.** The first is the whole of Phase C on Windows, where nothing has been run.

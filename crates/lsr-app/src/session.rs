@@ -13,6 +13,14 @@
 //! show is as of the last cook. A parameter "as the node reads it" is
 //! worked out here from the document's network and the report's values.
 //!
+//! A project with Packs (PRD A40) is cooked flattened: the document keeps
+//! the network as written, with a Pack instance as one node, and the show
+//! is sent that network with every instance expanded. After each change
+//! the document is flattened again and the show gets the edits between the
+//! two flat networks; inner IDs do not move, so operators keep their
+//! state. What is read back for an instance is read from the nodes inside
+//! it. A project without Packs is sent as it is, edit for edit.
+//!
 //! The methods carry the names the engine has, so a panel reads the same
 //! whichever side answers: document methods first in this file, then what
 //! the engine is told, then what is read back.
@@ -23,10 +31,9 @@ use lsr_core::cook::CookStat;
 use lsr_core::expr::ExprValue;
 use lsr_core::graph::{CommentId, Edit, Network, NodeId};
 use lsr_core::history::History;
+use lsr_core::pack::{Flat, PackError, PackSet};
 use lsr_core::registry::Registry;
-use lsr_gpu::engine::{
-    Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary, Params,
-};
+use lsr_gpu::engine::{Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary};
 use lsr_gpu::report::Report;
 
 use crate::control_run::{ControlCommand, ControlReport};
@@ -47,6 +54,11 @@ struct Document {
     revision: u64,
     /// Bumped by every load ([`Session::generation`]).
     generation: u64,
+    /// The project's Packs: the instances in `net` are of these.
+    packs: PackSet,
+    /// `net` with every instance expanded, as the show has it. `None`
+    /// without Packs: the show then has `net` itself.
+    flat: Option<Flat>,
 }
 
 /// Where the show runs.
@@ -61,9 +73,13 @@ enum Link {
 /// The document and the show that follows it (see the module docs).
 pub struct Session {
     doc: Document,
-    /// The operator types, as edits are checked against them. The engine
-    /// has a copy, sent again whenever this one changes.
+    /// The operator types the engine has a copy of, sent again whenever
+    /// this one changes: everything but the project's Packs.
     registry: Registry,
+    /// `registry` and one type for each of the project's Packs: what the
+    /// document is checked against. `None` without Packs (then `registry`
+    /// is), with [`Registry::version`] of the `registry` it was made from.
+    full: Option<(Registry, u64)>,
     /// [`Registry::version`] of the copy the engine has.
     sent_registry: u64,
     /// Implementations registered since the engine was last sent any.
@@ -109,6 +125,7 @@ impl Session {
             },
             sent_registry: registry.version(),
             registry,
+            full: None,
             staged: OpLibrary::default(),
             project_dir: engine.project_dir().map(Path::to_owned),
             config: engine.config(),
@@ -221,12 +238,11 @@ impl Session {
         let edits: Vec<Edit> = edits.into_iter().collect();
         self.doc.history.commit(
             &mut self.doc.net,
-            &self.registry,
+            self.full.as_ref().map_or(&self.registry, |f| &f.0),
             label,
             edits.iter().cloned(),
         )?;
-        self.changed(edits);
-        Ok(())
+        self.committed(edits)
     }
 
     /// Applies `edits`, merging with the previous step while `key` repeats
@@ -240,12 +256,25 @@ impl Session {
         let edits: Vec<Edit> = edits.into_iter().collect();
         self.doc.history.commit_coalesced(
             &mut self.doc.net,
-            &self.registry,
+            self.full.as_ref().map_or(&self.registry, |f| &f.0),
             label,
             key,
             edits.iter().cloned(),
         )?;
-        self.changed(edits);
+        self.committed(edits)
+    }
+
+    /// After a step was committed: the show follows. A network that can no
+    /// longer be expanded (Packs nested too deep, or too many nodes
+    /// inside them) is refused: the step is taken back, all of it if it
+    /// had merged with the one before.
+    fn committed(&mut self, edits: Vec<Edit>) -> Result<(), EngineError> {
+        if let Err(e) = self.changed(edits) {
+            let registry = self.full.as_ref().map_or(&self.registry, |f| &f.0);
+            let _ = self.doc.history.undo(&mut self.doc.net, registry);
+            self.doc.history.clear_redo();
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -258,8 +287,9 @@ impl Session {
         let Some(edits) = self.doc.history.undo_edits().map(<[Edit]>::to_vec) else {
             return Ok(false);
         };
-        self.doc.history.undo(&mut self.doc.net, &self.registry)?;
-        self.changed(edits);
+        let registry = self.full.as_ref().map_or(&self.registry, |f| &f.0);
+        self.doc.history.undo(&mut self.doc.net, registry)?;
+        self.restored(edits);
         Ok(true)
     }
 
@@ -267,8 +297,9 @@ impl Session {
         let Some(edits) = self.doc.history.redo_edits().map(<[Edit]>::to_vec) else {
             return Ok(false);
         };
-        self.doc.history.redo(&mut self.doc.net, &self.registry)?;
-        self.changed(edits);
+        let registry = self.full.as_ref().map_or(&self.registry, |f| &f.0);
+        self.doc.history.redo(&mut self.doc.net, registry)?;
+        self.restored(edits);
         Ok(true)
     }
 
@@ -296,18 +327,75 @@ impl Session {
     /// network is kept.
     pub fn load(&mut self, net: Network) -> Result<(), EngineError> {
         let net = net.validated(&self.registry)?;
-        self.doc.net = net.clone();
-        self.doc.history = History::default();
-        self.doc.revision += 1;
-        self.doc.generation += 1;
-        self.load_sent = self.send(Command::Load(net));
+        self.install(net, PackSet::default(), None);
         Ok(())
     }
 
-    /// The document changed by `edits`: the engine follows.
-    fn changed(&mut self, edits: Vec<Edit>) {
+    /// [`Self::load`] for a project with `packs`: the network may hold
+    /// instances of them. Checks the Packs, the network against them, and
+    /// that it can be expanded; on error the current project is kept.
+    pub fn load_project(&mut self, net: Network, packs: PackSet) -> Result<(), String> {
+        if packs.is_empty() {
+            return self.load(net).map_err(|e| e.to_string());
+        }
+        let full = packs.register(&self.registry).map_err(|e| e.to_string())?;
+        let net = net.validated(&full).map_err(|e| e.to_string())?;
+        let flat = packs.flatten(&net, &full).map_err(|e| e.to_string())?;
+        self.install(net, packs, Some((full, flat)));
+        Ok(())
+    }
+
+    fn install(&mut self, net: Network, packs: PackSet, expanded: Option<(Registry, Flat)>) {
+        let (full, flat) = expanded.unzip();
+        self.doc.net = net;
+        self.doc.packs = packs;
+        self.doc.flat = flat;
+        self.doc.history = History::default();
         self.doc.revision += 1;
-        self.send(Command::Apply(edits));
+        self.doc.generation += 1;
+        self.full = full.map(|f| (f, self.registry.version()));
+        self.load_sent = self.send(Command::Load(self.cooked()));
+    }
+
+    /// The project's Packs.
+    pub fn packs(&self) -> &PackSet {
+        &self.doc.packs
+    }
+
+    /// The network the show cooks: the document's, with every Pack
+    /// instance expanded.
+    fn cooked(&self) -> Network {
+        match &self.doc.flat {
+            Some(flat) => flat.network.clone(),
+            None => self.doc.net.clone(),
+        }
+    }
+
+    /// The document changed by `edits`: the engine follows. With Packs it
+    /// follows the flattened network, by the edits that turn the one it
+    /// has into the new one.
+    fn changed(&mut self, edits: Vec<Edit>) -> Result<(), PackError> {
+        self.doc.revision += 1;
+        let Some(old) = &self.doc.flat else {
+            self.send(Command::Apply(edits));
+            return Ok(());
+        };
+        let registry = self.full.as_ref().map_or(&self.registry, |f| &f.0);
+        let new = self.doc.packs.flatten(&self.doc.net, registry)?;
+        let edits = lsr_format::diff::edits_between(&old.network, &new.network);
+        self.doc.flat = Some(new);
+        if !edits.is_empty() {
+            self.send(Command::Apply(edits));
+        }
+        Ok(())
+    }
+
+    /// [`Self::changed`] for an undo or a redo, which bring back a network
+    /// that was expanded before.
+    fn restored(&mut self, edits: Vec<Edit>) {
+        if let Err(e) = self.changed(edits) {
+            log::error!("the network could not be expanded again after an undo or redo: {e}");
+        }
     }
 
     /// Sends `command` to the show, after the operator types if they
@@ -356,7 +444,7 @@ impl Session {
             && self.resent != Some(self.doc.revision)
         {
             self.resent = Some(self.doc.revision);
-            self.load_sent = self.send(Command::Load(self.doc.net.clone()));
+            self.load_sent = self.send(Command::Load(self.cooked()));
         }
     }
 
@@ -371,8 +459,9 @@ impl Session {
         }
     }
 
+    /// The operator types, the project's Packs among them.
     pub fn registry(&self) -> &Registry {
-        &self.registry
+        self.full.as_ref().map_or(&self.registry, |f| &f.0)
     }
 
     /// Adds or removes operator types (a project's own shaders, kernels
@@ -383,6 +472,19 @@ impl Session {
         let mut library = OpLibrary::default();
         let result = f(&mut self.registry, &mut library);
         self.staged.absorb(library);
+        // The Packs' types are made from the others: make them again.
+        if self
+            .full
+            .as_ref()
+            .is_some_and(|f| f.1 != self.registry.version())
+        {
+            match self.doc.packs.register(&self.registry) {
+                Ok(full) => self.full = Some((full, self.registry.version())),
+                // A type a Pack is made of went away (a kernel file was
+                // deleted): the Packs stay as they were until it is back.
+                Err(e) => log::warn!("Packs kept as they were: {e}"),
+            }
+        }
         // Called every frame to poll for reloads: nothing is sent unless
         // something changed.
         self.send_operators();
@@ -574,6 +676,7 @@ impl Session {
     pub fn run_frame(&mut self, viewed: Option<NodeId>, outputs: &[NodeId], time: f64) -> usize {
         self.resync();
         self.send_operators();
+        let viewed = viewed.map(|v| self.shown(v));
         if self.view.0 != viewed || self.view.1 != outputs {
             self.view = (viewed, outputs.to_vec());
             self.send(Command::View {
@@ -636,7 +739,34 @@ impl Session {
         self.report().frame
     }
 
+    /// The node of the cooked network that shows `node`: itself, or for a
+    /// Pack instance the node inside it that makes its first output.
+    pub fn shown(&self, node: NodeId) -> NodeId {
+        self.doc
+            .flat
+            .as_ref()
+            .and_then(|f| f.view(node))
+            .unwrap_or(node)
+    }
+
+    /// Where `param` of `node` is read in the cooked network: for a
+    /// promoted parameter of a Pack instance, the first parameter inside
+    /// that takes its value.
+    fn read_at<'a>(&'a self, node: NodeId, param: &'a str) -> (&'a Network, NodeId, &'a str) {
+        let Some(flat) = &self.doc.flat else {
+            return (&self.doc.net, node, param);
+        };
+        match flat.targets(node, param) {
+            [(inner, name), ..] => (&flat.network, *inner, name),
+            // The flat copy of a node has its bindings to instances
+            // pointed at the nodes inside them.
+            [] if flat.network.node(node).is_some() => (&flat.network, node, param),
+            [] => (&self.doc.net, node, param),
+        }
+    }
+
     pub fn expression_value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
+        let (_, node, param) = self.read_at(node, param);
         self.report().expression_value(node, param)
     }
 
@@ -649,40 +779,53 @@ impl Session {
         i: usize,
         with_live: bool,
     ) -> Option<f64> {
-        self.params(node, with_live).component(param, i)
+        let (net, node, param) = self.read_at(node, param);
+        self.report()
+            .params(net, self.registry(), node, with_live)
+            .component(param, i)
     }
 
     /// A number, integer or toggle parameter as `node` read it at the last
     /// cook; see [`Engine::param_number`].
     pub fn param_number(&self, node: NodeId, param: &str, with_live: bool) -> Option<f64> {
-        self.params(node, with_live).number(param)
-    }
-
-    /// The document's parameters of `node` with what drove them at the
-    /// last cook.
-    fn params(&self, node: NodeId, with_live: bool) -> Params<'_> {
+        let (net, node, param) = self.read_at(node, param);
         self.report()
-            .params(&self.doc.net, &self.registry, node, with_live)
+            .params(net, self.registry(), node, with_live)
+            .number(param)
     }
 
+    /// The node's channels; for a Pack instance, those of its first SIG
+    /// output, which is what a binding to it follows.
     pub fn channels(&self, node: NodeId) -> Option<&Channels> {
-        self.report().channels(node)
+        let at = match &self.doc.flat {
+            Some(flat) => flat.followed(node)?,
+            None => node,
+        };
+        self.report().channels(at)
     }
 
     pub fn dat(&self, node: NodeId) -> Option<&Dat> {
-        self.report().dat(node)
+        self.report().dat(self.shown(node))
     }
 
+    /// The node's error at the last cook; for a Pack instance, the error
+    /// of a node inside it.
     pub fn error(&self, node: NodeId) -> Option<&str> {
-        self.report().error(node)
+        let report = self.report();
+        match &self.doc.flat {
+            Some(flat) if flat.network.node(node).is_none() => {
+                flat.inside(node).find_map(|inner| report.error(inner))
+            }
+            _ => report.error(node),
+        }
     }
 
     pub fn status(&self, node: NodeId) -> Option<&str> {
-        self.report().status(node)
+        self.report().status(self.shown(node))
     }
 
     pub fn stat(&self, node: NodeId) -> Option<&CookStat> {
-        self.report().stat(node)
+        self.report().stat(self.shown(node))
     }
 
     /// The engine itself, for tests to compare with the document
@@ -767,13 +910,167 @@ mod tests {
         let Some(mut s) = crate::project::tests::engine() else {
             return;
         };
+        let types = ["img.noise", "img.level", "img.blur", "sig.lfo"];
+        let [applied, refused, undone] =
+            random_edits(&mut s, &types, &|s: &Session| s.network().clone());
+        // The run exercised every path, not only refusals.
+        assert!(applied > 200, "{applied} applied");
+        assert!(refused > 20, "{refused} refused");
+        assert!(undone > 40, "{undone} undone");
+    }
+
+    /// The example project with one Pack, loaded as the session's.
+    fn with_a_pack(s: &mut Session) {
+        with_example(s, "pack-chromatic-aberration.lasair");
+    }
+
+    fn with_example(s: &mut Session, name: &str) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .join(name);
+        let mut project = lsr_format::load(&dir).unwrap();
+        let net = project.networks.remove(lsr_format::MAIN).unwrap();
+        s.load_project(net, project.packs).unwrap();
+    }
+
+    /// A Pack with a picture and a signal: the viewer shows the output it
+    /// declares first, and a binding reads the channels of its signal.
+    #[test]
+    fn a_pack_instance_is_viewed_by_its_first_output_and_followed_by_its_signal() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        with_example(&mut s, "pack-beat-flash.lasair");
+        s.settle();
+        let flash1 = s.network().node_by_name("flash1").unwrap().id;
+        let inner = |s: &Session, name: &str| s.engine().network().node_by_name(name).unwrap().id;
+        assert_eq!(s.shown(flash1), inner(&s, "flash1__flash"));
+        for frame in 0..3 {
+            s.run_frame(Some(flash1), &[], f64::from(frame) / 60.0);
+        }
+        let boost = inner(&s, "flash1__boost");
+        let want: Vec<String> = s
+            .report()
+            .channels(boost)
+            .unwrap()
+            .names()
+            .map(str::to_owned)
+            .collect();
+        let got: Vec<String> = s
+            .channels(flash1)
+            .unwrap()
+            .names()
+            .map(str::to_owned)
+            .collect();
+        assert!(!got.is_empty() && got == want, "{got:?} {want:?}");
+        assert!(s.error(flash1).is_none());
+    }
+
+    /// With Packs the engine has the document expanded, after any edit,
+    /// undo or redo: what it was brought to by the edits between two flat
+    /// networks is what expanding the document afresh gives.
+    #[test]
+    fn the_engine_follows_a_project_with_packs_expanded() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        with_a_pack(&mut s);
+        let types = [
+            "img.noise",
+            "cmp.pack_chromatic_aberration",
+            "img.blur",
+            "sig.lfo",
+            "cmp.pack_chromatic_aberration",
+        ];
+        let expanded = |s: &Session| {
+            s.packs()
+                .flatten(s.network(), s.registry())
+                .unwrap()
+                .network
+        };
+        assert!(
+            s.network().len() < expanded(&s).len(),
+            "an instance is one node here and several in the show"
+        );
+        let [applied, refused, undone] = random_edits(&mut s, &types, &expanded);
+        assert!(applied > 150, "{applied} applied");
+        assert!(refused > 10, "{refused} refused");
+        assert!(undone > 40, "{undone} undone");
+    }
+
+    /// An edit after which the network can no longer be expanded is
+    /// refused whole: the document, its history and the show stay as they
+    /// were.
+    #[test]
+    fn an_edit_that_cannot_be_expanded_is_refused() {
+        use lsr_core::pack::{PackDef, PackOutput, type_id};
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        // `p0` holds ten `p1`, and so on down to ten generators: one
+        // instance of `p0` is more nodes than a network may expand to.
+        let mut packs = PackSet::default();
+        for i in 0..5 {
+            let ty = if i < 4 {
+                type_id(&format!("p{}", i + 1))
+            } else {
+                "img.noise".into()
+            };
+            let nodes: Vec<_> = (0..10)
+                .map(|k| {
+                    serde_json::json!({
+                        "id": k, "type_id": ty, "name": format!("inner{k}"), "pos": [0, 0]
+                    })
+                })
+                .collect();
+            let net = serde_json::json!({"next_id": 10, "nodes": nodes, "wires": []});
+            let net: Network = serde_json::from_value(net).unwrap();
+            packs.insert(PackDef {
+                outputs: vec![PackOutput {
+                    name: "out".into(),
+                    source: Endpoint::new(NodeId(0), "out"),
+                }],
+                network: net,
+                ..PackDef::new(format!("p{i}"))
+            });
+        }
+        s.load_project(Network::default(), packs).unwrap();
+        let add = |s: &mut Session, ty: &str| {
+            let id = s.alloc_id();
+            let node = Node::new(id, ty, format!("n{}", id.0));
+            s.edit("add", [Edit::AddNode { node }])
+        };
+        add(&mut s, &type_id("p4")).unwrap();
+        s.settle();
+        assert_eq!(s.engine().network().len(), 10);
+        let before = text(s.network());
+        let e = add(&mut s, &type_id("p0")).unwrap_err().to_string();
+        assert!(e.contains("p0"), "{e}");
+        assert_eq!(text(s.network()), before, "the step was taken back");
+        assert!(s.history().redo_label().is_none(), "and is not a redo");
+        s.settle();
+        assert_eq!(s.engine().network().len(), 10);
+        // The step before it is still the one an undo takes back.
+        assert!(s.undo().unwrap());
+        s.settle();
+        assert!(s.network().is_empty() && s.engine().network().is_empty());
+    }
+
+    /// Six hundred random steps on `s`, adding nodes of `types`; after
+    /// each, the engine's network is what `cooked` makes of the
+    /// document's. Returns how many were applied, refused and undone.
+    fn random_edits(
+        s: &mut Session,
+        types: &[&str],
+        cooked: &dyn Fn(&Session) -> Network,
+    ) -> [usize; 3] {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let (mut applied, mut refused, mut undone) = (0, 0, 0);
         for step in 0..600 {
             let outcome = match rng.below(10) {
                 0 | 1 => {
                     let id = s.alloc_id();
-                    let ty = ["img.noise", "img.level", "img.blur", "sig.lfo"][rng.below(4)];
+                    let ty = types[rng.below(types.len())];
                     let mut edits = vec![Edit::AddNode {
                         node: Node::new(id, ty, format!("n{step}")),
                     }];
@@ -785,18 +1082,18 @@ mod tests {
                     }
                     s.edit("add", edits).map(|()| true)
                 }
-                2 => match some_node(&s, &mut rng) {
+                2 => match some_node(s, &mut rng) {
                     Some(id) => s.edit("remove", [Edit::RemoveNode { id }]).map(|()| true),
                     None => Ok(false),
                 },
-                3 | 4 => match (some_node(&s, &mut rng), some_node(&s, &mut rng)) {
+                3 | 4 => match (some_node(s, &mut rng), some_node(s, &mut rng)) {
                     (Some(a), Some(b)) => {
                         let wire = Wire::new(Endpoint::new(a, "out"), Endpoint::new(b, "in"));
                         s.edit("connect", [Edit::Connect { wire }]).map(|()| true)
                     }
                     _ => Ok(false),
                 },
-                5 => match some_node(&s, &mut rng) {
+                5 => match some_node(s, &mut rng) {
                     Some(node) => {
                         let ty = s.network().node(node).unwrap().type_id.clone();
                         let params = &s.registry().get(&ty).unwrap().params;
@@ -816,7 +1113,7 @@ mod tests {
                     }
                     None => Ok(false),
                 },
-                6 => match some_node(&s, &mut rng) {
+                6 => match some_node(s, &mut rng) {
                     Some(node) => {
                         s.seal_history();
                         let pos = [rng.below(900) as f32, rng.below(600) as f32];
@@ -834,7 +1131,7 @@ mod tests {
             }
             s.settle();
             assert_eq!(
-                text(s.network()),
+                text(&cooked(s)),
                 text(s.engine().network()),
                 "after step {step}"
             );
@@ -843,10 +1140,7 @@ mod tests {
                 let _ = s.cook_frame_with(None, &[], step as f64 / 60.0);
             }
         }
-        // The run exercised every path, not only refusals.
-        assert!(applied > 200, "{applied} applied");
-        assert!(refused > 20, "{refused} refused");
-        assert!(undone > 40, "{undone} undone");
+        [applied, refused, undone]
     }
 
     /// Operator types registered through the session reach the engine

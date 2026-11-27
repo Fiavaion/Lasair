@@ -185,7 +185,13 @@ lasair render my.lasair --out frames --node glow1/blur1  # a node inside it
 
 ## In the app (so far)
 
-Opening a project with Packs works: each instance is shown expanded (`glow1__blur1`) and cooks;
-saving it is refused, because saving the expanded patch would replace the Packs with their
-insides. Make Pack, the Palette, entering and leaving Packs, and update indicators are the next
-step (`docs/milestones/m2/packs.md`).
+A project with Packs opens, edits and saves. The document keeps the network as written: a Pack
+instance is one node with the promoted parameters. The show's engine cooks a flattened copy
+that follows the document, edit by edit (`crates/lsr-app/src/session.rs`). The viewer shows the
+first output the Pack declares, a binding follows its first SIG output, and an error inside a
+Pack is reported on the instance. Make Pack, the Palette, entering and leaving Packs, and update
+indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
+
+Not yet: a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted
+parameter of an instance does not drive it, and a merge into an open project that uses Packs is
+refused (merge the folders with `lasair merge`).

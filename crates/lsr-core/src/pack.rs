@@ -1537,6 +1537,14 @@ pub struct Flat {
     instances: BTreeMap<NodeId, NodeId>,
     /// Top-level instance output → the flat endpoint that provides it.
     outputs: BTreeMap<(NodeId, String), Endpoint>,
+    /// Top-level instance → the flat node behind the first output its Pack
+    /// declares.
+    shows: BTreeMap<NodeId, NodeId>,
+    /// Top-level instance → the flat node behind its first SIG output.
+    follows: BTreeMap<NodeId, NodeId>,
+    /// Promoted parameter of a top-level instance → the flat parameters
+    /// that took its value.
+    targets: BTreeMap<(NodeId, String), Vec<(NodeId, String)>>,
 }
 
 impl Flat {
@@ -1547,16 +1555,23 @@ impl Flat {
     }
 
     /// The flat node that shows node `id` of the original network: itself,
-    /// or for a Pack instance, the source of its first output.
+    /// or for a Pack instance, the source of the first output its Pack
+    /// declares.
     pub fn view(&self, id: NodeId) -> Option<NodeId> {
         if self.network.node(id).is_some() {
             return Some(id);
         }
-        self.outputs
-            .range((id, String::new())..)
-            .take_while(|((i, _), _)| *i == id)
-            .map(|(_, e)| e.node)
-            .next()
+        self.shows.get(&id).copied()
+    }
+
+    /// The flat node a binding to node `id` of the original network
+    /// follows: itself, or for a Pack instance, the source of its first SIG
+    /// output.
+    pub fn followed(&self, id: NodeId) -> Option<NodeId> {
+        if self.network.node(id).is_some() {
+            return Some(id);
+        }
+        self.follows.get(&id).copied()
     }
 
     /// The node's name for people: `glow1/blur1` inside a Pack.
@@ -1574,6 +1589,23 @@ impl Flat {
     pub fn instance_of(&self, id: NodeId) -> Option<NodeId> {
         self.instances.get(&id).copied()
     }
+
+    /// The flat nodes inside top-level instance `instance`, at any depth.
+    pub fn inside(&self, instance: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        self.instances
+            .iter()
+            .filter(move |(_, top)| **top == instance)
+            .map(|(inner, _)| *inner)
+    }
+
+    /// The flat parameters that took the value of promoted parameter
+    /// `param` of top-level instance `instance` (through nested Packs
+    /// too); empty for anything else.
+    pub fn targets(&self, instance: NodeId, param: &str) -> &[(NodeId, String)] {
+        self.targets
+            .get(&(instance, param.to_owned()))
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The flat ID of node `local` inside the instance path `path` (FNV-1a).
@@ -1590,12 +1622,18 @@ fn inner_id(path: &[NodeId], local: NodeId) -> NodeId {
 
 type Path = Vec<NodeId>;
 
+/// A parameter value on its way down: the value, the scope it was written
+/// in, and the top-level promoted parameter it came from, if any.
+type Carried = (Param, Path, Option<(NodeId, String)>);
+
 /// A node of some network during flattening.
 enum Local {
     Leaf(NodeId),
     Instance {
         inputs: BTreeMap<String, Vec<(Path, Endpoint)>>,
         outputs: BTreeMap<String, (Path, Endpoint)>,
+        /// The first output the Pack declares (what a viewer shows).
+        first: Option<String>,
         /// The first SIG output (what a binding to the instance follows).
         sig: Option<String>,
     },
@@ -1626,7 +1664,7 @@ impl Flattener<'_> {
         path: &[NodeId],
         prefix: &str,
         display: &str,
-        overrides: &BTreeMap<(NodeId, String), (Param, Path)>,
+        overrides: &BTreeMap<(NodeId, String), Carried>,
         depth: usize,
     ) -> Result<(), PackError> {
         if depth > MAX_DEPTH {
@@ -1639,10 +1677,10 @@ impl Flattener<'_> {
             },
         );
         for node in net.nodes() {
-            let mut params: BTreeMap<String, (Param, Path)> = node
+            let mut params: BTreeMap<String, Carried> = node
                 .params
                 .iter()
-                .map(|(k, p)| (k.clone(), (p.clone(), path.to_vec())))
+                .map(|(k, p)| (k.clone(), (p.clone(), path.to_vec(), None)))
                 .collect();
             for ((_, pname), over) in overrides
                 .range((node.id, String::new())..)
@@ -1655,10 +1693,14 @@ impl Flattener<'_> {
                 child.push(node.id);
                 let mut child_over = BTreeMap::new();
                 for p in &def.params {
-                    let v = params
-                        .get(&p.name)
-                        .cloned()
-                        .unwrap_or_else(|| (Param::constant(p.default.clone()), path.to_vec()));
+                    let mut v = params.get(&p.name).cloned().unwrap_or_else(|| {
+                        (Param::constant(p.default.clone()), path.to_vec(), None)
+                    });
+                    // A parameter of a top-level instance is where a value
+                    // starts; deeper, it is passed on or it is the Pack's own.
+                    if path.is_empty() {
+                        v.2 = Some((node.id, p.name.clone()));
+                    }
                     for t in &p.targets {
                         child_over.insert((t.node, t.param.clone()), v.clone());
                     }
@@ -1688,6 +1730,7 @@ impl Flattener<'_> {
                             .iter()
                             .map(|o| (o.name.clone(), (child.clone(), o.source.clone())))
                             .collect(),
+                        first: def.outputs.first().map(|o| o.name.clone()),
                         sig,
                     },
                 );
@@ -1739,7 +1782,14 @@ impl Flattener<'_> {
                 pos: node.pos,
                 params: BTreeMap::new(),
             };
-            for (pname, (p, scope)) in params {
+            for (pname, (p, scope, origin)) in params {
+                if let Some(origin) = origin {
+                    self.flat
+                        .targets
+                        .entry(origin)
+                        .or_default()
+                        .push((id, pname.clone()));
+                }
                 if p.bind.is_some() || p.expr.is_some() {
                     self.deferred.push((id, pname, p, scope));
                 } else if default(&pname) != Some(&p.value) {
@@ -1880,9 +1930,21 @@ impl Flattener<'_> {
             .map_err(|e| PackError::Network(format!("{}.{pname}: {e}", display(&self.flat, id))))?;
         }
         for node in top.nodes() {
-            if let Some(Local::Instance { outputs, .. }) = self.locals.get(&(Vec::new(), node.id)) {
+            if let Some(Local::Instance {
+                outputs,
+                first,
+                sig,
+                ..
+            }) = self.locals.get(&(Vec::new(), node.id))
+            {
                 for (socket, at) in outputs {
                     let src = self.source(at.clone())?;
+                    if first.as_ref() == Some(socket) {
+                        self.flat.shows.insert(node.id, src.node);
+                    }
+                    if sig.as_ref() == Some(socket) {
+                        self.flat.follows.insert(node.id, src.node);
+                    }
                     self.flat.outputs.insert((node.id, socket.clone()), src);
                 }
             }

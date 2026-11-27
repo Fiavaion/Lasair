@@ -331,12 +331,6 @@ impl ProjectState {
     /// are written does the patch take them too (one undo step), so a
     /// failed save edits nothing.
     pub(crate) fn save_to(&mut self, engine: &mut Session, dir: &Path, store: Vec<Edit>) {
-        if !self.meta.packs.is_empty() {
-            // The patch shows Pack instances expanded (`open`): saving it
-            // would replace them with their insides.
-            self.message = Some((PACKS_READ_ONLY.into(), true));
-            return;
-        }
         match save(engine, &self.meta, dir, &store) {
             Ok(()) => {
                 // Mapped parameters keep what the controls set
@@ -519,7 +513,7 @@ impl ProjectState {
             .networks
             .remove(lsr_format::MAIN)
             .ok_or("the autosave has no main network")?;
-        engine.load(net).map_err(|e| e.to_string())?;
+        engine.load_project(net, std::mem::take(&mut autosaved.packs))?;
         let [w, h] = autosaved.resolution;
         engine.set_resolution(w, h);
         if self.dir.is_none() {
@@ -603,11 +597,6 @@ fn file_stem(name: &str) -> String {
     }
 }
 
-/// Why a project with Packs cannot be saved from the app yet.
-pub const PACKS_READ_ONLY: &str = "This project uses Packs. The app plays it with each Pack shown \
-     expanded (its nodes are named instance__node) but cannot save it yet: saving would replace \
-     the Packs with their insides. Edit the project files, then check them with `lasair check`.";
-
 /// A project [`open`] loaded.
 #[derive(Debug)]
 pub struct Opened {
@@ -630,7 +619,7 @@ pub struct Opened {
 /// Loads the project at `dir` into `engine`.
 pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
     let mut project = lsr_format::load(dir).map_err(|e| e.to_string())?;
-    let mut net = project
+    let net = project
         .networks
         .remove(lsr_format::MAIN)
         .ok_or("the project has no main network")?;
@@ -707,21 +696,12 @@ pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
             dir.display()
         );
     }
-    let mut view = None;
-    if !project.packs.is_empty() {
-        let authored = net
-            .validated(&registry)
-            .map_err(|e| format!("{}: networks/main.toml: {e}", dir.display()))?;
-        let flat = project
-            .packs
-            .flatten(&authored, &registry)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
-        view = output_of(&authored, &registry).and_then(|id| flat.view(id));
-        net = flat.network;
-    }
     let previous = engine.project_dir().map(Path::to_owned);
     engine.set_project_dir(Some(dir.to_owned()));
-    if let Err(e) = engine.load(net) {
+    // The document keeps the network as written, a Pack instance as one
+    // node; the show cooks it expanded (`Session`). From here the
+    // session's Packs are the project's: a save writes those.
+    if let Err(e) = engine.load_project(net, project.packs.clone()) {
         engine.set_project_dir(previous);
         return Err(format!("{}: {e}", dir.display()));
     }
@@ -735,7 +715,7 @@ pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
     lsr_py::allow::clear();
     lsr_core::writes::clear();
     engine.set_resolution(project.resolution[0], project.resolution[1]);
-    let view = view.or_else(|| output_node(engine));
+    let view = output_node(engine);
     Ok(Opened {
         project,
         view,
@@ -785,6 +765,7 @@ pub(crate) fn snapshot(
     project.resolution = [engine.config().width, engine.config().height];
     project.networks.clear();
     project.networks.insert(lsr_format::MAIN.to_owned(), net);
+    project.packs = engine.packs().clone();
     Ok(project)
 }
 
@@ -1274,10 +1255,12 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A project with Packs opens with each instance expanded, shows the
-    /// Pack's output, and is not saved over (FR-P4, first step in the app).
+    /// A project with Packs opens as written, an instance as one node
+    /// that shows the Pack's output; a promoted parameter is edited and
+    /// undone like any other; and saving writes the same project back
+    /// (FR-P4, rule 8).
     #[test]
-    fn projects_with_packs_open_expanded_and_refuse_to_save() {
+    fn projects_with_packs_open_as_written_and_save_what_they_are() {
         let _flag = python_flag();
         let Some(mut e) = engine() else { return };
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1289,22 +1272,65 @@ pub(crate) mod tests {
         let view = state.run(&mut e, Action::OpenDir(dir.clone()));
         let msg = state.message.clone().unwrap();
         assert!(!msg.1, "{}", msg.0);
-        let net = e.network();
-        assert!(net.node_by_name("aberration1__blue_shift").is_some());
-        assert_eq!(
-            view.and_then(|v| net.node(v)).map(|n| n.name.as_str()),
-            Some("aberration1__add_blue"),
-            "the viewer shows the Pack's output"
+        let instance = e.network().node_by_name("aberration1").expect("one node");
+        let (id, ty) = (instance.id, instance.type_id.clone());
+        assert_eq!(ty, "cmp.pack_chromatic_aberration");
+        assert!(
+            e.network()
+                .node_by_name("aberration1__blue_shift")
+                .is_none()
         );
+        assert_eq!(view, Some(id), "the viewer shows the instance");
+        assert!(e.registry().get(&ty).is_some(), "the Pack is an operator");
+        assert!(!state.dirty(&e));
         e.cook_frame_with(view, &[], 0.0).unwrap();
-        let before = std::fs::read(dir.join("networks/main.toml")).unwrap();
+        // The show cooks the inside: the picture is the Pack's output node's.
+        let inner = e.engine().network().node_by_name("aberration1__add_blue");
+        let inner = inner.expect("expanded in the show").id;
+        assert!(e.engine().network().node(id).is_none());
+        assert_eq!(e.shown(id), inner);
+        assert_eq!(e.viewed_picture().map(|p| p.0), Some(inner));
+        assert_eq!(e.error(id), None);
+
+        // Saved untouched, the files are the ones that were opened.
+        let files = |dir: &Path| {
+            ["networks/main.toml", "packs/chromatic_aberration/pack.toml"]
+                .map(|f| std::fs::read_to_string(dir.join(f)).unwrap())
+        };
+        let before = files(&dir);
         state.save(&mut e, |_| Vec::new());
         let (msg, error) = state.message.clone().unwrap();
-        assert!(error && msg.contains("uses Packs"), "{msg}");
-        assert_eq!(
-            std::fs::read(dir.join("networks/main.toml")).unwrap(),
-            before
-        );
+        assert!(!error, "{msg}");
+        assert_eq!(files(&dir), before);
+
+        // A promoted parameter reaches the nodes inside, and comes back.
+        let amount = |e: &mut Session| {
+            e.settle();
+            let inside = e.engine().network().nodes().filter_map(|n| {
+                let p = n.name.starts_with("aberration1__").then_some(&n.params)?;
+                Some((n.name.clone(), p.get("amount")?.value.clone()))
+            });
+            inside.collect::<Vec<_>>()
+        };
+        let was = amount(&mut e);
+        let edit = Edit::SetParam {
+            node: id,
+            param: "amount".into(),
+            value: Some(Param::constant(json!(0.02))),
+        };
+        e.edit("Amount", [edit]).unwrap();
+        assert_ne!(amount(&mut e), was, "the inside follows the instance");
+        assert!(state.dirty(&e));
+        e.cook_frame_with(view, &[], 0.0).unwrap();
+        assert_eq!(e.param_number(id, "amount", false), Some(0.02));
+        state.save(&mut e, |_| Vec::new());
+        let saved = lsr_format::load(&dir).unwrap();
+        assert_eq!(saved.main().unwrap(), e.network());
+        assert_eq!(&saved.packs, e.packs());
+        assert!(e.undo().unwrap());
+        assert_eq!(amount(&mut e), was);
+        assert!(e.redo().unwrap());
+        assert_ne!(amount(&mut e), was);
         std::fs::remove_dir_all(&dir).ok();
     }
     /// The Models window's "commercial-safe only" toggle is a project edit.

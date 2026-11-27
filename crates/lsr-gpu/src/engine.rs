@@ -1423,6 +1423,11 @@ pub enum EngineError {
     Graph(#[from] GraphError),
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// A network with Pack instances that cannot be expanded for the
+    /// cook. The engine cooks no Packs itself; whoever expands a network
+    /// before giving it to the engine reports with this.
+    #[error(transparent)]
+    Pack(#[from] lsr_core::pack::PackError),
 }
 
 pub struct Engine {

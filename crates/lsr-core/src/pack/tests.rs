@@ -663,6 +663,25 @@ fn nested_packs_promote_through_and_rewrite_expressions() {
             .any(|w| w.from.node == a_tail && w.to == Endpoint::new(b_mix, "a"))
     );
     assert_eq!(flat.display(b_mix), "b1/g1/mix1");
+    // A promoted parameter names the flat parameters that took its value,
+    // through the nested Pack, set or left at its default; a parameter
+    // that is the inner Pack's own belongs to no instance.
+    let a_mix = f.node_by_name("a1__g1__mix1").unwrap().id;
+    assert_eq!(flat.targets(b, "level"), [(b_mix, "gain".to_owned())]);
+    assert_eq!(flat.targets(a, "level"), [(a_mix, "gain".to_owned())]);
+    assert!(flat.targets(a, "nope").is_empty());
+    assert!(flat.targets(tail_b.id, "gain").is_empty());
+    let mut inside: Vec<NodeId> = flat.inside(a).collect();
+    inside.sort();
+    let mut names: Vec<&str> = inside
+        .iter()
+        .map(|id| f.node(*id).unwrap().name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["a1__g1__gen1", "a1__g1__mix1", "a1__lfo1", "a1__tail1"]
+    );
 }
 
 #[test]

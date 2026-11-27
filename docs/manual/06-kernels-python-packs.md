@@ -116,11 +116,10 @@ The Learn quest [Use a Pack](../../learn/quests/09-packs.toml) takes about 12 mi
 
 What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../learn.md):
 
-- Projects that use Packs **open and play** in the app. The Packs appear expanded into their
-  inner nodes.
-- **Saving a project that uses Packs from the app is refused for now.** Saving the expanded
-  patch would replace the Packs with their insides. Make Pack, the Palette, entering and leaving
-  Packs and update indicators in the app are not built yet.
+- Projects that use Packs **open, play and save** in the app. A Pack instance is one node, and
+  its parameters are the ones the Pack promotes. The viewer shows the first output of the Pack.
+- Make Pack, the Palette, entering and leaving Packs and update indicators in the app are not
+  built yet.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

@@ -474,8 +474,8 @@ impl Autosave {
 
     /// Starts an autosave when the project has unsaved changes, something
     /// changed since the last one, and [`INTERVAL`] has passed. Never for
-    /// a project with Packs (the app cannot save those), one open in
-    /// another window, nor while an autosave is offered or looked for. A
+    /// a project open in another window, nor while an autosave is offered
+    /// or looked for. A
     /// write still running when the next is due skips that one. `store` is
     /// as for [`ProjectState::save`]. Returns whether a write started.
     pub fn tick(
@@ -491,7 +491,6 @@ impl Autosave {
         let blocked = self.offer.is_some()
             || self.looking > 0
             || !self.writable
-            || !project.meta.packs.is_empty()
             || match &self.target {
                 None => true,
                 Some(Target::Session) => !self.untitled,
@@ -1147,19 +1146,41 @@ mod tests {
         quiet(&mut b, &e, &mut state, t0 + INTERVAL);
         b.finish();
         a.finish();
-        // A project with Packs.
+        e.set_project_dir(None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A project with Packs is autosaved as written, with its Packs, and
+    /// recovered as that.
+    #[test]
+    fn a_project_with_packs_is_autosaved_and_recovered_with_them() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let root = temp("packs");
         let src = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/pack-chromatic-aberration.lasair");
-        let packs = root.join("packs.lasair");
-        lsr_format::save(&packs, &lsr_format::load(&src).unwrap()).unwrap();
+        let dir = root.join("packs.lasair");
+        lsr_format::save(&dir, &lsr_format::load(&src).unwrap()).unwrap();
         let mut state = ProjectState::untitled(&Network::default());
-        state.run(&mut e, Action::OpenDir(packs.clone()));
-        let mut a = Autosave::start(None, false, t0);
+        state.run(&mut e, Action::OpenDir(dir.clone()));
+        let t0 = Instant::now();
+        let mut a = Autosave::start(Some(root.join("sessions")), false, t0);
         a.track(&state, t0);
+        settle(&mut a, &mut state);
         add_noise(&mut e, "extra");
-        quiet(&mut a, &e, &mut state, t0 + INTERVAL);
+        assert!(a.tick(t0 + INTERVAL, &e, &mut state, |_| Vec::new()));
+        settle(&mut a, &mut state);
+        let copy = lsr_format::load(&project_autosave(&dir)).unwrap();
+        assert_eq!(copy.main().unwrap(), e.network());
+        assert_eq!(&copy.packs, e.packs());
+        assert!(copy.main().unwrap().node_by_name("aberration1").is_some());
+        // Recovered into a session that has moved on.
+        let before = e.network().clone();
+        e.undo().unwrap();
+        state.recover(&mut e, copy).unwrap();
+        assert_eq!(*e.network(), before);
+        assert_eq!(e.packs().len(), 1);
         a.finish();
-        assert!(!project_autosave(&packs).exists());
         e.set_project_dir(None);
         std::fs::remove_dir_all(&root).ok();
     }

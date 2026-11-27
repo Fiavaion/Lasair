@@ -1526,7 +1526,9 @@ impl LasairApp {
         // The show drew the picture; egui is given it when it is another
         // texture. One of a node viewed before is left for a frame.
         if let Some(rs) = frame.wgpu_render_state()
-            && let Some((_, picture)) = engine.viewed_picture().filter(|(n, _)| *n == viewed)
+            && let Some((_, picture)) = engine
+                .viewed_picture()
+                .filter(|(n, _)| *n == engine.shown(viewed))
         {
             p.viewer
                 .follow(&rs.device, &mut rs.renderer.write(), picture);
@@ -1684,7 +1686,7 @@ impl Panels {
         // The viewed node's own size (operators may change resolution).
         let (w, h, format) = engine
             .viewed_picture()
-            .filter(|(n, _)| *n == viewed)
+            .filter(|(n, _)| *n == engine.shown(viewed))
             .map_or_else(
                 || {
                     let c = engine.config();

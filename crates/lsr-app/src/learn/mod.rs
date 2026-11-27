@@ -43,10 +43,6 @@ pub struct LearnPanel {
     show_hint: bool,
     last_tick: f64,
     request: Option<Request>,
-    /// The Packs the open project uses, found when a project opens
-    /// (`packs_for` is the project counter they were read at).
-    packs: Vec<String>,
-    packs_for: Option<u64>,
     /// A line of feedback (an example that could not be found, a save that
     /// failed).
     note: Option<String>,
@@ -78,8 +74,6 @@ impl LearnPanel {
             show_hint: false,
             last_tick: f64::NEG_INFINITY,
             request: None,
-            packs: Vec::new(),
-            packs_for: None,
             note: None,
         }
     }
@@ -130,10 +124,7 @@ impl LearnPanel {
         let Some(need_stage) = self.wants_tick(now) else {
             return;
         };
-        if self.packs_for != Some(project.opened) {
-            self.packs_for = Some(project.opened);
-            self.packs = pack_instances(engine.network(), &project.meta.packs);
-        }
+        let packs = pack_instances(engine.network(), engine.packs());
         // With what plays: Stage launches are live values (A80).
         let stage = need_stage.then(|| {
             let mut stage = Stage::read(engine.network(), engine.registry());
@@ -142,7 +133,6 @@ impl LearnPanel {
             stage
         });
         let cook = EngineCook(engine);
-        let packs = std::mem::take(&mut self.packs);
         let snapshot = Snapshot {
             network: engine.network(),
             registry: engine.registry(),
@@ -153,7 +143,6 @@ impl LearnPanel {
             project_dir: project.dir.as_deref(),
         };
         self.tick(now, &snapshot);
-        self.packs = packs;
     }
 
     /// Whether the panel wants frames even when nothing else changes, so
@@ -355,29 +344,15 @@ impl CookInfo for EngineCook<'_> {
     }
 }
 
-/// The Packs a project's patch uses. A project with Packs opens expanded
-/// (`project::open`): an instance `flash1` of a Pack shows as nodes named
-/// `flash1__<inner name>`. An instance is a name prefix whose inner names
-/// are exactly the nodes of one of the project's Packs.
+/// The names of the Packs a project's patch has an instance of, sorted. An
+/// instance is one node whose type is a Pack the project carries.
 pub fn pack_instances(net: &Network, packs: &PackSet) -> Vec<String> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut inner: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for n in net.nodes() {
-        if let Some((instance, rest)) = n.name.split_once("__") {
-            let first = rest.split("__").next().unwrap_or(rest);
-            inner.entry(instance).or_default().insert(first);
-        }
-    }
-    let mut found = BTreeSet::new();
-    for names in inner.values() {
-        for def in packs.iter() {
-            let want: BTreeSet<&str> = def.network.nodes().map(|n| n.name.as_str()).collect();
-            if want == *names {
-                found.insert(def.name.clone());
-            }
-        }
-    }
-    found.into_iter().collect()
+    let found: std::collections::BTreeSet<&str> = net
+        .nodes()
+        .filter_map(|n| packs.for_type(&n.type_id))
+        .map(|def| def.name.as_str())
+        .collect();
+    found.into_iter().map(str::to_owned).collect()
 }
 
 #[derive(Clone, Copy)]

@@ -61,12 +61,17 @@ impl Side {
     }
 }
 
+/// Why a merge does not go into the open project when it uses Packs.
+const PACKS_NOT_MERGED: &str = "This project uses Packs, and a merge into the open project does \
+     not carry changes to Packs yet. Save it, then merge the folders (`lasair merge`, or the three \
+     fields above) and open the result.";
+
 /// The open project as saving would write it: the engine's patch with
 /// portable paths, and its settings. A project with Packs is compared as
-/// saved on disk (the engine holds it expanded).
+/// saved on disk (a merge into the open project does not carry Packs).
 pub fn open_side(engine: &ProjectSession, state: &ProjectState) -> Result<Side, String> {
-    if !state.meta.packs.is_empty() {
-        let dir = state.dir.clone().ok_or(crate::project::PACKS_READ_ONLY)?;
+    if !engine.packs().is_empty() {
+        let dir = state.dir.clone().ok_or(PACKS_NOT_MERGED)?;
         return Ok(Side::Source(Source::Folder(dir)));
     }
     let net = match &state.dir {
@@ -465,8 +470,8 @@ impl MergePanel {
         let theirs = Side::parse(&self.inputs[2], dir)?;
         if self.inputs[1].trim().is_empty() {
             let engine = engine.ok_or("no engine")?;
-            if !state.meta.packs.is_empty() {
-                return Err(crate::project::PACKS_READ_ONLY.into());
+            if !engine.packs().is_empty() {
+                return Err(PACKS_NOT_MERGED.into());
             }
             return Ok(([base, open_side(engine, state)?, theirs], Target::Open));
         }

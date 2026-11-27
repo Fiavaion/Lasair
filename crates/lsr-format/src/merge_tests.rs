@@ -488,6 +488,48 @@ fn network_files_merge_with_a_conflict_block() {
     assert_eq!(added.text, ours);
 }
 
+/// A line of a text that starts like the marker is text (audit D9): the
+/// project loads, and a real block after it is still read as written.
+#[test]
+fn a_marker_line_inside_a_text_is_not_a_conflict_block() {
+    let quoted = BASE.replace(
+        "text = \"hello\"",
+        "text = \"\"\"\nhello\n# lasair-conflict: 1 unresolved, says this note\n# kind = 7\n\"\"\"",
+    );
+    assert_ne!(quoted, BASE);
+    assert!(!merge::has_conflict_block(&quoted));
+    assert!(
+        merge::read_conflict_block(&quoted, "main")
+            .unwrap()
+            .is_empty()
+    );
+    let dir = temp_dir("marker-in-text");
+    save(&dir, &base()).unwrap();
+    std::fs::write(dir.join("networks/main.toml"), &quoted).unwrap();
+    let p = load(&dir).unwrap();
+    assert!(merge::open_conflicted(&dir).unwrap().is_none());
+
+    // The same network, conflicted: the block is the one at the end.
+    let ours = edit(&p, |r| {
+        set_param(r, 1, "scale", Some(json!({ "value": 5.0 })))
+    });
+    let theirs = edit(&p, |r| {
+        set_param(r, 1, "scale", Some(json!({ "value": 9.0 })))
+    });
+    let m = merge(&p, &ours, &theirs);
+    assert_eq!(m.conflicts.len(), 1);
+    merge::save_conflicted(&dir, &m).unwrap();
+    let text = std::fs::read_to_string(dir.join("networks/main.toml")).unwrap();
+    assert!(text.contains("says this note"), "the text is kept");
+    assert!(merge::has_conflict_block(&text));
+    assert!(load(&dir).is_err());
+    let back = merge::open_conflicted(&dir).unwrap().unwrap();
+    assert_eq!(back.conflicts.len(), 1);
+    assert_eq!(back.conflicts[0].theirs, m.conflicts[0].theirs);
+    assert!(!dir.join("networks/main.tmp~").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn edits_between_turn_one_network_into_the_other() {
     let mut reg = lsr_core::Registry::default();

@@ -533,7 +533,9 @@ pub fn save_conflicted(dir: &Path, merge: &Merge) -> Result<(), MergeError> {
         };
         let mut text = std::fs::read_to_string(&path).map_err(io)?;
         text.push_str(&conflict_block(&conflicts));
-        std::fs::write(&path, text).map_err(io)?;
+        // Whole or not at all, like every other project file: half a
+        // block would be read as a network with no conflicts.
+        crate::write_atomic(&path, &text)?;
     }
     Ok(())
 }
@@ -1335,20 +1337,40 @@ fn conflict_block(conflicts: &[Conflict]) -> String {
     out
 }
 
+/// The lines of a network file's conflict block, from its marker line on.
+/// The block is comments after the last table, so a line that starts like
+/// the marker inside a multi-line string (a text or a kernel) is not one.
+fn block_lines(text: &str) -> Option<String> {
+    let marked = |t: &str| t.lines().position(|l| l.starts_with(CONFLICT_MARKER));
+    // Nearly every file ends here, without being read a second time.
+    marked(text)?;
+    let after = match text.parse::<DocumentMut>() {
+        Ok(doc) => doc.trailing().as_str()?.to_owned(),
+        // Not TOML: what reads the network says so.
+        Err(_) => text.to_owned(),
+    };
+    let start = marked(&after)?;
+    Some(after.lines().skip(start).fold(String::new(), |mut s, l| {
+        s.push_str(l);
+        s.push('\n');
+        s
+    }))
+}
+
 /// Whether a network file holds a conflict block.
 pub fn has_conflict_block(text: &str) -> bool {
-    text.lines().any(|l| l.starts_with(CONFLICT_MARKER))
+    block_lines(text).is_some()
 }
 
 /// The conflicts in a network file's conflict block (`net` is the
 /// network's ID); empty when it has none.
 pub fn read_conflict_block(text: &str, net: &str) -> Result<Vec<Conflict>, FormatError> {
-    let Some(start) = text.lines().position(|l| l.starts_with(CONFLICT_MARKER)) else {
+    let Some(block) = block_lines(text) else {
         return Ok(Vec::new());
     };
-    let body: String = text
+    let body: String = block
         .lines()
-        .skip(start + 1)
+        .skip(1)
         .filter_map(|l| l.strip_prefix('#'))
         .map(|l| format!("{}\n", l.strip_prefix(' ').unwrap_or(l)))
         .collect();

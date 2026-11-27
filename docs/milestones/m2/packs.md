@@ -12,7 +12,7 @@ decision-log rows are at the end. Reference for the model and the format: [`docs
 | 2. Format: Pack folders in projects, Pack libraries by name+version, canonical form, round-trip/diff/fuzz tests | **Done** | `crates/lsr-format/src/pack.rs` |
 | 3. CLI: `check` (errors with file names), `fmt`, `render` and `check --gpu` cook projects with Packs | **Done** (also `check`/`fmt` of a Pack folder) | `crates/lsr-cli/src/project.rs`, `render.rs` |
 | 4. ≥5 useful Packs with help, promoted parameters, a version and an example each | **Done: 15** (7 on 2026-10-18, 8 more on 2026-10-22: the ≥15 the Palette needs) | `packs/`, `examples/pack-*.lasair` |
-| 5. App UI: Make Pack, Palette, enter/leave, version indicator | **Being built** (2026-11-27, `../M2.md` "Packs in the app"). Done: the app opens, edits and saves projects with Packs, an instance is one node | `crates/lsr-app/src/session.rs`, `project.rs` |
+| 5. App UI: Make Pack, Palette, enter/leave, version indicator | **Done 2026-11-27** on macOS (`../M2.md` "Packs in the app", results and limits there): an instance is one node, Palette, Make Pack, enter/leave with Unlock, version mark and update. Not checked by hand yet | `crates/lsr-app/src/session.rs`, `palette.rs`, `make_pack.rs`, `patch.rs`, `project.rs` |
 
 ### Decisions taken inside the slice (smallest version; for review)
 
@@ -86,8 +86,8 @@ Noise → Connect → Render Points). After A12 (Kernel DSL): kernel-based Packs
 
 ## Not done, and the next step for the app
 
-**Superseded 2026-11-27:** the app half is being built as planned in `../M2.md`, "Packs in the
-app". The engine is not changed: the app's `Session` (PRD A78) keeps the network as written and
+**Superseded 2026-11-27:** the app half was built as planned in `../M2.md`, "Packs in the
+app" (PRD A91). The engine is not changed: the app's `Session` (PRD A78) keeps the network as written and
 sends the show the edits between two flat networks, so question 1 below no longer arises. What
 follows is the record of the earlier proposal.
 

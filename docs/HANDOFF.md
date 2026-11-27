@@ -1,6 +1,13 @@
 # Handoff: continuing M1 locally
 
-> **2026-11-27, evening (newest; read this first):** Mark accepted the holding rule (A88 point 6) and asked for the audit's remaining findings. `docs/audit-2026-11-14.md`, section "27 November, evening".
+> **2026-11-27, night (newest; read this first):** Mark set the Boolean limit (PRD A90, `de72dc2`) and asked for milestone work. One phase was built: **Packs in the app** (M2, FR-P4, FR-P7). `docs/milestones/M2.md`, "Packs in the app", has the plan, the results, the limits and the hand checks.
+> - A Pack instance is one node in the app. Projects with Packs open, edit, save and autosave. New: the Palette tab, Edit > Make Pack from Selection, going inside a Pack (double-click or Enter; Unlock; U or Leave), the "update" mark and Update with its report.
+> - Design (PRD A91, **Proposed**, for Mark): the document keeps the network as written and the Packs; the show cooks a flattened copy and gets the edits between two flat networks. The engine is not changed.
+> - Commits `de4edab`, `a37a9e4`, `ebb24a0`, `f775d0d`, `180e85c`, review fixes `b4d9f02`. Gate on `180e85c`: `cargo test --workspace --no-fail-fast` 1539 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; release smoke ok. One review (1 blocker, 3 high, 6 medium, 2 low), fixed in one pass; after the fixes the four crates touched: 523 passed, clippy and fmt clean. The full suite was not run again after the fixes.
+> - For Mark: the hand checks in M2.md; A91; where the Pack library lives in an installed build (now `Contents/Resources/packs`, and `packs` in the settings folder for your own); still open from before: R14, multi-file save, B1, and whether to push.
+> - **Nothing is pushed**, as before. The next phase waits for Mark's word.
+
+> **2026-11-27, evening:** Mark accepted the holding rule (A88 point 6) and asked for the audit's remaining findings. `docs/audit-2026-11-14.md`, section "27 November, evening".
 > - The code merged from main on 26 November was scanned (assistant providers; Boolean, PolyReduce, Fracture). Fixed: a panic cutting a long tool answer inside a character, a key following a redirect, Fracture's unbounded seed search and uncancellable Booleans, missing finite-position checks.
 > - Also closed: the mapping runtime's per-frame allocation (rule 2), D9 (conflict marker inside a text), the conflicted-merge exit code; the kernel write gap is narrowed; R13 checked with AVFoundation.
 > - One review, no blocker, its three findings fixed. Gate on `f8f763e`: `cargo test --workspace --no-fail-fast` 1525 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; FFmpeg tests 226 passed; release smoke ok. Review fixes after it (`4484a59`): the two crates' tests, 163 passed.

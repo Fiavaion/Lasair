@@ -183,20 +183,32 @@ lasair render my.lasair --out frames --node glow1        # a Pack instance's out
 lasair render my.lasair --out frames --node glow1/blur1  # a node inside it
 ```
 
-## In the app (so far)
+## In the app
 
-A project with Packs opens, edits and saves. The document keeps the network as written: a Pack
-instance is one node with the promoted parameters. The show's engine cooks a flattened copy
-that follows the document, edit by edit (`crates/lsr-app/src/session.rs`). The viewer shows the
-first output the Pack declares, a binding follows its first SIG output, and an error inside a
-Pack is reported on the instance. The Palette tab lists the Packs of the library (the `packs`
-folder beside the program, and `packs` in the settings folder for your own) and adds instances;
-the first instance of a Pack copies it into the project. A change to the project's Packs is one
-undo step that puts back the network and the Packs together. Edit, Make Pack from Selection
-makes a Pack of the selected nodes (`make_pack`), with a window to name it and choose the
-parameters to promote. Double-clicking an instance enters it: the canvas shows and edits the
-Pack's network (`Session::canvas`, `edit_here`), read-only while the Pack is locked, with Unlock
-(`PackSet::unlock`) for an instance in the project's own network. Update indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
+Built 2026-11-27 (`docs/milestones/M2.md`, "Packs in the app"). The manual's chapter 6 is the
+user's view; this is how it works.
+
+- **One node.** The document keeps the network as written: a Pack instance is one node whose
+  parameters are the promoted ones. The show's engine cooks a flattened copy that follows the
+  document. After each change the document is flattened again and the show gets the edits
+  between the two flat networks (`crates/lsr-app/src/session.rs`). The engine never sees a
+  `cmp.pack_*` type.
+- **Reading back.** The viewer shows the first output the Pack declares, a binding follows its
+  first SIG output, and an error inside a Pack is reported on the instance. A node inside a Pack
+  is read back under its ID in the flat network (`pack::cooked_id`, `Session::cooked_id`).
+- **Palette.** The Palette tab lists the newest version of each Pack in the library (the
+  `packs` folder beside the program, and `packs` in the settings folder for your own) and the
+  project's own Packs. Add puts an instance in the patch; the first instance of a Pack copies
+  it into the project.
+- **Undo.** A change to the project's Packs is one undo step that puts back the network and
+  the Packs together (`Session::change_project`), in one order with the edit steps.
+- **Make Pack.** Edit, Make Pack from Selection makes a Pack of the selected nodes
+  (`make_pack`), with a window to name it and choose the parameters to promote.
+- **Inside.** Double-clicking an instance enters it: the canvas shows and edits the Pack's
+  network (`Session::canvas`, `edit_here`). A locked Pack is read-only; Unlock
+  (`PackSet::unlock`) gives an instance in the project's own network its own copy.
+- **Updates.** A Pack the library has a newer version of is marked on its nodes and in the
+  Palette, which shows the report of `PackSet::update` before applying it as one undo step.
 
 Not yet: Unlock for a Pack nested inside another, Make Pack inside a Pack, an error badge on a
 Pack nested inside the one being looked at, a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted

@@ -130,7 +130,10 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
   work on the nodes inside. A locked Pack can be looked at but not changed. **Unlock** in the
   bar gives that instance its own copy (`<name>_local1`) to edit. Edits inside an unlocked
   Pack change every instance of it, and each is an undo step.
-- Update indicators in the app are not built yet.
+- When the library has a newer version of a Pack than the project's copy, its nodes say
+  "update" and the Palette offers **Update to …**. A window shows what changes first: the
+  interface changes and what happens to each instance's values (kept, clamped or reset). A
+  breaking update is marked. The update changes every instance and is one undo step.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

@@ -436,6 +436,20 @@ impl Session {
         self.replace(label, None, change)
     }
 
+    /// What [`Self::change_project`] would return, with nothing changed:
+    /// `change` runs on copies, and what it makes is checked the same way.
+    pub fn preview_project<T>(
+        &self,
+        change: impl FnOnce(&mut Network, &mut PackSet, &Registry) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (mut net, mut packs) = (self.doc.net.clone(), self.doc.packs.clone());
+        let out = change(&mut net, &mut packs, &self.registry)?;
+        let expanded = expand(&self.registry, &net, &packs).map_err(|e| e.to_string())?;
+        let checked = expanded.as_ref().map_or(&self.registry, |e| &e.0);
+        net.validated(checked).map_err(|e| e.to_string())?;
+        Ok(out)
+    }
+
     /// [`Self::change_project`]; with `merge`, the step joins the one
     /// before while that has the same key, is the newest step and has not
     /// been sealed.

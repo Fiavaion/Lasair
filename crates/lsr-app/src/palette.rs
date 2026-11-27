@@ -6,12 +6,19 @@
 //! Adding one puts an instance in the patch. A project carries its own copy
 //! of every Pack it uses (PRD A41): the first instance copies the
 //! definition into the project, and later ones use that copy.
+//!
+//! When the library has another version of a Pack than the project's copy,
+//! the Palette says so and the Pack's nodes are marked on the canvas.
+//! Updating is asked for here, shows what it will do to the instances
+//! first, and is one undo step.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, Network, Node, NodeId};
-use lsr_core::pack::{PackDef, PackSet};
+use lsr_core::pack::{PackDef, PackSet, UpdateReport, Version};
+use lsr_core::registry::Registry;
 use lsr_format::Library;
 
 use crate::patch::PatchEditor;
@@ -132,6 +139,57 @@ fn copy_in(packs: &mut PackSet, shelf: &[PackDef], def: &PackDef) {
     }
 }
 
+/// Replaces the project's copy of Pack `new.name` with `new`, fitting
+/// every instance to it (`PackSet::update`). The Packs `new` contains
+/// that the project lacks come from `shelf`.
+fn update_change(
+    new: PackDef,
+    shelf: Vec<PackDef>,
+) -> impl FnOnce(&mut Network, &mut PackSet, &Registry) -> Result<UpdateReport, String> {
+    move |net, packs, base| {
+        for name in new.dependencies() {
+            if packs.get(name).is_none()
+                && let Some(inner) = shelf.iter().find(|d| d.name == name)
+            {
+                copy_in(packs, &shelf, inner);
+            }
+        }
+        let mut nets = BTreeMap::from([(lsr_format::MAIN.to_owned(), std::mem::take(net))]);
+        let report = packs
+            .update(new, base, &mut nets)
+            .map_err(|e| e.to_string())?;
+        *net = nets.remove(lsr_format::MAIN).unwrap_or_default();
+        Ok(report)
+    }
+}
+
+/// What [`update`] would do, with nothing changed.
+pub fn preview_update(
+    engine: &Session,
+    shelf: &[PackDef],
+    new: &PackDef,
+) -> Result<UpdateReport, String> {
+    engine.preview_project(update_change(new.clone(), shelf.to_vec()))
+}
+
+/// Updates the project's copy of a Pack to `new` as one undo step, and
+/// reports the interface changes and what happened to each instance.
+pub fn update(
+    engine: &mut Session,
+    shelf: &[PackDef],
+    new: &PackDef,
+) -> Result<UpdateReport, String> {
+    let label = format!("update {}", new.display_label());
+    engine.change_project(&label, update_change(new.clone(), shelf.to_vec()))
+}
+
+/// An update the user asked for and has not confirmed.
+struct Pending {
+    def: PackDef,
+    /// What it will do, or why it cannot be done.
+    report: Result<UpdateReport, String>,
+}
+
 #[derive(Default)]
 pub struct Palette {
     /// Read when the Palette is first shown, and again on Reload.
@@ -139,11 +197,108 @@ pub struct Palette {
     query: String,
     /// An example the user asked to open ([`Self::take_open`]).
     open: Option<PathBuf>,
-    /// Why the last Pack could not be added.
+    /// Why the last Pack could not be added, or what an update did.
     note: Option<String>,
+    /// The Packs the library has a newer version of than the project
+    /// ([`Self::newer`]), and the session revision they were found at.
+    newer: (Option<u64>, BTreeMap<String, Version>),
+    pending: Option<Pending>,
 }
 
 impl Palette {
+    /// The Packs of the project that the library has a newer version of:
+    /// operator type → that version. Read again when the project changes;
+    /// nothing is read from disk for a project without Packs.
+    pub fn newer(&mut self, engine: &Session) -> &BTreeMap<String, Version> {
+        if engine.packs().is_empty() {
+            self.newer = (None, BTreeMap::new());
+        } else if self.newer.0 != Some(engine.revision()) || self.shelf.is_none() {
+            let shelf = self.shelf.get_or_insert_with(Shelf::read);
+            let found = shelf.packs.iter().filter_map(|d| {
+                let mine = engine.packs().get(&d.name)?;
+                (d.version > mine.version).then(|| (d.type_id(), d.version))
+            });
+            self.newer = (Some(engine.revision()), found.collect());
+        }
+        &self.newer.1
+    }
+
+    /// The window that shows what an update will do and asks to go on.
+    pub fn window(&mut self, ctx: &egui::Context, engine: Option<&mut Session>) {
+        let (Some(pending), Some(engine)) = (&self.pending, engine) else {
+            return;
+        };
+        let mut open = true;
+        let mut go = false;
+        let mut cancel = false;
+        egui::Window::new("Update Pack")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                match &pending.report {
+                    Ok(report) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {} → {}",
+                                pending.def.display_label(),
+                                report.from,
+                                report.to
+                            ))
+                            .strong(),
+                        );
+                        if report.breaking() {
+                            ui.colored_label(
+                                crate::theme::Theme::of(ui).warning_text,
+                                "A breaking update: the Pack's interface may have changed. \
+                                 Check its instances afterwards.",
+                            );
+                        }
+                        if report.changes.is_empty() && report.instances.is_empty() {
+                            ui.label(
+                                "The interface is the same and every instance keeps its values.",
+                            );
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for change in &report.changes {
+                                    ui.monospace(change.to_string());
+                                }
+                                for line in &report.instances {
+                                    ui.label(line);
+                                }
+                            });
+                        ui.weak("Every instance in this project changes. One undo takes it back.");
+                    }
+                    Err(e) => {
+                        ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    go = ui
+                        .add_enabled(pending.report.is_ok(), egui::Button::new("Update"))
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if go {
+            let shelf = self.shelf.as_ref().map_or(&[][..], |s| &s.packs);
+            self.note = Some(match update(engine, shelf, &pending.def) {
+                Ok(report) => format!(
+                    "{} is now version {}.",
+                    pending.def.display_label(),
+                    report.to
+                ),
+                Err(e) => format!("{} was not updated: {e}", pending.def.display_label()),
+            });
+        }
+        if go || cancel || !open {
+            self.pending = None;
+        }
+    }
+
     /// The example project the user asked to open, once.
     pub fn take_open(&mut self) -> Option<PathBuf> {
         self.open.take()
@@ -170,6 +325,7 @@ impl Palette {
                 .clicked()
             {
                 self.shelf = None;
+                self.newer.0 = None;
             }
         });
         let shelf = self.shelf.get_or_insert_with(Shelf::read);
@@ -184,6 +340,7 @@ impl Palette {
             query.is_empty() || texts.iter().any(|t| t.to_lowercase().contains(&query))
         };
         let mut add = None;
+        let mut change = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -245,14 +402,30 @@ impl Palette {
                                 }
                             });
                             if let Some(mine) = project.and_then(|p| p.get(&def.name)) {
-                                ui.weak(if mine.version == def.version {
-                                    "In this project.".to_owned()
+                                if mine.version == def.version {
+                                    ui.weak("In this project.");
                                 } else {
-                                    format!(
-                                        "This project has version {}; Add uses that copy.",
-                                        mine.version
-                                    )
-                                });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.weak(format!(
+                                            "This project has version {}; Add uses that copy.",
+                                            mine.version
+                                        ));
+                                        let verb = if def.version > mine.version {
+                                            "Update"
+                                        } else {
+                                            "Change"
+                                        };
+                                        if ui
+                                            .small_button(format!("{verb} to {}…", def.version))
+                                            .on_hover_text(
+                                                "Shows what changes for the instances first",
+                                            )
+                                            .clicked()
+                                        {
+                                            change = Some(def.clone());
+                                        }
+                                    });
+                                }
                             }
                             ui.label(&def.summary);
                             if !def.help.trim().is_empty() {
@@ -282,6 +455,10 @@ impl Palette {
                         }
                     });
             });
+        if let (Some(def), Some(engine)) = (change, engine.as_deref()) {
+            let report = preview_update(engine, &shelf.packs, &def);
+            self.pending = Some(Pending { def, report });
+        }
         if let (Some(def), Some(engine)) = (add, engine) {
             // Inside a Pack the instance goes into that Pack, which can
             // hold only Packs the project already has.
@@ -433,6 +610,91 @@ mod tests {
         .unwrap();
         assert!(!s.history().can_redo());
         follows(&mut s);
+    }
+
+    /// The library has a newer Beat Flash than the project: the Palette
+    /// knows, the update says what it will do before it is done, it fits
+    /// the instance, and one undo takes it back. A breaking one is marked.
+    #[test]
+    fn an_update_says_what_it_does_and_one_undo_takes_it_back() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut s, "pack-beat-flash.lasair");
+        let flash1 = s.network().node_by_name("flash1").unwrap().id;
+        let mine = s.packs().get("beat_flash").unwrap().clone();
+        assert_eq!(s.param_number(flash1, "bpm", false), Some(128.0));
+
+        // 1.1.0 narrows BPM to 100: the instance's 128 no longer fits.
+        let mut minor = mine.clone();
+        minor.version = Version::new(1, 1, 0);
+        minor.params[0].max = Some(100.0);
+        minor.params[0].default = serde_json::json!(90.0);
+        let mut palette = Palette {
+            shelf: Some(Shelf {
+                packs: vec![minor.clone()],
+                ..Shelf::default()
+            }),
+            ..Palette::default()
+        };
+        assert_eq!(
+            palette.newer(&s),
+            &BTreeMap::from([("cmp.pack_beat_flash".to_owned(), minor.version)])
+        );
+
+        let before = (s.network().clone(), s.packs().clone());
+        let preview = preview_update(&s, &[], &minor).unwrap();
+        assert_eq!(
+            (s.network(), s.packs()),
+            (&before.0, &before.1),
+            "only a look"
+        );
+        assert!(!preview.breaking());
+        assert!(
+            preview
+                .instances
+                .iter()
+                .any(|l| l.contains("flash1") && l.contains("bpm")),
+            "{preview}"
+        );
+        let report = update(&mut s, &[], &minor).unwrap();
+        assert_eq!(report, preview);
+        assert_eq!(s.history().undo_label(), Some("update Beat Flash"));
+        assert_eq!(s.packs().get("beat_flash").unwrap().version, minor.version);
+        assert_eq!(s.param_number(flash1, "bpm", false), Some(100.0));
+        follows(&mut s);
+        assert!(palette.newer(&s).is_empty(), "the project has it now");
+
+        assert!(s.undo().unwrap());
+        assert_eq!((s.network(), s.packs()), (&before.0, &before.1));
+        assert_eq!(s.param_number(flash1, "bpm", false), Some(128.0));
+        follows(&mut s);
+        assert_eq!(palette.newer(&s).len(), 1);
+
+        // 2.0.0 drops Decay: a breaking update, and it says so.
+        let mut major = mine.clone();
+        major.version = Version::new(2, 0, 0);
+        major.params.retain(|p| p.name != "decay");
+        let report = preview_update(&s, &[], &major).unwrap();
+        assert!(report.breaking());
+        assert!(
+            report.to_string().contains("- parameter `decay`"),
+            "{report}"
+        );
+
+        // The window draws what is pending, and does nothing until asked.
+        palette.pending = Some(Pending {
+            def: major,
+            report: Ok(report),
+        });
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            palette.window(ui.ctx(), Some(&mut s));
+        })
+        .textures_delta
+        .clear();
+        assert!(palette.pending.is_some());
+        assert_eq!(s.packs().get("beat_flash").unwrap().version, mine.version);
     }
 
     /// Every shipped Pack can be added to an empty project and cooks there

@@ -38,7 +38,7 @@
 //! Drawing reads the engine immutably and queues edits, which are applied
 //! after the frame's layout as undo steps.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::session::Session;
@@ -472,6 +472,9 @@ pub struct PatchEditor {
     /// The network the canvas was in last frame: how deep inside Packs,
     /// and the innermost Pack.
     scope: (usize, Option<String>),
+    /// Pack types the library has a newer version of, with that version
+    /// (set by the app from the Palette): their nodes are marked.
+    pub updates: BTreeMap<String, lsr_core::pack::Version>,
     selected_comment: Option<CommentId>,
     editing: Option<CommentEdit>,
     /// Frame the whole patch on the next draw (after opening a project).
@@ -1134,6 +1137,21 @@ impl PatchEditor {
                 error_mark(&painter, at, 7.0 * zoom, theme);
                 if resp.hovered() {
                     resp.on_hover_text(format!("Error: {e}"));
+                }
+            } else if let Some(version) = self.updates.get(&node.type_id) {
+                // Words, not a colour alone.
+                painter.text(
+                    header.right_center() - Vec2::new(6.0 * zoom, 0.0),
+                    Align2::RIGHT_CENTER,
+                    "update",
+                    FontId::proportional(9.0 * zoom),
+                    theme.warning_text,
+                );
+                if resp.hovered() {
+                    resp.on_hover_text(format!(
+                        "Version {version} of this Pack is in the library. Update it from \
+                         the Palette."
+                    ));
                 }
             }
             if let Some(cap) = crate::ai_badges::capability_badge(schema, platform) {

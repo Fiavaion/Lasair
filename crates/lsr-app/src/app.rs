@@ -717,6 +717,7 @@ impl eframe::App for LasairApp {
         p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
         p.make_pack
             .window(ui.ctx(), p.engine.as_mut(), &mut p.patch);
+        p.palette.window(ui.ctx(), p.engine.as_mut());
         let merged = p.merge.window(ui.ctx(), p.engine.as_ref(), &self.project);
         if let (Some(merged), Some(engine)) = (merged, p.engine.as_mut()) {
             p.merge.status = Some(
@@ -1512,6 +1513,11 @@ impl LasairApp {
     fn cook_and_present(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let p = &mut self.panels;
         let Some(engine) = &mut p.engine else { return };
+        // The Pack nodes the library has a newer version of are marked.
+        let newer = p.palette.newer(engine);
+        if p.patch.updates != *newer {
+            p.patch.updates.clone_from(newer);
+        }
         // The viewed node is kept by its ID in the cooked network: the
         // selection may be a node inside a Pack.
         if let Some(sel) = p

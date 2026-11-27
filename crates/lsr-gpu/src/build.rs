@@ -1,19 +1,26 @@
-//! IMG operators made away from the cook (audit R7).
+//! Operators made away from the cook (audit R7).
 //!
-//! An IMG operator compiles its shader and pipeline when it is made. That
-//! takes the driver a millisecond or a few on Metal and can take a second
-//! with FXC on Windows, and made inside the cook it holds the frame for as
-//! long: a node added to a running show, or a Stage clip shown for the
-//! first time, stalls the picture.
+//! An operator that works on the GPU (image, geometry, or one that reads
+//! either into channels) compiles its shaders and pipelines when it is
+//! made. That takes the driver a millisecond or a few on Metal and can
+//! take a second with FXC on Windows, and made inside the cook it holds
+//! the frame for as long: a node added to a running show, or a Stage clip
+//! shown for the first time, stalls the picture.
 //!
 //! With [`crate::engine::Engine::set_background_builds`] on, the engine
 //! asks for a node's operator here as soon as the node exists, and a few
 //! worker threads shared by the process make it. A node that cooks before
-//! its operator is there cooks again the next frame. Meanwhile an effect
-//! on one picture (one image input) shows that picture; any other node
-//! shows nothing and reads none of its inputs, because which of several
-//! inputs it would show (a Stage layer's clip, a mixer's layers, a
-//! window's mapping) only its operator knows.
+//! its operator is there cooks again the next frame. Meanwhile:
+//!
+//! - an image effect on one picture (one image input) shows that picture;
+//!   any other image node shows nothing and reads none of its inputs,
+//!   because which of several inputs it would show (a Stage layer's clip,
+//!   a mixer's layers, a window's mapping) only its operator knows;
+//! - a geometry node keeps the result it had (none, the first time), and
+//!   so does every geometry node fed by a node that waits: a simulation
+//!   never starts from geometry that is not the real one;
+//! - a node that reads images or geometry into channels keeps its
+//!   channels.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -21,7 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use lsr_core::graph::NodeId;
 
-use crate::engine::{CookCtx, GpuOp, OpFactory};
+use crate::engine::{CookCtx, GeoCtx, GeoOp, GpuOp, GpuToSigCtx, GpuToSigOp};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -73,23 +80,59 @@ impl GpuOp for Failed {
     }
 }
 
-struct Built {
-    node: NodeId,
-    ticket: u64,
-    op: Box<dyn GpuOp>,
+impl GeoOp for Failed {
+    fn cook(&mut self, _: &mut GeoCtx<'_>) -> Result<(), String> {
+        Err(self.0.clone())
+    }
 }
 
-/// The operators one engine is waiting for.
-pub(crate) struct Builds {
-    tx: Sender<Built>,
-    rx: Receiver<Built>,
+impl GpuToSigOp for Failed {
+    fn cook(&mut self, _: &mut GpuToSigCtx<'_>) -> Result<(), String> {
+        Err(self.0.clone())
+    }
+}
+
+/// An operator of a kind the workers make: what stands for one that could
+/// not be made.
+pub(crate) trait Made: Send + 'static {
+    fn failed(reason: String) -> Self;
+}
+
+impl Made for Box<dyn GpuOp> {
+    fn failed(reason: String) -> Self {
+        Box::new(Failed(reason))
+    }
+}
+
+impl Made for Box<dyn GeoOp> {
+    fn failed(reason: String) -> Self {
+        Box::new(Failed(reason))
+    }
+}
+
+impl Made for Box<dyn GpuToSigOp> {
+    fn failed(reason: String) -> Self {
+        Box::new(Failed(reason))
+    }
+}
+
+struct Built<T> {
+    node: NodeId,
+    ticket: u64,
+    op: T,
+}
+
+/// The operators of one kind one engine is waiting for.
+pub(crate) struct Builds<T> {
+    tx: Sender<Built<T>>,
+    rx: Receiver<Built<T>>,
     /// The build each node waits for. A result with another ticket is of
     /// a node that has gone since (its ID may belong to a new node).
     waiting: HashMap<NodeId, u64>,
     tickets: u64,
 }
 
-impl Default for Builds {
+impl<T> Default for Builds<T> {
     fn default() -> Self {
         let (tx, rx) = channel();
         Self {
@@ -101,17 +144,17 @@ impl Default for Builds {
     }
 }
 
-impl Builds {
-    /// Has `node`'s operator made on a worker, unless it is being made
-    /// already. `false` if there is no worker: the caller makes it.
-    pub fn request(
-        &mut self,
-        node: NodeId,
-        factory: &OpFactory,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if self.waiting.contains_key(&node) {
+impl<T: Made> Builds<T> {
+    /// Whether `node`'s operator is being made.
+    pub fn has(&self, node: NodeId) -> bool {
+        self.waiting.contains_key(&node)
+    }
+
+    /// Has `node`'s operator made by `make` on a worker, unless it is
+    /// being made already. `false` if there is no worker: the caller
+    /// makes it.
+    pub fn request(&mut self, node: NodeId, make: impl FnOnce() -> T + Send + 'static) -> bool {
+        if self.has(node) {
             return true;
         }
         let Some(jobs) = workers() else {
@@ -119,19 +162,18 @@ impl Builds {
         };
         self.tickets += 1;
         let ticket = self.tickets;
-        let (factory, device, tx) = (Arc::clone(factory), device.clone(), self.tx.clone());
+        let tx = self.tx.clone();
         let job: Job = Box::new(move || {
             // A panic inside the driver's compiler must not take the
             // reason with it: the node reports it.
-            let made =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| factory(&device, format)));
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make));
             let op = made.unwrap_or_else(|panic| {
                 let msg = panic
                     .downcast_ref::<String>()
                     .map(String::as_str)
                     .or_else(|| panic.downcast_ref::<&str>().copied())
                     .unwrap_or("unknown panic");
-                Box::new(Failed(format!("making the operator panicked: {msg}")))
+                T::failed(format!("making the operator panicked: {msg}"))
             });
             // The engine may be gone.
             let _ = tx.send(Built { node, ticket, op });
@@ -168,7 +210,7 @@ impl Builds {
 
     /// Hands over the operators made since the last call, each to the
     /// node that still waits for it.
-    pub fn take(&mut self, mut each: impl FnMut(NodeId, Box<dyn GpuOp>)) {
+    pub fn take(&mut self, mut each: impl FnMut(NodeId, T)) {
         while let Ok(built) = self.rx.try_recv() {
             self.hand(built, &mut each);
         }
@@ -176,11 +218,7 @@ impl Builds {
 
     /// As [`Self::take`], waiting until `deadline` for those still being
     /// made. `false` if some were not made in time.
-    pub fn wait(
-        &mut self,
-        deadline: std::time::Instant,
-        mut each: impl FnMut(NodeId, Box<dyn GpuOp>),
-    ) -> bool {
+    pub fn wait(&mut self, deadline: std::time::Instant, mut each: impl FnMut(NodeId, T)) -> bool {
         while !self.waiting.is_empty() {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             match self.rx.recv_timeout(left) {
@@ -191,7 +229,7 @@ impl Builds {
         true
     }
 
-    fn hand(&mut self, built: Built, each: &mut impl FnMut(NodeId, Box<dyn GpuOp>)) {
+    fn hand(&mut self, built: Built<T>, each: &mut impl FnMut(NodeId, T)) {
         if self.waiting.get(&built.node) == Some(&built.ticket) {
             self.waiting.remove(&built.node);
             each(built.node, built.op);

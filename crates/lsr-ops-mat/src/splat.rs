@@ -500,7 +500,8 @@ impl SplatDraw {
         }
     }
 
-    fn pipeline(&mut self, device: &wgpu::Device, samples: u32) {
+    /// Makes the draw pipeline for `samples`, if it is not made.
+    pub(crate) fn pipeline(&mut self, device: &wgpu::Device, samples: u32) {
         if self.pipelines.iter().any(|(s, _)| *s == samples) {
             return;
         }

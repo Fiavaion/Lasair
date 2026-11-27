@@ -542,3 +542,524 @@ fn a_readback_dropped_mid_flight_leaves_no_mapped_buffer_in_the_pool() {
         pool.end_frame();
     }
 }
+
+/// Operators made on worker threads (audit R7, `build.rs`): a GEO node
+/// whose operator is not there yet keeps its result and does not cook, and
+/// neither does a GEO node fed by a node that waits.
+mod background {
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    use lsr_gpu::engine::{
+        GpuToSigCtx, GpuToSigOp, Params, PointFuser, PointStage, Repeat, STAGE_BYTES,
+    };
+    use lsr_gpu::geo::Geometry;
+
+    use super::*;
+
+    /// Holds factories back until the test opens it.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Gate {
+        fn open(&self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+
+        /// Waits until it is open. Gives up after 20 seconds, so an
+        /// operator made in the cook fails its test and does not hang it.
+        fn pass(&self) {
+            let (open, changed) = &*self.0;
+            let _ = changed
+                .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(20), |open| !*open)
+                .unwrap();
+        }
+    }
+
+    /// Keeps the geometry it first cooked with and outputs it ever after:
+    /// a simulation that takes its start from its input once.
+    struct Latch(Option<Geometry>);
+    impl GeoOp for Latch {
+        fn cook(&mut self, ctx: &mut GeoCtx<'_>) -> Result<(), String> {
+            let start = self
+                .0
+                .get_or_insert_with(|| ctx.input(0).cloned().unwrap_or_default());
+            *ctx.output = start.clone();
+            Ok(())
+        }
+    }
+
+    /// Three points when its image input is there, none without.
+    struct FromImage;
+    impl GeoOp for FromImage {
+        fn cook(&mut self, ctx: &mut GeoCtx<'_>) -> Result<(), String> {
+            let n = if ctx.images[0].is_some() { 3 } else { 0 };
+            let header = ctx.cpu_header(n);
+            ctx.output.clear();
+            ctx.output.set_points(n, Some(header));
+            Ok(())
+        }
+    }
+
+    /// A [`Step`] whose loop makes three passes a frame.
+    struct Thrice(Step);
+    impl GeoOp for Thrice {
+        fn cook(&mut self, ctx: &mut GeoCtx<'_>) -> Result<(), String> {
+            self.0.cook(ctx)
+        }
+        fn repeat(&self, _: &Params<'_>) -> Repeat {
+            Repeat::Iterations(3)
+        }
+    }
+
+    /// An [`Offset`] that is a per-point stage, so the engine may fuse it.
+    struct Stage(Offset);
+    impl GeoOp for Stage {
+        fn cook(&mut self, ctx: &mut GeoCtx<'_>) -> Result<(), String> {
+            self.0.cook(ctx)
+        }
+        fn point_stage(&self, _: &Params<'_>, _: f64) -> Option<PointStage> {
+            Some(PointStage {
+                kind: "offset",
+                uniforms: [0; STAGE_BYTES],
+                velocity: false,
+            })
+        }
+    }
+
+    /// Notes the length of every run it is asked to fuse, and fuses none.
+    struct NotesRuns(Arc<Mutex<Vec<usize>>>);
+    impl PointFuser for NotesRuns {
+        fn cook(&mut self, _: &mut GeoCtx<'_>, stages: &[PointStage]) -> bool {
+            self.0.lock().unwrap().push(stages.len());
+            false
+        }
+    }
+
+    /// The point count of its geometry input as the channel `n`.
+    struct Count;
+    impl GpuToSigOp for Count {
+        fn cook(&mut self, ctx: &mut GpuToSigCtx<'_>) -> Result<(), String> {
+            let n = ctx.geo_inputs.get(0).map_or(0, |g| g.points());
+            ctx.output.set_single(&["n"], &[n as f32]);
+            Ok(())
+        }
+    }
+
+    /// The engine of [`setup`] making its operators in the background,
+    /// with more: `pnt.gated_gen`, `pnt.gated_offset`, `pnt.gated_thrice`,
+    /// `pnt.gated_stage`, `img.gated_count` and `pnt.gated_count` are made
+    /// once `gate` is open; `pnt.latch`; `pnt.from_image`; `pnt.stage`;
+    /// `pnt.panics`.
+    fn engine(gate: &Gate) -> Option<(Engine, Log)> {
+        engine_noting(gate, &Arc::default())
+    }
+
+    /// [`engine`], whose fuser notes the runs it is offered in `runs`.
+    fn engine_noting(gate: &Gate, runs: &Arc<Mutex<Vec<usize>>>) -> Option<(Engine, Log)> {
+        let (device, queue) = gpu()?;
+        let (mut e, log) = setup(device, queue);
+        e.set_background_builds(true);
+        let geo = WireType::Geo;
+        let offsets = log.clone();
+        let runs = runs.clone();
+        e.extend(|reg, lib| {
+            let amount = ParamSchema::float("amount", "Amount", 1.0, None, None);
+            let tag = ParamSchema::string("tag", "Tag", "");
+            let offset = |log: &Log, d: &wgpu::Device| Offset {
+                deform: Deformer::new(d, "test-offset", ADD_X, ADD_X_BODY, 16, false),
+                log: log.clone(),
+            };
+            for (id, live) in [
+                ("pnt.gated_offset", false),
+                ("pnt.stage", true),
+                ("pnt.gated_stage", true),
+            ] {
+                reg.register(schema(
+                    id,
+                    vec![socket("in", geo, false)],
+                    geo,
+                    vec![amount.clone(), tag.clone()],
+                    live,
+                ))
+                .unwrap();
+            }
+            reg.register(schema("pnt.panics", vec![], geo, vec![], false))
+                .unwrap();
+            let (g, log) = (gate.clone(), offsets.clone());
+            lib.add_geo("pnt.gated_offset", move |d| {
+                g.pass();
+                Box::new(offset(&log, d))
+            });
+            let log = offsets.clone();
+            lib.add_geo("pnt.stage", move |d| Box::new(Stage(offset(&log, d))));
+            let (g, log) = (gate.clone(), offsets.clone());
+            lib.add_geo("pnt.gated_stage", move |d| {
+                g.pass();
+                Box::new(Stage(offset(&log, d)))
+            });
+            lib.add_geo("pnt.panics", |_| panic!("no such kernel"));
+            lib.set_point_fuser(move |_| Box::new(NotesRuns(runs.clone())));
+
+            let count = ParamSchema::int("count", "Count", 4, Some(0), None);
+            let value = ParamSchema::float("value", "Value", 0.0, None, None);
+            let params = vec![count, value];
+            reg.register(schema("pnt.gated_gen", vec![], geo, params, false))
+                .unwrap();
+            let one = || vec![socket("in", geo, false)];
+            reg.register(schema("pnt.latch", one(), geo, vec![], false))
+                .unwrap();
+            let image = vec![socket("image", WireType::Img, false)];
+            reg.register(schema("pnt.from_image", image, geo, vec![], false))
+                .unwrap();
+            let step = vec![socket("init", geo, false), socket("prev", geo, true)];
+            reg.register(schema("pnt.gated_thrice", step, geo, vec![], false))
+                .unwrap();
+            reg.register(schema(
+                "img.gated_count",
+                one(),
+                WireType::Img,
+                vec![],
+                false,
+            ))
+            .unwrap();
+            reg.register(schema(
+                "pnt.gated_count",
+                one(),
+                WireType::Sig,
+                vec![],
+                false,
+            ))
+            .unwrap();
+
+            let g = gate.clone();
+            lib.add_geo("pnt.gated_gen", move |_| {
+                g.pass();
+                Box::new(Gen)
+            });
+            lib.add_geo("pnt.latch", |_| Box::new(Latch(None)));
+            lib.add_geo("pnt.from_image", |_| Box::new(FromImage));
+            let g = gate.clone();
+            lib.add_geo("pnt.gated_thrice", move |d| {
+                g.pass();
+                let deform = Deformer::new(d, "test-thrice", ADD_X, ADD_X_BODY, 16, false);
+                Box::new(Thrice(Step { deform }))
+            });
+            let g = gate.clone();
+            lib.add("img.gated_count", move |_, _| {
+                g.pass();
+                Box::new(CountImg)
+            });
+            let g = gate.clone();
+            lib.add_gpu_to_sig("pnt.gated_count", move |_| {
+                g.pass();
+                Box::new(Count)
+            });
+        });
+        Some((e, log))
+    }
+
+    /// Cooks `node`, a frame a millisecond, until nothing is being made
+    /// and nothing asks to cook again.
+    fn settle(e: &mut Engine, node: NodeId) {
+        let start = Instant::now();
+        loop {
+            e.cook(&[node], start.elapsed().as_secs_f64()).unwrap();
+            if e.building() == 0 && !e.pending() {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never settled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn red(e: &Engine, node: NodeId) -> u8 {
+        let tex = e.result(node).expect("an image");
+        lsr_interop::readback::read_rgba8(e.device(), e.queue(), tex).unwrap()[0]
+    }
+
+    #[test]
+    fn a_geometry_node_waits_for_its_operator_and_so_do_the_nodes_it_feeds() {
+        let gate = Gate::default();
+        let Some((mut e, log)) = engine(&gate) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let g = node(&mut e, &mut edits, "pnt.gated_gen", &[("count", json!(5))]);
+        let o = node(
+            &mut e,
+            &mut edits,
+            "pnt.offset",
+            &[("amount", json!(10.0)), ("tag", json!("o"))],
+        );
+        let latch = node(&mut e, &mut edits, "pnt.latch", &[]);
+        let img = node(&mut e, &mut edits, "img.count", &[]);
+        wire(&mut edits, g, o, "in");
+        wire(&mut edits, o, latch, "in");
+        wire(&mut edits, latch, img, "geo");
+        e.edit("build", edits).unwrap();
+        // The other operators are made; the generator's is behind the gate.
+        let start = Instant::now();
+        while e.building() > 1 {
+            assert!(e.finish_builds(Duration::from_millis(1)) || start.elapsed().as_secs() < 10);
+        }
+
+        // The cook does not wait for it (the gate is shut).
+        for frame in 0..3 {
+            e.cook(&[img], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            for n in [g, o, latch, img] {
+                assert_eq!(e.error(n), None);
+            }
+            assert!(e.geometry(g).is_none());
+            assert!(e.geometry(latch).is_none(), "it has not started");
+            assert_eq!(red(&e, img), 0, "nothing to draw yet");
+        }
+        assert!(writes(&log, "o").is_empty(), "it never cooked on nothing");
+
+        gate.open();
+        settle(&mut e, img);
+        assert_eq!(xs(&e, o), [10.0, 11.0, 12.0, 13.0, 14.0]);
+        assert_eq!(e.geometry(latch).unwrap().points(), 5, "the real start");
+        assert_eq!(red(&e, img), 5);
+        assert_eq!(writes(&log, "o").len(), 1, "cooked once, with its input");
+    }
+
+    /// The picture an image node shows while its operator is made is not
+    /// the real one: geometry is not made from it.
+    #[test]
+    fn geometry_waits_for_the_images_it_reads() {
+        let gate = Gate::default();
+        let Some((mut e, _)) = engine(&gate) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let image = node(&mut e, &mut edits, "img.gated_count", &[]);
+        let points = node(&mut e, &mut edits, "pnt.from_image", &[]);
+        let latch = node(&mut e, &mut edits, "pnt.latch", &[]);
+        wire(&mut edits, image, points, "image");
+        wire(&mut edits, points, latch, "in");
+        e.edit("build", edits).unwrap();
+        for frame in 0..3 {
+            e.cook(&[latch], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert!(e.result(image).is_some(), "the image node shows black");
+            assert!(e.geometry(points).is_none());
+            assert!(e.geometry(latch).is_none());
+        }
+        gate.open();
+        settle(&mut e, latch);
+        assert_eq!(e.geometry(latch).unwrap().points(), 3);
+    }
+
+    /// A loop whose head has no operator yet makes no pass: nothing says
+    /// how many, and its body would cook on nothing.
+    #[test]
+    fn a_loop_waits_for_its_head() {
+        let gate = Gate::default();
+        let Some((mut e, log)) = engine(&gate) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let g = node(
+            &mut e,
+            &mut edits,
+            "pnt.gen",
+            &[("count", json!(2)), ("value", json!(5.0))],
+        );
+        let head = node(&mut e, &mut edits, "pnt.gated_thrice", &[]);
+        let body = node(
+            &mut e,
+            &mut edits,
+            "pnt.offset",
+            &[("amount", json!(0.5)), ("tag", json!("body"))],
+        );
+        wire(&mut edits, g, head, "init");
+        wire(&mut edits, head, body, "in");
+        wire(&mut edits, body, head, "prev");
+        e.edit("build", edits).unwrap();
+        for frame in 0..3 {
+            e.cook(&[body], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert_eq!((e.error(head), e.error(body)), (None, None));
+            assert!(e.geometry(body).is_none());
+        }
+        assert!(writes(&log, "body").is_empty());
+
+        gate.open();
+        // The first frame with the operator: pass 0 takes `init`, passes 1
+        // and 2 step what the body gave back.
+        let start = Instant::now();
+        while e.building() > 0 {
+            assert!(e.finish_builds(Duration::from_millis(1)) || start.elapsed().as_secs() < 10);
+        }
+        e.cook(&[body], 3.0).unwrap();
+        assert_eq!(writes(&log, "body").len(), 3, "three passes");
+        assert_eq!(xs(&e, body), [5.0 + 2.0 * 1.5 + 0.5, 6.0 + 2.0 * 1.5 + 0.5]);
+        e.cook(&[body], 4.0).unwrap();
+        assert_eq!(writes(&log, "body").len(), 6);
+    }
+
+    /// A node that reads geometry into channels keeps its channels (none,
+    /// the first time) until its operator is made; a check can wait.
+    #[test]
+    fn a_node_that_reads_geometry_into_channels_waits_for_its_operator() {
+        let gate = Gate::default();
+        let Some((mut e, _)) = engine(&gate) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let g = node(&mut e, &mut edits, "pnt.gated_gen", &[("count", json!(7))]);
+        let count = node(&mut e, &mut edits, "pnt.gated_count", &[]);
+        wire(&mut edits, g, count, "in");
+        e.edit("build", edits).unwrap();
+        assert_eq!(e.building(), 2);
+        e.cook(&[count], 0.0).unwrap();
+        assert!(e.pending());
+        assert_eq!(e.error(count), None);
+        assert!(e.channels(count).is_none());
+        assert!(
+            !e.finish_builds(Duration::from_millis(20)),
+            "the gate is shut"
+        );
+
+        gate.open();
+        assert!(e.finish_builds(Duration::from_secs(10)));
+        assert_eq!(e.building(), 0);
+        e.cook(&[count], 1.0).unwrap();
+        assert!(!e.pending(), "the first cook with them is the real one");
+        assert_eq!(e.channels(count).unwrap().value("n"), Some(7.0));
+
+        // A load drops the operators and asks for them again.
+        e.load(e.network().clone()).unwrap();
+        assert_eq!(e.building(), 2);
+        settle(&mut e, count);
+        assert_eq!(e.channels(count).unwrap().value("n"), Some(7.0));
+    }
+
+    /// A node put into the body of a running simulation: while its
+    /// operator is made the state stays where it is (the head of the loop
+    /// must not move it out of a tail that does not cook), and the
+    /// simulation then goes on from it.
+    #[test]
+    fn a_running_simulation_keeps_its_state_while_an_operator_is_made() {
+        let gate = Gate::default();
+        let Some((mut e, _)) = engine(&gate) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let g = node(&mut e, &mut edits, "pnt.gen", &[("count", json!(2))]);
+        let head = node(&mut e, &mut edits, "pnt.step", &[]);
+        let a = node(&mut e, &mut edits, "pnt.offset", &[("amount", json!(0.5))]);
+        let tail = node(&mut e, &mut edits, "pnt.offset", &[("amount", json!(0.25))]);
+        wire(&mut edits, g, head, "init");
+        wire(&mut edits, head, a, "in");
+        wire(&mut edits, a, tail, "in");
+        wire(&mut edits, tail, head, "prev");
+        e.edit("build", edits).unwrap();
+        assert!(e.finish_builds(Duration::from_secs(10)));
+        // Each frame the head adds 1 to what the tail gave back.
+        for frame in 0..4 {
+            e.cook(&[tail], f64::from(frame)).unwrap();
+        }
+        assert_eq!(xs(&e, tail), [6.0, 7.0]);
+
+        // A node between `a` and the tail, its operator behind the gate.
+        let mut edits = Vec::new();
+        let params = [("amount", json!(100.0))];
+        let new = node(&mut e, &mut edits, "pnt.gated_offset", &params);
+        edits.push(Edit::Disconnect {
+            wire: Wire::new(Endpoint::new(a, "out"), Endpoint::new(tail, "in")),
+        });
+        wire(&mut edits, a, new, "in");
+        wire(&mut edits, new, tail, "in");
+        e.edit("insert", edits).unwrap();
+        for frame in 4..7 {
+            e.cook(&[tail], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert_eq!(xs(&e, tail), [6.0, 7.0], "the state is kept");
+        }
+
+        gate.open();
+        assert!(e.finish_builds(Duration::from_secs(10)));
+        e.cook(&[tail], 7.0).unwrap();
+        // From 6: + 1 (head) + 0.5 + 100 + 0.25. Started again from
+        // `init` it would be 100.75.
+        assert_eq!(xs(&e, tail), [107.75, 108.75], "it goes on from there");
+    }
+
+    /// A run of per-point stages is fused whole or not at all: not the
+    /// part of it before a node whose operator is being made, which would
+    /// build a pipeline used for a frame or two.
+    #[test]
+    fn a_run_is_not_fused_short_of_a_node_whose_operator_is_made() {
+        let gate = Gate::default();
+        let runs = Arc::default();
+        let Some((mut e, _)) = engine_noting(&gate, &runs) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let g = node(&mut e, &mut edits, "pnt.gen", &[]);
+        let s1 = node(&mut e, &mut edits, "pnt.stage", &[]);
+        let s2 = node(&mut e, &mut edits, "pnt.stage", &[]);
+        let s3 = node(&mut e, &mut edits, "pnt.gated_stage", &[]);
+        wire(&mut edits, g, s1, "in");
+        wire(&mut edits, s1, s2, "in");
+        wire(&mut edits, s2, s3, "in");
+        e.edit("build", edits).unwrap();
+        let start = Instant::now();
+        while e.building() > 1 {
+            assert!(e.finish_builds(Duration::from_millis(1)) || start.elapsed().as_secs() < 10);
+        }
+        for frame in 0..3 {
+            e.cook(&[s3], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert_eq!(xs(&e, s2), [2.0, 3.0, 4.0, 5.0], "the two made cook");
+        }
+        assert_eq!(*runs.lock().unwrap(), [0usize; 0], "no run of two");
+
+        gate.open();
+        assert!(e.finish_builds(Duration::from_secs(10)));
+        e.cook(&[s3], 3.0).unwrap();
+        assert_eq!(*runs.lock().unwrap(), [3], "the whole run");
+        assert_eq!(xs(&e, s3), [3.0, 4.0, 5.0, 6.0]);
+    }
+
+    /// What holds for image operators holds for these: a panic while one
+    /// is made is its node's error, a node removed meanwhile gets no
+    /// operator, and the node that returns with its ID gets its own.
+    #[test]
+    fn a_geometry_operator_that_panics_or_whose_node_goes_is_dealt_with() {
+        let gate = Gate::default();
+        let Some((mut e, _)) = engine(&gate) else {
+            return;
+        };
+        let mut edits = Vec::new();
+        let bad = node(&mut e, &mut edits, "pnt.panics", &[]);
+        e.edit("build", edits).unwrap();
+        let start = Instant::now();
+        while e.error(bad).is_none() {
+            e.cook(&[bad], start.elapsed().as_secs_f64()).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(10), "never known");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(e.error(bad).unwrap().contains("no such kernel"));
+        assert!(!e.pending(), "not tried again every frame");
+
+        let mut edits = Vec::new();
+        let g = node(&mut e, &mut edits, "pnt.gated_gen", &[]);
+        e.edit("add", edits).unwrap();
+        e.cook(&[g], 0.0).unwrap();
+        assert!(e.pending());
+        e.edit("remove", [Edit::RemoveNode { id: g }]).unwrap();
+        assert_eq!(e.building(), 0);
+        e.cook(&[], 1.0).unwrap();
+        assert!(!e.pending());
+        e.undo().unwrap();
+        assert_eq!(e.building(), 1, "asked for again");
+        gate.open();
+        settle(&mut e, g);
+        assert_eq!(e.geometry(g).unwrap().points(), 4);
+    }
+}

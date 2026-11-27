@@ -84,8 +84,10 @@ pub struct Begin {
     own: Vec<Own>,
     fill: PointKernel,
     flags: PointKernel,
-    /// Pieces: the compaction over the input's capacity.
-    sized: Option<(u32, Compactor, wgpu::Buffer)>,
+    /// Pieces: the compaction over the input's capacity, and its flags
+    /// (`None` before the first).
+    compactor: Compactor,
+    piece_flags: Option<wgpu::Buffer>,
     gather: Gather,
     /// The compaction's header (bound by its kernels) and the output's.
     work: wgpu::Buffer,
@@ -110,7 +112,8 @@ pub fn create_begin(device: &wgpu::Device) -> Box<dyn GeoOp> {
         flags[i] = keep;
     }",
         ),
-        sized: None,
+        compactor: Compactor::new(device, 1),
+        piece_flags: None,
         gather: Gather::new(device),
         work: kit::work_header(device),
         header: kit::work_header(device),
@@ -154,16 +157,16 @@ impl Begin {
     }
 
     fn compaction(&mut self, device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
-        if self.sized.as_ref().is_none_or(|s| s.0 != capacity) {
-            let flags = device.create_buffer(&wgpu::BufferDescriptor {
+        if self.piece_flags.is_none() || self.compactor.capacity() != capacity {
+            self.compactor.resize(device, capacity);
+            self.piece_flags = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("pnt.foreach.flags"),
                 size: lsr_core::geo::align_up(u64::from(capacity) * 4),
                 usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
-            });
-            self.sized = Some((capacity, Compactor::new(device, capacity), flags));
+            }));
         }
-        self.sized.as_ref().expect("sized above").2.clone()
+        self.piece_flags.clone().expect("made above")
     }
 }
 
@@ -211,7 +214,7 @@ impl GeoOp for Begin {
             }
             u.u32(k).u32(cap);
             self.flags.write(ctx.queue, u.bytes());
-            let (_, compactor, _) = self.sized.as_ref().expect("sized above");
+            let compactor = &self.compactor;
             let mut ps = pass(ctx.encoder);
             self.flags.dispatch_in(
                 device,

@@ -63,8 +63,14 @@ a frame or two (longer on Windows, where compiling is slower) an effect on one p
 that picture unchanged, and then its own. An operator with no image input, or with several (a
 mixer, a Stage layer, a Window), shows nothing until it is ready. The
 operators of a project are compiled when it opens, so a Stage clip is ready before you launch
-it for the first time. This covers image operators; point and mesh operators still compile at
-their first frame.
+it for the first time.
+
+Point and mesh operators are compiled the same way. One that is not ready yet keeps the
+geometry it had (none, if it is new), and so does every point or mesh operator after it in the
+chain: a simulation waits for its real starting points and does not begin from an empty or
+half-made input. A 3D Render draws what is ready. Splats are the one thing compiled later:
+the first time a Render draws them it shows the rest of the scene for a frame or two, then
+the splats.
 
 ### Autosave and recovery
 

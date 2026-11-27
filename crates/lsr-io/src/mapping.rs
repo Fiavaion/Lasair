@@ -147,6 +147,43 @@ pub fn live_value(
     component: Option<usize>,
     y: f64,
 ) -> Option<Value> {
+    live_value_in(kind, current, component, y, &mut Spare::default())
+}
+
+/// The lists and strings of last frame's values, taken again for this
+/// frame's: a moved control allocates nothing once each has been written
+/// (CLAUDE.md rule 2).
+#[derive(Debug, Default)]
+struct Spare {
+    lists: Vec<Vec<Value>>,
+    texts: Vec<String>,
+}
+
+impl Spare {
+    fn keep(&mut self, value: Value) {
+        match value {
+            Value::Array(a) => self.lists.push(a),
+            Value::String(s) => self.texts.push(s),
+            _ => {}
+        }
+    }
+
+    /// An empty list, of a value written before if there is one.
+    fn list(&mut self) -> Vec<Value> {
+        let mut a = self.lists.pop().unwrap_or_default();
+        a.clear();
+        a
+    }
+}
+
+/// [`live_value`], building a list or a string in one of `spare`.
+fn live_value_in(
+    kind: &ParamKind,
+    current: &Value,
+    component: Option<usize>,
+    y: f64,
+    spare: &mut Spare,
+) -> Option<Value> {
     if !y.is_finite() {
         return None;
     }
@@ -156,18 +193,22 @@ pub fn live_value(
         ParamKind::Toggle | ParamKind::Pulse => Value::Bool(y >= 0.5),
         ParamKind::Menu { options } => {
             let last = options.len().checked_sub(1)?;
-            Value::String(options[(y.round().max(0.0) as usize).min(last)].clone())
+            let mut s = spare.texts.pop().unwrap_or_default();
+            s.clear();
+            s.push_str(&options[(y.round().max(0.0) as usize).min(last)]);
+            Value::String(s)
         }
         ParamKind::Colour | ParamKind::Vec { .. } => {
             let n = components(kind);
-            let mut a = match current {
-                Value::Array(a) => a.clone(),
-                _ => Vec::new(),
-            };
+            let mut a = spare.list();
+            a.extend(current.as_array().into_iter().flatten().cloned());
             a.resize(n.max(a.len()), Value::from(0.0));
             match component {
                 Some(c) if c < a.len() => a[c] = Value::from(y),
-                Some(_) => return None,
+                Some(_) => {
+                    spare.lists.push(a);
+                    return None;
+                }
                 None => a.iter_mut().for_each(|v| *v = Value::from(y)),
             }
             Value::Array(a)
@@ -667,6 +708,7 @@ pub struct MappingRuntime {
     routes: Vec<Route>,
     route_snap: Vec<RouteSlot>,
     out: Vec<Write>,
+    spare: Spare,
     /// Per mapped (node, parameter): the whole live value mappings last
     /// set on it.
     held: Vec<(NodeId, String, Value)>,
@@ -923,7 +965,9 @@ impl MappingRuntime {
         self.refreshed.clear();
         self.route_refreshed.clear();
         self.sync(maps);
-        self.out.clear();
+        for w in self.out.drain(..) {
+            self.spare.keep(w.value);
+        }
         {
             let mut st = self.hub.lock();
             self.snap.clear();
@@ -962,7 +1006,8 @@ impl MappingRuntime {
             let Some(y) = step(m, &mut self.state[i], slot, cur) else {
                 continue;
             };
-            let Some(mut value) = live_value(kind, current, t.component, y) else {
+            let Some(mut value) = live_value_in(kind, current, t.component, y, &mut self.spare)
+            else {
                 continue;
             };
             self.state[i].written = as_number(kind, &value, t.component);
@@ -976,7 +1021,10 @@ impl MappingRuntime {
                 &driven,
             );
             match pending {
-                Some(p) => self.out[p].value = value,
+                Some(p) => {
+                    let old = std::mem::replace(&mut self.out[p].value, value);
+                    self.spare.keep(old);
+                }
                 None => self.out.push(Write {
                     node: t.node,
                     from: Origin::Mapping(i),
@@ -1002,7 +1050,8 @@ impl MappingRuntime {
             };
             let value = match &route.kind {
                 ParamKind::Colour | ParamKind::Vec { .. } => {
-                    let mut a = current.as_array().cloned().unwrap_or_default();
+                    let mut a = self.spare.list();
+                    a.extend(current.as_array().into_iter().flatten().cloned());
                     a.resize(components(&route.kind).max(a.len()), Value::from(0.0));
                     for (v, x) in a.iter_mut().zip(&slot.args[..usize::from(slot.n)]) {
                         *v = Value::from(*x);
@@ -1018,7 +1067,7 @@ impl MappingRuntime {
                     );
                     Some(a)
                 }
-                kind => live_value(kind, current, None, slot.args[0]),
+                kind => live_value_in(kind, current, None, slot.args[0], &mut self.spare),
             };
             if let Some(value) = value {
                 if value.is_array() {

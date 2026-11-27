@@ -91,13 +91,14 @@ impl Param {
 }
 
 /// Makes `dst` equal to `src`, reusing `dst`'s storage where the shapes
-/// match: numbers and booleans are overwritten, arrays of the same length
-/// element by element. So updating a live number or colour every frame
+/// match: numbers, booleans and strings are overwritten, arrays of the same length
+/// element by element. So updating a live number, colour or menu every frame
 /// allocates nothing; other changes clone.
 pub fn assign_value(dst: &mut Value, src: &Value) {
     match (&mut *dst, src) {
         (Value::Number(d), Value::Number(s)) => d.clone_from(s),
         (Value::Bool(d), Value::Bool(s)) => *d = *s,
+        (Value::String(d), Value::String(s)) => d.clone_from(s),
         (Value::Array(d), Value::Array(s)) if d.len() == s.len() => {
             for (d, s) in d.iter_mut().zip(s) {
                 assign_value(d, s);

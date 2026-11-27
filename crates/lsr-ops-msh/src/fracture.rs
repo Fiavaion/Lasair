@@ -168,6 +168,16 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
             [0, 1, 2].map(|k| v3::of(tri.p[p[k] as usize]))
         })
         .collect();
+    // Every piece is a Boolean with the whole mesh: say so here, by this
+    // operator's input name, not once per piece by the Boolean's.
+    if tris.len() > crate::boolean::MAX_TRIANGLES {
+        return Err(format!(
+            "input `in` has {} triangles; Fracture takes at most {} (PolyReduce makes a mesh \
+             smaller)",
+            tris.len(),
+            crate::boolean::MAX_TRIANGLES
+        ));
+    }
     // Seed points: the `points` input, else random points inside.
     let seeds: Vec<V> = match inputs.get(1).and_then(Option::as_ref) {
         Some(pts) if pts.points() > 0 => {

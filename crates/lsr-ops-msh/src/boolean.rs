@@ -209,6 +209,20 @@ fn from_gl(gl: &MeshGL, layout: &Layout, id_a: u32, job: &Job) -> Result<Mesh, S
     Ok(out)
 }
 
+/// Most triangles one input may have (PRD A90). Time and memory grow in
+/// step with the inputs: two inputs of this size take about 2.7 s and
+/// 2.2 GiB on an M5 Pro, where the mesh limits alone would let through a
+/// Boolean of some 40 s and 37 GiB.
+pub const MAX_TRIANGLES: usize = 2_000_000;
+
+/// The triangles `m`'s closed polygons make.
+pub(crate) fn triangles(m: &Mesh) -> usize {
+    (0..m.prims())
+        .filter(|&f| m.closed[f])
+        .map(|f| m.prim(f).len().saturating_sub(2))
+        .sum()
+}
+
 pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String> {
     let get = |i: usize| inputs.get(i).and_then(Option::as_ref);
     let op = match s.str("operation") {
@@ -226,6 +240,15 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
     // say which input and point it is instead of handing it on.
     a.finite("a")?;
     b.finite("b")?;
+    for (m, name) in [(a, "a"), (b, "b")] {
+        let n = triangles(m);
+        if n > MAX_TRIANGLES {
+            return Err(format!(
+                "input `{name}` has {n} triangles; a Boolean takes at most {MAX_TRIANGLES} \
+                 an input (PolyReduce makes a mesh smaller)"
+            ));
+        }
+    }
     let layout = Layout::new(&[a, b]);
     // Two consecutive IDs, so A's triangles sort before B's in the export
     // whatever other cooks reserve meanwhile.
@@ -262,6 +285,29 @@ mod tests {
             .find(|d| d.id == "boolean")
             .expect("Boolean is defined");
         Snap::from_values(&crate::schema(&d), &[("operation", json!(op))])
+    }
+
+    /// An input over the limit is refused before any of it is copied.
+    #[test]
+    fn an_input_over_the_limit_is_refused_by_name() {
+        let mut big = Mesh::new();
+        let ids = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]].map(|p| big.add_point(p));
+        for _ in 0..=MAX_TRIANGLES {
+            big.add_polygon(&ids);
+        }
+        let small = crate::run("msh.box", &[], &[]).unwrap();
+        let e = run(
+            &snap("union"),
+            &[Some(small.clone()), Some(big.clone())],
+            &Job::new(),
+        )
+        .unwrap_err();
+        assert!(e.contains("input `b`") && e.contains("2000001"), "{e}");
+        let e = run(&snap("subtract"), &[Some(big), Some(small)], &Job::new()).unwrap_err();
+        assert!(
+            e.contains("input `a`") && e.contains("at most 2000000"),
+            "{e}"
+        );
     }
 
     #[test]

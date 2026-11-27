@@ -129,6 +129,17 @@ fn current_text(target: &Path) -> Result<Option<String>, String> {
     Ok(Some(String::from_utf8_lossy(&text).into_owned()))
 }
 
+/// Whether `tmp`, a file just made in a folder that [`kernel_target`] found
+/// free of links, is no longer where its path says: another program put a
+/// link in the way between the check and the write (audit, Phase D). This
+/// narrows that gap and does not close it; closing it takes opening each
+/// folder of the path by handle, which the standard library does not offer.
+/// What a program that wins it gains is one `.atk` file, of the kernel's
+/// text, in a folder of its choosing that the user may write to.
+fn moved_since_checked(tmp: &Path) -> bool {
+    lsr_core::writes::resolve(tmp).as_deref() != Some(tmp)
+}
+
 /// Writes every kernel or none of them: each to a new temporary file
 /// beside its target, then all renamed into place. A failure before the
 /// renames removes the temporaries and leaves the kernel files as they were.
@@ -147,7 +158,14 @@ fn write_kernels(ws: &dyn Workspace, kernels: &[StagedKernel]) -> Result<(), Str
                 .create_new(true)
                 .open(&tmp)
                 .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let moved = moved_since_checked(&tmp);
             temps.push((tmp, target));
+            if moved {
+                return Err(format!(
+                    "{KERNELS_DIR}/{}: its folder changed while the kernel was being written",
+                    k.file
+                ));
+            }
             f.write_all(k.source.as_bytes())
                 .and_then(|()| f.sync_all())
                 .map_err(|e| format!("{KERNELS_DIR}/{}: {e}", k.file))?;
@@ -1678,5 +1696,26 @@ pub fn output_text(o: &Output) -> String {
             s
         }
         Output::Error(e) => format!("error: {e}"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A temporary kernel file is where its path says only while no folder
+    /// of that path is a link.
+    #[test]
+    fn a_file_reached_through_a_link_has_moved() {
+        let base = std::env::temp_dir().join(format!("lsr-kernel-moved-{}", std::process::id()));
+        let base = lsr_core::writes::resolve(&base).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/.a.tmp"), "").unwrap();
+        assert!(!moved_since_checked(&base.join("real/.a.tmp")));
+
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert!(moved_since_checked(&base.join("link/.a.tmp")));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

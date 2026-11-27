@@ -247,7 +247,9 @@ fn from_json(kind: &ParamKind, v: &Value) -> Val {
 
 type Task = Box<dyn FnOnce() + Send>;
 
-/// Stack size of MSH worker threads (the BSP recursion of Boolean).
+/// Stack size of MSH worker threads. It was sized for the recursion of the
+/// BSP Boolean; how deep the Manifold Boolean that replaced it (PRD A74)
+/// recurses has not been measured, so the size is kept.
 const STACK: usize = 64 << 20;
 
 fn workers() -> &'static Mutex<Sender<Task>> {

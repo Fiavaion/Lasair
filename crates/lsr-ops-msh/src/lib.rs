@@ -472,12 +472,23 @@ pub fn run(
     params: &[(&str, Value)],
     inputs: &[Option<Mesh>],
 ) -> Result<Mesh, String> {
+    run_with(type_id, params, inputs, &Job::new())
+}
+
+/// [`run`] under `job`: an operator that runs another passes its own, so
+/// cancelling the outer cook stops the inner one.
+pub(crate) fn run_with(
+    type_id: &str,
+    params: &[(&str, Value)],
+    inputs: &[Option<Mesh>],
+    job: &Job,
+) -> Result<Mesh, String> {
     let d = defs()
         .into_iter()
         .find(|d| self::type_id(d) == type_id)
         .ok_or_else(|| format!("no MSH operator `{type_id}`"))?;
     let snap = Snap::from_values(&schema(&d), params);
-    let out = (d.run)(&snap, inputs, &Job::new())?;
+    let out = (d.run)(&snap, inputs, job)?;
     out.validate()?;
     Ok(out)
 }

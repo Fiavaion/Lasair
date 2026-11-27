@@ -224,13 +224,8 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
     };
     // A position that is not a number has no place in exact arithmetic:
     // say which input and point it is instead of handing it on.
-    for (m, name) in [(a, "a"), (b, "b")] {
-        if let Some(i) = m.p.iter().position(|p| !p.iter().all(|x| x.is_finite())) {
-            return Err(format!(
-                "input `{name}`: point {i} has a position that is not a finite number"
-            ));
-        }
-    }
+    a.finite("a")?;
+    b.finite("b")?;
     let layout = Layout::new(&[a, b]);
     // Two consecutive IDs, so A's triangles sort before B's in the export
     // whatever other cooks reserve meanwhile.

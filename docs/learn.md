@@ -126,8 +126,7 @@ and fill it in `LearnPanel::frame`.
 
 ## Notes and limits
 
-- The Packs quest explores a shipped example, because Packs cannot be added or made in the app
-  yet. A Pack instance is one node whose type is a Pack the project carries
+- The Packs quest explores a shipped example. A Pack instance is one node whose type is a Pack the project carries
   (`learn::pack_instances`).
 - The ComfyUI quest works without a server: the node's status says it cannot reach one, which
   is not a node error.

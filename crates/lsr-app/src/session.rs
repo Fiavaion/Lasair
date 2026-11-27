@@ -21,6 +21,11 @@
 //! state. What is read back for an instance is read from the nodes inside
 //! it. A project without Packs is sent as it is, edit for edit.
 //!
+//! A change to the Packs themselves (one added from the Palette, Make
+//! Pack, an update) replaces the network and the Packs together
+//! ([`Session::change_project`]). Such a step keeps what it replaced and
+//! sits in one undo order with the edit steps ([`Steps`]).
+//!
 //! The methods carry the names the engine has, so a panel reads the same
 //! whichever side answers: document methods first in this file, then what
 //! the engine is told, then what is read back.
@@ -30,7 +35,7 @@ use std::path::{Path, PathBuf};
 use lsr_core::cook::CookStat;
 use lsr_core::expr::ExprValue;
 use lsr_core::graph::{CommentId, Edit, Network, NodeId};
-use lsr_core::history::History;
+use lsr_core::history::{History, next_stamp};
 use lsr_core::pack::{Flat, PackError, PackSet};
 use lsr_core::registry::Registry;
 use lsr_gpu::engine::{Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary};
@@ -59,6 +64,104 @@ struct Document {
     /// `net` with every instance expanded, as the show has it. `None`
     /// without Packs: the show then has `net` itself.
     flat: Option<Flat>,
+    /// The steps that replaced the network and the Packs together, and
+    /// those undone: each holds what it puts back.
+    whole_undo: Vec<Whole>,
+    whole_redo: Vec<Whole>,
+}
+
+/// A step that replaced the network and the Packs: what undoing it (or,
+/// once undone, redoing it) puts back.
+#[derive(Debug)]
+struct Whole {
+    label: String,
+    /// From the counter the edit steps take theirs from.
+    stamp: u64,
+    net: Network,
+    packs: PackSet,
+}
+
+/// As many of these steps are kept: each holds a copy of the network.
+const WHOLE_LIMIT: usize = 100;
+
+/// The document's undo steps in one order: the network's edit steps and
+/// the steps that replaced the network and the Packs together. Undo runs
+/// the newest, redo the last one undone.
+#[derive(Clone, Copy)]
+pub struct Steps<'a> {
+    edits: &'a History,
+    undo: Option<&'a Whole>,
+    redo: Option<&'a Whole>,
+}
+
+impl<'a> Steps<'a> {
+    /// The whole-document step an undo would run, if that is the newest.
+    fn whole_undo(self) -> Option<&'a Whole> {
+        self.undo
+            .filter(|w| self.edits.undo_stamp().is_none_or(|s| w.stamp > s))
+    }
+
+    /// The whole-document step a redo would run.
+    fn whole_redo(self) -> Option<&'a Whole> {
+        self.redo
+            .filter(|w| self.edits.redo_stamp().is_none_or(|s| w.stamp < s))
+    }
+
+    #[cfg(test)]
+    pub fn can_undo(self) -> bool {
+        self.undo.is_some() || self.edits.can_undo()
+    }
+
+    #[cfg(test)]
+    pub fn can_redo(self) -> bool {
+        self.redo.is_some() || self.edits.can_redo()
+    }
+
+    pub fn undo_label(self) -> Option<&'a str> {
+        match self.whole_undo() {
+            Some(w) => Some(&w.label),
+            None => self.edits.undo_label(),
+        }
+    }
+
+    pub fn redo_label(self) -> Option<&'a str> {
+        match self.whole_redo() {
+            Some(w) => Some(&w.label),
+            None => self.edits.redo_label(),
+        }
+    }
+
+    pub fn undo_stamp(self) -> Option<u64> {
+        self.whole_undo()
+            .map(|w| w.stamp)
+            .or(self.edits.undo_stamp())
+    }
+
+    pub fn redo_stamp(self) -> Option<u64> {
+        self.whole_redo()
+            .map(|w| w.stamp)
+            .or(self.edits.redo_stamp())
+    }
+
+    /// Whether the step an undo would run set `param` of `node`.
+    pub fn undo_step_sets(self, node: NodeId, param: &str) -> bool {
+        self.whole_undo().is_none() && self.edits.undo_step_sets(node, param)
+    }
+}
+
+/// The Pack types and the expanded network of a document, `None` without
+/// Packs; or why it cannot be cooked.
+fn expand(
+    base: &Registry,
+    net: &Network,
+    packs: &PackSet,
+) -> Result<Option<(Registry, Flat)>, PackError> {
+    if packs.is_empty() {
+        return Ok(None);
+    }
+    let full = packs.register(base)?;
+    let flat = packs.flatten(net, &full)?;
+    Ok(Some((full, flat)))
 }
 
 /// Where the show runs.
@@ -215,8 +318,12 @@ impl Session {
         &self.doc.net
     }
 
-    pub fn history(&self) -> &History {
-        &self.doc.history
+    pub fn history(&self) -> Steps<'_> {
+        Steps {
+            edits: &self.doc.history,
+            undo: self.doc.whole_undo.last(),
+            redo: self.doc.whole_redo.last(),
+        }
     }
 
     /// Reserves an ID for a node about to be added with [`Edit::AddNode`].
@@ -275,7 +382,98 @@ impl Session {
             self.doc.history.clear_redo();
             return Err(e.into());
         }
+        // A new step: nothing undone can be redone, and a whole-document
+        // step older than an edit step that was dropped goes with it.
+        self.doc.whole_redo.clear();
+        let forgotten = self.doc.history.forgotten();
+        if self
+            .doc
+            .whole_undo
+            .first()
+            .is_some_and(|w| w.stamp < forgotten)
+        {
+            self.doc.whole_undo.retain(|w| w.stamp > forgotten);
+        }
         Ok(())
+    }
+
+    /// Changes the network and the project's Packs together, as one undo
+    /// step: `change` is given copies of both and the operator types
+    /// without the Packs'. Nothing changes if it fails, or if what it made
+    /// is not a valid network of those Packs that can be expanded.
+    pub fn change_project<T>(
+        &mut self,
+        label: &str,
+        change: impl FnOnce(&mut Network, &mut PackSet, &Registry) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (mut net, mut packs) = (self.doc.net.clone(), self.doc.packs.clone());
+        let out = change(&mut net, &mut packs, &self.registry)?;
+        let expanded = expand(&self.registry, &net, &packs).map_err(|e| e.to_string())?;
+        let checked = expanded.as_ref().map_or(&self.registry, |e| &e.0);
+        let net = net.validated(checked).map_err(|e| e.to_string())?;
+        let before = self.cooked();
+        self.doc.whole_undo.push(Whole {
+            label: label.to_owned(),
+            stamp: next_stamp(),
+            net: std::mem::replace(&mut self.doc.net, net),
+            packs: std::mem::replace(&mut self.doc.packs, packs),
+        });
+        if self.doc.whole_undo.len() > WHOLE_LIMIT {
+            let dropped = self.doc.whole_undo.remove(0);
+            self.doc.history.forget_before(dropped.stamp);
+        }
+        self.doc.whole_redo.clear();
+        self.doc.history.clear_redo();
+        self.doc.history.seal();
+        self.expanded(expanded, &before);
+        Ok(out)
+    }
+
+    /// The document was replaced: its Pack types and expanded network are
+    /// these, and the show follows from the network it had, `before`.
+    fn expanded(&mut self, expanded: Option<(Registry, Flat)>, before: &Network) {
+        let (full, flat) = expanded.unzip();
+        self.full = full.map(|f| (f, self.registry.version()));
+        self.doc.flat = flat;
+        self.doc.revision += 1;
+        let after = self.doc.flat.as_ref().map_or(&self.doc.net, |f| &f.network);
+        let edits = lsr_format::diff::edits_between(before, after);
+        if !edits.is_empty() {
+            self.send(Command::Apply(edits));
+        }
+    }
+
+    /// Undoes (or redoes) the newest whole-document step: what it holds
+    /// and the document change places.
+    fn swap_whole(&mut self, undoing: bool) -> Result<bool, EngineError> {
+        let from = if undoing {
+            &mut self.doc.whole_undo
+        } else {
+            &mut self.doc.whole_redo
+        };
+        let Some(mut step) = from.pop() else {
+            return Ok(false);
+        };
+        // It was expanded before; if it cannot be now (an operator type a
+        // Pack is made of went away), the step stays where it was.
+        let expanded = match expand(&self.registry, &step.net, &step.packs) {
+            Ok(expanded) => expanded,
+            Err(e) => {
+                from.push(step);
+                return Err(e.into());
+            }
+        };
+        let before = self.cooked();
+        std::mem::swap(&mut step.net, &mut self.doc.net);
+        std::mem::swap(&mut step.packs, &mut self.doc.packs);
+        if undoing {
+            self.doc.whole_redo.push(step);
+        } else {
+            self.doc.whole_undo.push(step);
+        }
+        self.doc.history.seal();
+        self.expanded(expanded, &before);
+        Ok(true)
     }
 
     /// Ends the current gesture (see [`Self::edit_coalesced`]).
@@ -284,6 +482,9 @@ impl Session {
     }
 
     pub fn undo(&mut self) -> Result<bool, EngineError> {
+        if self.history().whole_undo().is_some() {
+            return self.swap_whole(true);
+        }
         let Some(edits) = self.doc.history.undo_edits().map(<[Edit]>::to_vec) else {
             return Ok(false);
         };
@@ -294,6 +495,9 @@ impl Session {
     }
 
     pub fn redo(&mut self) -> Result<bool, EngineError> {
+        if self.history().whole_redo().is_some() {
+            return self.swap_whole(false);
+        }
         let Some(edits) = self.doc.history.redo_edits().map(<[Edit]>::to_vec) else {
             return Ok(false);
         };
@@ -307,6 +511,7 @@ impl Session {
     /// and mappings) discards them.
     pub fn clear_redo(&mut self) {
         self.doc.history.clear_redo();
+        self.doc.whole_redo.clear();
     }
 
     /// A counter bumped by every change to the network: each applied
@@ -351,6 +556,8 @@ impl Session {
         self.doc.packs = packs;
         self.doc.flat = flat;
         self.doc.history = History::default();
+        self.doc.whole_undo.clear();
+        self.doc.whole_redo.clear();
         self.doc.revision += 1;
         self.doc.generation += 1;
         self.full = full.map(|f| (f, self.registry.version()));

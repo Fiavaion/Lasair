@@ -26,6 +26,7 @@ mod meta_undo;
 mod models_panel;
 mod output_windows;
 mod outputs;
+mod palette;
 mod params;
 mod patch;
 mod pictures;

@@ -4,7 +4,7 @@
 //! [`Snapshot`], evaluated a few times a second.
 
 pub mod check;
-mod markdown;
+pub mod markdown;
 pub mod progress;
 pub mod quest;
 

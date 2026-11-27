@@ -564,6 +564,8 @@ impl PatchEditor {
     /// Adds a node of `type_id` at canvas position `at` and selects it.
     pub fn add_node(&mut self, engine: &mut Session, type_id: &str, at: Pos2) {
         let short = type_id.split_once('.').map_or(type_id, |(_, n)| n);
+        // An instance of a Pack is named after the Pack.
+        let short = lsr_core::pack::pack_name(type_id).unwrap_or(short);
         let id = engine.alloc_id();
         let mut node = Node::new(id, type_id, engine.network().unique_name(short));
         node.pos = [at.x.round(), at.y.round()];

@@ -118,8 +118,10 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
 
 - Projects that use Packs **open, play and save** in the app. A Pack instance is one node, and
   its parameters are the ones the Pack promotes. The viewer shows the first output of the Pack.
-- Make Pack, the Palette, entering and leaving Packs and update indicators in the app are not
-  built yet.
+- The **Palette** tab (left; View, Palette if it is closed) lists the shipped Packs with their
+  help, and the example projects. **Add** puts an instance in the patch. The first instance
+  copies the Pack into the project, in the same undo step.
+- Make Pack, entering and leaving Packs and update indicators in the app are not built yet.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

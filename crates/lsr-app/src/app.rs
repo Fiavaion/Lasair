@@ -54,6 +54,8 @@ pub enum Tab {
     Learn,
     /// Prompt to network and "explain" (FR-G4); closed by default.
     Assistant,
+    /// The shipped Packs and the example projects (FR-P7).
+    Palette,
 }
 
 /// How the shell was launched (`lasair run`, `docs/run.md`).
@@ -148,6 +150,7 @@ struct Panels {
     ai_hosts: crate::ai_hosts::AiHostsPanel,
     /// Learn mode: quests that check themselves against the project.
     learn: crate::learn::LearnPanel,
+    palette: crate::palette::Palette,
     /// Compare with a folder or Git revision (FR-F2).
     diff: crate::diff_view::DiffView,
     /// Three-way merge and conflict resolution (FR-F3).
@@ -346,6 +349,7 @@ impl LasairApp {
                 models: Default::default(),
                 ai_hosts,
                 learn: Default::default(),
+                palette: Default::default(),
                 diff: Default::default(),
                 merge: Default::default(),
                 assistant: Default::default(),
@@ -562,6 +566,13 @@ impl eframe::App for LasairApp {
                             .clicked()
                         {
                             self.panels.ai_hosts.show_storage();
+                        }
+                        if ui
+                            .button(tab_title(Tab::Palette))
+                            .on_hover_text("The Packs that ship with Lasair, and the examples")
+                            .clicked()
+                        {
+                            self.dock.open(Area::Left, Tab::Palette);
                         }
                         if ui
                             .button(tab_title(Tab::Learn))
@@ -996,6 +1007,9 @@ impl LasairApp {
             Some(crate::learn::Request::NewProject) => self.request(Action::New),
             Some(crate::learn::Request::OpenExample(dir)) => self.request(Action::OpenDir(dir)),
             None => {}
+        }
+        if let Some(dir) = self.panels.palette.take_open() {
+            self.request(Action::OpenDir(dir));
         }
         let Some(engine) = self.panels.engine.as_ref() else {
             return;
@@ -1564,6 +1578,7 @@ fn tab_title(tab: Tab) -> &'static str {
         Tab::Textport => "Textport",
         Tab::Learn => "Learn",
         Tab::Assistant => "Assistant",
+        Tab::Palette => "Palette",
     }
 }
 
@@ -1622,6 +1637,15 @@ impl TabViewer for Panels {
             Tab::Textport => self.textport.ui(ui, self.engine.as_ref()),
             Tab::Learn => self.learn.ui(ui),
             Tab::Assistant => self.assistant_ui(ui),
+            Tab::Palette => {
+                let at = if self.canvas_rect.is_positive() {
+                    self.patch.centre(self.canvas_rect)
+                } else {
+                    egui::pos2(100.0, 100.0)
+                };
+                self.palette
+                    .ui(ui, self.engine.as_mut(), &mut self.patch, [at.x, at.y]);
+            }
         }
     }
 }

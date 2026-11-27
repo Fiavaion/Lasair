@@ -83,6 +83,8 @@ pub struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
     limit: usize,
+    /// Stamp of the newest step that was dropped ([`Self::forgotten`]).
+    forgotten: u64,
 }
 
 impl Default for History {
@@ -98,6 +100,25 @@ impl History {
             undo: Vec::new(),
             redo: Vec::new(),
             limit: limit.max(1),
+            forgotten: 0,
+        }
+    }
+
+    /// The stamp of the newest step that can no longer be undone, because
+    /// the limit dropped it or [`Self::forget_before`] did; 0 while none
+    /// was. A history kept beside this one (steps of another kind, in the
+    /// same stamp order) drops its own steps up to here: what they would
+    /// put back is older than changes that cannot be undone any more.
+    pub fn forgotten(&self) -> u64 {
+        self.forgotten
+    }
+
+    /// Drops the undo steps older than `stamp`, when a step of another
+    /// kind with that stamp can no longer be undone.
+    pub fn forget_before(&mut self, stamp: u64) {
+        if self.undo.first().is_some_and(|s| s.stamp < stamp) {
+            self.undo.retain(|s| s.stamp > stamp);
+            self.forgotten = self.forgotten.max(stamp);
         }
     }
 
@@ -166,7 +187,7 @@ impl History {
                 merge,
             });
             if self.undo.len() > self.limit {
-                self.undo.remove(0);
+                self.forgotten = self.undo.remove(0).stamp;
             }
             self.redo.clear();
         }
@@ -465,6 +486,42 @@ mod tests {
         history.undo(&mut net, &reg).unwrap();
         assert!(!history.can_undo());
         assert_eq!(net.node(g).unwrap().pos, [2.0, 0.0]);
+    }
+
+    /// A step the limit dropped is reported by its stamp, and the steps
+    /// older than a given stamp can be dropped by hand.
+    #[test]
+    fn dropped_steps_are_reported_and_older_ones_can_be_forgotten() {
+        let reg = test_registry();
+        let mut net = Network::default();
+        let g = add(&mut net, &reg, "img.gen");
+        let mut history = History::with_limit(3);
+        let mut stamps = Vec::new();
+        for i in 0..3 {
+            let pos = [i as f32 + 1.0, 0.0];
+            history
+                .commit(&mut net, &reg, "move", [Edit::Move { node: g, pos }])
+                .unwrap();
+            stamps.push(history.undo_stamp().unwrap());
+        }
+        assert_eq!(history.forgotten(), 0);
+        // Nothing is older than the first step.
+        history.forget_before(stamps[0]);
+        assert_eq!(history.forgotten(), 0);
+        // A step of another kind sat between the second and the third.
+        history.forget_before(stamps[2] - 1);
+        assert_eq!(history.forgotten(), stamps[2] - 1);
+        assert!(history.undo(&mut net, &reg).unwrap().is_some());
+        assert!(!history.can_undo(), "the two older steps went");
+        assert_eq!(net.node(g).unwrap().pos, [2.0, 0.0]);
+        history.redo(&mut net, &reg).unwrap();
+        for i in 0..3 {
+            let pos = [i as f32 + 10.0, 0.0];
+            history
+                .commit(&mut net, &reg, "move", [Edit::Move { node: g, pos }])
+                .unwrap();
+        }
+        assert_eq!(history.forgotten(), stamps[2], "the limit dropped it");
     }
 
     /// Stamps grow with each step, stay with a step through undo and

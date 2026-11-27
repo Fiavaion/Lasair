@@ -40,7 +40,9 @@ const REQUIRED: [Tab; 8] = [
     Tab::Operators,
     Tab::Platform,
 ];
-const OPTIONAL: [Tab; 3] = [Tab::Textport, Tab::Learn, Tab::Assistant];
+/// The Palette is in the default layout, and a layout saved before it
+/// existed opens it from the View menu.
+const OPTIONAL: [Tab; 4] = [Tab::Textport, Tab::Learn, Tab::Assistant, Tab::Palette];
 
 /// A tab's id in the settings file (stable: never rename one).
 pub fn tab_id(tab: &Tab) -> &'static str {
@@ -56,6 +58,7 @@ pub fn tab_id(tab: &Tab) -> &'static str {
         Tab::Textport => "textport",
         Tab::Learn => "learn",
         Tab::Assistant => "assistant",
+        Tab::Palette => "palette",
     }
 }
 
@@ -70,7 +73,7 @@ fn parse_tab(id: &str) -> Option<Tab> {
 /// The layout a new user sees.
 pub fn default_dock() -> DockState<Tab> {
     DockState::new(
-        vec![Tab::Operators, Tab::Platform],
+        vec![Tab::Operators, Tab::Palette, Tab::Platform],
         vec![Tab::Viewer, Tab::Parameters],
         vec![Tab::Timeline],
         vec![Tab::Patch, Tab::Stage, Tab::Outputs],
@@ -282,7 +285,7 @@ mod tests {
         let mut ids: Vec<&str> = all.iter().map(tab_id).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 11, "every tab once: {ids:?}");
+        assert_eq!(ids.len(), 12, "every tab once: {ids:?}");
         assert_eq!(parse_tab("Patch"), None, "ids are exact");
     }
 

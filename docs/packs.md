@@ -189,8 +189,11 @@ A project with Packs opens, edits and saves. The document keeps the network as w
 instance is one node with the promoted parameters. The show's engine cooks a flattened copy
 that follows the document, edit by edit (`crates/lsr-app/src/session.rs`). The viewer shows the
 first output the Pack declares, a binding follows its first SIG output, and an error inside a
-Pack is reported on the instance. Make Pack, the Palette, entering and leaving Packs, and update
-indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
+Pack is reported on the instance. The Palette tab lists the Packs of the library (the `packs`
+folder beside the program, and `packs` in the settings folder for your own) and adds instances;
+the first instance of a Pack copies it into the project. A change to the project's Packs is one
+undo step that puts back the network and the Packs together. Make Pack, entering and leaving
+Packs, and update indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
 
 Not yet: a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted
 parameter of an instance does not drive it, and a merge into an open project that uses Packs is

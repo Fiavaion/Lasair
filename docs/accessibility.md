@@ -50,6 +50,8 @@ sockets are not tab stops, so Tab leaves the canvas in one press.
 | then Delete, Backspace or Enter | Disconnect the wire shown (one undo step, as right-clicking the input) |
 | then Esc | Cancel |
 | Enter (on a comment) | Edit its text (the first line is the title); Ctrl/Cmd+Enter keeps it, Esc cancels, Tab reaches OK and Cancel; focus returns to the canvas |
+| Enter (on a Pack node) | Go inside the Pack, as double-clicking it does; the bar at the top says where you are |
+| U (inside a Pack) | Go back up one level, as Leave does |
 | N | Add an operator at the centre (type to search, Enter adds, Esc closes); focus returns to the canvas |
 | Delete / Backspace | Delete the selection (nodes, or the selected comment) |
 | Ctrl/Cmd+A, Ctrl/Cmd+D | Select all, duplicate |

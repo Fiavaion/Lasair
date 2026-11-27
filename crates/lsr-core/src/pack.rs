@@ -1536,6 +1536,9 @@ pub struct Flat {
     paths: BTreeMap<NodeId, String>,
     /// Inner node → the top-level instance it is in.
     instances: BTreeMap<NodeId, NodeId>,
+    /// Top-level instance → the flat nodes inside it, at any depth, in
+    /// the order they were expanded.
+    members: BTreeMap<NodeId, Vec<NodeId>>,
     /// Top-level instance output → the flat endpoint that provides it.
     outputs: BTreeMap<(NodeId, String), Endpoint>,
     /// Instance, at any depth, by its [`cooked_id`] → the flat node behind
@@ -1593,10 +1596,7 @@ impl Flat {
 
     /// The flat nodes inside top-level instance `instance`, at any depth.
     pub fn inside(&self, instance: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        self.instances
-            .iter()
-            .filter(move |(_, top)| **top == instance)
-            .map(|(inner, _)| *inner)
+        self.members.get(&instance).into_iter().flatten().copied()
     }
 
     /// The flat parameters that took the value of promoted parameter
@@ -1788,6 +1788,7 @@ impl Flattener<'_> {
                     .paths
                     .insert(id, format!("{display}{}", node.name));
                 self.flat.instances.insert(id, top);
+                self.flat.members.entry(top).or_default().push(id);
             }
             let default = |name: &str| {
                 self.registry

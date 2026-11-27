@@ -252,7 +252,10 @@ impl LasairApp {
         if let (Some(engine), Some(dir)) = (engine.as_mut(), open) {
             viewed = project.run(engine, Action::OpenDir(dir));
             if shell.allow_python && project.dir.is_some() {
-                project.allow_python(lsr_py::allow::items(engine.network(), engine.registry()));
+                project.allow_python(lsr_py::allow::items(
+                    engine.cooked_network(),
+                    engine.registry(),
+                ));
             }
             if let Some((msg, true)) = &project.message {
                 log::error!("{msg}");
@@ -1093,7 +1096,10 @@ impl LasairApp {
             match self.panels.engine.as_ref() {
                 Some(e) => {
                     let items = crate::project::blocked_python(e);
-                    let shown = items.iter().map(|i| i.describe(e.network())).collect();
+                    let shown = items
+                        .iter()
+                        .map(|i| i.describe(|id| e.display(id)))
+                        .collect();
                     (items, shown)
                 }
                 None => (Vec::new(), Vec::new()),
@@ -1520,6 +1526,7 @@ impl LasairApp {
         }
         // The viewed node is kept by its ID in the cooked network: the
         // selection may be a node inside a Pack.
+        p.patch.follow_scope(engine);
         if let Some(sel) = p
             .patch
             .selected
@@ -1628,6 +1635,11 @@ impl TabViewer for Panels {
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
+        // A selection made in another network (before a Pack was entered
+        // or left) names no node here, whichever panel is drawn first.
+        if let Some(engine) = &self.engine {
+            self.patch.follow_scope(engine);
+        }
         match tab {
             Tab::Patch => match &mut self.engine {
                 Some(engine) => {

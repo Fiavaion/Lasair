@@ -814,7 +814,9 @@ params.gamma = 1.2
         let blocked = crate::project::blocked_python(&engine);
         assert_eq!(blocked.len(), 1);
         assert!(
-            blocked[0].describe(engine.network()).ends_with(&theirs_src),
+            blocked[0]
+                .describe(|id| engine.display(id))
+                .ends_with(&theirs_src),
             "the dialog shows all of it"
         );
         assert!(

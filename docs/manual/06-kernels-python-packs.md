@@ -125,7 +125,8 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
   and one instance of it. You name it and tick the parameters to promote. Wires that crossed
   the selection become the Pack's sockets. One undo gives the nodes back. The Pack is listed
   under "This project" in the Palette.
-- **Double-click a Pack node to go inside it.** The canvas then shows the Pack's own nodes,
+- **Double-click a Pack node to go inside it** (or select it and press Enter; U goes back
+  up). The canvas then shows the Pack's own nodes,
   with a bar at the top that leads back (Project, or Leave). The Parameters and Viewer tabs
   work on the nodes inside. A locked Pack can be looked at but not changed. **Unlock** in the
   bar gives that instance its own copy (`<name>_local1`) to edit. Edits inside an unlocked

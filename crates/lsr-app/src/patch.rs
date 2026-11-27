@@ -469,9 +469,9 @@ pub struct PatchEditor {
     drag: Option<Drag>,
     search: Option<Search>,
     status: Option<(String, Instant)>,
-    /// The network the canvas was in last frame: how deep inside Packs,
-    /// and the innermost Pack.
-    scope: (usize, Option<String>),
+    /// [`Session::scope_serial`] when the selection was last looked at
+    /// ([`Self::follow_scope`]).
+    scope: u64,
     /// Pack types the library has a newer version of, with that version
     /// (set by the app from the Palette): their nodes are marked.
     pub updates: BTreeMap<String, lsr_core::pack::Version>,
@@ -623,6 +623,24 @@ impl PatchEditor {
         }
     }
 
+    /// Forgets the selection when the canvas is in another network than
+    /// when it was made (a Pack was entered or left, here or by an undo):
+    /// its IDs mean other nodes there. Called before anything reads the
+    /// selection, by every panel that does.
+    pub fn follow_scope(&mut self, engine: &Session) {
+        let scope = engine.scope_serial();
+        if self.scope != scope {
+            self.scope = scope;
+            self.selection.clear();
+            self.selected = None;
+            self.selected_comment = None;
+            self.drag = None;
+            self.key_wire = None;
+            self.key_unplug = None;
+            self.fit = true;
+        }
+    }
+
     /// Shows a transient message at the bottom of the canvas.
     pub fn status(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), Instant::now()));
@@ -687,18 +705,9 @@ impl PatchEditor {
         if !boxing && !(shift && bg.drag_started()) {
             self.view.handle_input(ui, &bg, origin);
         }
-        // The canvas is in another network than last frame (a Pack was
-        // entered or left, here or by an undo): its IDs mean other nodes.
-        let scope = (engine.depth(), engine.inside().map(|d| d.name.clone()));
-        if self.scope != scope {
-            self.scope = scope;
-            self.selection.clear();
-            self.selected = None;
-            self.selected_comment = None;
-            self.drag = None;
-            self.fit = true;
-        }
+        self.follow_scope(engine);
         let mut enter = None;
+        let mut leave = false;
         // Forget nodes removed since the last frame (undo, deletes).
         {
             let net = engine.canvas();
@@ -1056,6 +1065,18 @@ impl PatchEditor {
                 expose(ui, resp.id, screen, selected, || {
                     let warning =
                         capability.map(|(flag, _)| format!("needs {flag} for full quality"));
+                    // What the "update" mark on the node says.
+                    let update = self.updates.get(&node.type_id).map(|v| {
+                        format!("Pack, version {v} is in the library: update it from the Palette")
+                    });
+                    let status = engine
+                        .status(engine.cooked_id(node.id))
+                        .filter(|s| !s.is_empty());
+                    let status = match (status, update) {
+                        (Some(s), Some(u)) => Some(format!("{s}. {u}")),
+                        (Some(s), None) => Some(s.to_owned()),
+                        (None, u) => u,
+                    };
                     node_label(
                         &node.name,
                         &schema.label,
@@ -1063,7 +1084,7 @@ impl PatchEditor {
                         wires_out.get(&node.id).copied().unwrap_or(0),
                         error,
                         warning.as_deref(),
-                        engine.status(engine.cooked_id(node.id)),
+                        status.as_deref(),
                     )
                 });
             }
@@ -1372,7 +1393,22 @@ impl PatchEditor {
         // Delete on a wire chosen with D disconnects it, not the node.
         let mut unplugged = false;
         if focused && self.search.is_none() && !typing {
+            // Enter goes inside the selected Pack node and U comes back up
+            // (as double-clicking it and Leave do), unless Enter is ending
+            // a wire or a disconnect chosen with the keys.
+            let idle = self.key_wire.is_none() && self.key_unplug.is_none();
             unplugged = self.keyboard(ui, net, reg, rect, origin, &mut pending);
+            let (go_in, go_up) = ui.input(|i| {
+                let plain = |k| i.key_pressed(k) && i.modifiers.is_none();
+                (plain(Key::Enter), plain(Key::U))
+            });
+            if idle && go_in && self.selected_comment.is_none() {
+                enter = self.selected.filter(|id| {
+                    net.node(*id)
+                        .is_some_and(|n| engine.packs().for_type(&n.type_id).is_some())
+                });
+            }
+            leave = idle && go_up && engine.depth() > 0;
         }
         if focused {
             self.paint_keyboard(&painter, net, reg, rect, origin, theme);
@@ -1483,7 +1519,11 @@ impl PatchEditor {
         self.scope_bar(ui, rect, engine);
         if let Some(id) = enter {
             engine.enter(id);
+        } else if leave {
+            engine.leave_to(engine.depth() - 1);
         }
+        // The panels drawn after this one see no node of the other network.
+        self.follow_scope(engine);
         if let Some((type_id, at)) = chosen {
             self.add_node(engine, &type_id, at);
         }
@@ -2921,7 +2961,11 @@ mod tests {
         editor.paste(&mut engine, &foreign, PASTE_OFFSET);
         let blocked = crate::project::blocked_python(&engine);
         assert_eq!(blocked.len(), 1, "{blocked:?}");
-        assert!(blocked[0].describe(engine.network()).contains("getpid"));
+        assert!(
+            blocked[0]
+                .describe(|id| engine.display(id))
+                .contains("getpid")
+        );
         assert!(lsr_py::allow::allows_expr(id, "brightness", own_src));
         lsr_py::allow::clear();
     }
@@ -3032,8 +3076,43 @@ mod tests {
         frame(&mut editor, &mut engine);
 
         engine.leave_to(0);
-        frame(&mut editor, &mut engine);
+        // Before the canvas is drawn again, for the panels drawn first.
+        editor.follow_scope(&engine);
         assert_eq!(editor.selected, None);
+        frame(&mut editor, &mut engine);
         assert_eq!(engine.canvas().len(), 3);
+
+        // With the keys: Enter goes inside the selected Pack node, U comes
+        // back up.
+        let press = |editor: &mut PatchEditor, engine: &mut Session, key: Key| {
+            let none = egui::Modifiers::NONE;
+            let mut input = egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            };
+            input.events.push(egui::Event::ModifiersChanged(none));
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: none,
+            });
+            ctx.run_ui(input, |ui| editor.ui(ui, engine, &platform))
+                .textures_delta
+                .clear();
+            frame(editor, engine);
+        };
+        press(&mut editor, &mut engine, Key::Tab);
+        assert!(
+            ctx.memory(|m| m.focused()).is_some(),
+            "the canvas has focus"
+        );
+        editor.select_only(Some(flash1));
+        press(&mut editor, &mut engine, Key::Enter);
+        assert_eq!(engine.depth(), 1);
+        assert_eq!(editor.selected, None);
+        press(&mut editor, &mut engine, Key::U);
+        assert_eq!(engine.depth(), 0);
     }
 }

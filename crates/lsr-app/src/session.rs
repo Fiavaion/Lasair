@@ -236,6 +236,8 @@ pub struct Session {
     scope_path: Vec<NodeId>,
     /// IDs given out by [`Self::alloc_here`] inside a Pack stay below this.
     scope_next: u64,
+    /// See [`Self::scope_serial`].
+    scope_serial: u64,
     link: Link,
 }
 
@@ -268,6 +270,7 @@ impl Session {
             scope: Vec::new(),
             scope_path: Vec::new(),
             scope_next: 0,
+            scope_serial: 0,
             link: Link::Inline(Box::new(Show::new(engine))),
         }
     }
@@ -407,6 +410,9 @@ impl Session {
             let registry = self.full.as_ref().map_or(&self.registry, |f| &f.0);
             let _ = self.doc.history.undo(&mut self.doc.net, registry);
             self.doc.history.clear_redo();
+            // The step may have merged with earlier ones of its gesture,
+            // which the show had followed: it follows the document back.
+            self.restored(Vec::new());
             return Err(e.into());
         }
         // A new step: nothing undone can be redone, and a whole-document
@@ -623,8 +629,16 @@ impl Session {
         self.scope_path
             .extend(self.scope.iter().map(|l| l.instance));
         self.scope_next = 0;
+        self.scope_serial += 1;
         self.seal_history();
         self.doc.revision += 1;
+    }
+
+    /// Counts the times the canvas went to another network (a Pack was
+    /// entered or left, by the user, an undo or a load): node IDs kept
+    /// from before mean other nodes.
+    pub fn scope_serial(&self) -> u64 {
+        self.scope_serial
     }
 
     /// Leaves the Packs that are no longer there after a change: the
@@ -838,6 +852,9 @@ impl Session {
         self.doc.history = History::default();
         self.doc.whole_undo.clear();
         self.doc.whole_redo.clear();
+        if !self.scope.is_empty() {
+            self.scope_serial += 1;
+        }
         self.scope.clear();
         self.scope_path.clear();
         self.doc.revision += 1;
@@ -854,10 +871,13 @@ impl Session {
     /// The network the show cooks: the document's, with every Pack
     /// instance expanded.
     fn cooked(&self) -> Network {
-        match &self.doc.flat {
-            Some(flat) => flat.network.clone(),
-            None => self.doc.net.clone(),
-        }
+        self.cooked_network().clone()
+    }
+
+    /// The network the show cooks, to read: its nodes are the ones the
+    /// engine names (inside a Pack, by [`Self::cooked_id`]).
+    pub fn cooked_network(&self) -> &Network {
+        self.doc.flat.as_ref().map_or(&self.doc.net, |f| &f.network)
     }
 
     /// The document changed by `edits`: the engine follows. With Packs it
@@ -954,6 +974,12 @@ impl Session {
         self.full.as_ref().map_or(&self.registry, |f| &f.0)
     }
 
+    /// The operator types without the project's Packs: what another
+    /// project's Packs are checked against before it is opened.
+    pub fn base_registry(&self) -> &Registry {
+        &self.registry
+    }
+
     /// Adds or removes operator types (a project's own shaders, kernels
     /// and Python operators): `f` changes the registry and registers the
     /// implementations, which then go to the engine. Operators in use
@@ -968,11 +994,18 @@ impl Session {
             .as_ref()
             .is_some_and(|f| f.1 != self.registry.version())
         {
+            let version = self.registry.version();
             match self.doc.packs.register(&self.registry) {
-                Ok(full) => self.full = Some((full, self.registry.version())),
+                Ok(full) => self.full = Some((full, version)),
                 // A type a Pack is made of went away (a kernel file was
-                // deleted): the Packs stay as they were until it is back.
-                Err(e) => log::warn!("Packs kept as they were: {e}"),
+                // deleted): the Packs stay as they were until the types
+                // change again. Tried once for each change, not each frame.
+                Err(e) => {
+                    log::warn!("Packs kept as they were: {e}");
+                    if let Some(full) = &mut self.full {
+                        full.1 = version;
+                    }
+                }
             }
         }
         // Called every frame to poll for reloads: nothing is sent unless

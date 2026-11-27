@@ -40,6 +40,9 @@ pub fn ui(
         return None;
     };
     let name = n.name.clone();
+    // A Pack node, or a node inside a Pack: its parameters cook in other
+    // nodes than this one.
+    let in_pack = engine.depth() > 0 || engine.packs().for_type(&n.type_id).is_some();
     // Results are read back under the node's ID in the cooked network.
     let cooked = engine.cooked_id(node);
 
@@ -244,17 +247,32 @@ pub fn ui(
                     // (docs/python-ops.md), but only if what they edited was
                     // theirs too: one keystroke in a foreign expression or
                     // script does not allow the rest of it.
-                    let ours = typed_items(engine, node, &p.name)
-                        .iter()
-                        .all(lsr_py::allow::allows);
+                    // A parameter of a Pack node, or of a node inside a
+                    // Pack, cooks somewhere else (in every instance): there
+                    // the same rule is kept by what the edit did to the
+                    // list of Python that may not run.
+                    let python = p.name == "code"
+                        || matches!(&edit, Edit::SetParam { value: Some(v), .. } if v.expr.is_some());
+                    let before =
+                        (in_pack && python).then(|| crate::project::blocked_python(engine));
+                    let ours = before.is_some()
+                        || typed_items(engine, node, &p.name)
+                            .iter()
+                            .all(lsr_py::allow::allows);
                     let result = engine.edit_here_coalesced(&label, &key, [edit]);
                     open |= result.is_ok();
-                    match result {
-                        Ok(()) if ours => {
+                    match (result, before) {
+                        (Ok(()), Some(before)) => {
+                            lsr_py::allow::allow(typed_since(
+                                before,
+                                crate::project::blocked_python(engine),
+                            ));
+                        }
+                        (Ok(()), None) if ours => {
                             lsr_py::allow::allow(typed_items(engine, node, &p.name));
                         }
-                        Ok(()) => {}
-                        Err(e) => error = Some(e.to_string()),
+                        (Ok(()), None) => {}
+                        (Err(e), _) => error = Some(e.to_string()),
                     }
                 }
             }
@@ -287,6 +305,20 @@ fn typed_items(engine: &Session, node: NodeId, param: &str) -> Vec<lsr_py::allow
             lsr_py::allow::Item::Script { .. } => param == "code",
         })
         .collect()
+}
+
+/// [`typed_items`] where the Python cooks in other nodes than the one
+/// edited (Packs): the Python that may not run `after` the edit and was not
+/// in the list `before` it is what the user typed. Nothing if the edit took
+/// something off the list: then what they changed was not theirs.
+fn typed_since(
+    before: Vec<lsr_py::allow::Item>,
+    after: Vec<lsr_py::allow::Item>,
+) -> Vec<lsr_py::allow::Item> {
+    if !before.iter().all(|i| after.contains(i)) {
+        return Vec::new();
+    }
+    after.into_iter().filter(|i| !before.contains(i)).collect()
 }
 
 /// The starting text of a new expression: the current value (a vector's

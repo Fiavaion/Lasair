@@ -9,6 +9,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use crate::session::Session;
 use lsr_core::graph::{Edit, Network, NodeId, Param};
+use lsr_core::pack::{PackDef, PackSet};
 use lsr_core::registry::{ParamKind, WireType};
 use lsr_format::Project;
 use serde_json::Value;
@@ -55,9 +56,11 @@ pub fn describe_write(b: &lsr_core::writes::Blocked) -> String {
     }
 }
 
-/// Network Python in `engine` that is not allowed (what the dialog lists).
+/// Network Python in `engine` that is not allowed (what the dialog lists),
+/// by the nodes that cook it: the Python inside a Pack is listed once for
+/// each instance, as the engine asks for it.
 pub fn blocked_python(engine: &Session) -> Vec<lsr_py::allow::Item> {
-    lsr_py::allow::blocked(engine.network(), engine.registry())
+    lsr_py::allow::blocked(engine.cooked_network(), engine.registry())
 }
 
 /// A ComfyUI workflow import running on its own thread (it reads the
@@ -73,7 +76,10 @@ pub struct ProjectState {
     pub meta: Project,
     /// The network as last opened or saved.
     saved: Network,
-    /// Whether the network differed from `saved` at an engine revision:
+    /// The project's Packs as last opened or saved.
+    saved_packs: PackSet,
+    /// Whether the network or the Packs differed from those at an engine
+    /// revision:
     /// the comparison walks the whole network, so it runs once per change,
     /// not once per frame. Cleared whenever `saved` is replaced.
     net_dirty: std::cell::Cell<Option<(u64, bool)>>,
@@ -139,6 +145,7 @@ impl ProjectState {
             dir: None,
             meta: Project::new("Untitled"),
             saved: net.clone(),
+            saved_packs: PackSet::default(),
             net_dirty: Default::default(),
             store_step: None,
             saved_mappings: Default::default(),
@@ -172,7 +179,7 @@ impl ProjectState {
         let network = match self.net_dirty.get() {
             Some((at, dirty)) if at == revision => dirty,
             _ => {
-                let dirty = *engine.network() != self.saved;
+                let dirty = *engine.network() != self.saved || *engine.packs() != self.saved_packs;
                 self.net_dirty.set(Some((revision, dirty)));
                 dirty
             }
@@ -249,6 +256,7 @@ impl ProjectState {
                     comfy,
                 }) => {
                     self.saved = engine.network().clone();
+                    self.saved_packs = engine.packs().clone();
                     self.net_dirty.set(None);
                     self.message = Some((format!("Opened {}", dir.display()), false));
                     if let Some(e) = comfy.errors().first() {
@@ -343,6 +351,7 @@ impl ProjectState {
                     self.store_step = engine.history().undo_stamp();
                 }
                 self.saved = engine.network().clone();
+                self.saved_packs = engine.packs().clone();
                 self.net_dirty.set(None);
                 self.saved_mappings = self.meta.mappings.clone();
                 self.saved_timeline = self.meta.timeline.clone();
@@ -473,6 +482,7 @@ impl ProjectState {
             }
             // Relative paths were relative to the old folder: make them
             // absolute before moving, so they still find their files.
+            let mut left = Vec::new();
             if engine.project_dir() != Some(dir.as_path()) {
                 let edits = absolute_paths(engine);
                 if !edits.is_empty()
@@ -482,10 +492,39 @@ impl ProjectState {
                     self.message = Some((e.to_string(), true));
                     return None;
                 }
+                // The same inside the project's Packs.
+                let (packs, locked) = absolute_pack_paths(engine);
+                left = locked;
+                if !packs.is_empty()
+                    && let Err(e) = engine.change_project(
+                        "Save As: absolute media paths in Packs",
+                        |_, set, _| {
+                            for def in packs {
+                                set.insert(def);
+                            }
+                            Ok(())
+                        },
+                    )
+                {
+                    self.after_save = None;
+                    self.message = Some((e, true));
+                    return None;
+                }
                 engine.set_project_dir(Some(dir.clone()));
             }
             let store = store(engine);
             self.save_to(engine, &dir, store);
+            if !left.is_empty() && self.message.as_ref().is_some_and(|m| !m.1) {
+                self.message = Some((
+                    format!(
+                        "Saved. Media paths inside the locked Pack {} are relative to the \
+                         project folder and were left as they are: they now look in {}",
+                        left.join(", "),
+                        dir.display()
+                    ),
+                    true,
+                ));
+            }
             if self.dir.as_deref() != Some(dir.as_path()) || self.dirty(engine) {
                 // Not saved: stay in the project.
                 self.after_save = None;
@@ -642,8 +681,10 @@ pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
         log::warn!("{}: {e}", dir.display());
     }
     // Validate against the new project's operators before replacing the
-    // old project's, so a project that does not open leaves the patch as it was.
-    let mut registry = engine.registry().clone();
+    // old project's, so a project that does not open leaves the patch as it
+    // was. Without the open project's Packs: the new one has its own, which
+    // may have the same names.
+    let mut registry = engine.base_registry().clone();
     lsr_py::ops::clear_custom(&mut registry);
     lsr_ops_pnt::project::clear_custom(&mut registry);
     lsr_ops_ai::comfy::clear_custom(&mut registry);
@@ -766,7 +807,32 @@ pub(crate) fn snapshot(
     project.networks.clear();
     project.networks.insert(lsr_format::MAIN.to_owned(), net);
     project.packs = engine.packs().clone();
+    if let Some(dir) = dir {
+        for def in pack_paths(engine, portable(dir)).0 {
+            project.packs.insert(def);
+        }
+    }
     Ok(project)
+}
+
+/// A relative path made absolute against `base`.
+fn absolute(base: &Path) -> impl Fn(&Path) -> Option<String> + '_ {
+    move |path| {
+        (path.is_relative() && !path.as_os_str().is_empty())
+            .then(|| base.join(path).to_string_lossy().into_owned())
+    }
+}
+
+/// An absolute path inside `dir` made relative to it, with `/`.
+fn portable(dir: &Path) -> impl Fn(&Path) -> Option<String> + '_ {
+    move |path| {
+        let rel = path.strip_prefix(dir).ok().filter(|_| path.is_absolute())?;
+        let parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        Some(parts.join("/"))
+    }
 }
 
 /// Edits making relative path parameters absolute (against the current
@@ -775,26 +841,51 @@ fn absolute_paths(engine: &Session) -> Vec<Edit> {
     let Some(base) = engine.project_dir() else {
         return Vec::new();
     };
-    path_edits(engine, engine.network(), |path| {
-        (path.is_relative() && !path.as_os_str().is_empty())
-            .then(|| base.join(path).to_string_lossy().into_owned())
-    })
+    path_edits(engine, engine.network(), absolute(base))
+}
+
+/// [`absolute_paths`] for the networks of the project's Packs: the Packs
+/// that change, changed, and the names of the locked ones that would.
+fn absolute_pack_paths(engine: &Session) -> (Vec<PackDef>, Vec<String>) {
+    match engine.project_dir() {
+        Some(base) => pack_paths(engine, absolute(base)),
+        None => Default::default(),
+    }
 }
 
 pub(crate) fn portable_paths(engine: &Session, dir: &Path) -> Network {
     let mut net = engine.network().clone();
-    let edits = path_edits(engine, &net, |path| {
-        let rel = path.strip_prefix(dir).ok().filter(|_| path.is_absolute())?;
-        let parts: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        Some(parts.join("/"))
-    });
+    let edits = path_edits(engine, &net, portable(dir));
     for edit in edits {
         let _ = net.apply(engine.registry(), edit);
     }
     net
+}
+
+/// The project's Packs with each path parameter inside them that `f`
+/// maps to a new path changed: those that change, and the names of the
+/// locked ones that would (a locked Pack stays as it is).
+fn pack_paths(
+    engine: &Session,
+    f: impl Fn(&Path) -> Option<String>,
+) -> (Vec<PackDef>, Vec<String>) {
+    let (mut changed, mut locked) = (Vec::new(), Vec::new());
+    for def in engine.packs().iter() {
+        let edits = path_edits(engine, &def.network, &f);
+        if edits.is_empty() {
+            continue;
+        }
+        if def.locked {
+            locked.push(def.name.clone());
+            continue;
+        }
+        let mut def = def.clone();
+        for edit in edits {
+            let _ = def.network.apply(engine.registry(), edit);
+        }
+        changed.push(def);
+    }
+    (changed, locked)
 }
 
 /// Edits replacing each path parameter `f` maps to a new path.
@@ -1105,7 +1196,7 @@ pub(crate) mod tests {
         let listed = blocked_python(&e);
         assert_eq!(listed.len(), 1);
         assert_eq!(
-            listed[0].describe(e.network()),
+            listed[0].describe(|id| e.display(id)),
             "Python expression level1.brightness = [0.25, 0.5][int(time) % 2]",
             "listed in full"
         );
@@ -1255,6 +1346,57 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A media path inside a Pack follows the project as the others do:
+    /// written relative to the project folder, and made absolute before
+    /// the project moves (a locked Pack is left as it is, and named).
+    #[test]
+    fn media_paths_inside_a_pack_follow_the_project() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let first = std::env::temp_dir().join("lsr-app-pack-paths/first.lasair");
+        let clip = first.join("media").join("clip.mov");
+        let a = e.alloc_id();
+        let edits = [
+            Edit::AddNode {
+                node: Node::new(a, "img.movie_in", "clip"),
+            },
+            Edit::SetParam {
+                node: a,
+                param: "file".into(),
+                value: Some(Param::constant(json!(clip.to_string_lossy()))),
+            },
+        ];
+        e.edit("build", edits).unwrap();
+        let selection = std::collections::BTreeSet::from([a]);
+        crate::make_pack::make(&mut e, &selection, "clip", "", &[]).unwrap();
+        e.set_project_dir(Some(first.clone()));
+        let file = |def: &PackDef| {
+            let node = def.network.nodes().next().unwrap();
+            node.params["file"].value.as_str().unwrap().to_owned()
+        };
+
+        let state = ProjectState::untitled(&Network::default());
+        let mut saved = snapshot(&e, &state.meta, Some(&first), &[]).unwrap();
+        assert_eq!(file(saved.packs.get("clip").unwrap()), "media/clip.mov");
+        assert_eq!(Path::new(&file(e.packs().get("clip").unwrap())), clip);
+
+        // As opened from there, then saved elsewhere.
+        let net = saved.networks.remove(lsr_format::MAIN).unwrap();
+        e.load_project(net, saved.packs.clone()).unwrap();
+        let (changed, locked) = absolute_pack_paths(&e);
+        assert!(locked.is_empty());
+        assert_eq!(changed.len(), 1);
+        assert_eq!(Path::new(&file(&changed[0])), clip);
+
+        let mut def = saved.packs.get("clip").unwrap().clone();
+        def.locked = true;
+        saved.packs.insert(def);
+        e.load_project(e.network().clone(), saved.packs).unwrap();
+        let (changed, locked) = absolute_pack_paths(&e);
+        assert!(changed.is_empty());
+        assert_eq!(locked, ["clip"]);
+    }
+
     /// A project with Packs opens as written, an instance as one node
     /// that shows the Pack's output; a promoted parameter is edited and
     /// undone like any other; and saving writes the same project back
@@ -1331,6 +1473,55 @@ pub(crate) mod tests {
         assert_eq!(amount(&mut e), was);
         assert!(e.redo().unwrap());
         assert_ne!(amount(&mut e), was);
+
+        // Python in a promoted parameter cooks inside the Pack: it is
+        // listed for allowing by the node that runs it.
+        let python = "__import__('os').getpid() * 0.0";
+        let edit = Edit::SetParam {
+            node: id,
+            param: "amount".into(),
+            value: Some(Param {
+                value: json!(0.02),
+                expr: Some(python.into()),
+                bind: None,
+            }),
+        };
+        e.edit("Amount", [edit]).unwrap();
+        let blocked = blocked_python(&e);
+        assert!(!blocked.is_empty(), "nothing to allow");
+        let listed = blocked[0].describe(|id| e.display(id));
+        assert!(listed.contains("aberration1/"), "{listed}");
+        assert!(e.undo().unwrap());
+        assert!(blocked_python(&e).is_empty());
+
+        // A change inside a Pack alone is an unsaved change too.
+        state.save(&mut e, |_| Vec::new());
+        assert!(!state.dirty(&e));
+        assert!(e.enter(id));
+        e.unlock_entered().unwrap();
+        state.save(&mut e, |_| Vec::new());
+        assert!(!state.dirty(&e));
+        let top = e.network().clone();
+        let edit = Edit::SetParam {
+            node: NodeId(4),
+            param: "amount".into(),
+            value: Some(Param::constant(json!(0.05))),
+        };
+        e.edit_here("Amount inside", [edit]).unwrap();
+        assert_eq!(e.network(), &top, "only the Pack changed");
+        assert!(state.dirty(&e));
+        state.save(&mut e, |_| Vec::new());
+        assert!(!state.dirty(&e));
+        assert_eq!(&lsr_format::load(&dir).unwrap().packs, e.packs());
+
+        // The same project opens again over itself: its Packs have the
+        // names of the ones that are open.
+        let packs = e.packs().clone();
+        state.run(&mut e, Action::OpenDir(dir.clone()));
+        let (msg, error) = state.message.clone().unwrap();
+        assert!(!error, "{msg}");
+        assert_eq!(e.packs(), &packs);
+        assert!(!state.dirty(&e));
         std::fs::remove_dir_all(&dir).ok();
     }
     /// The Models window's "commercial-safe only" toggle is a project edit.

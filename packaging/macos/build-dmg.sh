@@ -161,6 +161,8 @@ packaging/third-party-notices.sh "$TRIPLE" "$PY/bin/python3" "$APP/Contents/Reso
 # to ~/Library/Application Support/Lasair/ai-host, never into the bundle.
 packaging/stage-ai-host.sh "$APP/Contents/Resources/ai-host" "$PY/bin/python3"
 cp -R examples "$APP/Contents/Resources/examples"
+# The Packs the Palette offers (crates/lsr-app/src/palette.rs looks here).
+cp -R packs "$APP/Contents/Resources/packs"
 find "$APP/Contents/Resources/examples" -name .cache -type d -prune -exec rm -rf {} +
 
 # Icon: the SVG rendered at every size iconutil wants.

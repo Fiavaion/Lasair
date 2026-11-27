@@ -75,17 +75,30 @@ impl Shelf {
 
 /// The folder whose `packs` and `examples` ship with Lasair: the one the
 /// program is in or one above it (a release folder, or a checkout's build
-/// folder), else the source tree this was built from. It is the one with
-/// `packs`: a build folder has an `examples` of its own. Not the working
-/// folder: a project folder has a `packs` too.
+/// folder), where an installer puts them (`Contents/Resources` of the
+/// macOS app, `usr/share/lasair` of the AppImage), else the source tree
+/// this was built from. It is the one with `packs`: a build folder has an
+/// `examples` of its own. Not the working folder: a project folder has a
+/// `packs` too.
 fn shipped() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
-    let beside = exe.iter().flat_map(|e| e.ancestors().skip(1).take(5));
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    beside
-        .chain([source.as_path()])
+    shipped_from(exe.as_deref(), &source)
+}
+
+/// [`shipped`] for the program at `exe`, built from `source`.
+fn shipped_from(exe: Option<&std::path::Path>, source: &std::path::Path) -> Option<PathBuf> {
+    exe.iter()
+        .flat_map(|e| e.ancestors().skip(1).take(5))
+        .flat_map(|dir| {
+            [
+                dir.to_owned(),
+                dir.join("Resources"),
+                dir.join("share/lasair"),
+            ]
+        })
+        .chain([source.to_owned()])
         .find(|root| root.join("packs").is_dir())
-        .map(PathBuf::from)
 }
 
 /// Adds an instance of `def` to the patch at `at` and returns the new
@@ -529,6 +542,30 @@ mod tests {
 
     /// The Palette finds the shipped Packs and the examples from a
     /// checkout, and every example project is listed.
+    #[test]
+    fn the_packs_are_found_where_the_installers_put_them() {
+        let root = std::env::temp_dir().join(format!("lsr-shipped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nowhere = root.join("no-source");
+        for (exe, packs) in [
+            (
+                "mac/Lasair.app/Contents/MacOS/lasair-app",
+                "mac/Lasair.app/Contents/Resources",
+            ),
+            ("linux/usr/bin/lasair-app", "linux/usr/share/lasair"),
+            ("folder/lasair-app", "folder"),
+        ] {
+            std::fs::create_dir_all(root.join(packs).join("packs")).unwrap();
+            let found = shipped_from(Some(&root.join(exe)), &nowhere);
+            assert_eq!(found, Some(root.join(packs)), "{exe}");
+        }
+        assert_eq!(
+            shipped_from(Some(&root.join("none/bin/app")), &nowhere),
+            None
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn the_shelf_holds_the_shipped_packs_and_the_examples() {
         let shelf = Shelf::read();

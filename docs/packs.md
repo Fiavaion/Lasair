@@ -204,9 +204,20 @@ user's view; this is how it works.
   the Packs together (`Session::change_project`), in one order with the edit steps.
 - **Make Pack.** Edit, Make Pack from Selection makes a Pack of the selected nodes
   (`make_pack`), with a window to name it and choose the parameters to promote.
-- **Inside.** Double-clicking an instance enters it: the canvas shows and edits the Pack's
-  network (`Session::canvas`, `edit_here`). A locked Pack is read-only; Unlock
-  (`PackSet::unlock`) gives an instance in the project's own network its own copy.
+- **Inside.** Double-clicking an instance, or Enter with it selected, enters it: the canvas
+  shows and edits the Pack's network (`Session::canvas`, `edit_here`). U or Leave goes back
+  up. A locked Pack is read-only; Unlock (`PackSet::unlock`) gives an instance in the project's
+  own network its own copy.
+- **Unsaved changes.** A change inside a Pack is an unsaved change of the project, like a
+  change to the network.
+- **Python.** Python in a Pack, or in a promoted parameter, runs in the nodes inside each
+  instance. File, Allow Python lists it by those nodes (`flash1/clock`).
+- **Media paths.** A path inside a Pack is saved relative to the project folder and made
+  absolute by Save As to another folder, as in the project's network. A locked Pack is left
+  as it is; Save As names it if its paths are relative.
+- **Installed builds.** The macOS app and the AppImage carry the `packs` folder
+  (`Contents/Resources/packs`, `usr/share/lasair/packs`). The Windows installer does not yet:
+  that is part of the Windows port.
 - **Updates.** A Pack the library has a newer version of is marked on its nodes and in the
   Palette, which shows the report of `PackSet::update` before applying it as one undo step.
 

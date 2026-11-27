@@ -31,7 +31,7 @@ pub fn ui(
     node: NodeId,
     control: &mut crate::mappings::Control,
 ) -> Option<String> {
-    let Some(n) = engine.network().node(node) else {
+    let Some(n) = engine.canvas().node(node) else {
         ui.weak("Select a node to edit its parameters.");
         return None;
     };
@@ -40,13 +40,15 @@ pub fn ui(
         return None;
     };
     let name = n.name.clone();
+    // Results are read back under the node's ID in the cooked network.
+    let cooked = engine.cooked_id(node);
 
     ui.horizontal(|ui| {
         ui.heading(&name);
         ui.weak(format!("{} · {}", schema.label, schema.type_id));
     });
     ui.label(&schema.summary);
-    if let Some(e) = engine.error(node) {
+    if let Some(e) = engine.error(cooked) {
         ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
         if e.contains(lsr_core::expr::PYTHON_NOT_ALLOWED) {
             ui.weak(
@@ -57,10 +59,10 @@ pub fn ui(
             );
         }
     }
-    if let Some(status) = engine.status(node) {
+    if let Some(status) = engine.status(cooked) {
         ui.label(status);
     }
-    if let Some(st) = engine.stat(node) {
+    if let Some(st) = engine.stat(cooked) {
         ui.weak(format!(
             "cook {:.0} µs (avg {:.0} µs, budget {} µs) · {} cooks",
             st.last_us, st.avg_us, schema.cook_budget_us, st.cooks
@@ -93,7 +95,10 @@ pub fn ui(
                     .is_some_and(|n| n.params.contains_key(&p.name));
                 let bindable = p.kind.can_follow();
                 let label = ui.label(&p.label).on_hover_text(&p.help);
-                control.param_label(&label, node, p);
+                // A mapping names a node of the project's own network.
+                if engine.depth() == 0 {
+                    control.param_label(&label, node, p);
+                }
                 // Channel export by drag (FR-P2): drop a channel (from the
                 // channel viewer, or a wire dragged out of a SIG node) here.
                 let dropped = if bindable {
@@ -125,7 +130,7 @@ pub fn ui(
                 let mut set_expr: Option<Option<String>> = None;
                 let new = match &bind {
                     _ if expr.is_some() => {
-                        let live = engine.expression_value(node, &p.name);
+                        let live = engine.expression_value(cooked, &p.name);
                         let (changed, busy, toggled) =
                             expr_widget(ui, node, p, expr.as_deref().unwrap_or(""), live);
                         active |= busy;
@@ -150,10 +155,10 @@ pub fn ui(
                             // A vector or colour as its node reads it.
                             Value::Array(a) if p.kind.components().is_some() => Some(driven(
                                 (0..a.len())
-                                    .map(|i| engine.param_component(node, &p.name, i, true)),
+                                    .map(|i| engine.param_component(cooked, &p.name, i, true)),
                             )),
                             _ => engine
-                                .channels(b.node)
+                                .channels(engine.cooked_id(b.node))
                                 .and_then(|c| c.value(&b.channel))
                                 .map(|v| format!("{v:.3}")),
                         };
@@ -242,7 +247,7 @@ pub fn ui(
                     let ours = typed_items(engine, node, &p.name)
                         .iter()
                         .all(lsr_py::allow::allows);
-                    let result = engine.edit_coalesced(&label, &key, [edit]);
+                    let result = engine.edit_here_coalesced(&label, &key, [edit]);
                     open |= result.is_ok();
                     match result {
                         Ok(()) if ours => {
@@ -272,7 +277,7 @@ pub fn ui(
 /// unlike Python from a file, a paste, a merge or an agent) when what they
 /// changed was already allowed or was not Python.
 fn typed_items(engine: &Session, node: NodeId, param: &str) -> Vec<lsr_py::allow::Item> {
-    let Some(n) = engine.network().node(node) else {
+    let Some(n) = engine.canvas().node(node) else {
         return Vec::new();
     };
     lsr_py::allow::node_items(n, engine.registry())
@@ -357,7 +362,12 @@ fn expr_widget(
 /// channels (else its first channel drives every component; see
 /// `lsr_gpu::engine::Params::vec4`).
 fn per_component(engine: &Session, sig: NodeId, components: Option<usize>) -> bool {
-    components.is_some_and(|n| n > 1 && engine.channels(sig).is_some_and(|c| c.len() >= n))
+    components.is_some_and(|n| {
+        n > 1
+            && engine
+                .channels(engine.cooked_id(sig))
+                .is_some_and(|c| c.len() >= n)
+    })
 }
 
 /// The channel-binding dropdown (FR-P2 channel export). Returns
@@ -375,7 +385,7 @@ fn bind_widget(
     }
     let components = p.kind.components();
     let vector = components.is_some();
-    let net = engine.network();
+    let net = engine.canvas();
     let label = |r: &ChannelRef| {
         let n = net.node(r.node).map_or("?", |n| n.name.as_str());
         if r.channel.is_empty() && per_component(engine, r.node, components) {
@@ -403,7 +413,9 @@ fn bind_widget(
                 if !is_sig || n.id == node {
                     continue;
                 }
-                let channels = engine.channels(n.id).filter(|c| !c.is_empty());
+                let channels = engine
+                    .channels(engine.cooked_id(n.id))
+                    .filter(|c| !c.is_empty());
                 // A vector can follow the whole node: channel i drives component i.
                 if vector || channels.is_none() {
                     options.push(ChannelRef {

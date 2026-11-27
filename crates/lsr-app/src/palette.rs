@@ -283,6 +283,22 @@ impl Palette {
                     });
             });
         if let (Some(def), Some(engine)) = (add, engine) {
+            // Inside a Pack the instance goes into that Pack, which can
+            // hold only Packs the project already has.
+            if engine.depth() > 0 {
+                self.note = match engine.packs().get(&def.name) {
+                    Some(_) => {
+                        patch.add_node(engine, &def.type_id(), egui::pos2(at[0], at[1]));
+                        None
+                    }
+                    None => Some(format!(
+                        "{} is not in this project yet. Add it to the project's own network \
+                         once; then it can be used inside a Pack.",
+                        def.display_label()
+                    )),
+                };
+                return;
+            }
             match add_pack(engine, &shelf.packs, &def, at) {
                 Ok(id) => {
                     patch.select_only(Some(id));

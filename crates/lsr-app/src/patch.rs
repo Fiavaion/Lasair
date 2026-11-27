@@ -469,6 +469,9 @@ pub struct PatchEditor {
     drag: Option<Drag>,
     search: Option<Search>,
     status: Option<(String, Instant)>,
+    /// The network the canvas was in last frame: how deep inside Packs,
+    /// and the innermost Pack.
+    scope: (usize, Option<String>),
     selected_comment: Option<CommentId>,
     editing: Option<CommentEdit>,
     /// Frame the whole patch on the next draw (after opening a project).
@@ -490,7 +493,7 @@ impl PatchEditor {
 
     /// Canvas bounds of every node and comment.
     fn bounds(engine: &Session) -> Option<Rect> {
-        let net = engine.network();
+        let net = engine.canvas();
         let nodes = net.nodes().filter_map(|n| {
             let schema = engine.registry().get(&n.type_id)?;
             Some(Rect::from_min_size(
@@ -543,17 +546,78 @@ impl PatchEditor {
     ) -> (Vec<Edit>, Vec<NodeId>) {
         let mut ids = Vec::with_capacity(fragment.nodes.len());
         for _ in &fragment.nodes {
-            ids.push(engine.alloc_id());
+            ids.push(engine.alloc_here());
         }
         let mut next = ids.iter().copied();
         let (edits, new_ids) = fragment.paste(
-            engine.network(),
+            engine.canvas(),
             || next.next().expect("one ID per node"),
             offset,
         );
         self.selection = new_ids.iter().copied().collect();
         self.selected = new_ids.last().copied();
         (edits, new_ids)
+    }
+
+    /// Inside a Pack: where the canvas is, with the way back, and Unlock
+    /// for a locked Pack. Drawn over the canvas, last, so it takes clicks.
+    fn scope_bar(&mut self, ui: &mut Ui, rect: Rect, engine: &mut Session) {
+        if engine.depth() == 0 {
+            return;
+        }
+        let bar = Rect::from_min_size(
+            rect.min + Vec2::splat(6.0),
+            Vec2::new(rect.width() - 12.0, 26.0),
+        );
+        let mut leave = None;
+        let mut unlock = false;
+        let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar));
+        egui::Frame::popup(ui.style()).show(&mut bar_ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .link("Project")
+                    .on_hover_text("Leave to the project's network")
+                    .clicked()
+                {
+                    leave = Some(0);
+                }
+                let entered = engine.entered();
+                let last = entered.len().saturating_sub(1);
+                for (i, (name, def)) in entered.iter().enumerate() {
+                    ui.weak("›");
+                    let text = format!("{name} ({})", def.display_label());
+                    if i == last {
+                        ui.strong(text);
+                    } else if ui.link(text).clicked() {
+                        leave = Some(i + 1);
+                    }
+                }
+                if let Some((_, def)) = entered.last() {
+                    ui.separator();
+                    if def.locked {
+                        ui.label("Locked: look, do not edit.").on_hover_text(
+                            "A locked Pack is the same in every project that uses it. Unlock \
+                             gives this instance its own copy to edit.",
+                        );
+                        unlock = ui
+                            .small_button("Unlock")
+                            .on_hover_text("Give this instance its own editable copy of the Pack")
+                            .clicked();
+                    } else {
+                        ui.weak("Edits here change every instance of this Pack.");
+                    }
+                }
+                if ui.small_button("Leave").clicked() {
+                    leave = Some(engine.depth() - 1);
+                }
+            });
+        });
+        if unlock && let Err(e) = engine.unlock_entered() {
+            self.status(e);
+        }
+        if let Some(depth) = leave {
+            engine.leave_to(depth);
+        }
     }
 
     /// Shows a transient message at the bottom of the canvas.
@@ -566,10 +630,10 @@ impl PatchEditor {
         let short = type_id.split_once('.').map_or(type_id, |(_, n)| n);
         // An instance of a Pack is named after the Pack.
         let short = lsr_core::pack::pack_name(type_id).unwrap_or(short);
-        let id = engine.alloc_id();
-        let mut node = Node::new(id, type_id, engine.network().unique_name(short));
+        let id = engine.alloc_here();
+        let mut node = Node::new(id, type_id, engine.canvas().unique_name(short));
         node.pos = [at.x.round(), at.y.round()];
-        match engine.edit(&format!("add {short}"), [Edit::AddNode { node }]) {
+        match engine.edit_here(&format!("add {short}"), [Edit::AddNode { node }]) {
             Ok(()) => self.select_only(Some(id)),
             Err(e) => self.status(e.to_string()),
         }
@@ -620,9 +684,21 @@ impl PatchEditor {
         if !boxing && !(shift && bg.drag_started()) {
             self.view.handle_input(ui, &bg, origin);
         }
+        // The canvas is in another network than last frame (a Pack was
+        // entered or left, here or by an undo): its IDs mean other nodes.
+        let scope = (engine.depth(), engine.inside().map(|d| d.name.clone()));
+        if self.scope != scope {
+            self.scope = scope;
+            self.selection.clear();
+            self.selected = None;
+            self.selected_comment = None;
+            self.drag = None;
+            self.fit = true;
+        }
+        let mut enter = None;
         // Forget nodes removed since the last frame (undo, deletes).
         {
-            let net = engine.network();
+            let net = engine.canvas();
             self.selection.retain(|id| net.node(*id).is_some());
             if self.selected.is_some_and(|id| net.node(id).is_none()) {
                 self.selected = self.selection.iter().next_back().copied();
@@ -633,7 +709,7 @@ impl PatchEditor {
         paint_grid(ui, &painter, rect, origin, self.view);
         // Screen readers: the canvas is a list box of its nodes and
         // comments. Nothing is built unless AccessKit is active (`ak`).
-        let count = engine.network().len();
+        let count = engine.canvas().len();
         let ak = ui
             .ctx()
             .accesskit_node_builder(bg.id, |n| {
@@ -657,7 +733,7 @@ impl PatchEditor {
         let pointer = ui.ctx().pointer_latest_pos();
 
         let mut pending: Vec<(String, Vec<Edit>)> = Vec::new();
-        let net = engine.network();
+        let net = engine.canvas();
         let reg = engine.registry();
         // Wires out of each node, for the accessible labels.
         let mut wires_out: std::collections::BTreeMap<NodeId, usize> = Default::default();
@@ -913,6 +989,9 @@ impl PatchEditor {
             if resp.clicked() || resp.drag_started() {
                 self.selected_comment = None;
             }
+            if resp.double_clicked() && engine.packs().for_type(&node.type_id).is_some() {
+                enter = Some(node.id);
+            }
             if resp.clicked() {
                 if modifier {
                     self.toggle(node.id);
@@ -966,7 +1045,7 @@ impl PatchEditor {
                 pending.push((label, moves));
             }
 
-            let error = engine.error(node.id);
+            let error = engine.error(engine.cooked_id(node.id));
             let selected = self.selection.contains(&node.id);
             let active = self.selected == Some(node.id);
             if ak {
@@ -981,7 +1060,7 @@ impl PatchEditor {
                         wires_out.get(&node.id).copied().unwrap_or(0),
                         error,
                         warning.as_deref(),
-                        engine.status(node.id),
+                        engine.status(engine.cooked_id(node.id)),
                     )
                 });
             }
@@ -1070,7 +1149,7 @@ impl PatchEditor {
                 );
             }
             if schema.family == OpFamily::Ai
-                && let Some(status) = engine.status(node.id)
+                && let Some(status) = engine.status(engine.cooked_id(node.id))
             {
                 let id = node.id.0;
                 crate::ai_badges::paint_route(
@@ -1379,22 +1458,26 @@ impl PatchEditor {
             ui.memory_mut(|m| m.request_focus(bg.id));
         }
         for (label, edits) in pending {
-            if let Err(e) = engine.edit(&label, edits) {
+            if let Err(e) = engine.edit_here(&label, edits) {
                 self.status(e.to_string());
             }
+        }
+        self.scope_bar(ui, rect, engine);
+        if let Some(id) = enter {
+            engine.enter(id);
         }
         if let Some((type_id, at)) = chosen {
             self.add_node(engine, &type_id, at);
         }
         if let Some(area) = new_comment {
-            let id = engine.alloc_comment_id();
+            let id = engine.alloc_comment_here();
             let comment = Comment {
                 id,
                 text: "Comment".into(),
                 pos: [area.min.x.round(), area.min.y.round()],
                 size: [area.width().round(), area.height().round()],
             };
-            match engine.edit("add comment", [Edit::AddComment { comment }]) {
+            match engine.edit_here("add comment", [Edit::AddComment { comment }]) {
                 Ok(()) => {
                     self.selected_comment = Some(id);
                     self.editing = Some(CommentEdit {
@@ -1426,7 +1509,7 @@ impl PatchEditor {
         let n = fragment.nodes.len();
         let (edits, new_ids) = self.paste_edits(engine, fragment, offset);
         let copies = copies_of_allowed(engine, fragment, &new_ids);
-        match engine.edit(&format!("paste {n} nodes"), edits) {
+        match engine.edit_here(&format!("paste {n} nodes"), edits) {
             Ok(()) => lsr_py::allow::allow(copies),
             Err(e) => {
                 self.select_only(None);
@@ -1895,14 +1978,16 @@ impl PatchEditor {
         match done {
             Some(true) => {
                 let edit = self.editing.take().expect("editing");
-                if let Some(old) = engine.network().comment(edit.id)
+                if let Some(old) = engine.canvas().comment(edit.id)
                     && old.text != edit.text
                 {
                     let comment = Comment {
                         text: edit.text,
                         ..old.clone()
                     };
-                    if let Err(e) = engine.edit("edit comment", [Edit::UpdateComment { comment }]) {
+                    if let Err(e) =
+                        engine.edit_here("edit comment", [Edit::UpdateComment { comment }])
+                    {
                         self.status(e.to_string());
                     }
                 }
@@ -1923,7 +2008,7 @@ impl PatchEditor {
         engine: &Session,
         theme: &Theme,
     ) {
-        let net = engine.network();
+        let net = engine.canvas();
         let reg = engine.registry();
         if net.is_empty() || rect.width() < 300.0 || rect.height() < 200.0 {
             return;
@@ -2874,5 +2959,63 @@ mod tests {
             "dropped where let go"
         );
         assert!(editor.drag.is_none(), "the drag ended");
+    }
+
+    /// The canvas inside a Pack: it draws the Pack's nodes with the bar
+    /// that leads back, forgets the selection of the network it left, and
+    /// adds where it is (refused by a locked Pack).
+    #[test]
+    fn the_canvas_goes_inside_a_pack_and_back() {
+        let Some(mut engine) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut engine, "pack-beat-flash.lasair");
+        let flash1 = engine.network().node_by_name("flash1").unwrap().id;
+        let mut editor = PatchEditor::with_selection(Some(flash1));
+        let platform = PlatformInfo::host();
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)));
+        let frame = |editor: &mut PatchEditor, engine: &mut Session| {
+            let input = egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| editor.ui(ui, engine, &platform))
+                .textures_delta
+                .clear();
+        };
+        frame(&mut editor, &mut engine);
+        assert_eq!(editor.selected, Some(flash1));
+
+        assert!(engine.enter(flash1));
+        frame(&mut editor, &mut engine);
+        assert_eq!(editor.selected, None, "IDs of the network it left");
+        let inside = engine.canvas().len();
+        editor.add_node(&mut engine, "sig.lfo", Pos2::new(10.0, 10.0));
+        assert_eq!(engine.canvas().len(), inside, "the Pack is locked");
+        assert!(
+            editor
+                .status
+                .as_ref()
+                .is_some_and(|(m, _)| m.contains("locked"))
+        );
+
+        engine.unlock_entered().unwrap();
+        frame(&mut editor, &mut engine);
+        editor.add_node(&mut engine, "sig.lfo", Pos2::new(10.0, 10.0));
+        assert_eq!(engine.canvas().len(), inside + 1);
+        let added = editor.selected.expect("the new node");
+        assert_eq!(engine.canvas().node(added).unwrap().name, "lfo1");
+        assert_eq!(
+            engine.network().len(),
+            3,
+            "the project's network is as it was"
+        );
+        frame(&mut editor, &mut engine);
+
+        engine.leave_to(0);
+        frame(&mut editor, &mut engine);
+        assert_eq!(editor.selected, None);
+        assert_eq!(engine.canvas().len(), 3);
     }
 }

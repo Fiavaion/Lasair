@@ -476,6 +476,12 @@ impl Network {
         self.comments.values()
     }
 
+    /// The ID [`Self::alloc_id`] would give now. A node added with an ID
+    /// at or past it moves the counter on.
+    pub fn peek_id(&self) -> NodeId {
+        NodeId(self.next_id)
+    }
+
     /// Reserves a fresh node ID. IDs are never reused, even after removal.
     /// Past [`MAX_ID`] the counter stops and the edit that uses the ID fails
     /// (an ID is never wrapped round).

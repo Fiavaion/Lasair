@@ -125,7 +125,12 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
   and one instance of it. You name it and tick the parameters to promote. Wires that crossed
   the selection become the Pack's sockets. One undo gives the nodes back. The Pack is listed
   under "This project" in the Palette.
-- Entering and leaving Packs and update indicators in the app are not built yet.
+- **Double-click a Pack node to go inside it.** The canvas then shows the Pack's own nodes,
+  with a bar at the top that leads back (Project, or Leave). The Parameters and Viewer tabs
+  work on the nodes inside. A locked Pack can be looked at but not changed. **Unlock** in the
+  bar gives that instance its own copy (`<name>_local1`) to edit. Edits inside an unlocked
+  Pack change every instance of it, and each is an undo step.
+- Update indicators in the app are not built yet.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

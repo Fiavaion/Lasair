@@ -26,6 +26,12 @@
 //! ([`Session::change_project`]). Such a step keeps what it replaced and
 //! sits in one undo order with the edit steps ([`Steps`]).
 //!
+//! The canvas can be inside a Pack ([`Session::enter`]): it then shows and
+//! edits the Pack's own network ([`Session::canvas`]), and an edit there
+//! is such a whole-document step. Everything else keeps reading the
+//! project's network ([`Session::network`]). What is read back is asked
+//! for by a node's ID in the cooked network ([`Session::cooked_id`]).
+//!
 //! The methods carry the names the engine has, so a panel reads the same
 //! whichever side answers: document methods first in this file, then what
 //! the engine is told, then what is read back.
@@ -36,7 +42,7 @@ use lsr_core::cook::CookStat;
 use lsr_core::expr::ExprValue;
 use lsr_core::graph::{CommentId, Edit, Network, NodeId};
 use lsr_core::history::{History, next_stamp};
-use lsr_core::pack::{Flat, PackError, PackSet};
+use lsr_core::pack::{Flat, PackDef, PackError, PackSet};
 use lsr_core::registry::Registry;
 use lsr_gpu::engine::{Channels, Dat, Engine, EngineConfig, EngineError, LiveValues, OpLibrary};
 use lsr_gpu::report::Report;
@@ -79,6 +85,18 @@ struct Whole {
     stamp: u64,
     net: Network,
     packs: PackSet,
+    /// A later step with the same key merges into this one while it is the
+    /// newest and unsealed (a drag inside a Pack).
+    merge: Option<String>,
+}
+
+/// One step of the canvas into a Pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Level {
+    /// The instance entered, by its ID in the network around it.
+    instance: NodeId,
+    /// The Pack it is an instance of.
+    pack: String,
 }
 
 /// As many of these steps are kept: each holds a copy of the network.
@@ -112,7 +130,6 @@ impl<'a> Steps<'a> {
         self.undo.is_some() || self.edits.can_undo()
     }
 
-    #[cfg(test)]
     pub fn can_redo(self) -> bool {
         self.redo.is_some() || self.edits.can_redo()
     }
@@ -213,6 +230,12 @@ pub struct Session {
     /// The document revision at which the whole document was last resent
     /// ([`Self::resync`]).
     resent: Option<u64>,
+    /// The Packs the canvas is inside, outermost first ([`Self::enter`]).
+    scope: Vec<Level>,
+    /// The instances of `scope`: the path [`Self::cooked_id`] names by.
+    scope_path: Vec<NodeId>,
+    /// IDs given out by [`Self::alloc_here`] inside a Pack stay below this.
+    scope_next: u64,
     link: Link,
 }
 
@@ -242,6 +265,9 @@ impl Session {
             blank: ShowReport::default(),
             beat: (0, std::time::Instant::now()),
             resent: None,
+            scope: Vec::new(),
+            scope_path: Vec::new(),
+            scope_next: 0,
             link: Link::Inline(Box::new(Show::new(engine))),
         }
     }
@@ -332,6 +358,7 @@ impl Session {
     }
 
     /// Reserves an ID for a new comment box.
+    #[cfg(test)]
     pub fn alloc_comment_id(&mut self) -> CommentId {
         self.doc.net.alloc_comment_id()
     }
@@ -406,25 +433,53 @@ impl Session {
         label: &str,
         change: impl FnOnce(&mut Network, &mut PackSet, &Registry) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.replace(label, None, change)
+    }
+
+    /// [`Self::change_project`]; with `merge`, the step joins the one
+    /// before while that has the same key, is the newest step and has not
+    /// been sealed.
+    fn replace<T>(
+        &mut self,
+        label: &str,
+        merge: Option<&str>,
+        change: impl FnOnce(&mut Network, &mut PackSet, &Registry) -> Result<T, String>,
+    ) -> Result<T, String> {
         let (mut net, mut packs) = (self.doc.net.clone(), self.doc.packs.clone());
         let out = change(&mut net, &mut packs, &self.registry)?;
         let expanded = expand(&self.registry, &net, &packs).map_err(|e| e.to_string())?;
         let checked = expanded.as_ref().map_or(&self.registry, |e| &e.0);
         let net = net.validated(checked).map_err(|e| e.to_string())?;
         let before = self.cooked();
-        self.doc.whole_undo.push(Whole {
-            label: label.to_owned(),
-            stamp: next_stamp(),
-            net: std::mem::replace(&mut self.doc.net, net),
-            packs: std::mem::replace(&mut self.doc.packs, packs),
-        });
-        if self.doc.whole_undo.len() > WHOLE_LIMIT {
-            let dropped = self.doc.whole_undo.remove(0);
-            self.doc.history.forget_before(dropped.stamp);
+        let merging = merge.is_some()
+            && !self.history().can_redo()
+            && self
+                .history()
+                .whole_undo()
+                .is_some_and(|w| w.merge.as_deref() == merge);
+        if merging {
+            // The gesture goes on: its step keeps what it had replaced.
+            self.doc.net = net;
+            self.doc.packs = packs;
+            if let Some(step) = self.doc.whole_undo.last_mut() {
+                step.stamp = next_stamp();
+            }
+        } else {
+            self.doc.whole_undo.push(Whole {
+                label: label.to_owned(),
+                stamp: next_stamp(),
+                net: std::mem::replace(&mut self.doc.net, net),
+                packs: std::mem::replace(&mut self.doc.packs, packs),
+                merge: merge.map(str::to_owned),
+            });
+            if self.doc.whole_undo.len() > WHOLE_LIMIT {
+                let dropped = self.doc.whole_undo.remove(0);
+                self.doc.history.forget_before(dropped.stamp);
+            }
+            self.doc.whole_redo.clear();
+            self.doc.history.clear_redo();
+            self.doc.history.seal();
         }
-        self.doc.whole_redo.clear();
-        self.doc.history.clear_redo();
-        self.doc.history.seal();
         self.expanded(expanded, &before);
         Ok(out)
     }
@@ -441,6 +496,7 @@ impl Session {
         if !edits.is_empty() {
             self.send(Command::Apply(edits));
         }
+        self.fix_scope();
     }
 
     /// Undoes (or redoes) the newest whole-document step: what it holds
@@ -466,6 +522,7 @@ impl Session {
         let before = self.cooked();
         std::mem::swap(&mut step.net, &mut self.doc.net);
         std::mem::swap(&mut step.packs, &mut self.doc.packs);
+        step.merge = None;
         if undoing {
             self.doc.whole_redo.push(step);
         } else {
@@ -479,6 +536,215 @@ impl Session {
     /// Ends the current gesture (see [`Self::edit_coalesced`]).
     pub fn seal_history(&mut self) {
         self.doc.history.seal();
+        if let Some(step) = self.doc.whole_undo.last_mut() {
+            step.merge = None;
+        }
+    }
+
+    // The canvas: the project's network, or the inside of a Pack.
+
+    /// The network the canvas shows and edits: the project's, or the
+    /// inside of the Pack entered ([`Self::enter`]). Node IDs of a Pack's
+    /// network mean something only there.
+    pub fn canvas(&self) -> &Network {
+        self.inside().map_or(&self.doc.net, |def| &def.network)
+    }
+
+    /// The Pack the canvas is inside, if any.
+    pub fn inside(&self) -> Option<&PackDef> {
+        self.scope
+            .last()
+            .and_then(|level| self.doc.packs.get(&level.pack))
+    }
+
+    /// How many Packs deep the canvas is: 0 in the project's network.
+    pub fn depth(&self) -> usize {
+        self.scope.len()
+    }
+
+    /// The Packs entered, outermost first: the name of each instance and
+    /// its Pack.
+    pub fn entered(&self) -> Vec<(&str, &PackDef)> {
+        let mut net = &self.doc.net;
+        let mut out = Vec::with_capacity(self.scope.len());
+        for level in &self.scope {
+            let (Some(node), Some(def)) =
+                (net.node(level.instance), self.doc.packs.get(&level.pack))
+            else {
+                break;
+            };
+            out.push((node.name.as_str(), def));
+            net = &def.network;
+        }
+        out
+    }
+
+    /// Makes the canvas the inside of Pack instance `instance` of the
+    /// network it shows now. False if that node is not one.
+    pub fn enter(&mut self, instance: NodeId) -> bool {
+        let Some(def) = self
+            .canvas()
+            .node(instance)
+            .and_then(|n| self.doc.packs.for_type(&n.type_id))
+        else {
+            return false;
+        };
+        let pack = def.name.clone();
+        self.scope.push(Level { instance, pack });
+        self.scope_moved();
+        true
+    }
+
+    /// Leaves Packs until the canvas is `depth` deep (0: the project's
+    /// network).
+    pub fn leave_to(&mut self, depth: usize) {
+        if depth < self.scope.len() {
+            self.scope.truncate(depth);
+            self.scope_moved();
+        }
+    }
+
+    fn scope_moved(&mut self) {
+        self.scope_path.clear();
+        self.scope_path
+            .extend(self.scope.iter().map(|l| l.instance));
+        self.scope_next = 0;
+        self.seal_history();
+        self.doc.revision += 1;
+    }
+
+    /// Leaves the Packs that are no longer there after a change: the
+    /// instance was removed, or it is of another Pack now.
+    fn fix_scope(&mut self) {
+        let mut net = &self.doc.net;
+        let mut keep = 0;
+        for level in &self.scope {
+            let def = net
+                .node(level.instance)
+                .and_then(|n| self.doc.packs.for_type(&n.type_id))
+                .filter(|def| def.name == level.pack);
+            let Some(def) = def else {
+                break;
+            };
+            net = &def.network;
+            keep += 1;
+        }
+        self.leave_to(keep);
+    }
+
+    /// The ID node `node` of the canvas has in the cooked network: what
+    /// the methods that read results back take (errors, timings, channels,
+    /// values, the viewed node). In the project's network it is the node's
+    /// own ID.
+    pub fn cooked_id(&self, node: NodeId) -> NodeId {
+        lsr_core::pack::cooked_id(&self.scope_path, node)
+    }
+
+    /// What the node with this cooked ID is called: `flash1/clock` inside
+    /// a Pack. `None` if nothing cooks under it.
+    pub fn display(&self, id: NodeId) -> Option<String> {
+        if let Some(node) = self.doc.net.node(id) {
+            return Some(node.name.clone());
+        }
+        let flat = self.doc.flat.as_ref()?;
+        flat.view(id).map(|_| flat.display(id))
+    }
+
+    /// [`Self::alloc_id`] for the canvas.
+    pub fn alloc_here(&mut self) -> NodeId {
+        let Some(def) = self.inside() else {
+            return self.alloc_id();
+        };
+        // An edit that uses the ID moves the Pack's own counter; until
+        // then this one keeps the IDs given out apart.
+        let id = def.network.peek_id().0.max(self.scope_next);
+        self.scope_next = id + 1;
+        NodeId(id)
+    }
+
+    /// [`Self::alloc_comment_id`] for the canvas.
+    pub fn alloc_comment_here(&mut self) -> CommentId {
+        CommentId(self.alloc_here().0)
+    }
+
+    /// [`Self::edit`] for the canvas. Inside a Pack the edits change the
+    /// Pack, and so every instance of it; a locked Pack refuses them.
+    pub fn edit_here(
+        &mut self,
+        label: &str,
+        edits: impl IntoIterator<Item = Edit>,
+    ) -> Result<(), EngineError> {
+        match self.scope.last() {
+            None => self.edit(label, edits),
+            Some(level) => {
+                let pack = level.pack.clone();
+                self.edit_pack(&pack, label, None, edits.into_iter().collect())
+            }
+        }
+    }
+
+    /// [`Self::edit_coalesced`] for the canvas.
+    pub fn edit_here_coalesced(
+        &mut self,
+        label: &str,
+        key: &str,
+        edits: impl IntoIterator<Item = Edit>,
+    ) -> Result<(), EngineError> {
+        match self.scope.last() {
+            None => self.edit_coalesced(label, key, edits),
+            Some(level) => {
+                let pack = level.pack.clone();
+                self.edit_pack(&pack, label, Some(key), edits.into_iter().collect())
+            }
+        }
+    }
+
+    fn edit_pack(
+        &mut self,
+        pack: &str,
+        label: &str,
+        merge: Option<&str>,
+        edits: Vec<Edit>,
+    ) -> Result<(), EngineError> {
+        let mut refused = None;
+        let done = self.replace(label, merge, |_, packs, base| {
+            packs.edit(pack, base, edits).map(drop).map_err(|e| {
+                let text = e.to_string();
+                refused = Some(e);
+                text
+            })
+        });
+        match (done, refused) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(e)) => Err(e.into()),
+            (Err(text), None) => Err(PackError::Network(text).into()),
+        }
+    }
+
+    /// Gives the instance the canvas is inside its own unlocked copy of a
+    /// locked Pack, and stays inside it. Only for an instance in the
+    /// project's own network.
+    pub fn unlock_entered(&mut self) -> Result<(), String> {
+        let [level] = self.scope.as_slice() else {
+            return Err(
+                "Unlock works on a Pack in the project's own network: leave to the \
+                        Pack around this one, unlock that, and edit this one from there."
+                    .into(),
+            );
+        };
+        let instance = level.instance;
+        let label = format!("unlock {}", level.pack);
+        self.change_project(&label, |net, packs, base| {
+            let (_, edits) = packs.unlock(net, instance).map_err(|e| e.to_string())?;
+            let registry = packs.register(base).map_err(|e| e.to_string())?;
+            for edit in edits {
+                net.apply(&registry, edit).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })?;
+        // The instance is of the copy now, which ended the visit.
+        self.enter(instance);
+        Ok(())
     }
 
     pub fn undo(&mut self) -> Result<bool, EngineError> {
@@ -558,6 +824,8 @@ impl Session {
         self.doc.history = History::default();
         self.doc.whole_undo.clear();
         self.doc.whole_redo.clear();
+        self.scope.clear();
+        self.scope_path.clear();
         self.doc.revision += 1;
         self.doc.generation += 1;
         self.full = full.map(|f| (f, self.registry.version()));
@@ -594,6 +862,7 @@ impl Session {
         if !edits.is_empty() {
             self.send(Command::Apply(edits));
         }
+        self.fix_scope();
         Ok(())
     }
 
@@ -1082,7 +1351,7 @@ impl lsr_py::textport::Target for Session {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use lsr_core::graph::{Endpoint, Node, Param, Wire};
 
     use super::*;
@@ -1131,7 +1400,7 @@ mod tests {
         with_example(s, "pack-chromatic-aberration.lasair");
     }
 
-    fn with_example(s: &mut Session, name: &str) {
+    pub(crate) fn with_example(s: &mut Session, name: &str) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples")
             .join(name);
@@ -1203,6 +1472,135 @@ mod tests {
         assert!(applied > 150, "{applied} applied");
         assert!(refused > 10, "{refused} refused");
         assert!(undone > 40, "{undone} undone");
+    }
+
+    /// The canvas goes inside a Pack: a locked one refuses edits, Unlock
+    /// gives the instance its own copy, an edit inside reaches every
+    /// instance of that copy and is one undo step (a drag is one too), and
+    /// undoing the unlock leaves the Pack.
+    #[test]
+    fn a_pack_is_entered_unlocked_edited_and_left() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        with_example(&mut s, "pack-beat-flash.lasair");
+        let follows = |s: &mut Session| {
+            s.settle();
+            let want = s.packs().flatten(s.network(), s.registry()).unwrap();
+            assert_eq!(text(s.engine().network()), text(&want.network));
+        };
+        let flash1 = s.network().node_by_name("flash1").unwrap().id;
+        let wheel = s.network().node_by_name("wheel").unwrap().id;
+        assert!(!s.enter(wheel), "not a Pack");
+        assert!(s.enter(flash1));
+        assert_eq!(s.depth(), 1);
+        assert_eq!(s.canvas().len(), 5);
+        let entered = s.entered();
+        assert_eq!(
+            (entered[0].0, entered[0].1.name.as_str()),
+            ("flash1", "beat_flash")
+        );
+        // A node inside is read back under its ID in the cooked network.
+        let clock = s.canvas().node_by_name("clock").unwrap().id;
+        s.settle();
+        let cooked = s
+            .engine()
+            .network()
+            .node_by_name("flash1__clock")
+            .unwrap()
+            .id;
+        assert_eq!(s.cooked_id(clock), cooked);
+        assert_eq!(s.display(cooked).as_deref(), Some("flash1/clock"));
+        assert_eq!(s.display(flash1).as_deref(), Some("flash1"));
+        assert_eq!(s.display(NodeId(987_654)), None);
+        for frame in 0..3 {
+            s.run_frame(Some(cooked), &[], f64::from(frame) / 60.0);
+        }
+        assert!(s.channels(cooked).is_some(), "the clock's channels");
+
+        // Locked: nothing changes.
+        let before = (s.network().clone(), s.packs().clone());
+        let moved = |pos| Edit::Move { node: clock, pos };
+        let refused = s.edit_here("move", [moved([40.0, 40.0])]).unwrap_err();
+        assert!(refused.to_string().contains("locked"), "{refused}");
+        assert_eq!((s.network(), s.packs()), (&before.0, &before.1));
+        assert!(!s.history().can_undo());
+
+        // Unlocked: the instance has its own copy, and the canvas stays in.
+        s.unlock_entered().unwrap();
+        assert_eq!(s.history().undo_label(), Some("unlock beat_flash"));
+        let copy = s.inside().unwrap().name.clone();
+        assert_eq!((s.depth(), copy.as_str()), (1, "beat_flash_local1"));
+        assert!(!s.inside().unwrap().locked);
+        assert!(
+            s.packs().get("beat_flash").unwrap().locked,
+            "the original stays"
+        );
+        follows(&mut s);
+
+        // A second instance of the copy, then an edit inside the first.
+        s.leave_to(0);
+        let twin = s.alloc_id();
+        let node = Node::new(twin, format!("cmp.pack_{copy}"), "flash2");
+        s.edit("add", [Edit::AddNode { node }]).unwrap();
+        assert!(s.enter(flash1));
+        let added = s.alloc_here();
+        assert_ne!(s.alloc_here(), added, "IDs given out stay apart");
+        let node = Node::new(added, "sig.lfo", "wobble");
+        s.edit_here("add wobble", [Edit::AddNode { node }]).unwrap();
+        assert_eq!(s.canvas().len(), 6);
+        follows(&mut s);
+        for name in ["flash1__wobble", "flash2__wobble"] {
+            assert!(s.engine().network().node_by_name(name).is_some(), "{name}");
+        }
+
+        // A drag inside is one undo step; sealed, the next is another.
+        for x in [10.0, 20.0, 30.0] {
+            s.edit_here_coalesced(
+                "move wobble",
+                "drag",
+                [Edit::Move {
+                    node: added,
+                    pos: [x, 0.0],
+                }],
+            )
+            .unwrap();
+        }
+        s.seal_history();
+        s.edit_here_coalesced(
+            "move wobble",
+            "drag",
+            [Edit::Move {
+                node: added,
+                pos: [99.0, 0.0],
+            }],
+        )
+        .unwrap();
+        follows(&mut s);
+        assert!(s.undo().unwrap());
+        assert_eq!(s.canvas().node(added).unwrap().pos, [30.0, 0.0]);
+        assert!(s.undo().unwrap());
+        assert_eq!(s.canvas().node(added).unwrap().pos, [0.0, 0.0]);
+        assert_eq!(s.history().undo_label(), Some("add wobble"));
+        assert!(s.undo().unwrap());
+        assert_eq!((s.depth(), s.canvas().len()), (1, 5));
+        follows(&mut s);
+
+        // Undoing the second instance and then the unlock: the copy is
+        // gone, and the canvas is back in the project's network.
+        assert!(s.undo().unwrap());
+        assert_eq!(s.depth(), 1);
+        assert!(s.undo().unwrap());
+        assert_eq!(s.depth(), 0);
+        assert_eq!((s.network(), s.packs()), (&before.0, &before.1));
+        follows(&mut s);
+        // The unlock, the twin, the new node and the two moves.
+        for _ in 0..5 {
+            assert!(s.redo().unwrap());
+        }
+        assert!(!s.history().can_redo());
+        assert_eq!(s.packs().get(&copy).unwrap().network.len(), 6);
+        follows(&mut s);
     }
 
     /// An edit after which the network can no longer be expanded is

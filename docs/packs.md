@@ -194,8 +194,11 @@ folder beside the program, and `packs` in the settings folder for your own) and 
 the first instance of a Pack copies it into the project. A change to the project's Packs is one
 undo step that puts back the network and the Packs together. Edit, Make Pack from Selection
 makes a Pack of the selected nodes (`make_pack`), with a window to name it and choose the
-parameters to promote. Entering and leaving Packs, and update indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
+parameters to promote. Double-clicking an instance enters it: the canvas shows and edits the
+Pack's network (`Session::canvas`, `edit_here`), read-only while the Pack is locked, with Unlock
+(`PackSet::unlock`) for an instance in the project's own network. Update indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
 
-Not yet: a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted
+Not yet: Unlock for a Pack nested inside another, Make Pack inside a Pack, an error badge on a
+Pack nested inside the one being looked at, a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted
 parameter of an instance does not drive it, and a merge into an open project that uses Packs is
 refused (merge the folders with `lasair merge`).

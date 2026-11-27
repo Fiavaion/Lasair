@@ -869,7 +869,7 @@ impl PackSet {
             }
         }
         f.walk(net, &[], "", "", &BTreeMap::new(), 0)?;
-        f.finish(net)
+        f.finish()
     }
 
     /// Adds the nodes `flatten` would visit inside `net` (a Pack's network at
@@ -1531,16 +1531,17 @@ impl fmt::Display for UpdateReport {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Flat {
     pub network: Network,
-    /// Inner node → its path for people, `glow1/blur1`.
+    /// Inner node, or instance inside a Pack → its path for people,
+    /// `glow1/blur1`.
     paths: BTreeMap<NodeId, String>,
     /// Inner node → the top-level instance it is in.
     instances: BTreeMap<NodeId, NodeId>,
     /// Top-level instance output → the flat endpoint that provides it.
     outputs: BTreeMap<(NodeId, String), Endpoint>,
-    /// Top-level instance → the flat node behind the first output its Pack
-    /// declares.
+    /// Instance, at any depth, by its [`cooked_id`] → the flat node behind
+    /// the first output its Pack declares.
     shows: BTreeMap<NodeId, NodeId>,
-    /// Top-level instance → the flat node behind its first SIG output.
+    /// Instance, at any depth → the flat node behind its first SIG output.
     follows: BTreeMap<NodeId, NodeId>,
     /// Promoted parameter of a top-level instance → the flat parameters
     /// that took its value.
@@ -1556,7 +1557,7 @@ impl Flat {
 
     /// The flat node that shows node `id` of the original network: itself,
     /// or for a Pack instance, the source of the first output its Pack
-    /// declares.
+    /// declares. A node inside a Pack is named by its [`cooked_id`].
     pub fn view(&self, id: NodeId) -> Option<NodeId> {
         if self.network.node(id).is_some() {
             return Some(id);
@@ -1605,6 +1606,19 @@ impl Flat {
         self.targets
             .get(&(instance, param.to_owned()))
             .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// The ID in a flat network ([`Flat`]) of node `local` of the network
+/// reached through the instances `path` (each an ID in the network before
+/// it; empty for the network that was flattened, whose nodes keep their
+/// IDs). For an instance, which has no node in the flat network, it is the
+/// name [`Flat::view`] and [`Flat::followed`] know it by.
+pub fn cooked_id(path: &[NodeId], local: NodeId) -> NodeId {
+    if path.is_empty() {
+        local
+    } else {
+        inner_id(path, local)
     }
 }
 
@@ -1734,6 +1748,12 @@ impl Flattener<'_> {
                         sig,
                     },
                 );
+                if !path.is_empty() {
+                    let id = inner_id(path, node.id);
+                    self.flat
+                        .paths
+                        .insert(id, format!("{display}{}", node.name));
+                }
                 let prefix = format!("{prefix}{}{SCOPE_SEP}", node.name);
                 let display = format!("{display}{}/", node.name);
                 self.walk(
@@ -1879,7 +1899,7 @@ impl Flattener<'_> {
         .unwrap_or_else(|| src.to_owned())
     }
 
-    fn finish(mut self, top: &Network) -> Result<Flat, PackError> {
+    fn finish(mut self) -> Result<Flat, PackError> {
         let names: BTreeMap<NodeId, String> =
             self.nodes.iter().map(|n| (n.id, n.name.clone())).collect();
         let display = |flat: &Flat, id: NodeId| match flat.paths.get(&id) {
@@ -1929,23 +1949,27 @@ impl Flattener<'_> {
             )
             .map_err(|e| PackError::Network(format!("{}.{pname}: {e}", display(&self.flat, id))))?;
         }
-        for node in top.nodes() {
-            if let Some(Local::Instance {
+        for ((path, local), kind) in &self.locals {
+            let Local::Instance {
                 outputs,
                 first,
                 sig,
                 ..
-            }) = self.locals.get(&(Vec::new(), node.id))
-            {
-                for (socket, at) in outputs {
-                    let src = self.source(at.clone())?;
-                    if first.as_ref() == Some(socket) {
-                        self.flat.shows.insert(node.id, src.node);
-                    }
-                    if sig.as_ref() == Some(socket) {
-                        self.flat.follows.insert(node.id, src.node);
-                    }
-                    self.flat.outputs.insert((node.id, socket.clone()), src);
+            } = kind
+            else {
+                continue;
+            };
+            let id = cooked_id(path, *local);
+            for (socket, at) in outputs {
+                let src = self.source(at.clone())?;
+                if first.as_ref() == Some(socket) {
+                    self.flat.shows.insert(id, src.node);
+                }
+                if sig.as_ref() == Some(socket) {
+                    self.flat.follows.insert(id, src.node);
+                }
+                if path.is_empty() {
+                    self.flat.outputs.insert((id, socket.clone()), src);
                 }
             }
         }

@@ -521,7 +521,7 @@ impl eframe::App for LasairApp {
                             ui.separator();
                             if ui
                                 .add_enabled(
-                                    !p.patch.selection.is_empty(),
+                                    !p.patch.selection.is_empty() && e.depth() == 0,
                                     egui::Button::new("Make Pack from Selection…"),
                                 )
                                 .on_hover_text(
@@ -1512,14 +1512,16 @@ impl LasairApp {
     fn cook_and_present(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let p = &mut self.panels;
         let Some(engine) = &mut p.engine else { return };
+        // The viewed node is kept by its ID in the cooked network: the
+        // selection may be a node inside a Pack.
         if let Some(sel) = p
             .patch
             .selected
-            .filter(|s| engine.network().node(*s).is_some())
+            .filter(|s| engine.canvas().node(*s).is_some())
         {
-            p.viewed = Some(sel);
+            p.viewed = Some(engine.cooked_id(sel));
         }
-        if p.viewed.is_some_and(|v| engine.network().node(v).is_none()) {
+        if p.viewed.is_some_and(|v| engine.display(v).is_none()) {
             p.viewed = None;
         }
         let viewed = p.viewed;
@@ -1632,9 +1634,12 @@ impl TabViewer for Panels {
                 Some(engine) => self.stage.ui(ui, engine, self.time),
                 None => placeholder(ui, "No GPU device: the engine is unavailable."),
             },
-            Tab::Timeline => self
-                .timeline
-                .ui(ui, self.engine.as_mut(), self.patch.selected),
+            Tab::Timeline => {
+                // A track names a node of the project's own network.
+                let top = self.engine.as_ref().is_some_and(|e| e.depth() == 0);
+                let selected = self.patch.selected.filter(|_| top);
+                self.timeline.ui(ui, self.engine.as_mut(), selected);
+            }
             Tab::Outputs => match &mut self.engine {
                 Some(engine) => self.outputs.ui(ui, engine),
                 None => placeholder(ui, "No GPU device: the engine is unavailable."),
@@ -1678,6 +1683,7 @@ impl Panels {
         let selected = self
             .patch
             .selected
+            .filter(|_| engine.depth() == 0)
             .and_then(|id| net.node(id))
             .map(|n| (n.id, n.name.clone()));
         let errors: Vec<String> = net
@@ -1691,10 +1697,8 @@ impl Panels {
         if let (Some(engine), Some(viewed)) = (&self.engine, self.viewed)
             && let Some(ch) = engine.channels(viewed)
         {
-            let name = engine
-                .network()
-                .node(viewed)
-                .map_or("?", |n| n.name.as_str());
+            let name = engine.display(viewed).unwrap_or_else(|| "?".to_owned());
+            let name = name.as_str();
             ui.horizontal(|ui| {
                 ui.strong(name);
                 ui.weak(match ch.len() {
@@ -1708,10 +1712,8 @@ impl Panels {
         if let (Some(engine), Some(viewed)) = (&self.engine, self.viewed)
             && let Some(dat) = engine.dat(viewed)
         {
-            let name = engine
-                .network()
-                .node(viewed)
-                .map_or("?", |n| n.name.as_str());
+            let name = engine.display(viewed).unwrap_or_else(|| "?".to_owned());
+            let name = name.as_str();
             crate::dat_view::ui(ui, name, dat, engine.error(viewed), engine.status(viewed));
             return;
         }
@@ -1721,10 +1723,7 @@ impl Panels {
             placeholder(ui, "Select a node to view its output.");
             return;
         };
-        let name = engine
-            .network()
-            .node(viewed)
-            .map_or("?", |n| n.name.as_str());
+        let name = engine.display(viewed).unwrap_or_else(|| "?".to_owned());
         // The viewed node's own size (operators may change resolution).
         let (w, h, format) = engine
             .viewed_picture()

@@ -682,6 +682,25 @@ fn nested_packs_promote_through_and_rewrite_expressions() {
         names,
         ["a1__g1__gen1", "a1__g1__mix1", "a1__lfo1", "a1__tail1"]
     );
+    // A node inside is named by its path: a leaf is its flat node, and an
+    // instance at any depth is viewed by the node behind its first output.
+    assert_eq!(cooked_id(&[], a), a);
+    assert_eq!(cooked_id(&[b], tail), tail_b.id);
+    // Glow's mix is its node 1.
+    assert_eq!(cooked_id(&[b, gi], NodeId(1)), b_mix);
+    assert_eq!(flat.view(cooked_id(&[b], tail)), Some(tail_b.id));
+    assert_eq!(flat.view(a), Some(a_tail));
+    assert_eq!(flat.view(cooked_id(&[b], gi)), Some(b_mix));
+    assert_eq!(
+        flat.followed(cooked_id(&[b], gi)),
+        None,
+        "glow has no SIG output"
+    );
+    assert_eq!(
+        flat.output(cooked_id(&[b], gi), "out"),
+        None,
+        "top level only"
+    );
 }
 
 #[test]

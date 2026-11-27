@@ -452,6 +452,18 @@ fn merge_diff_and_fmt_codes() {
         "{}",
         text(&out.stderr)
     );
+    // So is a conflicted one whose result cannot be written.
+    set(&theirs, "6");
+    let out = lasair(
+        &root,
+        &[&"merge", &base, &ours, &theirs, &"--out", &blocked],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("nothing written"),
+        "{}",
+        text(&out.stderr)
+    );
     fails(&lasair(&root, &[&"merge", &base, &ours]), 2, "required");
 
     // fmt: 0 on a project, 1 on a missing one.

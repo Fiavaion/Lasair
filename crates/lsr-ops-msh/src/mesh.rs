@@ -316,7 +316,6 @@ impl Mesh {
         Some(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
     }
 
-    /// Axis-aligned bounds of the points (`None` without points).
     /// An error naming the first point of input `input` whose position is
     /// not a finite number. For operators that would spread it (exact
     /// arithmetic, error quadrics, inside tests) instead of handing it on.
@@ -329,6 +328,7 @@ impl Mesh {
         }
     }
 
+    /// Axis-aligned bounds of the points (`None` without points).
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         let first = *self.p.first()?;
         let mut lo = first;

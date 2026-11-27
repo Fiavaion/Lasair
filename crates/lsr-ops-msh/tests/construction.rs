@@ -253,14 +253,14 @@ fn fracture_a_box_into_pieces_that_fill_it() {
 }
 
 /// A mesh with every face twice has no inside by the crossing count. The
-/// seed search says so and stops after one piece's tries; it used to go on
-/// for every piece's and then hand on an empty mesh.
+/// seed search says so; it used to hand on an empty mesh. (On a dense mesh
+/// it also stops early; that is a bound on time and is not tested here.)
 #[test]
 fn fracture_of_a_mesh_with_no_inside_is_an_error() {
     let b = make("msh.box", &[]);
     let twice = run("msh.merge", &[], &[Some(b.clone()), Some(b.clone())]);
     assert_eq!(twice.prims(), 2 * b.prims());
-    let e = lsr_ops_msh::run("msh.fracture", &[("count", json!(512))], &[Some(twice)]).unwrap_err();
+    let e = lsr_ops_msh::run("msh.fracture", &[], &[Some(twice)]).unwrap_err();
     assert!(e.contains("found no point inside"), "{e}");
 }
 

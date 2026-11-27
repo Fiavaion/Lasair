@@ -21,6 +21,10 @@ pub const MAX_PIECES: usize = 512;
 /// Random points tried per piece when looking for seed points inside.
 const TRIES: u64 = 10_000;
 
+/// Triangle tests after which a search that has found nothing in one
+/// piece's tries gives up (seconds of a worker).
+const FRUITLESS: u64 = 1 << 30;
+
 pub fn params() -> Vec<ParamSchema> {
     vec![
         ParamSchema::int("count", "Pieces", 12, Some(1), Some(MAX_PIECES as i64)).help(
@@ -184,13 +188,17 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
             // Each try tests every triangle, so a cancel is looked for by
             // triangles tested, not by tries.
             let mut tested = 0usize;
+            let mut spent = 0u64;
             while out.len() < count && i < TRIES * count as u64 {
-                // No hit in the tries one piece is allowed: the mesh has no
-                // inside to find (not closed, or every face doubled), and
-                // the other pieces' tries would find none either.
-                if out.is_empty() && i >= TRIES {
+                // Nothing found in the tries one piece is allowed, on a mesh
+                // dense enough for them to have cost seconds: most likely it
+                // has no inside to find (every face doubled, say), and the
+                // other pieces' tries would hold a worker for minutes or
+                // hours. A small mesh gets every try, as a thin solid needs.
+                if out.is_empty() && i >= TRIES && spent >= FRUITLESS {
                     break;
                 }
+                spent += tris.len() as u64;
                 tested += tris.len();
                 if tested >= 1 << 22 {
                     tested = 0;

@@ -109,6 +109,19 @@ pub(crate) fn post_json(
         }
     })?;
     let status = resp.status().as_u16();
+    // A redirect not followed (a key was sent): say where to, so the
+    // address can be set to it.
+    if (300..400).contains(&status) {
+        let to = resp
+            .headers()
+            .get("location")
+            .and_then(|l| l.to_str().ok())
+            .unwrap_or("another address");
+        return Err(format!(
+            "{url} answered {status}: the server has moved to {}; set that address",
+            to.get(..300).unwrap_or(to)
+        ));
+    }
     let text = resp
         .body_mut()
         .read_to_string()
@@ -1592,6 +1605,7 @@ mod tests {
         .unwrap_err();
         server.join().unwrap();
         assert!(err.contains("answered 307"), "{err}");
+        assert!(err.contains(&format!("127.0.0.1:{there}")), "{err}");
         assert!(elsewhere.accept().is_err(), "the redirect was followed");
     }
 

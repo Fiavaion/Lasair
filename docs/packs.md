@@ -192,8 +192,9 @@ first output the Pack declares, a binding follows its first SIG output, and an e
 Pack is reported on the instance. The Palette tab lists the Packs of the library (the `packs`
 folder beside the program, and `packs` in the settings folder for your own) and adds instances;
 the first instance of a Pack copies it into the project. A change to the project's Packs is one
-undo step that puts back the network and the Packs together. Make Pack, entering and leaving
-Packs, and update indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
+undo step that puts back the network and the Packs together. Edit, Make Pack from Selection
+makes a Pack of the selected nodes (`make_pack`), with a window to name it and choose the
+parameters to promote. Entering and leaving Packs, and update indicators are being built (`docs/milestones/M2.md`, "Packs in the app").
 
 Not yet: a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted
 parameter of an instance does not drive it, and a merge into an open project that uses Packs is

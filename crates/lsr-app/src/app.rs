@@ -153,6 +153,7 @@ struct Panels {
     palette: crate::palette::Palette,
     /// Compare with a folder or Git revision (FR-F2).
     diff: crate::diff_view::DiffView,
+    make_pack: crate::make_pack::MakePack,
     /// Three-way merge and conflict resolution (FR-F3).
     merge: crate::merge::MergePanel,
     /// The assistant: prompt to network, explain (FR-G4).
@@ -351,6 +352,7 @@ impl LasairApp {
                 learn: Default::default(),
                 palette: Default::default(),
                 diff: Default::default(),
+                make_pack: Default::default(),
                 merge: Default::default(),
                 assistant: Default::default(),
             },
@@ -515,6 +517,20 @@ impl eframe::App for LasairApp {
                             }
                             if r.clicked() {
                                 p.meta_undo.redo(e, &mut self.project);
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    !p.patch.selection.is_empty(),
+                                    egui::Button::new("Make Pack from Selection…"),
+                                )
+                                .on_hover_text(
+                                    "The selected nodes become one reusable Pack node of this \
+                                     project",
+                                )
+                                .clicked()
+                            {
+                                p.make_pack.open_for(e, &p.patch.selection);
                             }
                         }
                     });
@@ -699,6 +715,8 @@ impl eframe::App for LasairApp {
             p.ai_hosts.confirm(ui.ctx(), &mut meta.ai);
         }
         p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
+        p.make_pack
+            .window(ui.ctx(), p.engine.as_mut(), &mut p.patch);
         let merged = p.merge.window(ui.ctx(), p.engine.as_ref(), &self.project);
         if let (Some(merged), Some(engine)) = (merged, p.engine.as_mut()) {
             p.merge.status = Some(

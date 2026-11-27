@@ -121,7 +121,11 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
 - The **Palette** tab (left; View, Palette if it is closed) lists the shipped Packs with their
   help, and the example projects. **Add** puts an instance in the patch. The first instance
   copies the Pack into the project, in the same undo step.
-- Make Pack, entering and leaving Packs and update indicators in the app are not built yet.
+- **Edit, Make Pack from Selection** turns the selected nodes into a new Pack of the project
+  and one instance of it. You name it and tick the parameters to promote. Wires that crossed
+  the selection become the Pack's sockets. One undo gives the nodes back. The Pack is listed
+  under "This project" in the Palette.
+- Entering and leaving Packs and update indicators in the app are not built yet.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

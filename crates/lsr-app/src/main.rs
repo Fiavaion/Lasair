@@ -19,6 +19,7 @@ mod help;
 mod icons;
 mod layout;
 mod learn;
+mod make_pack;
 mod mappings;
 mod media_bin;
 mod merge;

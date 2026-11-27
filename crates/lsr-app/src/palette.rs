@@ -187,6 +187,38 @@ impl Palette {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // The project's own Packs (made here, or unlocked copies).
+                let own: Vec<&PackDef> = engine
+                    .as_ref()
+                    .map(|e| e.packs().iter())
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| shelf.packs.iter().all(|s| s.name != d.name))
+                    .filter(|d| wanted(&[d.display_label(), &d.name, &d.summary]))
+                    .collect();
+                if !own.is_empty() {
+                    egui::CollapsingHeader::new(format!("This project ({})", own.len()))
+                        .id_salt("lsr-palette-own")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for def in own {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(def.display_label()).strong());
+                                    ui.weak(def.version.to_string());
+                                    if ui
+                                        .small_button("Add")
+                                        .on_hover_text("Add an instance of this Pack to the patch")
+                                        .clicked()
+                                    {
+                                        add = Some(def.clone());
+                                    }
+                                });
+                                if !def.summary.is_empty() {
+                                    ui.label(&def.summary);
+                                }
+                            }
+                        });
+                }
                 let packs: Vec<&PackDef> = shelf
                     .packs
                     .iter()

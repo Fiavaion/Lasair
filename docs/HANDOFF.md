@@ -1,6 +1,13 @@
 # Handoff: continuing M1 locally
 
-> **2026-11-27 (newest; read this first):** Mark accepted PRD A88 and set the order of work: the application is finished on macOS first and ported to Windows afterwards (PRD A89; Windows checks hold nothing until the port).
+> **2026-11-27, evening (newest; read this first):** Mark accepted the holding rule (A88 point 6) and asked for the audit's remaining findings. `docs/audit-2026-11-14.md`, section "27 November, evening".
+> - The code merged from main on 26 November was scanned (assistant providers; Boolean, PolyReduce, Fracture). Fixed: a panic cutting a long tool answer inside a character, a key following a redirect, Fracture's unbounded seed search and uncancellable Booleans, missing finite-position checks.
+> - Also closed: the mapping runtime's per-frame allocation (rule 2), D9 (conflict marker inside a text), the conflicted-merge exit code; the kernel write gap is narrowed; R13 checked with AVFoundation.
+> - One review, no blocker, its three findings fixed. Gate on `f8f763e`: `cargo test --workspace --no-fail-fast` 1525 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; FFmpeg tests 226 passed; release smoke ok. Review fixes after it (`4484a59`): the two crates' tests, 163 passed.
+> - For Mark: a size limit for the Boolean (or none), R14, multi-file save, B1, and whether to push. See "Open after this phase".
+> - **Nothing is pushed**, as before.
+
+> **2026-11-27:** Mark accepted PRD A88 and set the order of work: the application is finished on macOS first and ported to Windows afterwards (PRD A89; Windows checks hold nothing until the port).
 > - R7 is done for every operator that compiles (points, meshes, operators that read into channels, the 3D render and its splats): `docs/audit-2026-11-14.md`, section "27 November". Commits `cdebcf7` (code) and `3669de8` (PRD). One review; its blocker is fixed and is a test.
 > - Gate on `cdebcf7`: `cargo test --workspace --no-fail-fast` 1517 passed, 0 failed; clippy, fmt, `docs --check` clean; `check --gpu` 69/69; FFmpeg tests 225 passed; release smoke runs ok.
 > - For Mark: the holding rule in A88 point 6, and "Hand checks for Mark, on the Mac" at the end of the audit document. Open: R14, and the audit's other open findings.

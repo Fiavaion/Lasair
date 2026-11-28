@@ -4,7 +4,7 @@
 > - A MIDI or OSC mapping, a timeline track and a cue action on a Pack's promoted parameter now drive it, in the app and (tracks, cues) in `lasair render`. The files name the instance; what cooks gets a translated copy (`lsr_format::cooked`).
 > - A bug was found and fixed: with a Pack between a Stage layer and its Mixer the tab showed the layer and a press did nothing.
 > - Design (PRD A92, **Proposed**, for Mark), including a change to how a deck finds its layers.
-> - Commits `04fda71`, `64195a6`, `acbad1d`, then the review fixes. Gate on `acbad1d`: `cargo test --workspace --no-fail-fast` 1549 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; release smoke ok. One review (no blocker, no high, 3 medium, 7 low), fixed in one pass; after the fixes the seven crates touched or depending on the change: 680 passed. The full suite was not run again after the fixes.
+> - Commits `04fda71`, `64195a6`, `acbad1d`, then the review fixes. Gate on `acbad1d`: `cargo test --workspace --no-fail-fast` 1549 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; release smoke ok. One review (no blocker, no high, 3 medium, 7 low), fixed in one pass; after the fixes the seven crates touched or depending on the change: 681 passed. The full suite was not run again after the fixes.
 > - For Mark: the three hand checks in M2.md; A92; still open from before: the hand checks of 27 November, R14, multi-file save, B1, and whether to push.
 > - **Nothing is pushed**, as before. The next phase waits for Mark's word.
 

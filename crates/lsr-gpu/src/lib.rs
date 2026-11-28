@@ -164,6 +164,18 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 
 /// Storage buffers per shader stage requested when the adapter offers them
 /// (design: geometry-attributes.md §7; the WebGPU default is 8).
+/// A buffer map that has not reported for this long is taken as lost: the
+/// buffer is unmapped and used again.
+///
+/// The app renders from two threads on one device (the editor and the
+/// show, PRD A78). `Surface::configure` waits for the device to be idle
+/// and fails when the other thread submits meanwhile (a window opening or
+/// being resized during a show); wgpu 30 then drops the `map_async`
+/// callbacks it had collected during that wait, although the buffers are
+/// mapped. Without this a read-back slot whose callback went that way
+/// would wait for ever. A real map takes a few frames.
+pub const MAP_LOST: std::time::Duration = std::time::Duration::from_secs(1);
+
 pub const TARGET_STORAGE_BUFFERS: u32 = 16;
 /// Storage binding and buffer size requested when offered (1 GiB; the
 /// WebGPU defaults are 128 MiB and 256 MiB).

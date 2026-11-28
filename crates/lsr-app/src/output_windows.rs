@@ -17,9 +17,11 @@
 //! surface: the surface holds the window.
 
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use eframe::UserEvent;
 use lsr_core::graph::NodeId;
+use lsr_gpu::gate::editor as gate;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
@@ -239,7 +241,14 @@ pub struct WindowHost<'a> {
     /// The [`Hub::version`] the windows were last made to match; `None`
     /// to look again whatever it is.
     seen: Option<u64>,
+    /// The window of eframe's that is being resized ([`Self::configures`]).
+    resizing: Option<WindowId>,
 }
+
+/// How long the editor's thread waits for the show to end its frame
+/// before eframe configures a surface (`lsr_gpu::gate`). A frame of the
+/// show's lasts one refresh of its display.
+const PATIENCE: Duration = Duration::from_millis(100);
 
 impl<'a> WindowHost<'a> {
     pub fn new(eframe: eframe::EframeWinitApplication<'a>, hub: OutputHub) -> Self {
@@ -248,7 +257,33 @@ impl<'a> WindowHost<'a> {
             hub,
             windows: Vec::new(),
             seen: None,
+            resizing: None,
         }
+    }
+
+    /// Whether eframe answers `event`, of a window of its own, by
+    /// configuring the window's surface. As eframe 0.37 does
+    /// (`wgpu_integration.rs`, `on_window_event`): at every resize, and
+    /// at the first event of another kind after one, which ends the live
+    /// resize (on macOS a move belongs to it). The show then holds its
+    /// frames back for the configure, which would fail if the show
+    /// submitted meanwhile (`lsr_gpu::gate`). Should eframe come to
+    /// configure at another moment, that configure can fail as all of
+    /// them could before.
+    fn configures(&mut self, id: WindowId, event: &WindowEvent) -> bool {
+        let goes_on = matches!(event, WindowEvent::Resized(_))
+            || (cfg!(target_os = "macos") && matches!(event, WindowEvent::Moved(_)));
+        let ends = !goes_on && self.resizing == Some(id);
+        if ends {
+            self.resizing = None;
+        }
+        // No size: minimised, nothing to configure.
+        let resized =
+            matches!(event, WindowEvent::Resized(size) if size.width > 0 && size.height > 0);
+        if resized {
+            self.resizing = Some(id);
+        }
+        ends || resized
     }
 
     /// Makes the windows match what the editor wants.
@@ -414,22 +449,33 @@ fn apply(event_loop: &ActiveEventLoop, open: &mut Open, spec: WindowSpec) {
 }
 
 impl ApplicationHandler<UserEvent> for WindowHost<'_> {
+    // eframe may run the app's frame and paint it in any of these. The
+    // app's frame ends in a section of the gate (`LasairApp::ui`), which
+    // lasts until eframe has painted: until its handler returns, here.
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.eframe.resumed(event_loop);
+        gate::done();
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if !self.output_event(id, &event) {
+            if self.configures(id, &event) {
+                gate::configures(PATIENCE);
+            }
             self.eframe.window_event(event_loop, id, event);
+            gate::done();
         }
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
         self.eframe.new_events(event_loop, cause);
+        gate::done();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         self.eframe.user_event(event_loop, event);
+        gate::done();
     }
 
     fn device_event(
@@ -445,6 +491,7 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
         // After the editor's frame, which says what it wants.
         self.sync(event_loop);
         self.eframe.about_to_wait(event_loop);
+        gate::done();
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {

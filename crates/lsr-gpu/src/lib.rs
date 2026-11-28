@@ -12,6 +12,7 @@ pub mod capture;
 pub mod engine;
 pub mod expr;
 pub mod fullscreen;
+pub mod gate;
 pub mod geo;
 pub mod isf;
 pub mod mat;
@@ -171,7 +172,9 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 /// being resized during a show); wgpu 30 then drops the `map_async`
 /// callbacks it had collected during that wait, although the buffers are
 /// mapped. Without this a read-back slot whose callback went that way
-/// would wait for ever. A real map takes a few frames.
+/// would wait for ever. A real map takes a few frames. The app's two
+/// threads now take turns ([`gate`]), so a configure should not fail
+/// this way; this stays for a thread that submits outside the gate.
 pub const MAP_LOST: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Storage buffers per shader stage requested when the adapter offers them

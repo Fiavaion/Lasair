@@ -426,16 +426,17 @@ impl Outcome {
                  parts. \"Before\" is what comes before the cook (commands, controls, the \
                  timeline, the Stage). The two waits are for a picture to draw into, for the \
                  first output window and for the others; in step with a display, that wait \
-                 lasts until the display has taken the picture before. \"Hand-over\" is \
-                 drawing the windows' pictures and handing them over. \"Rest\" is the report, \
+                 lasts until the display has taken the picture before. \"Draw\" is the \
+                 windows' pictures (their commands and the submit), \"Hand-over\" is giving \
+                 them to the windows. \"Rest\" is the report, \
                  the editor's pictures and the recording. \"Pause\" is the time from that \
                  frame's end to the next one's start.\n"
             );
             let _ = writeln!(
                 s,
                 "| At | Gap ms | Frames | Frame | Before | Cook | Wait, first | Wait, others | \
-                 Hand-over | Rest | Pause | Last script step before |\n\
-                 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+                 Draw | Hand-over | Rest | Pause | Last script step before |\n\
+                 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
             );
             for d in &fr.drops {
                 let after = d.after.as_ref().map_or_else(
@@ -443,15 +444,16 @@ impl Outcome {
                     |(step, ago)| format!("`{step}`, {ago:.2} s before"),
                 );
                 let slow = d.slow.map_or_else(
-                    || "| | | | | | | | ".to_owned(),
+                    || "| | | | | | | | | ".to_owned(),
                     |Slow { frame_ms, parts }| {
                         format!(
-                            "{:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1}",
+                            "{:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1}",
                             frame_ms,
                             parts.before_ms,
                             parts.cook_ms,
                             parts.acquire_first_ms,
                             parts.acquire_rest_ms,
+                            parts.draw_ms,
                             parts.present_ms,
                             parts.rest_ms(frame_ms),
                             (d.gap_ms - frame_ms).max(0.0)
@@ -578,7 +580,7 @@ impl Outcome {
 
 /// The header of `frames.csv`.
 pub const CSV_HEADER: &str = "t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,\
-                              acquire_rest_ms,present_ms,frame_ms,dropped";
+                              acquire_rest_ms,draw_ms,present_ms,frame_ms,dropped";
 
 /// Writes the frame log to `path`, one row per frame.
 pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result<()> {
@@ -588,7 +590,7 @@ pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result
         let measured = r.at >= warmup;
         writeln!(
             file,
-            "{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
+            "{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
             r.at,
             if measured { "measured" } else { "warmup" },
             r.gap_ms,
@@ -596,6 +598,7 @@ pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result
             r.parts.cook_ms,
             r.parts.acquire_first_ms,
             r.parts.acquire_rest_ms,
+            r.parts.draw_ms,
             r.parts.present_ms,
             r.frame_ms,
             if measured { dropped(r.gap_ms) } else { 0 }
@@ -809,11 +812,11 @@ mod tests {
         // A gap in the warm-up drops nothing; the same gap after it does.
         assert_eq!(
             lines[1],
-            "0.5000,warmup,40.000,0.000,1.000,0.000,0.000,0.000,40.000,0"
+            "0.5000,warmup,40.000,0.000,1.000,0.000,0.000,0.000,0.000,40.000,0"
         );
         assert_eq!(
             lines[2],
-            "1.5000,measured,40.000,0.000,2.500,0.000,0.000,0.000,40.000,1"
+            "1.5000,measured,40.000,0.000,2.500,0.000,0.000,0.000,0.000,40.000,1"
         );
     }
 

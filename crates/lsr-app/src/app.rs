@@ -480,6 +480,9 @@ impl eframe::App for LasairApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        // eframe has configured what it was going to, and paints when this
+        // frame is over (`lsr_gpu::gate`, `output_windows.rs`).
+        let _then_paints = lsr_gpu::gate::editor::frame();
         let (now, animating) = (ui.input(|i| i.time), ui.ctx().requested_repaint_last_pass());
         self.frame_stats.tick(now, animating);
         // A show that died or is stuck no longer beats: the supervisor

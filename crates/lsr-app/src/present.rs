@@ -47,9 +47,22 @@ pub struct OutputsReport {
     /// show) and the other windows' together.
     pub acquire_first_ms: f32,
     pub acquire_rest_ms: f32,
-    /// Drawing the windows' pictures and handing them over, in
-    /// milliseconds.
+    /// Drawing the windows' pictures (the commands and their submit) and
+    /// handing them over, in milliseconds.
+    pub draw_ms: f32,
     pub present_ms: f32,
+}
+
+/// Where a frame's time at the windows went, in milliseconds.
+#[derive(Default)]
+struct Spent {
+    acquire: f32,
+    draw: f32,
+    present: f32,
+}
+
+fn ms(from: Instant, to: Instant) -> f32 {
+    ((to - from).as_secs_f64() * 1e3) as f32
 }
 
 impl OutputsReport {
@@ -211,6 +224,11 @@ fn period(mhz: Option<u32>) -> Duration {
 /// How long a surface that could not be configured is left alone.
 const RETRY: Duration = Duration::from_millis(500);
 
+/// How long a configure waits for the editor to finish painting a frame
+/// before it is put off (`lsr_gpu::gate`). A frame of the editor's is
+/// painted within one or two refreshes of its display.
+const PATIENCE: Duration = Duration::from_millis(100);
+
 /// What a window is to show this frame.
 struct Shown<'a> {
     /// The node's image, if it has one.
@@ -346,7 +364,8 @@ impl Presenter {
     pub fn frame(&mut self, engine: &Engine, cooked: bool, out: &mut OutputsReport) -> bool {
         let (device, queue) = (engine.device(), engine.queue());
         let mut paced = false;
-        (out.acquire_first_ms, out.acquire_rest_ms, out.present_ms) = (0.0, 0.0, 0.0);
+        (out.acquire_first_ms, out.acquire_rest_ms) = (0.0, 0.0);
+        (out.draw_ms, out.present_ms) = (0.0, 0.0);
         if let Some(blit) = &self.blit {
             let pacer_mhz = self.outs.first().and_then(|o| o.place.display_mhz);
             for (i, o) in self.outs.iter_mut().enumerate() {
@@ -355,19 +374,21 @@ impl Presenter {
                     _ => follower_mode(o.no_wait, o.place.display_mhz, pacer_mhz),
                 };
                 let image = engine.result(o.node);
-                let acquire_ms = match i {
-                    0 => &mut out.acquire_first_ms,
-                    _ => &mut out.acquire_rest_ms,
-                };
                 let shown = Shown {
                     image,
                     mode,
                     cooked,
                 };
-                if o.present(device, queue, blit, shown, acquire_ms, &mut out.present_ms) && i == 0
-                {
+                let mut spent = Spent::default();
+                if o.present(device, queue, blit, shown, &mut spent) && i == 0 {
                     paced = true;
                 }
+                match i {
+                    0 => out.acquire_first_ms += spent.acquire,
+                    _ => out.acquire_rest_ms += spent.acquire,
+                }
+                out.draw_ms += spent.draw;
+                out.present_ms += spent.present;
             }
         }
         out.paced = paced;
@@ -397,9 +418,18 @@ impl Out {
         if self.retry.is_some_and(|at| Instant::now() < at) {
             return false;
         }
-        // Only when something changed, and with its errors caught: a
-        // configure waits for the GPU both threads share and can fail
-        // when the editor is presenting at that moment.
+        // Only when something changed. A configure waits for the GPU both
+        // threads share and fails if the editor submits meanwhile, so the
+        // show takes the gate alone for it: that waits until the editor
+        // has painted the frame it is at, and holds its next one back.
+        // The show's own frame, a section, goes on afterwards.
+        let Some(_alone) = lsr_gpu::gate::configuring(PATIENCE) else {
+            log::debug!("output window: the editor is busy on the GPU, configuring later");
+            self.retry = Some(Instant::now() + RETRY);
+            return false;
+        };
+        // With its errors caught all the same: a thread outside the gate
+        // can still submit.
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.format,
@@ -429,17 +459,16 @@ impl Out {
     }
 
     /// Draws the image (black without one) over the window and presents
-    /// it; whether a picture was presented. The wait for a picture to
-    /// draw into is added to `acquire_ms`, the drawing and handing over to
-    /// `present_ms`.
+    /// it; whether a picture was presented. `spent` gets the time of the
+    /// wait for a picture to draw into, of the drawing and of the handing
+    /// over.
     fn present(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         blit: &Blit,
         shown: Shown<'_>,
-        acquire_ms: &mut f32,
-        present_ms: &mut f32,
+        spent: &mut Spent,
     ) -> bool {
         let Shown {
             image,
@@ -452,7 +481,7 @@ impl Out {
         let began = Instant::now();
         let acquired = self.surface.get_current_texture();
         let drawing = Instant::now();
-        *acquire_ms += ((drawing - began).as_secs_f64() * 1e3) as f32;
+        spent.acquire = ms(began, drawing);
         let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
@@ -517,8 +546,10 @@ impl Out {
             }
         }
         queue.submit([encoder.finish()]);
+        let presenting = Instant::now();
         queue.present(frame);
-        *present_ms += (drawing.elapsed().as_secs_f64() * 1e3) as f32;
+        spent.draw = ms(drawing, presenting);
+        spent.present = ms(presenting, Instant::now());
         self.presents += 1;
         self.stale = false;
         true

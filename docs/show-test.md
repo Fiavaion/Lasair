@@ -136,7 +136,7 @@ table and any node errors.
 `frames.csv` has one row per show frame:
 
 ```
-t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,present_ms,frame_ms,dropped
+t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,draw_ms,present_ms,frame_ms,dropped
 ```
 
 | Column | Meaning |
@@ -148,7 +148,8 @@ t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,present_ms,f
 | `cook_ms` | The engine's cook. |
 | `acquire_first_ms` | The wait for a picture to draw into, for the first output window. In step with a display, this wait lasts until the display has taken the picture before: it is what paces the show. |
 | `acquire_rest_ms` | The same wait for the other output windows together. |
-| `present_ms` | Drawing the windows' pictures and handing them over. |
+| `draw_ms` | Drawing the windows' pictures: their commands and the submit. |
+| `present_ms` | Handing the pictures over to the windows. |
 | `frame_ms` | The whole frame. What the parts leave is the report, the editor's pictures and the recording. |
 | `dropped` | Frames dropped in this row's gap. |
 

@@ -362,6 +362,10 @@ impl Show {
     /// report.
     pub fn frame(&mut self, time: f64) {
         let began = std::time::Instant::now();
+        // The frame submits to the GPU: the editor configures no surface
+        // meanwhile, and waits for the frame's end if it has one to
+        // configure (`lsr_gpu::gate`).
+        let _submitting = lsr_gpu::gate::submitting();
         self.run_pending();
         self.presenter.intake(self.engine.device());
         self.extra.clear();
@@ -444,6 +448,7 @@ impl Show {
                 cook_ms,
                 acquire_first_ms: outputs.acquire_first_ms,
                 acquire_rest_ms: outputs.acquire_rest_ms,
+                draw_ms: outputs.draw_ms,
                 present_ms: outputs.present_ms,
             };
             log.lock().frame(began, parts);

@@ -24,7 +24,9 @@ pub struct Parts {
     pub acquire_first_ms: f32,
     /// The same wait for the other output windows together.
     pub acquire_rest_ms: f32,
-    /// Drawing the windows' pictures and handing them over.
+    /// Drawing the windows' pictures: the commands and their submit.
+    pub draw_ms: f32,
+    /// Handing the pictures over to the windows.
     pub present_ms: f32,
 }
 
@@ -36,6 +38,7 @@ impl Parts {
             + self.cook_ms
             + self.acquire_first_ms
             + self.acquire_rest_ms
+            + self.draw_ms
             + self.present_ms;
         (frame_ms - named).max(0.0)
     }
@@ -163,7 +166,8 @@ mod tests {
             cook_ms: 2.0,
             acquire_first_ms: 4.0,
             acquire_rest_ms: 0.25,
-            present_ms: 1.0,
+            draw_ms: 0.75,
+            present_ms: 0.25,
         };
         assert_eq!(parts.rest_ms(8.25), 0.5);
         // Timed separately, the parts can come to a hair more than the whole.

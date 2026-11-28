@@ -34,7 +34,10 @@ node. The Stage reads a **deck** that you build in the Patch.
 2. Add a **Layer** ([`img.layer`](../operators/img/layer.md)) and wire its `out` into the
    Mixer's `layer0`. A layer plays one clip at a time.
 3. Wire any IMG nodes into the layer's `clip0`, `clip1`, ... inputs. These are the clips. Slot 0
-   is the first column of the Stage grid.
+   is the first column of the Stage grid. A clip can be a Pack.
+
+Effects can sit between a layer and the Mixer, a Pack among them. The deck finds the layer
+through them as long as it is the only layer feeding that Mixer input.
 4. Open the **Stage** tab. The grid shows one row per layer and one cell per clip.
 
 The Learn quest [Your first clip deck](../../learn/quests/03-first-clip-deck.toml) walks

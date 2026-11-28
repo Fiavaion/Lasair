@@ -5,8 +5,8 @@
 //!
 //! - [`Stage::read`] builds the model from a network: decks are `img.mixer`
 //!   nodes, layers are `img.layer` nodes wired into them (directly or
-//!   through effects), clips are the nodes wired into a layer's slots, and
-//!   columns are slot indices.
+//!   through effects, which may be Packs), clips are the nodes wired into a
+//!   layer's slots, and columns are slot indices.
 //! - [`Launcher`] turns performer actions into [`Launch`] commands on the
 //!   layers' `target` parameter: trigger, toggle, flash (press and
 //!   release), one-shot (back after the clip's length), column launch (every
@@ -24,7 +24,7 @@
 
 pub mod ai;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
 use lsr_core::registry::Registry;
@@ -40,9 +40,9 @@ pub const MIXER: &str = "img.mixer";
 /// Beats a one-shot clip plays when its slot gives no length.
 pub const DEFAULT_ONE_SHOT_BEATS: f64 = 4.0;
 
-/// Upstream hops followed from a mixer input to find its layer through
+/// Nodes looked at upstream of a mixer input to find its layer through
 /// effects.
-const MAX_EFFECT_HOPS: usize = 8;
+const MAX_UPSTREAM: usize = 256;
 
 /// What a click on a clip does (FR-S1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -331,22 +331,36 @@ fn source(net: &Network, node: NodeId, socket: &str) -> Option<NodeId> {
         .map(|(_, src)| src.node)
 }
 
-/// The layer feeding a mixer input: the source itself, or found upstream
-/// through effects with a single wired input.
-fn find_layer(net: &Network, mut node: NodeId) -> Option<&Node> {
-    for _ in 0..=MAX_EFFECT_HOPS {
-        let n = net.node(node)?;
+/// The layer feeding a mixer input: the source itself, or the one layer
+/// upstream of it through effects. An effect may have other things wired
+/// into it (a mask, a clock) and may be a Pack, whose inner nodes are what
+/// the cooked network has in its place: the same layer is found in the
+/// network as written and in the one that cooks. Two layers upstream (a
+/// blend of two) are no layer of this input. Nothing is looked for above a
+/// layer, nor further than [`MAX_UPSTREAM`] nodes.
+fn find_layer(net: &Network, source: NodeId) -> Option<&Node> {
+    let mut found: Option<&Node> = None;
+    let mut seen = BTreeSet::from([source]);
+    let mut todo = vec![source];
+    while let Some(id) = todo.pop() {
+        let n = net.node(id)?;
         if n.type_id == LAYER {
-            return Some(n);
+            if found.is_some_and(|f| f.id != n.id) {
+                return None;
+            }
+            found = Some(n);
+            continue;
         }
-        let mut wired = net.inputs_of(node);
-        let first = wired.next()?;
-        if wired.next().is_some() {
-            return None;
+        for (_, from) in net.inputs_of(id) {
+            if seen.insert(from.node) {
+                if seen.len() > MAX_UPSTREAM {
+                    return None;
+                }
+                todo.push(from.node);
+            }
         }
-        node = first.1.node;
     }
-    None
+    found
 }
 
 impl Stage {
@@ -878,6 +892,50 @@ mod tests {
             }
         }
         (f, [mixer, l0, l1])
+    }
+
+    /// A layer is found through effects that have more wired into them
+    /// than the picture (a second image, as the nodes inside a Pack have),
+    /// through a loop, and not when two layers meet before the mixer.
+    #[test]
+    fn a_layer_is_found_through_effects_with_several_inputs() {
+        let mut f = Fixture::new();
+        let mixer = f.node("img.mixer", "deck", &[]);
+        let layers: Vec<NodeId> = (0..3)
+            .map(|i| f.node("img.layer", &format!("layer{i}"), &[]))
+            .collect();
+        // Input 0: layer0 → level → a glow (the level and its blur, two
+        // paths to the one layer) → a texture laid over it (a generator,
+        // with no layer above).
+        let level = f.node("img.level", "fx", &[]);
+        let blur = f.node("img.blur", "soft", &[]);
+        let glow = f.node("img.composite", "glow", &[]);
+        let grain = f.node("img.noise", "grain", &[]);
+        let textured = f.node("img.composite", "textured", &[]);
+        f.wire(layers[0], level, "in");
+        f.wire(level, blur, "in");
+        f.wire(level, glow, "a");
+        f.wire(blur, glow, "b");
+        f.wire(glow, textured, "a");
+        f.wire(grain, textured, "b");
+        f.wire(textured, mixer, "layer0");
+        // Input 1: a blend of two layers is neither's.
+        let both = f.node("img.composite", "both", &[]);
+        f.wire(layers[1], both, "a");
+        f.wire(layers[2], both, "b");
+        f.wire(both, mixer, "layer1");
+        // Input 2: a generator, with no layer above it.
+        let lone = f.node("img.noise", "lone", &[]);
+        f.wire(lone, mixer, "layer2");
+        let stage = Stage::read(&f.net, &f.reg);
+        let deck = stage.deck().unwrap();
+        assert_eq!(
+            deck.layers
+                .iter()
+                .map(|l| (l.node, l.input))
+                .collect::<Vec<_>>(),
+            [(layers[0], 0)]
+        );
     }
 
     #[test]

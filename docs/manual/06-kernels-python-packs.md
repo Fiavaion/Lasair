@@ -135,6 +135,10 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
   "update" and the Palette offers **Update to …**. A window shows what changes first: the
   interface changes and what happens to each instance's values (kept, clamped or reset). A
   breaking update is marked. The update changes every instance and is one undo step.
+- A promoted parameter takes **MIDI and OSC mappings, timeline keys and cue actions** like any
+  other parameter: right-click it for Learn, or select the Pack node and key it in the
+  Timeline. Parameters inside a Pack that are not promoted cannot be mapped or keyed.
+- On the **Stage** a Pack can be a clip, or an effect between a layer and the Mixer.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

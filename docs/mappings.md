@@ -96,4 +96,4 @@ pickup = true
 
 - MIDI inputs open when the project has a MIDI mapping, a learn starts or the Mappings window opens, and stay open. On Windows a MIDI input can be open in only one place at a time, so a MIDI In operator on the same device may fail after that.
 - Unless **This computer only** is on, the OSC socket and OSCQuery listen on every network interface; your firewall may ask about them the first time.
-- Mappings target the main network (`networks/main.toml`).
+- Mappings target the main network (`networks/main.toml`). A promoted parameter of a Pack instance is a parameter of that network: Learn works on it, the control moves the parameters inside the Pack that take its value, and saving stores what it wrote on the instance. A parameter inside a Pack that is not promoted cannot be mapped ([`packs.md`](packs.md)). OSCQuery advertises the nodes inside a Pack under their own names, not the promoted parameters.

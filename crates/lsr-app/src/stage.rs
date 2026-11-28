@@ -1097,6 +1097,165 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Packs on a deck: one as an effect between a layer and the mixer
+    /// (Vignette has a node with two wired inputs inside), one as a clip.
+    /// The show's Stage reads the expanded network and must find the same
+    /// layer the tab shows, or a press would do nothing.
+    #[test]
+    fn a_layer_behind_a_pack_effect_launches() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "pack-vignette.lasair");
+        let clip_pack = e.network().node_by_name("vignette1").unwrap().id;
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[("target", json!(0))]);
+        let effect = node(&mut e, "cmp.pack_vignette", "vignette2", &[]);
+        let plain = node(&mut e, "img.constant", "clip0", &[]);
+        wire(&mut e, plain, layer, "clip0");
+        wire(&mut e, clip_pack, layer, "clip1");
+        wire(&mut e, layer, effect, "in");
+        wire(&mut e, effect, mixer, "layer0");
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        {
+            let model = panel.take_model(&mut e);
+            let deck = model.1.deck().expect("the tab shows the deck");
+            let shown = deck.layer(layer).expect("and the layer behind the Pack");
+            assert_eq!(shown.clip(1).unwrap().label, "vignette1");
+            panel.model = Some(model);
+        }
+        press(&mut e, layer, 1);
+        step(&mut panel, &mut e, 0.1);
+        assert_eq!(e.live_values().get(layer, "target"), Some(&json!(1)));
+        assert_eq!(target(&mut panel, &mut e, layer), Some(1), "the Pack plays");
+        assert_eq!(stored_values(&panel, &e).len(), 1, "and Save stores it");
+    }
+
+    /// A Pack that holds a deck of its own, marked as the Stage's, and
+    /// promotes its layer's `target`: the Stage's deck is still the one in
+    /// the project's network, which the tab shows, and a cue that launches
+    /// on the instance sets its `target` (and so the layer's inside).
+    #[test]
+    fn a_deck_inside_a_pack_is_not_the_stages_and_a_cue_launches_on_it() {
+        use lsr_core::graph::Network;
+        use lsr_core::pack::{PackDef, PackOutput, ParamTarget, PromotedParam};
+        use lsr_format::timeline::{Cue, CueAction, TimelineDoc};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let sub = e
+            .change_project("Add Pack", |net, packs, reg| {
+                let mut inside = Network::default();
+                let add = |net: &mut Network, id: u64, ty: &str, name: &str| {
+                    let node = Node::new(NodeId(id), ty, name);
+                    net.apply(reg, Edit::AddNode { node })
+                        .map_err(|e| e.to_string())
+                };
+                add(&mut inside, 0, "img.mixer", "inner_deck")?;
+                add(&mut inside, 1, "img.layer", "inner_layer")?;
+                add(&mut inside, 2, "img.constant", "inner_clip")?;
+                for edit in [
+                    Edit::SetParam {
+                        node: NodeId(0),
+                        param: "stage".into(),
+                        value: Some(Param::constant(json!(true))),
+                    },
+                    Edit::Connect {
+                        wire: Wire::new(
+                            Endpoint::new(NodeId(2), "out"),
+                            Endpoint::new(NodeId(1), "clip2"),
+                        ),
+                    },
+                    Edit::Connect {
+                        wire: Wire::new(
+                            Endpoint::new(NodeId(1), "out"),
+                            Endpoint::new(NodeId(0), "layer0"),
+                        ),
+                    },
+                ] {
+                    inside.apply(reg, edit).map_err(|e| e.to_string())?;
+                }
+                let mut def = PackDef::new("subdeck");
+                def.network = inside;
+                def.params = vec![PromotedParam {
+                    name: "target".into(),
+                    label: String::new(),
+                    default: json!(-1),
+                    min: None,
+                    max: None,
+                    help: String::new(),
+                    targets: vec![ParamTarget::new(NodeId(1), "target")],
+                }];
+                def.outputs = vec![PackOutput {
+                    name: "out".into(),
+                    source: Endpoint::new(NodeId(0), "out"),
+                }];
+                packs.insert(def);
+                let full = packs.register(reg).map_err(|e| e.to_string())?;
+                let id = net.alloc_id();
+                let node = Node::new(id, "cmp.pack_subdeck", "sub1");
+                net.apply(&full, Edit::AddNode { node })
+                    .map_err(|e| e.to_string())?;
+                Ok(id)
+            })
+            .unwrap();
+        let inner_layer = lsr_core::pack::cooked_id(&[sub], NodeId(1));
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        step(&mut panel, &mut e, 0.1);
+        assert_eq!(
+            e.live_values().get(layer, "target"),
+            Some(&json!(3)),
+            "the deck shown is the one launched on"
+        );
+
+        e.set_timeline(
+            TimelineDoc {
+                cues: vec![Cue {
+                    id: 1,
+                    name: "Sub".into(),
+                    t: Some(0.0),
+                    when: None,
+                    actions: vec![CueAction::Launch {
+                        layers: vec![sub],
+                        slot: 2,
+                    }],
+                }],
+                ..TimelineDoc::default()
+            },
+            true,
+        );
+        e.transport(crate::show::TransportCommand::Toggle);
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(e.timeline_problems().count(), 0);
+        let fired = e.take_cue_edits();
+        assert_eq!(
+            fired,
+            [(
+                "Cue Sub".to_owned(),
+                vec![Edit::SetParam {
+                    node: sub,
+                    param: "target".into(),
+                    value: Some(Param::constant(json!(2))),
+                }]
+            )]
+        );
+        for (label, edits) in fired {
+            e.edit(&label, edits).unwrap();
+        }
+        e.settle();
+        let engine = e.engine();
+        assert_eq!(
+            engine
+                .network()
+                .param_value(engine.registry(), inner_layer, "target"),
+            Some(&json!(2))
+        );
+    }
+
     fn set_target(e: &mut Session, layer: NodeId, v: i64) {
         e.edit(
             "target",

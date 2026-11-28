@@ -220,8 +220,24 @@ user's view; this is how it works.
   that is part of the Windows port.
 - **Updates.** A Pack the library has a newer version of is marked on its nodes and in the
   Palette, which shows the report of `PackSet::update` before applying it as one undo step.
+- **Controls.** A MIDI or OSC mapping, a timeline track and a cue action can name a promoted
+  parameter of an instance, as they name any parameter: right-click it for Learn, or select
+  the instance and key it in the Timeline. The project's files name the instance and the
+  promoted parameter. What cooks gets a copy that names the parameters inside that take its
+  value (`lsr_format::cooked`, `Flat::targets`); the app's `Session` makes it on the way to
+  the show and gives it again when a change to the project changes it (`Session::expansion`),
+  and `lasair render` makes it when it loads the project. Save stores a mapped value on the
+  instance. A cue's `launch` on an instance that promotes a layer's `target` launches on that
+  layer, and `op('instance')` in a cue's condition reads the Pack's first SIG output. A track
+  or action on a parameter the Pack does not promote is listed with the timeline's problems.
+- **Stage.** A Pack can be a clip, and can sit between a layer and its Mixer as an effect:
+  the deck finds the layer through it (`lsr_stage`), in the network as written and in the
+  one that cooks.
 
 Not yet: Unlock for a Pack nested inside another, Make Pack inside a Pack, an error badge on a
-Pack nested inside the one being looked at, a MIDI or OSC mapping, a timeline track or a Stage launch that targets a promoted
-parameter of an instance does not drive it, and a merge into an open project that uses Packs is
-refused (merge the folders with `lasair merge`).
+Pack nested inside the one being looked at, a deck or a layer inside a Pack shown in the Stage
+tab (a cue can launch on it; a deck inside a Pack is never the Stage's deck), Learn or a
+timeline key on a parameter inside a Pack that is not promoted (promote it), OSCQuery
+addresses for promoted parameters (the nodes inside are advertised under their own names,
+`glow1__blur1`), and a merge into an open project that uses Packs is refused (merge the
+folders with `lasair merge`).

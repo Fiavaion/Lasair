@@ -1644,6 +1644,13 @@ pub fn cooked_id(path: &[NodeId], local: NodeId) -> NodeId {
     }
 }
 
+/// Whether `id` is one a node inside a Pack has in a flat network
+/// ([`cooked_id`] with a path); a node of the network that was flattened
+/// never has one.
+pub fn is_inner(id: NodeId) -> bool {
+    id.0 >= INNER_ID_BIT
+}
+
 /// The flat ID of node `local` inside the instance path `path` (FNV-1a).
 fn inner_id(path: &[NodeId], local: NodeId) -> NodeId {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;

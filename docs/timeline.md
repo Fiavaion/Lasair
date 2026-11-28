@@ -141,4 +141,10 @@ actions = [
 ```
 
 Tracks and actions on nodes that no longer exist stay in the file. The panel shows them in red
-and lists why they are skipped. Tracks on a Pack instance's parameters are not supported yet.
+and lists why they are skipped.
+
+A track or a cue action can name a promoted parameter of a Pack instance: it plays on the
+parameters inside the Pack that take its value, in the app and in `lasair render`. A cue's `set`
+is an edit of the instance. One that names a parameter the Pack does not promote is skipped and
+listed. Inside a Pack the Timeline keys nothing: promote the parameter and key it on the
+instance ([`packs.md`](packs.md)).

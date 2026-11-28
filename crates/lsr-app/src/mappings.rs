@@ -42,6 +42,8 @@ pub struct Control {
     attached: bool,
     /// The mappings and project name the show has.
     sent: Option<(Mappings, String)>,
+    /// [`Session::expansion`] when they were sent.
+    expansion: u64,
     sent_settings: Option<ControlSettings>,
     /// `ProjectState::opened` last seen.
     opened: Option<u64>,
@@ -63,6 +65,7 @@ impl Control {
             hub: ControlHub::default(),
             attached: false,
             sent: None,
+            expansion: 0,
             sent_settings: None,
             opened: None,
             force_oscquery,
@@ -137,12 +140,16 @@ impl Control {
             engine.control(ControlCommand::Hub(self.hub.clone()));
             self.attached = true;
         }
+        // Also when what a Pack's promoted parameter drives changed: the
+        // show gets the mappings for the network as it cooks now.
         if fresh
+            || self.expansion != engine.expansion()
             || self
                 .sent
                 .as_ref()
                 .is_none_or(|(m, n)| m != maps || n != name)
         {
+            self.expansion = engine.expansion();
             self.sent = Some((maps.clone(), name.to_owned()));
             engine.control(ControlCommand::Mappings {
                 doc: Box::new(maps.clone()),
@@ -817,6 +824,97 @@ mod tests {
         // Stored: nothing more to store.
         assert!(stored_values(&e).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A control mapped to a Pack's promoted parameter moves the
+    /// parameters inside that take its value (a number, and one component
+    /// of a colour); Save stores what it wrote on the instance; and the
+    /// mapping drives again once the instance, deleted, is brought back.
+    #[test]
+    fn a_control_moves_a_promoted_parameter() {
+        use serde_json::json;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "pack-vignette.lasair");
+        let v = e.network().node_by_name("vignette1").unwrap().id;
+        let inside = |local: u64| lsr_core::pack::cooked_id(&[v], NodeId(local));
+        let (falloff, darken) = (inside(0), inside(2));
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.name = "Mapped Pack".into();
+        for (address, param, component) in
+            [("/amount", "amount", None), ("/blue", "colour", Some(2))]
+        {
+            state.meta.mappings.add(
+                Source::Osc {
+                    address: address.into(),
+                    arg: 0,
+                },
+                Target {
+                    node: v,
+                    param: param.into(),
+                    component,
+                },
+                [0.0, 1.0],
+            );
+        }
+        let maps = state.meta.mappings.clone();
+        let mut c = Control::new(false);
+        osc(&mut c, &mut e, &maps, "/amount", 0.25);
+        osc(&mut c, &mut e, &maps, "/blue", 0.75);
+        assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.25)));
+        assert_eq!(e.live_value(v, "amount"), Some(&json!(0.25)));
+        assert_eq!(e.param_number(v, "amount", true), Some(0.25));
+        // The other components stay as the instance has them.
+        assert_eq!(
+            e.live_values().get(falloff, "colour_b"),
+            Some(&json!([0.0, 0.05, 0.75, 1.0]))
+        );
+        assert!(c.targets().all(|t| t.node == v), "as written, for the UI");
+
+        // Save stores both on the instance, where the document has them.
+        let store = stored_values(&e);
+        assert_eq!(store.len(), 2, "{store:?}");
+        assert!(
+            store
+                .iter()
+                .all(|edit| matches!(edit, Edit::SetParam { node, .. } if *node == v))
+        );
+        let dir =
+            std::env::temp_dir().join(format!("lsr-app-mapped-pack-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.save_to(&mut e, &dir, store);
+        assert_eq!(
+            state.message.as_ref().map(|m| m.1),
+            Some(false),
+            "{:?}",
+            state.message
+        );
+        let stored = |e: &Session, param: &str| {
+            e.network()
+                .param_value(e.registry(), v, param)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(stored(&e, "amount"), json!(0.25));
+        assert_eq!(stored(&e, "colour"), json!([0.0, 0.05, 0.75, 1.0]));
+        let project = lsr_format::load(&dir).unwrap();
+        let node = project.main().unwrap().node(v).unwrap();
+        assert_eq!(node.params["amount"].value, json!(0.25), "the file has it");
+        assert!(stored_values(&e).is_empty(), "nothing more to store");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // The show is given the mappings again when what they drive
+        // changes: given while the instance is gone they drive nothing,
+        // and once it is back they drive it.
+        e.edit("Delete", [Edit::RemoveNode { id: v }]).unwrap();
+        let mut c = Control::new(false);
+        osc(&mut c, &mut e, &maps, "/amount", 0.5);
+        assert_eq!(e.live_values().get(darken, "opacity"), None);
+        assert!(e.undo().unwrap());
+        osc(&mut c, &mut e, &maps, "/amount", 0.6);
+        assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.6)));
+        assert_eq!(e.live_value(v, "amount"), Some(&json!(0.6)));
     }
 
     /// The whole way round: a learn armed here is collected here as a

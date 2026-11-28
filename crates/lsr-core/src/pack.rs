@@ -1608,6 +1608,14 @@ impl Flat {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Whether a document translated for `other` is right for this one
+    /// too (`lsr_format::cooked`): every promoted parameter drives the
+    /// same inner parameters, a binding to an instance follows the same
+    /// node, and the nodes inside have the same names.
+    pub fn drives_alike(&self, other: &Flat) -> bool {
+        self.targets == other.targets && self.follows == other.follows && self.paths == other.paths
+    }
+
     /// [`Self::targets`] the other way: the top-level instance and its
     /// promoted parameter whose value flat parameter `param` of `node`
     /// took, if any. Looks through every promoted parameter, so it is for

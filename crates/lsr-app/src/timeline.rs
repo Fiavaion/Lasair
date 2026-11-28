@@ -49,6 +49,8 @@ pub struct TimelinePanel {
     restored: u64,
     /// The project (`ProjectState::opened`) the document belongs to.
     opened: Option<u64>,
+    /// [`Session::expansion`] when the show was last given the document.
+    expansion: Option<u64>,
     /// Pixels per second, and the time at the left edge.
     zoom: f32,
     scroll: f64,
@@ -71,6 +73,7 @@ impl Default for TimelinePanel {
             change: None,
             restored: 0,
             opened: None,
+            expansion: None,
             zoom: 40.0,
             scroll: 0.0,
             selected: None,
@@ -94,6 +97,8 @@ impl TimelinePanel {
         opened: u64,
         history: &mut MetaHistory,
     ) {
+        // Whether the show was given the document this frame.
+        let mut sent = false;
         if self.opened != Some(opened) {
             // Another project: its values go, its timeline comes in.
             *self = Self {
@@ -104,6 +109,7 @@ impl TimelinePanel {
                 ..Self::default()
             };
             engine.set_timeline(self.doc.clone(), true);
+            sent = true;
         }
         if self.restored != history.timeline_restored() {
             // Undo, redo or Merge replaced it: take it back in.
@@ -112,12 +118,20 @@ impl TimelinePanel {
             self.change = None;
             self.selected = None;
             engine.set_timeline(self.doc.clone(), false);
+            sent = true;
         }
         if let Some((label, gesture)) = self.change.take() {
             let before = project.replace(self.doc.clone());
             history.timeline_changed(label, gesture, before, project);
             engine.set_timeline(self.doc.clone(), false);
+            sent = true;
         }
+        if !sent && self.expansion != Some(engine.expansion()) {
+            // What a Pack's promoted parameter drives changed: the show
+            // gets the timeline for the network as it cooks now.
+            engine.set_timeline(self.doc.clone(), false);
+        }
+        self.expansion = Some(engine.expansion());
         for command in self.send.drain(..) {
             engine.transport(command);
         }
@@ -152,7 +166,7 @@ impl TimelinePanel {
         };
         self.transport_ui(ui, engine);
         self.add_ui(ui, engine, selected);
-        for e in &engine.timeline_report().problems {
+        for e in engine.timeline_problems() {
             ui.colored_label(crate::theme::Theme::of(ui).warning_text, e);
         }
         if let Some(m) = &self.message {
@@ -1149,8 +1163,7 @@ impl TimelinePanel {
 /// if one is set, else the stored one).
 fn current_value(engine: &Session, node: NodeId, param: &str, comp: Option<usize>) -> f64 {
     let v = engine
-        .live_values()
-        .get(node, param)
+        .live_value(node, param)
         .or_else(|| engine.network().param_value(engine.registry(), node, param));
     let v = match (v, comp) {
         (Some(v), Some(c)) => v.get(c),
@@ -1245,6 +1258,96 @@ mod tests {
         assert_eq!(stored(e.network(), &e), before);
         e.settle();
         assert_eq!(stored(e.engine().network(), &e), before);
+    }
+
+    /// A track and a cue on a Pack's promoted parameters play on the
+    /// parameters inside that take them; the cue's edit is committed on
+    /// the instance, as one step; a track on a parameter the Pack does not
+    /// promote is said; and the track plays again once the instance,
+    /// deleted, is brought back.
+    #[test]
+    fn tracks_and_cues_drive_promoted_parameters() {
+        use lsr_core::graph::Edit;
+        use lsr_format::timeline::{Cue, CueAction, Key};
+        use serde_json::json;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "pack-vignette.lasair");
+        let v = e.network().node_by_name("vignette1").unwrap().id;
+        let inside = |local: u64| lsr_core::pack::cooked_id(&[v], NodeId(local));
+        let (curve, darken) = (inside(1), inside(2));
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        let mut doc = TimelineDoc {
+            length: 10.0,
+            ..TimelineDoc::default()
+        };
+        doc.track_mut(v, "amount", None).keys = vec![Key::new(0.0, 0.25), Key::new(10.0, 0.25)];
+        doc.track_mut(v, "nope", None).keys = vec![Key::new(0.0, 0.0)];
+        doc.cues.push(Cue {
+            id: 1,
+            name: "Soft".into(),
+            t: Some(0.0),
+            when: None,
+            actions: vec![CueAction::Set {
+                node: v,
+                param: "softness".into(),
+                value: json!(2.0),
+            }],
+        });
+        state.meta.timeline = Some(doc);
+        let mut h = MetaHistory::default();
+        let mut panel = TimelinePanel::default();
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     time: f64| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], time).unwrap();
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0.0);
+        panel.send.push(TransportCommand::Toggle);
+        frame(&mut panel, &mut e, &mut state, &mut h, 0.0);
+        assert!(TimelinePanel::playing(&e));
+        assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.25)));
+        assert_eq!(e.live_value(v, "amount"), Some(&json!(0.25)));
+        assert_eq!(
+            e.timeline_problems().collect::<Vec<_>>(),
+            ["track node 1 `nope`: vignette1 (a Pack) has no promoted parameter `nope`"]
+        );
+        // The cue fired in the show, on the parameter inside; the document
+        // sets the promoted one.
+        assert!(e.timeline_report().cues[0].fired);
+        frame(&mut panel, &mut e, &mut state, &mut h, 0.1);
+        let stored = |e: &Session| {
+            e.network()
+                .param_value(e.registry(), v, "softness")
+                .cloned()
+        };
+        assert_eq!(stored(&e), Some(json!(2.0)));
+        assert_eq!(e.history().undo_label(), Some("Cue Soft"));
+        e.settle();
+        let engine = e.engine();
+        assert_eq!(
+            engine
+                .network()
+                .param_value(engine.registry(), curve, "gamma"),
+            Some(&json!(2.0)),
+            "and the show follows the document"
+        );
+
+        // The show is given the timeline again when what it drives
+        // changes: edited while the instance is gone it plays on nothing,
+        // and once the instance is back it plays on it.
+        e.edit("Delete", [Edit::RemoveNode { id: v }]).unwrap();
+        panel.doc.length = 12.0;
+        panel.edited("Timeline length", None);
+        frame(&mut panel, &mut e, &mut state, &mut h, 0.2);
+        assert_eq!(e.live_values().get(darken, "opacity"), None);
+        assert!(e.undo().unwrap());
+        frame(&mut panel, &mut e, &mut state, &mut h, 0.3);
+        assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.25)));
     }
 
     /// Panel edits reach the project as undo steps (a drag as one); undo

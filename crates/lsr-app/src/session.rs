@@ -238,6 +238,11 @@ pub struct Session {
     scope_next: u64,
     /// See [`Self::scope_serial`].
     scope_serial: u64,
+    /// See [`Self::expansion`].
+    expansion: u64,
+    /// What the timeline last given to the show names that a Pack does
+    /// not promote ([`Self::timeline_problems`]).
+    unplayed: Vec<String>,
     link: Link,
 }
 
@@ -271,6 +276,8 @@ impl Session {
             scope_path: Vec::new(),
             scope_next: 0,
             scope_serial: 0,
+            expansion: 0,
+            unplayed: Vec::new(),
             link: Link::Inline(Box::new(Show::new(engine))),
         }
     }
@@ -509,6 +516,14 @@ impl Session {
     fn expanded(&mut self, expanded: Option<(Registry, Flat)>, before: &Network) {
         let (full, flat) = expanded.unzip();
         self.full = full.map(|f| (f, self.registry.version()));
+        let alike = match (&self.doc.flat, &flat) {
+            (None, None) => true,
+            (Some(old), Some(new)) => new.drives_alike(old),
+            _ => false,
+        };
+        if !alike {
+            self.expansion += 1;
+        }
         self.doc.flat = flat;
         self.doc.revision += 1;
         let after = self.doc.flat.as_ref().map_or(&self.doc.net, |f| &f.network);
@@ -859,6 +874,7 @@ impl Session {
         self.scope_path.clear();
         self.doc.revision += 1;
         self.doc.generation += 1;
+        self.expansion += 1;
         self.full = full.map(|f| (f, self.registry.version()));
         self.load_sent = self.send(Command::Load(self.cooked()));
     }
@@ -880,6 +896,15 @@ impl Session {
         self.doc.flat.as_ref().map_or(&self.doc.net, |f| &f.network)
     }
 
+    /// Moves when what a mapping or the timeline was translated to for
+    /// the show may no longer be right: another project, or a change to
+    /// what a promoted parameter of a Pack instance drives. Whoever gave
+    /// the show such a document ([`Self::control`], [`Self::set_timeline`])
+    /// gives it again.
+    pub fn expansion(&self) -> u64 {
+        self.expansion
+    }
+
     /// The document changed by `edits`: the engine follows. With Packs it
     /// follows the flattened network, by the edits that turn the one it
     /// has into the new one.
@@ -892,6 +917,9 @@ impl Session {
         let registry = self.full.as_ref().map_or(&self.registry, |f| &f.0);
         let new = self.doc.packs.flatten(&self.doc.net, registry)?;
         let edits = lsr_format::diff::edits_between(&old.network, &new.network);
+        if !new.drives_alike(old) {
+            self.expansion += 1;
+        }
         self.doc.flat = Some(new);
         if !edits.is_empty() {
             self.send(Command::Apply(edits));
@@ -1057,9 +1085,30 @@ impl Session {
 
     /// Gives the show the timeline document to play; `fresh` when it
     /// belongs to another project ([`Command::Timeline`]).
+    ///
+    /// The document names the project's network: a track or a cue action
+    /// on a promoted parameter of a Pack instance plays on the parameters
+    /// inside that take its value (`lsr_format::cooked`). Give it again
+    /// when [`Self::expansion`] moves.
     pub fn set_timeline(&mut self, doc: lsr_format::timeline::TimelineDoc, fresh: bool) {
+        self.unplayed.clear();
+        let doc = match &self.doc.flat {
+            Some(flat) => {
+                lsr_format::cooked::timeline(&doc, &self.doc.net, flat, &mut self.unplayed)
+            }
+            None => doc,
+        };
         let doc = Box::new(doc);
         self.send(Command::Timeline { doc, fresh });
+    }
+
+    /// Tracks and cue actions left out, and why: those the show could not
+    /// bind, and those on a parameter a Pack instance does not promote.
+    pub fn timeline_problems(&self) -> impl Iterator<Item = &str> {
+        self.unplayed
+            .iter()
+            .chain(&self.timeline_report().problems)
+            .map(String::as_str)
     }
 
     pub fn transport(&mut self, command: TransportCommand) {
@@ -1085,10 +1134,30 @@ impl Session {
                 edits,
             } => (commands >= loaded).then_some((label, edits)),
         };
-        match &mut self.link {
+        let mut fired: Vec<(String, Vec<Edit>)> = match &mut self.link {
             Link::Inline(show) => show.take_events().filter_map(edits).collect(),
             Link::Thread(remote) => remote.take_events().filter_map(edits).collect(),
+        };
+        // The show's cue set the parameters inside a Pack that a promoted
+        // one drives: the document sets the promoted one, once.
+        if let Some(flat) = &self.doc.flat {
+            for (_, edits) in &mut fired {
+                let mut written: Vec<Edit> = Vec::with_capacity(edits.len());
+                for mut edit in edits.drain(..) {
+                    if let Edit::SetParam { node, param, .. } = &mut edit
+                        && let Some((instance, promoted)) = flat.origin(*node, param)
+                    {
+                        *node = instance;
+                        *param = promoted.to_owned();
+                    }
+                    if !written.contains(&edit) {
+                        written.push(edit);
+                    }
+                }
+                *edits = written;
+            }
         }
+        fired
     }
 
     /// Tells the running Stage something; it happens at the next frame.
@@ -1152,8 +1221,17 @@ impl Session {
         self.done(self.record_sent)
     }
 
-    /// Tells the mappings' running half something.
-    pub fn control(&mut self, command: ControlCommand) {
+    /// Tells the mappings' running half something. The mappings name the
+    /// project's network: one on a promoted parameter of a Pack instance
+    /// drives the parameters inside that take its value
+    /// (`lsr_format::cooked`). Give them again when [`Self::expansion`]
+    /// moves.
+    pub fn control(&mut self, mut command: ControlCommand) {
+        if let ControlCommand::Mappings { doc, .. } = &mut command
+            && let Some(flat) = &self.doc.flat
+        {
+            **doc = lsr_format::cooked::mappings(doc, flat);
+        }
         self.send(Command::Control(command));
     }
 
@@ -1162,10 +1240,28 @@ impl Session {
         &self.raw_report().control
     }
 
-    /// What the mappings last wrote, for a save to store: nothing while
-    /// the show's report is still about the project before.
-    pub fn control_written(&self) -> &[(lsr_format::mappings::Target, f64)] {
-        &self.show_report().control.written
+    /// What the mappings last wrote, for a save to store, by the
+    /// parameter of the document each drives (the promoted one for a
+    /// parameter inside a Pack): nothing while the show's report is still
+    /// about the project before.
+    pub fn control_written(&self) -> Vec<(lsr_format::mappings::Target, f64)> {
+        let written = &self.show_report().control.written;
+        let Some(flat) = &self.doc.flat else {
+            return written.clone();
+        };
+        let mut out = Vec::with_capacity(written.len());
+        for (target, value) in written {
+            let mut target = target.clone();
+            if let Some((instance, promoted)) = flat.origin(target.node, &target.param) {
+                target.node = instance;
+                target.param = promoted.to_owned();
+            }
+            let item = (target, *value);
+            if !out.contains(&item) {
+                out.push(item);
+            }
+        }
+        out
     }
 
     /// Whether the show has yet to carry out something sent to it: it
@@ -1253,6 +1349,14 @@ impl Session {
     /// The live values at the last cook.
     pub fn live_values(&self) -> &LiveValues {
         self.report().live_values()
+    }
+
+    /// The live value on `param` of `node` at the last cook; for a
+    /// promoted parameter of a Pack instance, the one on the first
+    /// parameter inside that takes its value.
+    pub fn live_value(&self, node: NodeId, param: &str) -> Option<&serde_json::Value> {
+        let (_, node, param) = self.read_at(node, param);
+        self.live_values().get(node, param)
     }
 
     // What is read back: results of the last cook, from the report.

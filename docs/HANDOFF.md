@@ -1,6 +1,14 @@
 # Handoff: continuing M1 locally
 
-> **2026-11-27, night (newest; read this first):** Mark set the Boolean limit (PRD A90, `de72dc2`) and asked for milestone work. One phase was built: **Packs in the app** (M2, FR-P4, FR-P7). `docs/milestones/M2.md`, "Packs in the app", has the plan, the results, the limits and the hand checks.
+> **2026-11-28 (newest; read this first):** Mark accepted PRD A91 and asked for the next phase as recommended. One phase was built: **Packs driven by controls** (M2). `docs/milestones/M2.md`, "Packs driven by controls", has the plan, the results, the limits and the hand checks.
+> - A MIDI or OSC mapping, a timeline track and a cue action on a Pack's promoted parameter now drive it, in the app and (tracks, cues) in `lasair render`. The files name the instance; what cooks gets a translated copy (`lsr_format::cooked`).
+> - A bug was found and fixed: with a Pack between a Stage layer and its Mixer the tab showed the layer and a press did nothing.
+> - Design (PRD A92, **Proposed**, for Mark), including a change to how a deck finds its layers.
+> - Commits `04fda71`, `64195a6`, `acbad1d`, then the review fixes. Gate on `acbad1d`: `cargo test --workspace --no-fail-fast` 1549 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; release smoke ok. One review (no blocker, no high, 3 medium, 7 low), fixed in one pass; after the fixes the seven crates touched or depending on the change: 680 passed. The full suite was not run again after the fixes.
+> - For Mark: the three hand checks in M2.md; A92; still open from before: the hand checks of 27 November, R14, multi-file save, B1, and whether to push.
+> - **Nothing is pushed**, as before. The next phase waits for Mark's word.
+
+> **2026-11-27, night:** Mark set the Boolean limit (PRD A90, `de72dc2`) and asked for milestone work. One phase was built: **Packs in the app** (M2, FR-P4, FR-P7). `docs/milestones/M2.md`, "Packs in the app", has the plan, the results, the limits and the hand checks.
 > - A Pack instance is one node in the app. Projects with Packs open, edit, save and autosave. New: the Palette tab, Edit > Make Pack from Selection, going inside a Pack (double-click or Enter; Unlock; U or Leave), the "update" mark and Update with its report.
 > - Design (PRD A91, **Proposed**, for Mark): the document keeps the network as written and the Packs; the show cooks a flattened copy and gets the edits between two flat networks. The engine is not changed.
 > - Commits `de4edab`, `a37a9e4`, `ebb24a0`, `f775d0d`, `180e85c`, review fixes `b4d9f02`. Gate on `180e85c`: `cargo test --workspace --no-fail-fast` 1539 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 69/69; release smoke ok. One review (1 blocker, 3 high, 6 medium, 2 low), fixed in one pass; after the fixes the four crates touched: 523 passed, clippy and fmt clean. The full suite was not run again after the fixes.

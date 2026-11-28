@@ -65,7 +65,7 @@ fn not_promoted(net: &Network, flat: &Flat, node: NodeId, param: &str) -> Option
 /// - a track on a promoted parameter becomes one track for every inner
 ///   parameter it drives;
 /// - a cue's set and live actions likewise; a launch on an instance that
-///   promotes `target` launches on the layers inside that take it;
+///   promotes a layer's `target` (under any name) launches on that layer;
 /// - `op('name')` in a cue's condition, where `name` is an instance, reads
 ///   the node inside it behind its first SIG output, as a binding does;
 /// - a timecode node that is an instance likewise.
@@ -128,22 +128,28 @@ pub fn timeline(
                 CueAction::Launch { layers, slot } => {
                     let mut inside = Vec::with_capacity(layers.len());
                     for layer in layers {
-                        // A launch sets `target`: only an inner parameter
-                        // of that name is a layer's.
-                        let targets = flat.targets(layer, "target");
+                        // A launch sets a layer's `target`: on an instance,
+                        // the inner `target` a promoted parameter drives,
+                        // whatever the Pack calls it.
                         let before = inside.len();
                         inside.extend(
-                            targets
-                                .iter()
+                            flat.promoted(layer)
+                                .flat_map(|(_, targets)| targets)
                                 .filter(|(_, param)| param == "target")
                                 .map(|(node, _)| *node),
                         );
                         if inside.len() > before {
                             continue;
                         }
-                        match not_promoted(net, flat, layer, "target") {
-                            Some(why) => problems.push(at(&format!("node {}: {why}", layer.0))),
-                            None => inside.push(layer),
+                        if flat.network.node(layer).is_none()
+                            && let Some(n) = net.node(layer)
+                        {
+                            problems.push(at(&format!(
+                                "node {}: {} (a Pack) promotes no layer's `target`",
+                                layer.0, n.name
+                            )));
+                        } else {
+                            inside.push(layer);
                         }
                     }
                     if !inside.is_empty() {

@@ -1608,6 +1608,15 @@ impl Flat {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Every promoted parameter of top-level instance `instance` with the
+    /// flat parameters that took its value.
+    pub fn promoted(&self, instance: NodeId) -> impl Iterator<Item = (&str, &[(NodeId, String)])> {
+        self.targets
+            .range((instance, String::new())..)
+            .take_while(move |((node, _), _)| *node == instance)
+            .map(|((_, name), flat)| (name.as_str(), flat.as_slice()))
+    }
+
     /// Whether a document translated for `other` is right for this one
     /// too (`lsr_format::cooked`): every promoted parameter drives the
     /// same inner parameters, a binding to an instance follows the same

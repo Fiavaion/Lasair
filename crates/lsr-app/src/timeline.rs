@@ -167,7 +167,7 @@ impl TimelinePanel {
         self.transport_ui(ui, engine);
         self.add_ui(ui, engine, selected);
         for e in engine.timeline_problems() {
-            ui.colored_label(crate::theme::Theme::of(ui).warning_text, e);
+            ui.colored_label(crate::theme::Theme::of(ui).warning_text, &*e);
         }
         if let Some(m) = &self.message {
             ui.colored_label(crate::theme::Theme::of(ui).error_text, m);
@@ -1313,7 +1313,7 @@ mod tests {
         assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.25)));
         assert_eq!(e.live_value(v, "amount"), Some(&json!(0.25)));
         assert_eq!(
-            e.timeline_problems().collect::<Vec<_>>(),
+            e.timeline_problems(),
             ["track node 1 `nope`: vignette1 (a Pack) has no promoted parameter `nope`"]
         );
         // The cue fired in the show, on the parameter inside; the document
@@ -1348,6 +1348,50 @@ mod tests {
         assert!(e.undo().unwrap());
         frame(&mut panel, &mut e, &mut state, &mut h, 0.3);
         assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.25)));
+    }
+
+    /// A fired cue's edit is read by the timeline the show had when it
+    /// fired: it names the instance's promoted parameter although the
+    /// document changed before the edit was collected.
+    #[test]
+    fn a_fired_cue_names_the_parameter_it_was_written_for() {
+        use lsr_core::graph::{Edit, Param};
+        use lsr_format::timeline::{Cue, CueAction};
+        use serde_json::json;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "pack-vignette.lasair");
+        let v = e.network().node_by_name("vignette1").unwrap().id;
+        let doc = TimelineDoc {
+            cues: vec![Cue {
+                id: 1,
+                name: "Soft".into(),
+                t: Some(0.0),
+                when: None,
+                actions: vec![CueAction::Set {
+                    node: v,
+                    param: "softness".into(),
+                    value: json!(2.0),
+                }],
+            }],
+            ..TimelineDoc::default()
+        };
+        e.set_timeline(doc, true);
+        e.transport(TransportCommand::Toggle);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        e.edit("Delete", [Edit::RemoveNode { id: v }]).unwrap();
+        assert_eq!(
+            e.take_cue_edits(),
+            [(
+                "Cue Soft".to_owned(),
+                vec![Edit::SetParam {
+                    node: v,
+                    param: "softness".into(),
+                    value: Some(Param::constant(json!(2.0))),
+                }]
+            )]
+        );
     }
 
     /// Panel edits reach the project as undo steps (a drag as one); undo

@@ -27,6 +27,7 @@ pub mod ai;
 use std::collections::{BTreeMap, BTreeSet};
 
 use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
+use lsr_core::pack::is_inner;
 use lsr_core::registry::Registry;
 use serde_json::{Value, json};
 
@@ -42,7 +43,7 @@ pub const DEFAULT_ONE_SHOT_BEATS: f64 = 4.0;
 
 /// Nodes looked at upstream of a mixer input to find its layer through
 /// effects.
-const MAX_UPSTREAM: usize = 256;
+const MAX_UPSTREAM: usize = 4096;
 
 /// What a click on a clip does (FR-S1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -338,13 +339,26 @@ fn source(net: &Network, node: NodeId, socket: &str) -> Option<NodeId> {
 /// network as written and in the one that cooks. Two layers upstream (a
 /// blend of two) are no layer of this input. Nothing is looked for above a
 /// layer, nor further than [`MAX_UPSTREAM`] nodes.
-fn find_layer(net: &Network, source: NodeId) -> Option<&Node> {
+///
+/// `own`: the mixer is a node of the project's own network. A layer inside
+/// a Pack (in a cooked network) is then part of an effect and is looked
+/// through, as the instance is in the network as written. `seen` and
+/// `todo` are scratch space.
+fn find_layer<'a>(
+    net: &'a Network,
+    source: NodeId,
+    own: bool,
+    seen: &mut BTreeSet<NodeId>,
+    todo: &mut Vec<NodeId>,
+) -> Option<&'a Node> {
     let mut found: Option<&Node> = None;
-    let mut seen = BTreeSet::from([source]);
-    let mut todo = vec![source];
+    seen.clear();
+    seen.insert(source);
+    todo.clear();
+    todo.push(source);
     while let Some(id) = todo.pop() {
         let n = net.node(id)?;
-        if n.type_id == LAYER {
+        if n.type_id == LAYER && !(own && is_inner(id)) {
             if found.is_some_and(|f| f.id != n.id) {
                 return None;
             }
@@ -373,12 +387,13 @@ impl Stage {
         Self { decks }
     }
 
-    /// The deck the Stage shows: the one marked `stage`, else the first.
+    /// The deck the Stage shows: the one marked `stage`, else the first,
+    /// of the decks in the project's own network. A deck inside a Pack (in
+    /// a cooked network) is never it: the network as written, which the
+    /// Stage tab reads, does not have it.
     pub fn deck(&self) -> Option<&Deck> {
-        self.decks
-            .iter()
-            .find(|d| d.stage)
-            .or_else(|| self.decks.first())
+        let mut own = self.decks.iter().filter(|d| !is_inner(d.mixer));
+        own.clone().find(|d| d.stage).or_else(|| own.next())
     }
 
     /// Puts what plays on every layer: `live` gives a layer's live
@@ -423,11 +438,12 @@ impl Launch {
 fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
     let id = mixer.id;
     let mut layers = Vec::new();
+    let (mut seen, mut todo) = (BTreeSet::new(), Vec::new());
     for input in 0..SLOTS {
         let Some(src) = source(net, id, &format!("layer{input}")) else {
             continue;
         };
-        if let Some(layer) = find_layer(net, src) {
+        if let Some(layer) = find_layer(net, src, !is_inner(id), &mut seen, &mut todo) {
             layers.push(read_layer(net, reg, layer, input));
         }
     }
@@ -896,7 +912,7 @@ mod tests {
 
     /// A layer is found through effects that have more wired into them
     /// than the picture (a second image, as the nodes inside a Pack have),
-    /// through a loop, and not when two layers meet before the mixer.
+    /// by two paths, and not when two layers meet before the mixer.
     #[test]
     fn a_layer_is_found_through_effects_with_several_inputs() {
         let mut f = Fixture::new();
@@ -936,6 +952,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(layers[0], 0)]
         );
+    }
+
+    /// A cooked network, with the nodes of Packs in it (their IDs say
+    /// so): a layer inside a Pack on the way to one of the project's own
+    /// mixers is part of an effect, and the layer behind it is the deck's;
+    /// a mixer inside a Pack keeps its layer but is never the Stage's deck.
+    #[test]
+    fn layers_and_decks_inside_packs_are_not_the_stages() {
+        const INNER: u64 = 1 << 62;
+        let mut f = Fixture::new();
+        let mixer = f.node("img.mixer", "deck", &[]);
+        let layer = f.node("img.layer", "layer", &[]);
+        let add = |f: &mut Fixture, id: u64, ty: &str, name: &str| {
+            let node = Node::new(NodeId(INNER | id), ty, name);
+            f.net.apply(&f.reg, Edit::AddNode { node }).unwrap();
+            NodeId(INNER | id)
+        };
+        // An effect Pack that switches between its input and a texture.
+        let switch = add(&mut f, 1, "img.layer", "fx1__switch");
+        let grain = add(&mut f, 2, "img.noise", "fx1__grain");
+        f.wire(layer, switch, "clip0");
+        f.wire(grain, switch, "clip1");
+        f.wire(switch, mixer, "layer0");
+        // A Pack with a deck of its own, marked as the Stage's.
+        let inner_mixer = add(&mut f, 3, "img.mixer", "sub1__deck");
+        let inner_layer = add(&mut f, 4, "img.layer", "sub1__layer");
+        f.wire(inner_layer, inner_mixer, "layer0");
+        f.set(inner_mixer, "stage", json!(true));
+        let stage = Stage::read(&f.net, &f.reg);
+        assert_eq!(stage.decks.len(), 2);
+        let deck = stage.deck().unwrap();
+        assert_eq!(deck.mixer, mixer, "not the one inside the Pack");
+        assert_eq!(
+            deck.layers.iter().map(|l| l.node).collect::<Vec<_>>(),
+            [layer],
+            "through the Pack's own layer"
+        );
+        let sub = stage.decks.iter().find(|d| d.mixer == inner_mixer).unwrap();
+        assert_eq!(sub.layers[0].node, inner_layer);
+        // With no deck of the project's own there is none.
+        f.net.apply(&f.reg, Edit::RemoveNode { id: mixer }).unwrap();
+        assert!(Stage::read(&f.net, &f.reg).deck().is_none());
     }
 
     #[test]

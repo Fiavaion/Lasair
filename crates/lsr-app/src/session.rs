@@ -90,6 +90,55 @@ struct Whole {
     merge: Option<String>,
 }
 
+/// A parameter inside a Pack that a translated document names, and the
+/// promoted parameter of the document it stands for.
+type Back = ((NodeId, String), (NodeId, String));
+
+/// What the documents translated for the show named inside Packs
+/// (`lsr_format::cooked`), by the command that carried each: a result the
+/// show reports is in the terms of the document it had then, which a later
+/// change to a Pack may have made different from today's.
+#[derive(Debug, Default)]
+struct Translated {
+    /// Oldest first: the command's number ([`Session::send`]) and the
+    /// parameters its document named inside Packs.
+    sent: Vec<(u64, Vec<Back>)>,
+}
+
+impl Translated {
+    /// A document went with command `at`; the show has carried out `done`
+    /// commands, and what it had before the last document it has is no
+    /// longer needed.
+    fn record(&mut self, at: u64, back: Vec<Back>, done: u64) {
+        let keep = self.sent.iter().rposition(|(n, _)| *n <= done);
+        self.sent.drain(..keep.unwrap_or(0));
+        self.sent.push((at, back));
+    }
+
+    /// What the document named that the show had when it had carried out
+    /// `commands` commands.
+    fn at(&self, commands: u64) -> &[Back] {
+        self.sent
+            .iter()
+            .rev()
+            .find(|(n, _)| *n <= commands)
+            .map_or(&[], |(_, back)| back)
+    }
+}
+
+/// The parameter of the document that `param` of `node` stands for.
+fn written_as<'a>(back: &'a [Back], node: NodeId, param: &str) -> Option<(NodeId, &'a str)> {
+    back.iter()
+        .find(|((n, p), _)| *n == node && p == param)
+        .map(|(_, (instance, promoted))| (*instance, promoted.as_str()))
+}
+
+/// The entry for `param` of `node`, if a promoted parameter drives it.
+fn back_of(flat: &Flat, node: NodeId, param: &str) -> Option<Back> {
+    let (instance, promoted) = flat.origin(node, param)?;
+    Some(((node, param.to_owned()), (instance, promoted.to_owned())))
+}
+
 /// One step of the canvas into a Pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Level {
@@ -243,6 +292,10 @@ pub struct Session {
     /// What the timeline last given to the show names that a Pack does
     /// not promote ([`Self::timeline_problems`]).
     unplayed: Vec<String>,
+    /// What the mappings and the timelines given to the show named inside
+    /// Packs.
+    mapped: Translated,
+    played: Translated,
     link: Link,
 }
 
@@ -278,6 +331,8 @@ impl Session {
             scope_serial: 0,
             expansion: 0,
             unplayed: Vec::new(),
+            mapped: Translated::default(),
+            played: Translated::default(),
             link: Link::Inline(Box::new(Show::new(engine))),
         }
     }
@@ -1091,24 +1146,67 @@ impl Session {
     /// inside that take its value (`lsr_format::cooked`). Give it again
     /// when [`Self::expansion`] moves.
     pub fn set_timeline(&mut self, doc: lsr_format::timeline::TimelineDoc, fresh: bool) {
+        use lsr_format::timeline::CueAction;
         self.unplayed.clear();
+        let mut back = Vec::new();
         let doc = match &self.doc.flat {
             Some(flat) => {
-                lsr_format::cooked::timeline(&doc, &self.doc.net, flat, &mut self.unplayed)
+                let doc =
+                    lsr_format::cooked::timeline(&doc, &self.doc.net, flat, &mut self.unplayed);
+                let tracks = doc.tracks.iter().map(|t| (t.node, t.param.as_str()));
+                let actions = doc.cues.iter().flat_map(|c| &c.actions);
+                let mut named: Vec<(NodeId, &str)> = tracks.collect();
+                for action in actions {
+                    match action {
+                        CueAction::Set { node, param, .. }
+                        | CueAction::Live { node, param, .. } => {
+                            named.push((*node, param));
+                        }
+                        CueAction::Launch { layers, .. } => {
+                            named.extend(layers.iter().map(|l| (*l, "target")));
+                        }
+                    }
+                }
+                back.extend(named.into_iter().filter_map(|(n, p)| back_of(flat, n, p)));
+                doc
             }
             None => doc,
         };
         let doc = Box::new(doc);
-        self.send(Command::Timeline { doc, fresh });
+        let at = self.send(Command::Timeline { doc, fresh });
+        let done = self.raw_report().commands;
+        self.played.record(at, back, done);
     }
 
-    /// Tracks and cue actions left out, and why: those the show could not
-    /// bind, and those on a parameter a Pack instance does not promote.
-    pub fn timeline_problems(&self) -> impl Iterator<Item = &str> {
-        self.unplayed
-            .iter()
-            .chain(&self.timeline_report().problems)
-            .map(String::as_str)
+    /// Tracks and cue actions left out, and why: those on a parameter a
+    /// Pack instance does not promote, and those the show could not bind.
+    /// The show names the parameters inside a Pack: they are given here as
+    /// the promoted parameter of the instance, once.
+    pub fn timeline_problems(&self) -> Vec<std::borrow::Cow<'_, str>> {
+        use std::borrow::Cow;
+        let mut out: Vec<Cow<'_, str>> = self.unplayed.iter().map(|p| p.as_str().into()).collect();
+        let back = self.played.at(self.show_report().commands);
+        for problem in &self.timeline_report().problems {
+            let mut text = Cow::Borrowed(problem.as_str());
+            for ((node, param), (instance, promoted)) in back {
+                let track = format!("track node {} `{param}`", node.0);
+                let action = format!(": node {}: ", node.0);
+                if let Some(rest) = problem.strip_prefix(&track) {
+                    text = format!("track node {} `{promoted}`{rest}", instance.0).into();
+                } else if problem.contains(&action) {
+                    text = problem
+                        .replace(&action, &format!(": node {}: ", instance.0))
+                        .into();
+                } else {
+                    continue;
+                }
+                break;
+            }
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        out
     }
 
     pub fn transport(&mut self, command: TransportCommand) {
@@ -1127,25 +1225,21 @@ impl Session {
         // has now belongs to the project before: its edits name that
         // project's nodes.
         let loaded = self.load_sent;
+        let played = &self.played;
+        // The show's cue set the parameters inside a Pack that a promoted
+        // one drives: the document sets the promoted one, once. By the
+        // timeline the show had when the cue fired.
         let edits = |e| match e {
             Event::CueEdit {
                 commands,
                 label,
                 edits,
-            } => (commands >= loaded).then_some((label, edits)),
-        };
-        let mut fired: Vec<(String, Vec<Edit>)> = match &mut self.link {
-            Link::Inline(show) => show.take_events().filter_map(edits).collect(),
-            Link::Thread(remote) => remote.take_events().filter_map(edits).collect(),
-        };
-        // The show's cue set the parameters inside a Pack that a promoted
-        // one drives: the document sets the promoted one, once.
-        if let Some(flat) = &self.doc.flat {
-            for (_, edits) in &mut fired {
+            } => (commands >= loaded).then(|| {
+                let back = played.at(commands);
                 let mut written: Vec<Edit> = Vec::with_capacity(edits.len());
-                for mut edit in edits.drain(..) {
+                for mut edit in edits {
                     if let Edit::SetParam { node, param, .. } = &mut edit
-                        && let Some((instance, promoted)) = flat.origin(*node, param)
+                        && let Some((instance, promoted)) = written_as(back, *node, param)
                     {
                         *node = instance;
                         *param = promoted.to_owned();
@@ -1154,10 +1248,13 @@ impl Session {
                         written.push(edit);
                     }
                 }
-                *edits = written;
-            }
+                (label, written)
+            }),
+        };
+        match &mut self.link {
+            Link::Inline(show) => show.take_events().filter_map(edits).collect(),
+            Link::Thread(remote) => remote.take_events().filter_map(edits).collect(),
         }
-        fired
     }
 
     /// Tells the running Stage something; it happens at the next frame.
@@ -1227,12 +1324,21 @@ impl Session {
     /// (`lsr_format::cooked`). Give them again when [`Self::expansion`]
     /// moves.
     pub fn control(&mut self, mut command: ControlCommand) {
-        if let ControlCommand::Mappings { doc, .. } = &mut command
-            && let Some(flat) = &self.doc.flat
-        {
-            **doc = lsr_format::cooked::mappings(doc, flat);
+        let mut back = None;
+        if let ControlCommand::Mappings { doc, .. } = &mut command {
+            let named = back.insert(Vec::new());
+            if let Some(flat) = &self.doc.flat {
+                **doc = lsr_format::cooked::mappings(doc, flat);
+                let targets = doc.mappings.iter().map(|m| &m.target);
+                named.extend(targets.filter_map(|t| back_of(flat, t.node, &t.param)));
+                named.dedup();
+            }
         }
-        self.send(Command::Control(command));
+        let at = self.send(Command::Control(command));
+        if let Some(back) = back {
+            let done = self.raw_report().commands;
+            self.mapped.record(at, back, done);
+        }
     }
 
     /// The mappings' running half as of the last frame.
@@ -1245,14 +1351,17 @@ impl Session {
     /// parameter inside a Pack): nothing while the show's report is still
     /// about the project before.
     pub fn control_written(&self) -> Vec<(lsr_format::mappings::Target, f64)> {
-        let written = &self.show_report().control.written;
-        let Some(flat) = &self.doc.flat else {
+        let report = self.show_report();
+        let written = &report.control.written;
+        // By the mappings the show had when it made the report.
+        let back = self.mapped.at(report.commands);
+        if back.is_empty() {
             return written.clone();
-        };
+        }
         let mut out = Vec::with_capacity(written.len());
         for (target, value) in written {
             let mut target = target.clone();
-            if let Some((instance, promoted)) = flat.origin(target.node, &target.param) {
+            if let Some((instance, promoted)) = written_as(back, target.node, &target.param) {
                 target.node = instance;
                 target.param = promoted.to_owned();
             }

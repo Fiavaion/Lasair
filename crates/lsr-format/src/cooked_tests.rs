@@ -54,14 +54,14 @@ pos = [440.0, 0.0]
 inputs.in = { node = 1, output = "out" }
 "#;
 
-/// A layer and a clock in a Pack: `target` is promoted, the clock's
-/// channels are the Pack's SIG output.
+/// A layer and a clock in a Pack: the layer's `target` is promoted as
+/// `clip`, the clock's channels are the Pack's SIG output.
 const DECK: &str = r#"format = 1
 name = "deck"
 version = "1.0.0"
 
 [[param]]
-name = "target"
+name = "clip"
 default = -1
 to = [{ node = 0, param = "target" }]
 
@@ -152,8 +152,10 @@ fn a_mapping_on_a_promoted_parameter_drives_what_it_feeds() {
             mapping(1, 0, "size"),
             mapping(2, 2, "size"),
             mapping(3, 0, "nope"),
+            // A second control on the same promoted parameter.
+            mapping(4, 0, "size"),
         ],
-        next_id: 4,
+        next_id: 5,
         ..Mappings::default()
     };
     let cooked = cooked::mappings(&maps, &flat);
@@ -170,11 +172,13 @@ fn a_mapping_on_a_promoted_parameter_drives_what_it_feeds() {
             (2, NodeId(2), "size"),
             // Not promoted: left as written, and drives nothing.
             (3, NodeId(0), "nope"),
+            (4, inside(&flat, "glow1__blur1"), "size"),
+            (4, inside(&flat, "glow1__blur2"), "size"),
         ]
     );
     assert_eq!(cooked.mappings[0].source, maps.mappings[0].source);
     assert_eq!(cooked.mappings[1].output, [0.0, 64.0]);
-    assert_eq!((cooked.next_id, &cooked.osc), (4, &maps.osc));
+    assert_eq!((cooked.next_id, &cooked.osc), (5, &maps.osc));
     // And back: the inner parameter belongs to the promoted one.
     assert_eq!(
         flat.origin(inside(&flat, "glow1__blur2"), "size"),
@@ -292,7 +296,7 @@ fn a_timeline_on_promoted_parameters_plays_on_what_they_feed() {
         [
             "track node 0 `nope`: glow1 (a Pack) has no promoted parameter `nope`",
             "cue 7 \"Drop\": node 1: deck1 (a Pack) has no promoted parameter `opacity`",
-            "cue 7 \"Drop\": node 0: glow1 (a Pack) has no promoted parameter `target`",
+            "cue 7 \"Drop\": node 0: glow1 (a Pack) promotes no layer's `target`",
         ]
     );
     // The document as written is not touched, and one without Packs in

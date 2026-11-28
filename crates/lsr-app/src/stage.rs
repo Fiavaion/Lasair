@@ -1230,7 +1230,7 @@ pub(crate) mod tests {
         );
         e.transport(crate::show::TransportCommand::Toggle);
         step(&mut panel, &mut e, 0.2);
-        assert_eq!(e.timeline_problems().count(), 0);
+        assert!(e.timeline_problems().is_empty());
         let fired = e.take_cue_edits();
         assert_eq!(
             fired,

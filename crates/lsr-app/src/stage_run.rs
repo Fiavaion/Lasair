@@ -11,7 +11,8 @@
 //! layers are found there as the tab finds them in the network as written
 //! (`lsr_stage::Stage::read` looks through a Pack between a layer and its
 //! mixer either way), and are nodes of the project's own network, so both
-//! sides name them alike. A deck inside a Pack is not the Stage's.
+//! sides name them alike. A deck inside a Pack is not the Stage's
+//! (`Stage::deck`).
 
 use lsr_core::graph::NodeId;
 use lsr_gpu::engine::Engine;
@@ -184,14 +185,7 @@ impl StageRun {
                     }
                     there
                 });
-                let mut stage = Stage::read(engine.network(), engine.registry());
-                // The tab reads the network as written, where a deck
-                // inside a Pack is not seen: one marked as the Stage's
-                // deck there must not take the place of the deck shown.
-                for deck in &mut stage.decks {
-                    deck.stage &= !lsr_core::pack::is_inner(deck.mixer);
-                }
-                (rev, stage)
+                (rev, Stage::read(engine.network(), engine.registry()))
             }
         };
         follow_live(engine, &mut model.1);

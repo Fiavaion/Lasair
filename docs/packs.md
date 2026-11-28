@@ -230,9 +230,12 @@ user's view; this is how it works.
   instance. A cue's `launch` on an instance that promotes a layer's `target` launches on that
   layer, and `op('instance')` in a cue's condition reads the Pack's first SIG output. A track
   or action on a parameter the Pack does not promote is listed with the timeline's problems.
+  Changing what a promoted parameter drives (or renaming an instance) while the timeline
+  plays gives the show the timeline again, as an edit of the timeline does.
 - **Stage.** A Pack can be a clip, and can sit between a layer and its Mixer as an effect:
   the deck finds the layer through it (`lsr_stage`), in the network as written and in the
-  one that cooks.
+  one that cooks. The Pack must use the input the layer is wired to: if nothing inside leads
+  from it to the Pack's output, the tab shows the layer and a launch on it does nothing.
 
 Not yet: Unlock for a Pack nested inside another, Make Pack inside a Pack, an error badge on a
 Pack nested inside the one being looked at, a deck or a layer inside a Pack shown in the Stage

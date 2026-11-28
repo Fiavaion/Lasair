@@ -915,6 +915,12 @@ mod tests {
         osc(&mut c, &mut e, &maps, "/amount", 0.6);
         assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.6)));
         assert_eq!(e.live_value(v, "amount"), Some(&json!(0.6)));
+        // What the show reports is read by the mappings it had: still the
+        // instance's, although the document has changed since.
+        e.edit("Delete", [Edit::RemoveNode { id: v }]).unwrap();
+        let written = e.control_written();
+        assert!(!written.is_empty());
+        assert!(written.iter().all(|(t, _)| t.node == v), "{written:?}");
     }
 
     /// The whole way round: a learn armed here is collected here as a

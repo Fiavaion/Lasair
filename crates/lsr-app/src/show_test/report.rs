@@ -577,8 +577,8 @@ impl Outcome {
         }
         let _ = writeln!(
             s,
-            "\nEvery frame is in frames.csv (seconds into the run, phase, gap, cook, whole \
-             frame, frames dropped)."
+            "\nEvery frame is in frames.csv: when it started, the gap before it, where its \
+             time went, and the frames dropped."
         );
         s
     }

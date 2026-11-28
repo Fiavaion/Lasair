@@ -26,30 +26,35 @@ pub fn wait_for_picture(surface: &wgpu::Surface<'_>) -> bool {
     };
     let layer = hal.render_layer().lock().clone();
     drop(hal);
-    // As wgpu does before it acquires: the window of the view this layer
-    // is in, and whether any of it can be seen.
-    let mut above: Option<Retained<CALayer>> = Some(Retained::into_super(layer.clone()));
-    while let Some(at) = above {
-        if let Some(view) = at.delegate() {
-            const VISIBLE: usize = 1 << 1;
-            // SAFETY: the delegate of a view's layer is the view, which
-            // answers `window`; a window answers `occlusionState`. Nil is
-            // answered with nil and zero.
-            let window: Option<Retained<objc2::runtime::NSObject>> =
-                unsafe { objc2::msg_send![&*view, window] };
-            let seen: usize = match &window {
-                Some(window) => unsafe { objc2::msg_send![&**window, occlusionState] },
-                None => 0,
-            };
-            if seen & VISIBLE == 0 {
-                return false;
+    // The show's thread has no pool of its own: what the calls below
+    // leave to be released later, the drawable above all, is released
+    // when this one is emptied.
+    autoreleasepool(|_| {
+        // As wgpu does before it acquires: the window of the view this
+        // layer is in, and whether any of it can be seen.
+        let mut above: Option<Retained<CALayer>> = Some(Retained::into_super(layer.clone()));
+        while let Some(at) = above {
+            if let Some(view) = at.delegate() {
+                const VISIBLE: usize = 1 << 1;
+                // SAFETY: the delegate of a view's layer is the view,
+                // which answers `window`; a window answers
+                // `occlusionState`.
+                let window: Option<Retained<objc2::runtime::NSObject>> =
+                    unsafe { objc2::msg_send![&*view, window] };
+                let seen: usize = match &window {
+                    Some(window) => unsafe { objc2::msg_send![&**window, occlusionState] },
+                    None => 0,
+                };
+                if seen & VISIBLE == 0 {
+                    return false;
+                }
+                break;
             }
-            break;
+            above = at.superlayer();
         }
-        above = at.superlayer();
-    }
-    // The drawable goes back to the layer when the pool is emptied.
-    autoreleasepool(|_| layer.nextDrawable().is_some())
+        // Taken and given back: the layer has one free when this returns.
+        layer.nextDrawable().is_some()
+    })
 }
 
 /// See the macOS version: nothing is waited for here.

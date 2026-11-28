@@ -199,15 +199,22 @@ Three more things belong to the same cure:
   now that they are sleeps: a thread that wakes is run at once.
 
 What it costs: the show waits for the editor's turn, about a tenth of a millisecond in most
-frames and 4 ms at most (`turn_ms` in the show test's `frames.csv`). When an output window
-opens or is resized, the show waits for the editor to let go and then configures; when the
-editor's window is resized, the show's next frame waits for that configure. A section is a
-lock taken and released twice, with nothing allocated.
+frames (`turn_ms` in the show test's `frames.csv`). Each wait is 4 ms at most, and a frame
+waits once at its start and once after each output window's display wait. When an output
+window opens or is resized, the show waits for the editor to let go (100 ms at most) and then
+configures; when the editor's window is resized, the show's next frame waits for that
+configure. A section is a lock taken and released twice, with nothing allocated.
+
+The editor's first section is longer than its work on the device: it starts when the app's
+frame ends, and egui lays out its shapes (no work on the device) before eframe uploads them.
+The show's patience covers that. While the editor's window is covered whole, eframe gets no
+picture and does not draw, so the editor stays in its first section until the handler returns.
 
 What it does not cover: a configure eframe does while it paints (a surface it finds out of
 date, which Metal does not report); the few calls eframe makes between its wait for the
-display and its first draw; a thread that works on the device outside a section (the workers
-that compile shaders). Those can meet the other thread as before, so the show keeps its retry
+display and its first draw; the submit that ends an editor frame whose wait for the display
+failed (a timeout, a lost surface); a thread that works on the device outside a section (the
+workers that compile shaders). Those can meet the other thread as before, so the show keeps its retry
 and the read-backs keep their one-second recovery (`lsr_gpu::MAP_LOST`). And nothing here
 helps when another program takes the GPU itself: the display then answers late, for as long
 as that lasts.

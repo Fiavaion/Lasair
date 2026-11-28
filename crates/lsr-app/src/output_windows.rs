@@ -16,6 +16,7 @@
 //! A window is dropped on the main thread, after the show has dropped its
 //! surface: the surface holds the window.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -265,13 +266,20 @@ const TURN: Duration = Duration::from_millis(5);
 pub fn frame(ctx: &egui::Context) -> gate::ThenPaints {
     let then_paints = gate::frame(TURN);
     // The first thing in the frame, so that all eframe draws comes after
-    // it. One point wide: what covers no pixel is not called.
-    let mark = egui::Rect::from_min_size(ctx.viewport_rect().min, egui::Vec2::splat(1.0));
+    // it. A pixel wide at least, at any zoom: what covers no pixel is not
+    // called.
+    let side = (1.0 / ctx.pixels_per_point()).max(1.0);
+    let mark = egui::Rect::from_min_size(ctx.viewport_rect().min, egui::Vec2::splat(side));
     ctx.layer_painter(egui::LayerId::background()).add(
         eframe::egui_wgpu::Callback::new_paint_callback(mark, Painting),
     );
     then_paints
 }
+
+/// The editor's window is covered whole, as the system last said. eframe
+/// then gets no picture to draw into and does not wait for one: it ends
+/// the frame by submitting what it uploaded, without drawing.
+static COVERED: AtomicBool = AtomicBool::new(false);
 
 /// Draws nothing. eframe calls it at the two points of its painting the
 /// gate needs to know: after the frame's uploads, before the wait for the
@@ -286,7 +294,11 @@ impl eframe::egui_wgpu::CallbackTrait for Painting {
         _encoder: &mut wgpu::CommandEncoder,
         _resources: &mut eframe::egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        gate::waits();
+        // A covered window has no wait and no drawing, so `paint` is not
+        // called: the section stays for the submit that ends the frame.
+        if !COVERED.load(Ordering::Relaxed) {
+            gate::waits();
+        }
         Vec::new()
     }
 
@@ -421,6 +433,16 @@ fn configures(resizing: &mut Option<WindowId>, id: WindowId, event: &WindowEvent
     if matches!(event, WindowEvent::RedrawRequested) {
         return false;
     }
+    // eframe may end the app at a close, and waits there for the show's
+    // thread to end: with the gate held, the show would wait for the
+    // gate, and the two for each other. A configure that fails at a
+    // close costs nothing.
+    if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+        if *resizing == Some(id) {
+            *resizing = None;
+        }
+        return false;
+    }
     let goes_on = matches!(event, WindowEvent::Resized(_))
         || (cfg!(target_os = "macos") && matches!(event, WindowEvent::Moved(_)));
     let ends = !goes_on && *resizing == Some(id);
@@ -516,6 +538,9 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if !self.output_event(id, &event) {
+            if let WindowEvent::Occluded(covered) = &event {
+                COVERED.store(*covered, Ordering::Relaxed);
+            }
             if configures(&mut self.resizing, id, &event) {
                 gate::configures(PATIENCE);
             }
@@ -623,6 +648,11 @@ mod tests {
             assert!(configures(1, &other), "the resize ends: configured again");
         }
         assert!(!configures(1, &other), "and only once");
+        // A close during a resize: the gate is not taken, and the resize
+        // is over.
+        assert!(configures(1, &resized));
+        assert!(!configures(1, &WindowEvent::CloseRequested));
+        assert!(!configures(1, &other));
     }
 
     #[test]

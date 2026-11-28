@@ -431,8 +431,8 @@ impl Outcome {
                  time to make its surface fit. \"Draw\" is the \
                  windows' pictures (their commands and the submit), \"Hand-over\" is giving \
                  them to the windows. \"Editor\" is waiting for the editor's window: for \
-                 the turn on the GPU, which the two share, or while its picture gets a new \
-                 size. \"Rest\" is the report, \
+                 the turn on the GPU, which the two share, or while a window's picture gets \
+                 a new size. \"Rest\" is the report, \
                  the editor's pictures and the recording. \"Pause\" is the time from that \
                  frame's end to the next one's start.\n"
             );

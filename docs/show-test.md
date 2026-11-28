@@ -152,7 +152,7 @@ t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,draw_ms,pres
 | `acquire_rest_ms` | The same wait for the other output windows together. |
 | `draw_ms` | Drawing the windows' pictures: their commands and the submit. |
 | `present_ms` | Handing the pictures over to the windows. |
-| `turn_ms` | Waiting for the editor's window. The show and the editor take turns on the GPU, so the show waits while the editor draws its own picture: a tenth of a millisecond in most frames, at most 4 ms. While the editor's window is resized it waits until the window has its new size. Not part of the other columns. |
+| `turn_ms` | Waiting for the editor's window. The show and the editor take turns on the GPU, so the show waits while the editor draws its own picture: a tenth of a millisecond in most frames, and at most 4 ms each time (once at the frame's start, once after each output window's wait). While the editor's window is resized it waits until the window has its new size, and before an output window gets a new size it waits for the editor, 100 ms at most. Not part of the other columns. |
 | `frame_ms` | The whole frame. What the parts leave is the report, the editor's pictures and the recording. |
 | `dropped` | Frames dropped in this row's gap. |
 

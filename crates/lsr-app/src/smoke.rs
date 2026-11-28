@@ -203,7 +203,8 @@ impl Smoke {
             let repaint = ctx.clone();
             ctx.request_screenshot(move |image| {
                 *slot.lock().expect("screenshot slot") = Some(image);
-                repaint.request_repaint();
+                // Called on whichever thread the read-back comes home on.
+                crate::wake::editor(&repaint);
             });
         }
 

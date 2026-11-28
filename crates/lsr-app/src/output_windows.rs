@@ -241,7 +241,7 @@ pub struct WindowHost<'a> {
     /// The [`Hub::version`] the windows were last made to match; `None`
     /// to look again whatever it is.
     seen: Option<u64>,
-    /// The window of eframe's that is being resized ([`Self::configures`]).
+    /// The window of eframe's that is being resized ([`configures`]).
     resizing: Option<WindowId>,
 }
 
@@ -259,31 +259,6 @@ impl<'a> WindowHost<'a> {
             seen: None,
             resizing: None,
         }
-    }
-
-    /// Whether eframe answers `event`, of a window of its own, by
-    /// configuring the window's surface. As eframe 0.37 does
-    /// (`wgpu_integration.rs`, `on_window_event`): at every resize, and
-    /// at the first event of another kind after one, which ends the live
-    /// resize (on macOS a move belongs to it). The show then holds its
-    /// frames back for the configure, which would fail if the show
-    /// submitted meanwhile (`lsr_gpu::gate`). Should eframe come to
-    /// configure at another moment, that configure can fail as all of
-    /// them could before.
-    fn configures(&mut self, id: WindowId, event: &WindowEvent) -> bool {
-        let goes_on = matches!(event, WindowEvent::Resized(_))
-            || (cfg!(target_os = "macos") && matches!(event, WindowEvent::Moved(_)));
-        let ends = !goes_on && self.resizing == Some(id);
-        if ends {
-            self.resizing = None;
-        }
-        // No size: minimised, nothing to configure.
-        let resized =
-            matches!(event, WindowEvent::Resized(size) if size.width > 0 && size.height > 0);
-        if resized {
-            self.resizing = Some(id);
-        }
-        ends || resized
     }
 
     /// Makes the windows match what the editor wants.
@@ -381,6 +356,37 @@ impl<'a> WindowHost<'a> {
     }
 }
 
+/// Whether eframe answers `event`, of a window of its own, by
+/// configuring the window's surface. As eframe 0.37 does
+/// (`wgpu_integration.rs`, `on_window_event`): at every resize, and
+/// at the first event of another kind after one, which ends the live
+/// resize (on macOS a move belongs to it). A redraw is not such an
+/// event: eframe paints it without looking at the resize (`run.rs`,
+/// `window_event`). The show then holds its
+/// frames back for the configure, which would fail if the show
+/// submitted meanwhile (`lsr_gpu::gate`). Should eframe come to
+/// configure at another moment, that configure can fail as all of
+/// them could before.
+fn configures(resizing: &mut Option<WindowId>, id: WindowId, event: &WindowEvent) -> bool {
+    if matches!(event, WindowEvent::RedrawRequested) {
+        return false;
+    }
+    let goes_on = matches!(event, WindowEvent::Resized(_))
+        || (cfg!(target_os = "macos") && matches!(event, WindowEvent::Moved(_)));
+    let ends = !goes_on && *resizing == Some(id);
+    if ends {
+        *resizing = None;
+    }
+    // eframe goes by the window's size now, not the event's, and
+    // configures nothing for a window without one (minimised). The
+    // gate is taken all the same: for nothing then, and not for long.
+    let resized = matches!(event, WindowEvent::Resized(_));
+    if resized {
+        *resizing = Some(id);
+    }
+    ends || resized
+}
+
 /// The size in pixels of the display under `window`.
 fn display_px(window: &Window) -> Option<[u32; 2]> {
     let size = window.current_monitor()?.size();
@@ -460,7 +466,7 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if !self.output_event(id, &event) {
-            if self.configures(id, &event) {
+            if configures(&mut self.resizing, id, &event) {
                 gate::configures(PATIENCE);
             }
             self.eframe.window_event(event_loop, id, event);
@@ -538,6 +544,32 @@ mod tests {
         hub.want(&[]);
         assert_eq!(hub.lock().version, version + 2);
         assert!(hub.lock().wanted.is_empty());
+    }
+
+    /// eframe configures its window's surface at a resize and at the
+    /// first other event after one; a redraw in between is neither.
+    #[test]
+    fn the_events_eframe_configures_at_are_told_apart() {
+        use winit::dpi::{PhysicalPosition, PhysicalSize};
+        let mut resizing = None;
+        let mut configures =
+            |id: u64, event: &WindowEvent| configures(&mut resizing, WindowId::from(id), event);
+        let resized = WindowEvent::Resized(PhysicalSize::new(800, 600));
+        let moved = WindowEvent::Moved(PhysicalPosition::new(4, 4));
+        let other = WindowEvent::Focused(true);
+        assert!(!configures(1, &other), "no resize is going on");
+        assert!(configures(1, &resized));
+        assert!(!configures(1, &WindowEvent::RedrawRequested));
+        assert!(configures(1, &resized));
+        assert!(!configures(1, &WindowEvent::RedrawRequested));
+        // Another window's events do not end it.
+        assert!(!configures(2, &other));
+        // On macOS a move belongs to the resize.
+        assert_eq!(configures(1, &moved), !cfg!(target_os = "macos"));
+        if cfg!(target_os = "macos") {
+            assert!(configures(1, &other), "the resize ends: configured again");
+        }
+        assert!(!configures(1, &other), "and only once");
     }
 
     #[test]

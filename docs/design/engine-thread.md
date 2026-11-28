@@ -138,6 +138,40 @@ becomes a plain window with its own GPU surface, presented by the show thread.
 - A side effect worth having: each surface can pick its own format, which removes the reason
   outputs are 8-bit today (`outputs.rs` header; FR-S6 asks for 10-bit and HDR where supported).
 
+### Surfaces: configures and submits take turns (PRD A94, 28 November 2026)
+
+Both threads draw on one GPU device. wgpu 30 makes a surface configure wait until the device
+has finished everything submitted, and fails it ("Failed to wait for GPU to come idle before
+reconfiguring the Surface") if another thread submitted during that wait. It then also drops
+the `map_async` callbacks it had collected, so a read-back waiting for one waits for ever.
+Seen in the show test: an output window stayed blank for seconds after it opened, and the
+Pixel Map's DMX froze.
+
+So the two threads take turns at a gate (`lsr_gpu::gate`):
+
+- A thread that submits is in a **section** for as long as it may submit. Sections do not
+  wait for each other.
+- A thread that configures a surface takes the gate **alone**: it waits until no other thread
+  is in a section, and no section starts until it is done.
+
+| Who | Section | Alone |
+|---|---|---|
+| The show | Every frame, from its start to its end | When it configures an output window's surface (a new window, a resize, a display with another rate). It sets its own section aside meanwhile. If the editor does not finish painting within 100 ms it tries again half a second later |
+| The editor | From the end of the app's frame until eframe's handler returns (eframe paints and submits there), and around the viewer's own submit | From the window event eframe answers by configuring its surface (a resize, and the first other event after one) until the app's frame starts |
+
+What it costs: when an output window opens or is resized, the show waits for the editor to
+finish the frame it is painting (one or two refreshes) and then configures; when the editor's
+window is resized, the show's next frame waits for that configure. A section itself is a lock
+taken and released twice a frame, with nothing allocated.
+
+What it does not cover: a configure eframe does while it paints (a surface it finds out of
+date, which Metal does not report), and a thread that submits outside a section (none in a
+live show). Those can fail a configure as before, so the show keeps its retry and the
+read-backs keep their one-second recovery (`lsr_gpu::MAP_LOST`).
+
+Measured on the M5 Pro over five 12-second runs of the test set: failed configures in three
+runs (10 in all) before, in none after.
+
 ### Pacing
 
 The show thread needs its own beat. With outputs open, one of them paces the loop by vsync

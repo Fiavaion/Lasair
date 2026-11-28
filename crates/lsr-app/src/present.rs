@@ -475,10 +475,14 @@ impl Out {
             mode,
             cooked,
         } = shown;
-        if !self.configure(device, mode) || !(cooked || self.stale) {
+        // Timed with the wait for the picture: a configure can wait for
+        // the editor (`lsr_gpu::gate`), and that time is the window's.
+        let began = Instant::now();
+        let fits = self.configure(device, mode);
+        if !fits || !(cooked || self.stale) {
+            spent.acquire = ms(began, Instant::now());
             return false;
         }
-        let began = Instant::now();
         let acquired = self.surface.get_current_texture();
         let drawing = Instant::now();
         spent.acquire = ms(began, drawing);

@@ -96,7 +96,7 @@ pub struct Frames {
     pub cook: Spread,
     pub dropped: u64,
     /// Frames that came late: after a gap of more than one and a half
-    /// times the median gap. Those that dropped frames are among them.
+    /// times the median gap, or one that dropped frames.
     pub late: u64,
     /// Gaps with dropped frames.
     pub gaps: u64,
@@ -140,10 +140,10 @@ impl Frames {
         let before = std::iter::once(None).chain(rows.iter().map(Some));
         let judged = rows.iter().chain(&open).zip(before);
         for (r, slow) in judged.filter(|(r, _)| r.at >= warmup) {
-            if f64::from(r.gap_ms) > late_over {
+            let n = dropped(r.gap_ms);
+            if n > 0 || f64::from(r.gap_ms) > late_over {
                 out.late += 1;
             }
-            let n = dropped(r.gap_ms);
             if n == 0 {
                 continue;
             }
@@ -424,9 +424,11 @@ impl Outcome {
                 "A gap is the frame it began with and the pause after it. The columns from \
                  \"Frame\" to \"Rest\" are that frame, in milliseconds: all of it, then its \
                  parts. \"Before\" is what comes before the cook (commands, controls, the \
-                 timeline, the Stage). The two waits are for a picture to draw into, for the \
-                 first output window and for the others; in step with a display, that wait \
-                 lasts until the display has taken the picture before. \"Draw\" is the \
+                 timeline, the Stage, and waiting while the editor's window is resized). The \
+                 two waits are for a picture to draw into, for the first output window and \
+                 for the others; in step with a display, that wait lasts until the display \
+                 has taken the picture before, and for a new or resized window it has the \
+                 time to make its surface fit. \"Draw\" is the \
                  windows' pictures (their commands and the submit), \"Hand-over\" is giving \
                  them to the windows. \"Rest\" is the report, \
                  the editor's pictures and the recording. \"Pause\" is the time from that \
@@ -444,7 +446,7 @@ impl Outcome {
                     |(step, ago)| format!("`{step}`, {ago:.2} s before"),
                 );
                 let slow = d.slow.map_or_else(
-                    || "| | | | | | | | | ".to_owned(),
+                    || "| | | | | | | | ".to_owned(),
                     |Slow { frame_ms, parts }| {
                         format!(
                             "{:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1}",

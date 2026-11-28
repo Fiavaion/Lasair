@@ -15,12 +15,15 @@ use crate::frame_stats::RATE;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Parts {
     /// From the frame's start to the cook: the editor's commands, the
-    /// controls, the timeline and the Stage.
+    /// controls, the timeline and the Stage. At the very start the show
+    /// waits here while the editor's window gets a surface of a new size
+    /// (`lsr_gpu::gate`).
     pub before_ms: f32,
     /// The engine's cook: the graph's evaluation and its GPU commands.
     pub cook_ms: f32,
     /// Waiting for a picture to draw into, for the first output window:
     /// in step with its display, this is the wait that paces the show.
+    /// With it, making the surface fit a new or resized window.
     pub acquire_first_ms: f32,
     /// The same wait for the other output windows together.
     pub acquire_rest_ms: f32,

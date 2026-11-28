@@ -191,6 +191,8 @@ pub struct Submitting {
 impl Drop for Submitting {
     fn drop(&mut self) {
         if self.took {
+            // What was asked for inside it has been dropped first.
+            debug_assert_eq!(HELD.get(), Held::Section);
             self.gate.leave();
         }
     }
@@ -210,6 +212,7 @@ pub struct Configuring {
 impl Drop for Configuring {
     fn drop(&mut self) {
         if self.took {
+            debug_assert_eq!(HELD.get(), Held::Alone);
             self.gate.leave();
             if self.resume {
                 self.gate.enter_section();
@@ -239,6 +242,7 @@ pub fn configuring(patience: Duration) -> Option<Configuring> {
 /// gate is held across the calls.
 pub mod editor {
     use super::{GATE, HELD, Held};
+    use std::marker::PhantomData;
     use std::time::Duration;
 
     /// Before eframe is handed an event it answers by configuring a
@@ -259,13 +263,13 @@ pub mod editor {
     /// submits next, until [`done`].
     pub fn frame() -> ThenPaints {
         GATE.leave();
-        ThenPaints(())
+        ThenPaints(PhantomData)
     }
 
-    /// See [`frame`].
+    /// See [`frame`]. Tied to its thread.
     #[derive(Debug)]
     #[must_use = "the painting's section starts when this is dropped"]
-    pub struct ThenPaints(());
+    pub struct ThenPaints(PhantomData<*const ()>);
 
     impl Drop for ThenPaints {
         fn drop(&mut self) {
@@ -344,6 +348,31 @@ mod tests {
         );
         drop(section);
         assert!(gate.configuring(SHORT).is_some());
+    }
+
+    /// While a thread waits to configure no section starts; when it gives
+    /// up, the sections that waited for it do.
+    #[test]
+    fn a_section_that_waited_for_a_configure_starts_when_it_gives_up() {
+        let gate = gate();
+        let section = gate.submitting();
+        let patience = SHORT * 4;
+        let configure = std::thread::spawn(move || gate.configuring(patience).is_none());
+        // Let it start waiting, then ask for a section beside it.
+        std::thread::sleep(SHORT);
+        let (started, has_started) = mpsc::channel();
+        let asked = Instant::now();
+        let other = std::thread::spawn(move || {
+            let _section = gate.submitting();
+            started.send(asked.elapsed()).unwrap();
+        });
+        let waited = has_started
+            .recv_timeout(LONG)
+            .expect("the section never started");
+        assert!(waited >= SHORT, "it waited for the configure: {waited:?}");
+        assert!(configure.join().unwrap(), "the first section never ended");
+        other.join().unwrap();
+        drop(section);
     }
 
     #[test]

@@ -10,7 +10,9 @@ lasair show-test examples/test-set.lasair --out show-test-60min
 
 The test runs in the app, not headless. It opens the project as you would, with its output
 windows, and plays the script on the same show that runs your performances. Run it on an idle
-computer and leave the windows uncovered.
+computer and leave the windows uncovered. Other work on the computer shows in the result: a
+build, or a code editor that checks the code when a file is saved, drops frames for as long as
+it lasts.
 
 | Option | Meaning |
 |---|---|
@@ -127,8 +129,8 @@ arrives goes unnoticed as long as another one does.
 
 `show-test.md` has the verdict and every reason for a failure, the computer and GPU, the frame
 counts, and the mean, median, 99th percentile and worst of the gap and of the engine's cook. It
-counts the frames that came late (after a gap of more than one and a half times the median),
-whether or not they dropped frames. It lists the first 50 gaps that dropped frames, each with
+counts the frames that came late: after a gap of more than one and a half times the median,
+or one that dropped frames. It lists the first 50 gaps that dropped frames, each with
 where the time of the frame it began with went and the script step carried out last before
 it. It also has the steps carried out, the output windows with their picture counts, the DMX
 table and any node errors.
@@ -144,9 +146,9 @@ t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,draw_ms,pres
 | `t_s` | When the frame started, in seconds into the run. |
 | `phase` | `warmup` or `measured`. Frames in the warm-up drop nothing. |
 | `gap_ms` | The time since the frame before started. A long gap is the frame before and the pause after it, so look at the row above for where the time went. |
-| `before_ms` | From the frame's start to the cook: commands, controls, the timeline, the Stage. |
+| `before_ms` | From the frame's start to the cook: commands, controls, the timeline, the Stage. The show also waits here while the editor's window is resized. |
 | `cook_ms` | The engine's cook. |
-| `acquire_first_ms` | The wait for a picture to draw into, for the first output window. In step with a display, this wait lasts until the display has taken the picture before: it is what paces the show. |
+| `acquire_first_ms` | The wait for a picture to draw into, for the first output window. In step with a display, this wait lasts until the display has taken the picture before: it is what paces the show. For a new or resized window it includes making the surface fit. |
 | `acquire_rest_ms` | The same wait for the other output windows together. |
 | `draw_ms` | Drawing the windows' pictures: their commands and the submit. |
 | `present_ms` | Handing the pictures over to the windows. |

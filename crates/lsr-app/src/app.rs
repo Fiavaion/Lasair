@@ -320,7 +320,7 @@ impl LasairApp {
         let start = Instant::now();
         let engine = engine.map(|e| {
             let ctx = cc.egui_ctx.clone();
-            let mut e = e.on_thread(start, move || ctx.request_repaint());
+            let mut e = e.on_thread(start, move || crate::wake::editor(&ctx));
             // The output windows: the main thread makes their surfaces
             // from the editor's GPU and the show presents to them.
             if let Some(rs) = rs {
@@ -328,7 +328,7 @@ impl LasairApp {
                 shell.outputs.attach(
                     rs.instance.clone(),
                     rs.adapter.clone(),
-                    move || ctx.request_repaint(),
+                    move || crate::wake::editor(&ctx),
                     e.show_waker(),
                 );
                 e.set_outputs(shell.outputs.clone());
@@ -481,8 +481,8 @@ impl eframe::App for LasairApp {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         // eframe has configured what it was going to, and paints when this
-        // frame is over (`lsr_gpu::gate`, `output_windows.rs`).
-        let _then_paints = lsr_gpu::gate::editor::frame();
+        // frame is over (`lsr_gpu::gate`).
+        let _then_paints = crate::output_windows::frame(ui.ctx());
         let (now, animating) = (ui.input(|i| i.time), ui.ctx().requested_repaint_last_pass());
         self.frame_stats.tick(now, animating);
         // A show that died or is stuck no longer beats: the supervisor

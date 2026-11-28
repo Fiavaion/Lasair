@@ -50,6 +50,7 @@ mod textport;
 mod theme;
 mod timeline;
 mod viewer;
+mod wake;
 mod wires;
 
 use std::process::ExitCode;
@@ -187,6 +188,8 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+    // Other threads wake the editor through the event loop (`wake.rs`).
+    wake::install(event_loop.create_proxy());
     // eframe reports a window or GPU that would not start only to the log.
     let testing = show_test.is_some();
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

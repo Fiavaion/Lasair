@@ -138,39 +138,93 @@ becomes a plain window with its own GPU surface, presented by the show thread.
 - A side effect worth having: each surface can pick its own format, which removes the reason
   outputs are 8-bit today (`outputs.rs` header; FR-S6 asks for 10-bit and HDR where supported).
 
-### Surfaces: configures and submits take turns (PRD A94, 28 November 2026)
+### The GPU device: the two threads take turns (PRD A94 and A95, 28 November 2026)
 
-Both threads draw on one GPU device. wgpu 30 makes a surface configure wait until the device
-has finished everything submitted, and fails it ("Failed to wait for GPU to come idle before
-reconfiguring the Surface") if another thread submitted during that wait. It then also drops
-the `map_async` callbacks it had collected, so a read-back waiting for one waits for ever.
-Seen in the show test: an output window stayed blank for seconds after it opened, and the
-Pixel Map's DMX froze.
+Both threads draw on one GPU device, and two things go wrong when both are at it in the same
+moment. The show test found both.
 
-So the two threads take turns at a gate (`lsr_gpu::gate`):
+**A configure fails.** wgpu 30 makes a surface configure wait until the device has finished
+everything submitted, and fails it ("Failed to wait for GPU to come idle before reconfiguring
+the Surface") if another thread submitted during that wait. It then also drops the `map_async`
+callbacks it had collected, so a read-back waiting for one waits for ever. Seen as an output
+window that stayed blank for seconds after it opened, and a Pixel Map whose DMX froze.
 
-- A thread that submits is in a **section** for as long as it may submit. Sections do not
-  wait for each other.
+**A frame stalls.** wgpu keeps locks for the whole device: nearly every call takes one shared,
+and `Queue::present` takes it alone. A thread that finds such a lock taken gives its time
+slice away (`sched_yield`). On a computer with a free core that costs microseconds. When every
+core is busy at that instant, macOS runs the thread again one time slice later, 10 ms, whatever
+its priority. Two of those in a row are a dropped frame. egui's context lock behaves the same
+way.
+
+So the two threads take turns at a gate (`lsr_gpu::gate`), where waiting is sleeping until the
+other is done:
+
+- A thread that works on the device is in a **section**. Of the threads in sections one has
+  the **turn**. The other waits for it, up to its patience, and then goes ahead beside it, as
+  it would without a gate.
+- A thread that waits for its display **steps aside**: it leaves its section for the wait.
 - A thread that configures a surface takes the gate **alone**: it waits until no other thread
   is in a section, and no section starts until it is done.
 
-| Who | Section | Alone |
-|---|---|---|
-| The show | Every frame, from its start to its end | When it configures an output window's surface (a new window, a resize, a display with another rate). It sets its own section aside meanwhile. If the editor does not finish painting within 100 ms it tries again half a second later |
-| The editor | From the end of the app's frame until eframe's handler returns (eframe paints and submits there), and around the viewer's own submit | From the window event eframe answers by configuring its surface (a resize, and the first other event after one) until the app's frame starts |
+| Who | In a section | Aside | Alone | Patience for the turn |
+|---|---|---|---|---|
+| The show | Every frame: the cook, and drawing and presenting the output windows | While it waits for a window's display | When it configures an output window's surface (a new window, a resize, a display with another rate). If the editor does not let go within 100 ms it tries again half a second later | 4 ms |
+| The editor | From the end of the app's frame until eframe has uploaded it; and from eframe's first draw until its handler returns (it presents there) | While eframe waits for its display, between the two | From the window event eframe answers by configuring its surface (a resize, and the first other event after one) until the app's frame starts | 5 ms |
 
-What it costs: when an output window opens or is resized, the show waits for the editor to
-finish the frame it is painting (one or two refreshes) and then configures; when the editor's
-window is resized, the show's next frame waits for that configure. A section itself is a lock
-taken and released twice a frame, with nothing allocated.
+The patience keeps the two apart where it matters (PRD A78): a cook of 50 ms does not slow the
+editor to the show's rate, and an editor frame that is slow to upload does not hold the show.
+After its patience a thread works beside the other, and the faults above are possible again
+for that frame.
+
+eframe gives no hook between its uploads, its wait for the display and its drawing. The
+editor's frame therefore starts with a paint callback that draws nothing (`Painting` in
+`output_windows.rs`): eframe calls its `finish_prepare` after the uploads and its `paint` at
+the start of the drawing, and those two calls leave and enter the section.
+
+Three more things belong to the same cure:
+
+- **The display wait outside wgpu (macOS).** wgpu's acquire waits for the display and then
+  works on the device, in one call, so it can be neither wholly inside a section nor wholly
+  outside. The show waits for a free drawable itself (`lsr_interop::display::wait_for_picture`
+  takes the layer's next drawable and gives it back), then takes its turn and acquires, which
+  no longer waits. Windows has no such wait yet: there the show stays aside for the whole
+  acquire.
+- **Waking the editor through the event loop** (`wake.rs`). The show, the control listeners
+  and the media loader used to call `egui::Context::request_repaint`, which takes the
+  context's lock against the editor's own frame, and stalled the same way (the show between
+  two frames, an OSC message on its way in, and the editor itself). They now send the event
+  loop a message, and the main thread asks egui.
+- **The show's thread has the priority of the app's main thread** (the user-interactive class
+  on macOS). This did nothing while the waits were inside the libraries' locks, and matters
+  now that they are sleeps: a thread that wakes is run at once.
+
+What it costs: the show waits for the editor's turn, about a tenth of a millisecond in most
+frames and 4 ms at most (`turn_ms` in the show test's `frames.csv`). When an output window
+opens or is resized, the show waits for the editor to let go and then configures; when the
+editor's window is resized, the show's next frame waits for that configure. A section is a
+lock taken and released twice, with nothing allocated.
 
 What it does not cover: a configure eframe does while it paints (a surface it finds out of
-date, which Metal does not report), and a thread that submits outside a section (none in a
-live show). Those can fail a configure as before, so the show keeps its retry and the
-read-backs keep their one-second recovery (`lsr_gpu::MAP_LOST`).
+date, which Metal does not report); the few calls eframe makes between its wait for the
+display and its first draw; a thread that works on the device outside a section (the workers
+that compile shaders). Those can meet the other thread as before, so the show keeps its retry
+and the read-backs keep their one-second recovery (`lsr_gpu::MAP_LOST`). And nothing here
+helps when another program takes the GPU itself: the display then answers late, for as long
+as that lasts.
 
-Measured on the M5 Pro over five 12-second runs of the test set: failed configures in three
-runs (10 in all) before, in none after.
+Measured on the M5 Pro with the test set, the build before the turn (`3a50ee4`) and the one
+with it, run in turn. The gate alone, over five 12-second runs: failed configures in three runs
+(10 in all) before it, none after, and none in any run since.
+
+| | Before the turn | With it |
+|---|---|---|
+| 60 s beside 18 CPU-bound processes, three runs each: dropped frames | 15, 39, 33 | 0, 0, 0 |
+| late frames | 290, 328, 292 | 0, 2, 4 |
+| stalls over 5 ms in the draw and the hand-over | 242, 262, 236 | 0, 0, 0 |
+| 99th percentile of the gap between frames | 18.9, 22.0, 20.5 ms | 8.6, 8.5, 8.6 ms |
+| 130 s on the Mac as it was, three runs each: dropped, late | 1 and 1, 0 and 0, 0 and 2 | 0 and 0, 0 and 0, 0 and 2 |
+
+With the turn the show waited for the editor 0.07 ms a frame on average and 1 ms at most.
 
 ### Pacing
 

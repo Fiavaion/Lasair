@@ -145,10 +145,7 @@ impl Display {
                 ],
                 &picture.texture,
             );
-            // The editor's own submit, outside eframe's painting.
-            let submitting = lsr_gpu::gate::submitting();
             queue.submit([encoder.finish()]);
-            drop(submitting);
             self.rendered = Some((node, mode, ev));
         }
         picture

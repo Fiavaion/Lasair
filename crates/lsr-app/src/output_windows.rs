@@ -250,6 +250,56 @@ pub struct WindowHost<'a> {
 /// show's lasts one refresh of its display.
 const PATIENCE: Duration = Duration::from_millis(100);
 
+/// How long the editor's thread waits for its turn on the GPU device
+/// before it goes ahead beside the show (`lsr_gpu::gate`). The show has
+/// the turn for its cook, which lasts a millisecond or two in a show that
+/// keeps its rate; a cook that takes longer must not slow the editor
+/// down to the show's rate (PRD A78).
+const TURN: Duration = Duration::from_millis(5);
+
+/// Starts the editor's frame at the gate; the first call of
+/// `LasairApp::ui`. eframe has configured what it was going to. When the
+/// result is dropped, at the end of the app's frame, eframe paints: the
+/// editor's turn on the device, but for the wait for its display in the
+/// middle, which [`Painting`] marks.
+pub fn frame(ctx: &egui::Context) -> gate::ThenPaints {
+    let then_paints = gate::frame(TURN);
+    // The first thing in the frame, so that all eframe draws comes after
+    // it. One point wide: what covers no pixel is not called.
+    let mark = egui::Rect::from_min_size(ctx.viewport_rect().min, egui::Vec2::splat(1.0));
+    ctx.layer_painter(egui::LayerId::background()).add(
+        eframe::egui_wgpu::Callback::new_paint_callback(mark, Painting),
+    );
+    then_paints
+}
+
+/// Draws nothing. eframe calls it at the two points of its painting the
+/// gate needs to know: after the frame's uploads, before the wait for the
+/// display, and at the start of the drawing after that wait.
+struct Painting;
+
+impl eframe::egui_wgpu::CallbackTrait for Painting {
+    fn finish_prepare(
+        &self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _encoder: &mut wgpu::CommandEncoder,
+        _resources: &mut eframe::egui_wgpu::CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        gate::waits();
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _info: egui::PaintCallbackInfo,
+        _pass: &mut wgpu::RenderPass<'static>,
+        _resources: &eframe::egui_wgpu::CallbackResources,
+    ) {
+        gate::draws(TURN);
+    }
+}
+
 impl<'a> WindowHost<'a> {
     pub fn new(eframe: eframe::EframeWinitApplication<'a>, hub: OutputHub) -> Self {
         Self {
@@ -456,8 +506,8 @@ fn apply(event_loop: &ActiveEventLoop, open: &mut Open, spec: WindowSpec) {
 
 impl ApplicationHandler<UserEvent> for WindowHost<'_> {
     // eframe may run the app's frame and paint it in any of these. The
-    // app's frame ends in a section of the gate (`LasairApp::ui`), which
-    // lasts until eframe has painted: until its handler returns, here.
+    // painting is in sections of the gate ([`frame`]), the last of which
+    // ends when eframe has presented: when its handler returns, here.
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         self.eframe.resumed(event_loop);
@@ -480,6 +530,9 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        if crate::wake::taken(&event) {
+            return;
+        }
         self.eframe.user_event(event_loop, event);
         gate::done();
     }

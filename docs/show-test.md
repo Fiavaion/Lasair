@@ -138,7 +138,7 @@ table and any node errors.
 `frames.csv` has one row per show frame:
 
 ```
-t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,draw_ms,present_ms,frame_ms,dropped
+t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,draw_ms,present_ms,turn_ms,frame_ms,dropped
 ```
 
 | Column | Meaning |
@@ -146,12 +146,13 @@ t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,acquire_rest_ms,draw_ms,pres
 | `t_s` | When the frame started, in seconds into the run. |
 | `phase` | `warmup` or `measured`. Frames in the warm-up drop nothing. |
 | `gap_ms` | The time since the frame before started. A long gap is the frame before and the pause after it, so look at the row above for where the time went. |
-| `before_ms` | From the frame's start to the cook: commands, controls, the timeline, the Stage. The show also waits here while the editor's window is resized. |
+| `before_ms` | From the frame's start to the cook: commands, controls, the timeline, the Stage. |
 | `cook_ms` | The engine's cook. |
 | `acquire_first_ms` | The wait for a picture to draw into, for the first output window. In step with a display, this wait lasts until the display has taken the picture before: it is what paces the show. For a new or resized window it includes making the surface fit. |
 | `acquire_rest_ms` | The same wait for the other output windows together. |
 | `draw_ms` | Drawing the windows' pictures: their commands and the submit. |
 | `present_ms` | Handing the pictures over to the windows. |
+| `turn_ms` | Waiting for the editor's window. The show and the editor take turns on the GPU, so the show waits while the editor draws its own picture: a tenth of a millisecond in most frames, at most 4 ms. While the editor's window is resized it waits until the window has its new size. Not part of the other columns. |
 | `frame_ms` | The whole frame. What the parts leave is the report, the editor's pictures and the recording. |
 | `dropped` | Frames dropped in this row's gap. |
 

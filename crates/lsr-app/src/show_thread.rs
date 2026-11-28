@@ -90,6 +90,9 @@ impl Remote {
             .name("show".into())
             .spawn(move || {
                 if let Ok(show) = take.recv() {
+                    // The show must not be late for its display, whatever
+                    // else the computer runs.
+                    lsr_interop::display::draws_for_a_display();
                     let link = Link {
                         commands: command_rx,
                         events: event_tx,

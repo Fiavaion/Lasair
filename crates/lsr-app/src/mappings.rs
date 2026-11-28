@@ -98,7 +98,7 @@ impl Control {
                 if let Some(show) = &show {
                     show.unpark();
                 }
-                c.request_repaint();
+                crate::wake::editor(&c);
             }))));
         }
         let fresh = self.opened != Some(opened);

@@ -109,7 +109,7 @@ fn run_loader(dir: &Path, rx: &Receiver<ToLoader>, tx: &Sender<FromLoader>, ctx:
             if tx.send(FromLoader::Index(bin)).is_err() {
                 return;
             }
-            ctx.request_repaint();
+            crate::wake::editor(ctx);
         }
         match rx.recv_timeout(WATCH) {
             Ok(ToLoader::Thumb(hash, path)) => {
@@ -117,7 +117,7 @@ fn run_loader(dir: &Path, rx: &Receiver<ToLoader>, tx: &Sender<FromLoader>, ctx:
                 if tx.send(FromLoader::Thumb(hash, img)).is_err() {
                     return;
                 }
-                ctx.request_repaint();
+                crate::wake::editor(ctx);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,

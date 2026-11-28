@@ -424,21 +424,23 @@ impl Outcome {
                 "A gap is the frame it began with and the pause after it. The columns from \
                  \"Frame\" to \"Rest\" are that frame, in milliseconds: all of it, then its \
                  parts. \"Before\" is what comes before the cook (commands, controls, the \
-                 timeline, the Stage, and waiting while the editor's window is resized). The \
+                 timeline, the Stage). The \
                  two waits are for a picture to draw into, for the first output window and \
                  for the others; in step with a display, that wait lasts until the display \
                  has taken the picture before, and for a new or resized window it has the \
                  time to make its surface fit. \"Draw\" is the \
                  windows' pictures (their commands and the submit), \"Hand-over\" is giving \
-                 them to the windows. \"Rest\" is the report, \
+                 them to the windows. \"Editor\" is waiting for the editor's window: for \
+                 the turn on the GPU, which the two share, or while its picture gets a new \
+                 size. \"Rest\" is the report, \
                  the editor's pictures and the recording. \"Pause\" is the time from that \
                  frame's end to the next one's start.\n"
             );
             let _ = writeln!(
                 s,
                 "| At | Gap ms | Frames | Frame | Before | Cook | Wait, first | Wait, others | \
-                 Draw | Hand-over | Rest | Pause | Last script step before |\n\
-                 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+                 Draw | Hand-over | Editor | Rest | Pause | Last script step before |\n\
+                 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
             );
             for d in &fr.drops {
                 let after = d.after.as_ref().map_or_else(
@@ -446,10 +448,11 @@ impl Outcome {
                     |(step, ago)| format!("`{step}`, {ago:.2} s before"),
                 );
                 let slow = d.slow.map_or_else(
-                    || "| | | | | | | | ".to_owned(),
+                    || "| | | | | | | | | ".to_owned(),
                     |Slow { frame_ms, parts }| {
                         format!(
-                            "{:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1}",
+                            "{:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} \
+                             | {:.1}",
                             frame_ms,
                             parts.before_ms,
                             parts.cook_ms,
@@ -457,6 +460,7 @@ impl Outcome {
                             parts.acquire_rest_ms,
                             parts.draw_ms,
                             parts.present_ms,
+                            parts.turn_ms,
                             parts.rest_ms(frame_ms),
                             (d.gap_ms - frame_ms).max(0.0)
                         )
@@ -582,7 +586,7 @@ impl Outcome {
 
 /// The header of `frames.csv`.
 pub const CSV_HEADER: &str = "t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,\
-                              acquire_rest_ms,draw_ms,present_ms,frame_ms,dropped";
+                              acquire_rest_ms,draw_ms,present_ms,turn_ms,frame_ms,dropped";
 
 /// Writes the frame log to `path`, one row per frame.
 pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result<()> {
@@ -592,7 +596,7 @@ pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result
         let measured = r.at >= warmup;
         writeln!(
             file,
-            "{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
+            "{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
             r.at,
             if measured { "measured" } else { "warmup" },
             r.gap_ms,
@@ -602,6 +606,7 @@ pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result
             r.parts.acquire_rest_ms,
             r.parts.draw_ms,
             r.parts.present_ms,
+            r.parts.turn_ms,
             r.frame_ms,
             if measured { dropped(r.gap_ms) } else { 0 }
         )?;
@@ -800,6 +805,36 @@ mod tests {
         assert!(o.markdown().contains("## Notes"));
     }
 
+    /// Every row of the table of dropped frames has the header's cells,
+    /// with the frame the gap began with and without one.
+    #[test]
+    fn the_table_of_dropped_frames_is_even() {
+        let mut rows: Vec<FrameRow> = (0..120)
+            .map(|i| row(f64::from(i) / 60.0, 16.7, 3.0))
+            .collect();
+        // The first has no frame before it; the other's waited for the
+        // editor.
+        (rows[0].gap_ms, rows[60].gap_ms) = (40.0, 40.0);
+        rows[59].parts.turn_ms = 2.5;
+        let mut o = good();
+        o.frames = Frames::count(&rows, 0, 0.0, 2.0, |_| None);
+        let text = o.markdown();
+        let table: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("| At |"))
+            .take_while(|l| l.starts_with('|'))
+            .collect();
+        assert_eq!(table.len(), 4, "{table:#?}");
+        assert!(table[0].contains("| Hand-over | Editor | Rest |"));
+        let cells = |l: &str| l.matches('|').count();
+        assert!(
+            table.iter().all(|l| cells(l) == cells(table[0])),
+            "{table:#?}"
+        );
+        // Hand-over, the wait for the editor, the rest.
+        assert!(table[3].contains("| 0.0 | 2.5 | 11.2 |"), "{}", table[3]);
+    }
+
     #[test]
     fn the_csv_has_a_row_per_frame() {
         let dir = std::env::temp_dir().join(format!("lsr-show-test-csv-{}", std::process::id()));
@@ -814,11 +849,11 @@ mod tests {
         // A gap in the warm-up drops nothing; the same gap after it does.
         assert_eq!(
             lines[1],
-            "0.5000,warmup,40.000,0.000,1.000,0.000,0.000,0.000,0.000,40.000,0"
+            "0.5000,warmup,40.000,0.000,1.000,0.000,0.000,0.000,0.000,0.000,40.000,0"
         );
         assert_eq!(
             lines[2],
-            "1.5000,measured,40.000,0.000,2.500,0.000,0.000,0.000,0.000,40.000,1"
+            "1.5000,measured,40.000,0.000,2.500,0.000,0.000,0.000,0.000,0.000,40.000,1"
         );
     }
 

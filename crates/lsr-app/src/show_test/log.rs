@@ -15,9 +15,7 @@ use crate::frame_stats::RATE;
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Parts {
     /// From the frame's start to the cook: the editor's commands, the
-    /// controls, the timeline and the Stage. At the very start the show
-    /// waits here while the editor's window gets a surface of a new size
-    /// (`lsr_gpu::gate`).
+    /// controls, the timeline and the Stage.
     pub before_ms: f32,
     /// The engine's cook: the graph's evaluation and its GPU commands.
     pub cook_ms: f32,
@@ -31,6 +29,10 @@ pub struct Parts {
     pub draw_ms: f32,
     /// Handing the pictures over to the windows.
     pub present_ms: f32,
+    /// Waiting for the editor's thread (`lsr_gpu::gate`): for the turn
+    /// on the GPU device, at the frame's start and after a display's
+    /// wait, and while a surface is configured. Not part of the others.
+    pub turn_ms: f32,
 }
 
 impl Parts {
@@ -42,7 +44,8 @@ impl Parts {
             + self.acquire_first_ms
             + self.acquire_rest_ms
             + self.draw_ms
-            + self.present_ms;
+            + self.present_ms
+            + self.turn_ms;
         (frame_ms - named).max(0.0)
     }
 }
@@ -170,7 +173,8 @@ mod tests {
             acquire_first_ms: 4.0,
             acquire_rest_ms: 0.25,
             draw_ms: 0.75,
-            present_ms: 0.25,
+            present_ms: 0.125,
+            turn_ms: 0.125,
         };
         assert_eq!(parts.rest_ms(8.25), 0.5);
         // Timed separately, the parts can come to a hair more than the whole.

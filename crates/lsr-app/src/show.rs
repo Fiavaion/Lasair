@@ -29,6 +29,14 @@ use crate::show_test::log::{Parts, SharedLog};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 use crate::viewer::Mode;
 
+/// How long a frame waits for its turn on the GPU device before it goes
+/// ahead beside the editor (`lsr_gpu::gate`). The editor has the turn
+/// while eframe uploads its frame and while it draws and presents it,
+/// about a millisecond each. A frame that waited this long still makes
+/// its refresh at 120 Hz, and an editor that takes longer must not hold
+/// the show (PRD A78).
+const TURN: std::time::Duration = std::time::Duration::from_millis(4);
+
 /// What the editor tells the show. Commands take effect in the order
 /// sent, at the start of the show's next frame.
 pub enum Command {
@@ -362,10 +370,13 @@ impl Show {
     /// report.
     pub fn frame(&mut self, time: f64) {
         let began = std::time::Instant::now();
-        // The frame submits to the GPU: the editor configures no surface
-        // meanwhile, and waits for the frame's end if it has one to
-        // configure (`lsr_gpu::gate`).
-        let _submitting = lsr_gpu::gate::submitting();
+        // The frame works on the GPU device, in turn with the editor's
+        // painting (`lsr_gpu::gate`): a section, set aside where the
+        // frame waits for a display (`present.rs`). The editor configures
+        // no surface meanwhile.
+        let waited = lsr_gpu::gate::waited();
+        let _working = lsr_gpu::gate::working(TURN);
+        let waited = (lsr_gpu::gate::waited() - waited).as_secs_f32() * 1e3;
         self.run_pending();
         self.presenter.intake(self.engine.device());
         self.extra.clear();
@@ -396,7 +407,7 @@ impl Show {
         self.extra.extend(self.stage.frame(&mut self.engine, time));
         let viewed = self.viewed;
         let cook_began = std::time::Instant::now();
-        let before_ms = ((cook_began - began).as_secs_f64() * 1e3) as f32;
+        let before_ms = (((cook_began - began).as_secs_f64() * 1e3) as f32 - waited).max(0.0);
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
         let cook_ms = (cook_began.elapsed().as_secs_f64() * 1e3) as f32;
         let report = &mut self.report;
@@ -450,6 +461,7 @@ impl Show {
                 acquire_rest_ms: outputs.acquire_rest_ms,
                 draw_ms: outputs.draw_ms,
                 present_ms: outputs.present_ms,
+                turn_ms: waited + outputs.turn_ms,
             };
             log.lock().frame(began, parts);
         }

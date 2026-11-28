@@ -51,6 +51,10 @@ pub struct OutputsReport {
     /// handing them over, in milliseconds.
     pub draw_ms: f32,
     pub present_ms: f32,
+    /// Waiting at the windows for the editor's thread: for the turn on
+    /// the device after a display's wait, or to configure a surface
+    /// (`lsr_gpu::gate`). Not part of the waits above.
+    pub turn_ms: f32,
 }
 
 /// Where a frame's time at the windows went, in milliseconds.
@@ -59,6 +63,7 @@ struct Spent {
     acquire: f32,
     draw: f32,
     present: f32,
+    turn: f32,
 }
 
 fn ms(from: Instant, to: Instant) -> f32 {
@@ -365,7 +370,7 @@ impl Presenter {
         let (device, queue) = (engine.device(), engine.queue());
         let mut paced = false;
         (out.acquire_first_ms, out.acquire_rest_ms) = (0.0, 0.0);
-        (out.draw_ms, out.present_ms) = (0.0, 0.0);
+        (out.draw_ms, out.present_ms, out.turn_ms) = (0.0, 0.0, 0.0);
         if let Some(blit) = &self.blit {
             let pacer_mhz = self.outs.first().and_then(|o| o.place.display_mhz);
             for (i, o) in self.outs.iter_mut().enumerate() {
@@ -389,6 +394,7 @@ impl Presenter {
                 }
                 out.draw_ms += spent.draw;
                 out.present_ms += spent.present;
+                out.turn_ms += spent.turn;
             }
         }
         out.paced = paced;
@@ -421,8 +427,8 @@ impl Out {
         // Only when something changed. A configure waits for the GPU both
         // threads share and fails if the editor submits meanwhile, so the
         // show takes the gate alone for it: that waits until the editor
-        // has painted the frame it is at, and holds its next one back.
-        // The show's own frame, a section, goes on afterwards.
+        // is done with the part of its frame it is at, and holds the next
+        // one back. The show's own frame, a section, goes on afterwards.
         let Some(_alone) = lsr_gpu::gate::configuring(PATIENCE) else {
             log::debug!("output window: the editor is busy on the GPU, configuring later");
             self.retry = Some(Instant::now() + RETRY);
@@ -461,7 +467,7 @@ impl Out {
     /// Draws the image (black without one) over the window and presents
     /// it; whether a picture was presented. `spent` gets the time of the
     /// wait for a picture to draw into, of the drawing and of the handing
-    /// over.
+    /// over, and of the waits for the editor's thread among them.
     fn present(
         &mut self,
         device: &wgpu::Device,
@@ -475,17 +481,33 @@ impl Out {
             mode,
             cooked,
         } = shown;
-        // Timed with the wait for the picture: a configure can wait for
-        // the editor (`lsr_gpu::gate`), and that time is the window's.
-        let began = Instant::now();
+        // The configure is timed with the wait for the picture. What
+        // either waits for the editor's thread is timed apart.
+        let (began, waited) = (Instant::now(), lsr_gpu::gate::waited());
+        let acquired_at = |spent: &mut Spent| {
+            let now = Instant::now();
+            spent.turn = (lsr_gpu::gate::waited() - waited).as_secs_f32() * 1e3;
+            spent.acquire = (ms(began, now) - spent.turn).max(0.0);
+            now
+        };
         let fits = self.configure(device, mode);
         if !fits || !(cooked || self.stale) {
-            spent.acquire = ms(began, Instant::now());
+            acquired_at(spent);
             return false;
         }
-        let acquired = self.surface.get_current_texture();
-        let drawing = Instant::now();
-        spent.acquire = ms(began, drawing);
+        let acquired = {
+            // In step with a display this waits for its next refresh,
+            // which is no work on the device: the editor has its turn
+            // meanwhile. The acquire itself is work on the device, so
+            // where the wait can be made apart from it the show takes
+            // its turn again in between.
+            let aside = lsr_gpu::gate::aside();
+            if lsr_interop::display::wait_for_picture(&self.surface) {
+                drop(aside);
+            }
+            self.surface.get_current_texture()
+        };
+        let drawing = acquired_at(spent);
         let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,

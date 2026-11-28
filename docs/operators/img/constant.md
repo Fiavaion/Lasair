@@ -31,4 +31,5 @@ All platforms.
 - [DAT tables](../../../examples/dat-tables.lasair/) — `swatch`
 - [Soak show](../../../examples/soak-show.lasair/) — `strobe`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `strobe`
+- [Test set](../../../examples/test-set.lasair/) — `accents_strobe`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `tint`

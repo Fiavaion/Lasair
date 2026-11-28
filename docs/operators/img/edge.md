@@ -32,3 +32,4 @@ All platforms.
 - [Image processing](../../../examples/image-processing.lasair/) — `edges`
 - [Soak show](../../../examples/soak-show.lasair/) — `grid`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `grid`
+- [Test set](../../../examples/test-set.lasair/) — `backs_grid_1`, `textures_weave_2`, `textures_ridges_1`, `shapes_ring_1`, `lines_scan_1`, `lines_mesh_1`, `lines_radial_1`, `lines_rays_2`, `lines_wire_1`, `lines_scribble_1`, `lines_outline_1`, `lines_stripes_2`, `titles_two_1`

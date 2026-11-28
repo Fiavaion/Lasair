@@ -36,3 +36,4 @@ All platforms.
 ## Examples
 
 - [Simulations](../../../examples/simulations.lasair/) — `pattern`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_reaction_1`

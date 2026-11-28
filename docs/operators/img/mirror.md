@@ -31,3 +31,4 @@ All platforms.
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `mirror1`
 - [Soak show](../../../examples/soak-show.lasair/) — `bars`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `bars`
+- [Test set](../../../examples/test-set.lasair/) — `shapes_circle_1`, `shapes_bars_1`, `lines_scribble_2`, `motion_slide_1`, `titles_set_1`, `accents_cross_1`

@@ -47,4 +47,5 @@ All platforms.
 - [Simulations](../../../examples/simulations.lasair/) — `dot`, `seed`
 - [Soak show](../../../examples/soak-show.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`
+- [Test set](../../../examples/test-set.lasair/) — `shapes_circle`, `shapes_star`, `shapes_triangle`, `shapes_hexagon`, `shapes_bars`, `shapes_diamond`, `shapes_ring`, `shapes_dots`, `lines_outline`, `motion_pulse`, `heavy_reaction`, `heavy_bloom`, `heavy_blurs`, `accents_dots`, `accents_burst`, `accents_frame`, `accents_sparks`, `accents_flare`, `accents_cross`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `sun`

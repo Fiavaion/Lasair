@@ -30,3 +30,4 @@ All platforms.
 ## Examples
 
 - [Image processing](../../../examples/image-processing.lasair/) — `warped`
+- [Test set](../../../examples/test-set.lasair/) — `textures_ripples_2`, `motion_swirl_2`

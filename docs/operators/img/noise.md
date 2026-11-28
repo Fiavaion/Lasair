@@ -49,6 +49,7 @@ All platforms.
 - [Render Textures](../../../examples/render-textures.lasair/) — `noise`
 - [Soak show](../../../examples/soak-show.lasair/) — `tunnel_noise`, `grid_noise`, `seed`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `tunnel_noise`, `grid_noise`
+- [Test set](../../../examples/test-set.lasair/) — `backs_tunnel`, `backs_grid`, `backs_aurora`, `backs_haze`, `textures_grain`, `textures_clouds`, `textures_weave`, `textures_marble`, `textures_ridges`, `textures_dust`, `textures_ripples_1`, `textures_mosaic`, `lines_mesh`, `lines_wire`, `lines_scribble`, `motion_zoom`, `motion_swirl_1`, `motion_warp`, `motion_flow`, `heavy_feedback`, `heavy_timewarp`, `heavy_ripple`
 - [Texture sharing](../../../examples/texture-sharing.lasair/) — `pattern`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `clouds`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `clouds`

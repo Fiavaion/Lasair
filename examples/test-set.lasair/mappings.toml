@@ -1,0 +1,44 @@
+# Lasair mappings: MIDI and OSC controls to parameters (docs/mappings.md).
+# Targets refer to node IDs in networks/main.toml.
+format = 1
+next_id = 4
+
+[[mapping]]
+id = 0
+source = { osc = "/set/master", arg = 0 }
+target = { node = 161, param = "master" }
+input = [0.0, 1.0]
+output = [0.0, 1.0]
+curve = "linear"
+mode = "absolute"
+pickup = false
+
+[[mapping]]
+id = 1
+source = { osc = "/set/crossfader", arg = 0 }
+target = { node = 161, param = "crossfader" }
+input = [0.0, 1.0]
+output = [0.0, 1.0]
+curve = "linear"
+mode = "absolute"
+pickup = false
+
+[[mapping]]
+id = 2
+source = { osc = "/set/fx1", arg = 0 }
+target = { node = 164, param = "intensity" }
+input = [0.0, 1.0]
+output = [0.0, 1.5]
+curve = "linear"
+mode = "absolute"
+pickup = false
+
+[[mapping]]
+id = 3
+source = { osc = "/set/fx2", arg = 0 }
+target = { node = 159, param = "amount" }
+input = [0.0, 1.0]
+output = [0.0, 1.0]
+curve = "linear"
+mode = "absolute"
+pickup = false

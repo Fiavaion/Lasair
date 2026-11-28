@@ -48,6 +48,7 @@ All platforms.
 - [Simulations](../../../examples/simulations.lasair/) — `orbit`
 - [Soak show](../../../examples/soak-show.lasair/) — `drift`, `pick`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `drift`, `pick`
+- [Test set](../../../examples/test-set.lasair/) — `shapes_beat`, `motion_hue`, `master_beat`, `hue_sweep`
 - [Texture sharing](../../../examples/texture-sharing.lasair/) — `drift`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `pulse`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `drift`

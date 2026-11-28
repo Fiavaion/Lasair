@@ -1,0 +1,438 @@
+# What `lasair show-test` plays on this set (docs/show-test.md).
+# Times are seconds in one pass; the pass repeats until the run ends.
+# The clock runs at 120 BPM: a beat is 0.5 s, a bar 2 s.
+#
+# Every 16 s (8 bars) a column is launched, so a pass shows all 64 clips.
+# Between two columns a performer's hands are busy: a strobe flash, a
+# crossfade, a heavy clip from another column, a one-shot, a title, a dip of
+# the master, a toggle, a layer's opacity and two effect amounts.
+format = 1
+length = 128.0
+timeline = true
+# The pixel map sends Art-Net here (node `lights`).
+dmx_port = 16454
+
+# Column 0.
+[[step]]
+at = 0.0
+column = 0
+
+[[step]]
+at = 2.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 2.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 4.0
+osc = { address = "/set/crossfader", from = 0.0, value = 1.0, over = 3.0 }
+
+[[step]]
+at = 6.0
+press = { layer = "heavy", clip = 4 }
+
+[[step]]
+at = 8.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 9.0
+osc = { address = "/set/fx1", from = 0.4, value = 1.0, over = 2.0 }
+
+[[step]]
+at = 10.0
+press = { layer = "titles", clip = 1 }
+
+[[step]]
+at = 12.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 12.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 13.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 14.0
+set = { node = "deck", param = "opacity5", value = 0.5, over = 1.5 }
+
+[[step]]
+at = 15.0
+osc = { address = "/set/fx2", value = 0.3 }
+# Column 1.
+[[step]]
+at = 16.0
+column = 1
+
+[[step]]
+at = 18.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 18.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 20.0
+osc = { address = "/set/crossfader", from = 1.0, value = 0.0, over = 3.0 }
+
+[[step]]
+at = 22.0
+press = { layer = "heavy", clip = 5 }
+
+[[step]]
+at = 24.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 25.0
+osc = { address = "/set/fx1", from = 1.0, value = 0.4, over = 2.0 }
+
+[[step]]
+at = 26.0
+press = { layer = "titles", clip = 2 }
+
+[[step]]
+at = 28.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 28.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 29.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 30.0
+set = { node = "deck", param = "opacity5", value = 0.3, over = 1.5 }
+
+[[step]]
+at = 31.0
+osc = { address = "/set/fx2", value = 0.8 }
+# Column 2.
+[[step]]
+at = 32.0
+column = 2
+
+[[step]]
+at = 34.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 34.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 36.0
+osc = { address = "/set/crossfader", from = 0.0, value = 1.0, over = 3.0 }
+
+[[step]]
+at = 38.0
+press = { layer = "heavy", clip = 6 }
+
+[[step]]
+at = 40.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 41.0
+osc = { address = "/set/fx1", from = 0.4, value = 1.0, over = 2.0 }
+
+[[step]]
+at = 42.0
+press = { layer = "titles", clip = 3 }
+
+[[step]]
+at = 44.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 44.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 45.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 46.0
+set = { node = "deck", param = "opacity5", value = 0.5, over = 1.5 }
+
+[[step]]
+at = 47.0
+osc = { address = "/set/fx2", value = 0.3 }
+# Column 3.
+[[step]]
+at = 48.0
+column = 3
+
+[[step]]
+at = 50.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 50.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 52.0
+osc = { address = "/set/crossfader", from = 1.0, value = 0.0, over = 3.0 }
+
+[[step]]
+at = 54.0
+press = { layer = "heavy", clip = 7 }
+
+[[step]]
+at = 56.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 57.0
+osc = { address = "/set/fx1", from = 1.0, value = 0.4, over = 2.0 }
+
+[[step]]
+at = 58.0
+press = { layer = "titles", clip = 4 }
+
+[[step]]
+at = 60.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 60.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 61.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 62.0
+set = { node = "deck", param = "opacity5", value = 0.3, over = 1.5 }
+
+[[step]]
+at = 63.0
+osc = { address = "/set/fx2", value = 0.8 }
+
+[[step]]
+at = 63.5
+stop = "accents"
+# Column 4.
+[[step]]
+at = 64.0
+column = 4
+
+[[step]]
+at = 66.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 66.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 68.0
+osc = { address = "/set/crossfader", from = 0.0, value = 1.0, over = 3.0 }
+
+[[step]]
+at = 70.0
+press = { layer = "heavy", clip = 0 }
+
+[[step]]
+at = 72.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 73.0
+osc = { address = "/set/fx1", from = 0.4, value = 1.0, over = 2.0 }
+
+[[step]]
+at = 74.0
+press = { layer = "titles", clip = 5 }
+
+[[step]]
+at = 76.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 76.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 77.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 78.0
+set = { node = "deck", param = "opacity5", value = 0.5, over = 1.5 }
+
+[[step]]
+at = 79.0
+osc = { address = "/set/fx2", value = 0.3 }
+# Column 5.
+[[step]]
+at = 80.0
+column = 5
+
+[[step]]
+at = 82.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 82.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 84.0
+osc = { address = "/set/crossfader", from = 1.0, value = 0.0, over = 3.0 }
+
+[[step]]
+at = 86.0
+press = { layer = "heavy", clip = 1 }
+
+[[step]]
+at = 88.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 89.0
+osc = { address = "/set/fx1", from = 1.0, value = 0.4, over = 2.0 }
+
+[[step]]
+at = 90.0
+press = { layer = "titles", clip = 6 }
+
+[[step]]
+at = 92.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 92.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 93.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 94.0
+set = { node = "deck", param = "opacity5", value = 0.3, over = 1.5 }
+
+[[step]]
+at = 95.0
+osc = { address = "/set/fx2", value = 0.8 }
+# Column 6.
+[[step]]
+at = 96.0
+column = 6
+
+[[step]]
+at = 98.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 98.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 100.0
+osc = { address = "/set/crossfader", from = 0.0, value = 1.0, over = 3.0 }
+
+[[step]]
+at = 102.0
+press = { layer = "heavy", clip = 2 }
+
+[[step]]
+at = 104.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 105.0
+osc = { address = "/set/fx1", from = 0.4, value = 1.0, over = 2.0 }
+
+[[step]]
+at = 106.0
+press = { layer = "titles", clip = 7 }
+
+[[step]]
+at = 108.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 108.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 109.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 110.0
+set = { node = "deck", param = "opacity5", value = 0.5, over = 1.5 }
+
+[[step]]
+at = 111.0
+osc = { address = "/set/fx2", value = 0.3 }
+# Column 7.
+[[step]]
+at = 112.0
+column = 7
+
+[[step]]
+at = 114.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 114.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 116.0
+osc = { address = "/set/crossfader", from = 1.0, value = 0.0, over = 3.0 }
+
+[[step]]
+at = 118.0
+press = { layer = "heavy", clip = 3 }
+
+[[step]]
+at = 120.0
+press = { layer = "accents", clip = 2 }
+
+[[step]]
+at = 121.0
+osc = { address = "/set/fx1", from = 1.0, value = 0.4, over = 2.0 }
+
+[[step]]
+at = 122.0
+press = { layer = "titles", clip = 0 }
+
+[[step]]
+at = 124.0
+osc = { address = "/set/master", from = 1.0, value = 0.6, over = 1.0 }
+
+[[step]]
+at = 124.5
+press = { layer = "accents", clip = 0 }
+
+[[step]]
+at = 125.0
+osc = { address = "/set/master", from = 0.6, value = 1.0, over = 1.0 }
+
+[[step]]
+at = 126.0
+set = { node = "deck", param = "opacity5", value = 0.3, over = 1.5 }
+
+[[step]]
+at = 127.0
+osc = { address = "/set/fx2", value = 0.8 }
+
+[[step]]
+at = 127.5
+stop_all = true

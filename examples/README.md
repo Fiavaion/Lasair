@@ -55,6 +55,7 @@ every IMG and SIG operator (CLAUDE.md rule 7); each operator's page in
 | [mesh-construction](mesh-construction.lasair/) | Text 3D → UV Unwrap, Fracture, Carve → Revolve and Convex Hull (M6) |
 | [mesh-vat](mesh-vat.lasair/) | VAT In playing a soft-body ripple (16-bit PNG) and rigid cubes (EXR position and rotation) in the Houdini VAT 3.0 layout (M6, [`docs/design/vat-in.md`](../docs/design/vat-in.md)) |
 | [timeline-show](timeline-show.lasair/) | A 32-second show on the timeline: keyframe tracks (linear, Bezier, step), markers, timed, conditional and manual cues (M3) |
+| [test-set](test-set.lasair/) | The M3 test set that `lasair show-test` plays: 8 layers of 8 clips, beat-synced effects, two mapped windows, Art-Net DMX, OSC mappings and a looping timeline (M3) |
 | [pnt-fountain](pnt-fountain.lasair/) | Emitter, Gravity, Vortex, Turbulence, Wind, Drag and Collide in a particle loop (M2) |
 | [pnt-deformers](pnt-deformers.lasair/) | Twist, Taper, Bend and Wave on a column; Copy to Points with random sizes and colours (M2) |
 | [pnt-constellation](pnt-constellation.lasair/) | Smooth, Normals, Sort and Connect on the GPU grid hash; lines in Render Points (M2) |

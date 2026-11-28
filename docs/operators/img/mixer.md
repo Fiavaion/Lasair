@@ -99,3 +99,4 @@ All platforms.
 
 - [Soak show](../../../examples/soak-show.lasair/) — `deck`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `deck`
+- [Test set](../../../examples/test-set.lasair/) — `deck`

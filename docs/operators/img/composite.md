@@ -49,6 +49,7 @@ All platforms.
 - [Signal scope](../../../examples/signal-scope.lasair/) — `scopes`, `all`
 - [Simulations](../../../examples/simulations.lasair/) — `screen`, `all`
 - [Soak show](../../../examples/soak-show.lasair/) — `over`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_feedback_3`
 - [Time effects](../../../examples/time-effects.lasair/) — `compare`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `mix`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `sky_clouds`, `scene`

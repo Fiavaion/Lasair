@@ -40,4 +40,5 @@ All platforms.
 - [Python operators](../../../examples/python-ops.lasair/) — `level1`
 - [Signal scope](../../../examples/signal-scope.lasair/) — `meter`
 - [Soak show](../../../examples/soak-show.lasair/) — `trail`
+- [Test set](../../../examples/test-set.lasair/) — `backs_haze_1`, `textures_grain_1`, `textures_clouds_1`, `heavy_feedback_4`, `heavy_blurs_3`, `titles_one_1`, `accents_flare_1`, `shapes_fx`, `master_pulse`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `level1`

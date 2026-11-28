@@ -33,4 +33,5 @@ All platforms.
 
 ## Examples
 
+- [Test set](../../../examples/test-set.lasair/) — `heavy_timewarp_2`
 - [Time effects](../../../examples/time-effects.lasair/) — `slit_scan`

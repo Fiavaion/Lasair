@@ -16,6 +16,10 @@ pub const MAX_DROPS: usize = 50;
 pub const DMX_GAP_S: f64 = 2.5;
 /// An output window should get a picture for nearly every show frame.
 const PRESENT_SHARE: f64 = 0.9;
+/// A step carried out later than this was not played as written: the
+/// editor's frames, which send the steps, stopped coming (a hidden or
+/// covered main window is slowed down by the system).
+pub const LATE_MS: f64 = 500.0;
 
 /// Mean, median, 99th percentile and worst of a column, in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -87,12 +91,15 @@ pub struct Frames {
 }
 
 impl Frames {
-    /// Counts `rows`; those before `warmup` seconds are not judged.
-    /// `after` names the script step before a time.
+    /// Counts `rows`; those before `warmup` seconds are not judged. The
+    /// run ended at `end` seconds: the time since the last frame started
+    /// is a gap too, or a show that stopped making frames near the end
+    /// would not be seen. `after` names the script step before a time.
     pub fn count(
         rows: &[FrameRow],
         missed: u64,
         warmup: f64,
+        end: f64,
         after: impl Fn(f64) -> Option<(String, f64)>,
     ) -> Self {
         let measured = || rows.iter().filter(|r| r.at >= warmup);
@@ -104,13 +111,27 @@ impl Frames {
             cook: Spread::of(measured().map(|r| (r.at, r.cook_ms))),
             ..Self::default()
         };
-        for r in measured() {
+        // The last gap is still open when the run ends: a row for it.
+        let open = rows
+            .last()
+            .filter(|_| out.measured > 0)
+            .map(|last| FrameRow {
+                at: end,
+                gap_ms: ((end - last.at) * 1e3) as f32,
+                cook_ms: 0.0,
+                frame_ms: 0.0,
+            });
+        for r in measured().chain(&open) {
             let n = dropped(r.gap_ms);
             if n == 0 {
                 continue;
             }
             out.dropped += n;
             out.gaps += 1;
+            if f64::from(r.gap_ms) > out.gap.worst {
+                out.gap.worst = f64::from(r.gap_ms);
+                out.gap.worst_at = r.at;
+            }
             if out.drops.len() < MAX_DROPS {
                 out.drops.push(Drop {
                     at: r.at,
@@ -163,6 +184,8 @@ pub struct Outcome {
     pub windows: Vec<WindowOut>,
     /// The fixture's port and the universes it received.
     pub dmx: Option<(u16, Vec<(u16, Universe)>)>,
+    /// The universes the script says must arrive.
+    pub dmx_wanted: Vec<u16>,
     /// Nodes with an error when the run ended.
     pub errors: Vec<String>,
     pub show_stopped: bool,
@@ -200,6 +223,13 @@ impl Outcome {
         if let Some(first) = self.problems.first() {
             f.push(format!("the script could not do everything: {first}"));
         }
+        if self.late_ms > LATE_MS {
+            f.push(format!(
+                "a script step was carried out {:.0} ms late: the script was not played as \
+                 written (was the main window hidden?)",
+                self.late_ms
+            ));
+        }
         if self.timeline == Some(false) {
             f.push("the timeline did not play".to_owned());
         }
@@ -217,6 +247,11 @@ impl Outcome {
         if let Some((port, universes)) = &self.dmx {
             if universes.is_empty() {
                 f.push(format!("no DMX reached the fixture on port {port}"));
+            }
+            for u in &self.dmx_wanted {
+                if !universes.is_empty() && !universes.iter().any(|(seen, _)| seen == u) {
+                    f.push(format!("universe {u}: no DMX reached the fixture"));
+                }
             }
             for (u, seen) in universes {
                 if seen.longest_gap_s > DMX_GAP_S {
@@ -259,7 +294,7 @@ impl Outcome {
                 n.push(format!("Universe {u} never changed."));
             }
         }
-        if self.late_ms > 100.0 {
+        if self.late_ms > 100.0 && self.late_ms <= LATE_MS {
             n.push(format!(
                 "A script step waited {:.0} ms for the editor's frame.",
                 self.late_ms
@@ -553,7 +588,7 @@ mod tests {
             project: "test-set".into(),
             ran_s: 10.0,
             warmup_s: 2.0,
-            frames: Frames::count(&rows, 0, 2.0, |_| None),
+            frames: Frames::count(&rows, 0, 2.0, 10.0, |_| None),
             steps: vec![("column", 4)],
             passes: 1,
             timeline: Some(true),
@@ -590,7 +625,7 @@ mod tests {
             row(1.05, 50.0, 30.0),
             row(1.07, 17.0, 4.0),
         ];
-        let f = Frames::count(&rows, 0, 1.0, |t| Some(("column 2".into(), t - 0.9)));
+        let f = Frames::count(&rows, 0, 1.0, 1.08, |t| Some(("column 2".into(), t - 0.9)));
         assert_eq!((f.frames, f.measured), (5, 3));
         // The half second in the warm-up is not a drop; the 50 ms is two.
         assert_eq!(f.dropped, 2);
@@ -626,7 +661,7 @@ mod tests {
         );
         let dropped = failing(&|o| {
             let rows = [row(3.0, 16.7, 3.0), row(3.1, 100.0, 80.0)];
-            o.frames = Frames::count(&rows, 0, 2.0, |_| None);
+            o.frames = Frames::count(&rows, 0, 2.0, 3.11, |_| None);
         });
         assert!(dropped.contains("5 frames dropped in 1 gaps"), "{dropped}");
         assert!(failing(&|o| o.frames.missed = 3).contains("no room for 3"));
@@ -642,6 +677,35 @@ mod tests {
             failing(&|o| o.dmx.as_mut().unwrap().1[0].1.longest_gap_s = 3.0)
                 .contains("universe 1: no DMX for 3.0 s")
         );
+        assert!(
+            failing(&|o| o.dmx_wanted = vec![1, 2]).contains("universe 2: no DMX reached"),
+            "a universe the script names must arrive"
+        );
+        assert!(failing(&|o| o.late_ms = 800.0).contains("800 ms late"));
+    }
+
+    /// A show that stops making frames near the end of the run has no
+    /// later frame to show the gap: the time to the end counts.
+    #[test]
+    fn a_show_that_stops_before_the_end_drops_frames() {
+        let rows: Vec<FrameRow> = (0..300)
+            .map(|i| row(f64::from(i) / 60.0, 16.7, 3.0))
+            .collect();
+        // The last frame started at 4.98 s; the run ended at 5.0 s.
+        let ok = Frames::count(&rows, 0, 1.0, 5.0, |_| None);
+        assert_eq!((ok.dropped, ok.gaps), (0, 0));
+        // The same frames, and then nothing for two seconds.
+        let frozen = Frames::count(&rows, 0, 1.0, 7.0, |_| Some(("column 1".into(), 0.5)));
+        assert_eq!(frozen.gaps, 1);
+        assert_eq!(frozen.dropped, 120, "{frozen:?}");
+        let d = &frozen.drops[0];
+        assert_eq!(d.at, 7.0);
+        assert!((d.gap_ms - 2016.7).abs() < 0.1, "{}", d.gap_ms);
+        assert!((frozen.gap.worst - 2016.7).abs() < 0.1);
+        assert_eq!(frozen.gap.worst_at, 7.0);
+        // Nothing was measured: nothing is made up.
+        let short = Frames::count(&rows, 0, 6.0, 7.0, |_| None);
+        assert_eq!((short.measured, short.dropped), (0, 0));
     }
 
     #[test]
@@ -650,7 +714,7 @@ mod tests {
         o.windows[0].presents = 100;
         o.dmx.as_mut().unwrap().1[0].1.lost = 2;
         o.late_ms = 250.0;
-        assert!(o.passed());
+        assert!(o.passed(), "{:?}", o.failures());
         let notes = o.notes().join("\n");
         assert!(notes.contains("`left` got 100 pictures for 480 show frames"));
         assert!(notes.contains("2 packets the show sent did not arrive"));

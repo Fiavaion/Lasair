@@ -11,6 +11,8 @@ length = 128.0
 timeline = true
 # The pixel map sends Art-Net here (node `lights`).
 dmx_port = 16454
+# Both universes of the patch must arrive.
+dmx_universes = [1, 2]
 
 # Column 0.
 [[step]]

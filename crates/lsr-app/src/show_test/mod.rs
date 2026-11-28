@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lsr_core::graph::NodeId;
 use lsr_format::Mappings;
 use lsr_format::show_test::ShowTestDoc;
+use lsr_format::timeline::TimelineDoc;
 use lsr_stage::Stage;
 use lsr_timeline::PlayState;
 
@@ -42,8 +43,10 @@ use report::{Frames, Outcome, WindowOut};
 pub const DEFAULT_SECONDS: f64 = 3600.0;
 /// Seconds at the start that are not judged: shaders compile, pools fill.
 pub const DEFAULT_WARMUP: f64 = 10.0;
-/// Rows of log kept per second of run: more than any display takes.
-const ROWS_PER_SECOND: f64 = 250.0;
+/// Rows of log kept per second of run: more than any display takes (the
+/// room is address space until a row is written). A show that makes more
+/// frames than this fails the test with the log full, not silently.
+const ROWS_PER_SECOND: f64 = 1000.0;
 /// How long the app may take to be ready for the script.
 const READY: Duration = Duration::from_secs(30);
 /// How long the output windows get to open before the run starts without
@@ -159,6 +162,8 @@ pub struct Run {
     timeline: bool,
     performer: Performer,
     fixture: Option<Fixture>,
+    /// The universes the script says must reach the fixture.
+    dmx_wanted: Vec<u16>,
     log: SharedLog,
     started: Instant,
     started_utc: String,
@@ -173,15 +178,17 @@ pub struct Run {
 }
 
 impl Run {
-    /// Looks the script up in the project `e` has open and starts the
-    /// fixture's listener. Nothing plays yet.
+    /// Looks the script up in the project `e` has open (`maps` are its
+    /// mappings, `timeline` its timeline) and starts the fixture's
+    /// listener. Nothing plays yet.
     pub fn new(
         doc: &ShowTestDoc,
         opts: Options,
         e: &Session,
         maps: &Mappings,
+        timeline: Option<&TimelineDoc>,
     ) -> Result<Self, String> {
-        let mut performer = Performer::new(doc, e, maps)?;
+        let mut performer = Performer::new(doc, e, maps, timeline)?;
         performer.reserve(opts.seconds);
         let fixture = match doc.dmx_port {
             None => None,
@@ -194,6 +201,7 @@ impl Run {
             timeline: doc.timeline,
             performer,
             fixture,
+            dmx_wanted: doc.dmx_universes.clone(),
             // Made again at the start, timed from there.
             log: SharedLog::with_room(0),
             started: Instant::now(),
@@ -278,9 +286,12 @@ impl Run {
     ) -> (Outcome, Vec<FrameRow>) {
         let ran_s = self.elapsed();
         e.frame_log(None);
-        let (rows, missed) = {
-            let log = self.log.lock();
-            (log.rows().to_vec(), log.missed())
+        // The end of the run on the log's own clock: the show's last gap
+        // is open until here.
+        let (rows, missed, end) = {
+            let mut log = self.log.lock();
+            let (missed, end) = (log.missed(), log.now());
+            (log.take_rows(), missed, end)
         };
         let performer = &self.performer;
         // What the script did must have arrived: a test that plays to a
@@ -295,7 +306,7 @@ impl Run {
         if performer.used_the_stage() && e.stage_report().launched.is_empty() {
             problems.push("no launch of the script reached the Stage".to_owned());
         }
-        let frames = Frames::count(&rows, missed, self.opts.warmup, |t| {
+        let frames = Frames::count(&rows, missed, self.opts.warmup, end, |t| {
             performer
                 .before(t)
                 .map(|(step, ago)| (step.to_owned(), ago))
@@ -347,6 +358,7 @@ impl Run {
             windows_wanted: self.opts.windows.then(|| windows_wanted(e)),
             windows,
             dmx: self.fixture.as_ref().map(|f| (f.port(), f.universes())),
+            dmx_wanted: self.dmx_wanted.clone(),
             errors: net
                 .nodes()
                 .filter_map(|n| e.error(n.id).map(|err| format!("{}: {err}", n.name)))
@@ -395,8 +407,16 @@ impl ShowTest {
         }
     }
 
+    /// Whether the test ran to its end (and passed: a failed test ends
+    /// the app where it fails).
+    pub fn done(&self) -> bool {
+        matches!(self.state, State::Done)
+    }
+
     /// Once per app frame. `project` is the open project's folder name,
-    /// `dir` its folder and `maps` its mappings; `gpu` names the adapter.
+    /// `dir` its folder, `maps` its mappings and `timeline` its timeline;
+    /// `gpu` names the adapter.
+    #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
         ctx: &egui::Context,
@@ -404,6 +424,7 @@ impl ShowTest {
         project: &str,
         dir: Option<&std::path::Path>,
         maps: &Mappings,
+        timeline: Option<&TimelineDoc>,
         gpu: &str,
     ) {
         // The editor keeps drawing, as it does with an operator at it.
@@ -439,7 +460,7 @@ impl ShowTest {
                     warmup: self.args.warmup,
                     windows: true,
                 };
-                let run = Run::new(&doc, opts, e, maps).unwrap_or_else(|err| {
+                let run = Run::new(&doc, opts, e, maps, timeline).unwrap_or_else(|err| {
                     stop(&format!("{}: {err}", path.display()));
                 });
                 self.since = Instant::now();

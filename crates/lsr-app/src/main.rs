@@ -188,6 +188,7 @@ fn main() -> ExitCode {
             }
         };
     // eframe reports a window or GPU that would not start only to the log.
+    let testing = show_test.is_some();
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let created = started.clone();
     let eframe = eframe::create_native(
@@ -209,13 +210,23 @@ fn main() -> ExitCode {
     lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(2));
     match result {
         Ok(()) if started.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
+        // A show test that could not start ends with 2, not with the 1 of
+        // a test that failed.
         Ok(()) => {
             eprintln!("error: the window or the GPU could not be started (see the log above)");
-            ExitCode::FAILURE
+            if testing {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            if testing {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }

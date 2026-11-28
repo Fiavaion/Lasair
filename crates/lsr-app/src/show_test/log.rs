@@ -82,6 +82,16 @@ impl FrameLog {
     pub fn missed(&self) -> u64 {
         self.missed
     }
+
+    /// Seconds since the log started, on the clock the rows are timed by.
+    pub fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// Hands the rows over; frames after this are counted as missed.
+    pub fn take_rows(&mut self) -> Vec<FrameRow> {
+        std::mem::take(&mut self.rows)
+    }
 }
 
 /// The log as the show and the test share it. The show holds the lock

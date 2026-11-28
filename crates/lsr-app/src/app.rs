@@ -468,6 +468,15 @@ impl eframe::App for LasairApp {
         self.layout.finish(&self.settings);
         self.quit_stop.last_attempt(crate::quit_stop::EXIT_WAIT);
         lsr_ai::supervisor::Supervisor::global().shutdown();
+        // A show test that was closed before its end did not pass: without
+        // this the app would end as a clean quit does, with status 0.
+        if self.show_test.as_ref().is_some_and(|t| !t.done()) {
+            eprintln!(
+                "show-test: FAILED: the app was closed before the test ended; no report was \
+                 written"
+            );
+            std::process::exit(1);
+        }
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -810,6 +819,7 @@ impl eframe::App for LasairApp {
                 &name,
                 dir,
                 &self.project.meta.mappings,
+                self.project.meta.timeline.as_ref(),
                 &gpu,
             );
         }

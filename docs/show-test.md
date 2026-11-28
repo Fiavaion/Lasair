@@ -22,9 +22,13 @@ computer and leave the windows uncovered.
 | `--allow-python-ops` | Run the project's Python without the app's Allow dialog (see [python-ops.md](python-ops.md)). |
 
 The exit status is 0 when the test passes, 1 when it fails and 2 when it could not start (no
-script, a script that does not fit the project, no app binary). The command starts
-`lasair-app <project> --show-test`, which takes the same options; `lasair-app` must be beside
-`lasair`, or `LSR_APP` must name it.
+script, a script that does not fit the project, no app binary, no window or GPU). Closing the
+app before the run ends fails the test: status 1, and no report is written.
+
+The command starts the app: `lasair-app <project> --show-test [script]`, with `--minutes`,
+`--seconds`, `--warmup` and `--out` as above. The app takes the script as the word after
+`--show-test`, not as `--script`. `lasair-app` must be beside `lasair`, or `LSR_APP` must name
+it.
 
 ## What passes
 
@@ -32,19 +36,24 @@ After the warm-up, all of these must hold:
 
 - **No frame is dropped**, counted against 60 frames a second (see below).
 - The show's thread is alive and no node has an error at the end.
-- Every step of the script was carried out, OSC sent by the script moved its parameters, and
-  launches reached the Stage.
+- Every step that came due was carried out, none more than half a second late. OSC sent by
+  the script moved its parameters, and launches reached the Stage.
 - Every enabled Window node has its window, and each window got pictures.
 - With `timeline = true`: the timeline is playing at the end.
 - With `dmx_port`: Art-Net arrived for at least one universe, and no universe was silent for
-  more than 2.5 seconds.
+  more than 2.5 seconds. With `dmx_universes`: each universe named there arrived.
+
+A run shorter than the script's `length` plays only the steps that come due in it. The report
+lists how many steps of each kind were carried out.
 
 ### A dropped frame
 
 The show times every frame where it runs, from one frame's start to the next. That gap is what
 the audience sees between two pictures. A gap over 25 ms (one and a half frames at 60 a second)
-drops frames: each 1/60 second it skipped counts one, so a gap of 50 ms counts 2. The menu bar's
-readout counts the same way.
+drops frames: each 1/60 second it skipped counts one, so a gap of 50 ms counts 2. The time from
+the last frame to the end of the run is a gap too, so a show that stops near the end is
+counted. The menu bar's readout counts the same way, except that it takes a gap of a second
+or more for a pause and leaves it out. The test leaves nothing out.
 
 The show runs at the rate of the display its first output window is on. On a 120 Hz display it
 makes 120 frames a second, and a single missed refresh (a gap of 16.7 ms) is not a drop.
@@ -58,6 +67,7 @@ format = 1
 length = 128.0      # one pass, in seconds; the pass repeats until the run ends
 timeline = true     # play the project's timeline
 dmx_port = 16454    # listen here for the show's Art-Net
+dmx_universes = [1, 2]  # these universes must arrive
 
 [[step]]
 at = 0.0
@@ -95,7 +105,9 @@ set = { node = "deck", param = "opacity5", value = 0.5, over = 1.5 }
 Layers and nodes go by name. Clips and columns count from 0, as in a layer's `clip0` to
 `clip15` inputs. A step must end within the pass. Before anything plays, the script is checked
 against the project: a layer, clip, node, parameter or OSC address that is not there stops the
-test with exit status 2 and names the step.
+test with exit status 2 and names the step. So does a `set` on a parameter that something
+else writes (a mapping, a timeline track, an expression or a channel, or a layer's launch
+target): the step would move nothing.
 
 The steps reach the show as your own actions do. A launch is the command the Stage tab sends.
 An `osc` step is a real datagram on this computer's network, received by the show's OSC input
@@ -108,7 +120,8 @@ node would. Point the project's DMX at it: set `host` to `127.0.0.1` and `port` 
 number on the Pixel Map or DMX Out node. Use a port other than 6454 so that the test does not
 take packets meant for other software. The report lists each universe: packets received, how
 many differed from the one before, how many the show sent that did not arrive, and the longest
-silence.
+silence. Name the universes the project sends in `dmx_universes`, or a universe that never
+arrives goes unnoticed as long as another one does.
 
 ## The report
 
@@ -145,8 +158,9 @@ and a title, fires a one-shot, dips the master and moves two effect amounts.
 - **Keep the output windows visible and the display awake.** A covered or hidden window is not
   presented to, and the script's steps are sent from the app's main window, which the system
   slows down when it cannot be seen. The report notes a window that got fewer pictures than the
-  show made frames, and a step that waited long. On macOS, `caffeinate -d lasair show-test ...`
-  keeps the display on for a long run.
+  show made frames. A step carried out more than half a second late fails the test, because
+  the script was not played as written. On macOS, `caffeinate -d lasair show-test ...` keeps
+  the display on for a long run.
 - **Movie clips are not in the reference set.** Its clips are generators, so that the set needs
   no media files. Decoding is measured by the bench cases `pt7.*`.
 - **MIDI is not played.** The script sends OSC. MIDI needs a device or a virtual port.

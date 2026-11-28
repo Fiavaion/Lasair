@@ -42,6 +42,7 @@
 //! - `timeline = true` plays the project's timeline during the test.
 //!   `dmx_port` has the test listen for Art-Net on that UDP port of this
 //!   computer, as the fixture the show's DMX goes to.
+//!   `dmx_universes = [1, 2]` names the universes that must arrive there.
 //! - The file is written by hand and only read: the app never saves it.
 //!   Unknown keys are rejected.
 
@@ -65,6 +66,8 @@ pub struct ShowTestDoc {
     pub timeline: bool,
     /// Listen for Art-Net on this UDP port of this computer.
     pub dmx_port: Option<u16>,
+    /// The universes that must arrive on `dmx_port`.
+    pub dmx_universes: Vec<u16>,
     /// By time; steps at one time keep the file's order.
     pub steps: Vec<Step>,
 }
@@ -250,7 +253,14 @@ pub fn show_test_from_str(source: &str) -> Result<ShowTestDoc, FormatError> {
     let root = doc.as_table();
     only_keys(
         root,
-        &["format", "length", "timeline", "dmx_port", "step"],
+        &[
+            "format",
+            "length",
+            "timeline",
+            "dmx_port",
+            "dmx_universes",
+            "step",
+        ],
         "the file",
     )?;
     check_format(root)?;
@@ -274,6 +284,33 @@ pub fn show_test_from_str(source: &str) -> Result<ShowTestDoc, FormatError> {
                     invalid("the file: `dmx_port` must be a port from 1 to 65535".into())
                 })?,
         ),
+    };
+    let dmx_universes = match root.get("dmx_universes") {
+        None => Vec::new(),
+        Some(v) => {
+            // Art-Net has 15 bits of universe.
+            let list: Option<Vec<u16>> = v.as_array().and_then(|a| {
+                a.iter()
+                    .map(|u| {
+                        u.as_integer()
+                            .and_then(|u| u16::try_from(u).ok())
+                            .filter(|u| *u < 0x8000)
+                    })
+                    .collect()
+            });
+            let list = list.ok_or_else(|| {
+                invalid(
+                    "the file: `dmx_universes` must be a list of universes from 0 to 32767".into(),
+                )
+            })?;
+            if dmx_port.is_none() {
+                return Err(invalid(
+                    "the file: `dmx_universes` needs `dmx_port`, the port the test listens on"
+                        .into(),
+                ));
+            }
+            list
+        }
     };
     let mut steps = Vec::new();
     for (i, t) in tables(root.get("step"), "step")?.into_iter().enumerate() {
@@ -303,6 +340,7 @@ pub fn show_test_from_str(source: &str) -> Result<ShowTestDoc, FormatError> {
         length,
         timeline,
         dmx_port,
+        dmx_universes,
         steps,
     })
 }
@@ -328,6 +366,7 @@ format = 1
 length = 64
 timeline = true
 dmx_port = 16454
+dmx_universes = [1, 2]
 
 [[step]]
 at = 8.0
@@ -368,6 +407,7 @@ osc = { address = "/set/fx1", value = 1 }
         assert_eq!(doc.length, 64.0);
         assert!(doc.timeline);
         assert_eq!(doc.dmx_port, Some(16454));
+        assert_eq!(doc.dmx_universes, [1, 2]);
         let kinds: Vec<(f64, &str)> = doc.steps.iter().map(|s| (s.at, s.action.kind())).collect();
         assert_eq!(
             kinds,
@@ -423,6 +463,7 @@ osc = { address = "/set/fx1", value = 1 }
     fn a_script_needs_only_its_length() {
         let doc = show_test_from_str("format = 1\nlength = 10.0\n").unwrap();
         assert!(!doc.timeline && doc.dmx_port.is_none() && doc.steps.is_empty());
+        assert!(doc.dmx_universes.is_empty());
     }
 
     #[test]
@@ -436,6 +477,12 @@ osc = { address = "/set/fx1", value = 1 }
         assert!(bad("length = 0").contains("above 0"));
         assert!(bad("length = 8\nloop = true").contains("unknown key `loop`"));
         assert!(bad("length = 8\ndmx_port = 70000").contains("`dmx_port`"));
+        assert!(bad("length = 8\ndmx_universes = [1]").contains("needs `dmx_port`"));
+        assert!(
+            bad("length = 8\ndmx_port = 16454\ndmx_universes = [1, 40000]")
+                .contains("from 0 to 32767")
+        );
+        assert!(bad("length = 8\ndmx_port = 16454\ndmx_universes = 1").contains("a list"));
         let step = |s: &str| bad(&format!("length = 8\n[[step]]\n{s}"));
         assert!(step("column = 0").contains("step 1: `at` must be a number"));
         assert!(step("at = -1\ncolumn = 0").contains("0 or more"));

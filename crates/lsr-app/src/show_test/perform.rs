@@ -12,6 +12,7 @@ use lsr_core::registry::ParamKind;
 use lsr_format::Mappings;
 use lsr_format::mappings::{Source, Target};
 use lsr_format::show_test::{Action, ShowTestDoc};
+use lsr_format::timeline::TimelineDoc;
 use lsr_stage::Stage;
 use serde_json::json;
 
@@ -112,9 +113,16 @@ fn osc_message(packet: &mut Vec<u8>, address: &str, value: f32) {
 
 impl Performer {
     /// Looks up the script's layers, clips, nodes, parameters and OSC
-    /// addresses in the project `e` has open; `maps` are its mappings.
-    /// The first thing that is not there is the error.
-    pub fn new(doc: &ShowTestDoc, e: &Session, maps: &Mappings) -> Result<Self, String> {
+    /// addresses in the project `e` has open; `maps` are its mappings and
+    /// `timeline` its timeline. The first thing that is not there is the
+    /// error, and so is a `set` on a parameter that something else
+    /// writes: the step would count as done and move nothing.
+    pub fn new(
+        doc: &ShowTestDoc,
+        e: &Session,
+        maps: &Mappings,
+        timeline: Option<&TimelineDoc>,
+    ) -> Result<Self, String> {
         let stage = Stage::read(e.network(), e.registry());
         let deck = stage.deck();
         let layer = |name: &str, at: &str| {
@@ -197,6 +205,32 @@ impl Performer {
                         .and_then(|s| s.params.iter().find(|p| p.name == *param))
                         .map(|p| &p.kind)
                         .ok_or_else(|| format!("{at}: `{node}` has no parameter `{param}`"))?;
+                    let driven = if n.type_id == lsr_stage::LAYER && param == "target" {
+                        Some("is what a launch sets: use column, press or stop")
+                    } else if n
+                        .params
+                        .get(param)
+                        .is_some_and(|p| p.expr.is_some() || p.bind.is_some())
+                    {
+                        Some("follows an expression or a channel")
+                    } else if maps
+                        .mappings
+                        .iter()
+                        .any(|m| m.target.node == n.id && m.target.param == *param)
+                    {
+                        Some("is moved by a mapping: send to the mapping with an osc step")
+                    } else if timeline.is_some_and(|t| {
+                        t.tracks.iter().any(|t| t.node == n.id && t.param == *param)
+                    }) {
+                        Some("is keyed on the timeline")
+                    } else {
+                        None
+                    };
+                    if let Some(why) = driven {
+                        return Err(format!(
+                            "{at}: `{node}.{param}` {why}; a `set` would move nothing"
+                        ));
+                    }
                     let number = match kind {
                         ParamKind::Float { .. } => Number::Float,
                         ParamKind::Int { .. } => Number::Int,
@@ -385,14 +419,14 @@ impl Performer {
                 over,
                 ..
             } => {
+                // A move of the same parameter still on its way ends.
+                let steps = &self.steps;
+                self.ramps.retain(|r| {
+                    !matches!(&steps[r.step].act,
+                        Act::Set { node: n, param: p, .. } if *n == node && *p == param)
+                });
                 if over > 0.0 {
                     let from = e.param_number(node, &param, false).unwrap_or(value);
-                    // A move of the same parameter still on its way ends.
-                    let steps = &self.steps;
-                    self.ramps.retain(|r| {
-                        !matches!(&steps[r.step].act,
-                            Act::Set { node: n, param: p, .. } if *n == node && *p == param)
-                    });
                     self.ramps.push(Ramp {
                         step,
                         start: due,
@@ -408,9 +442,14 @@ impl Performer {
                 from,
                 over,
             } => {
+                // A ramp to the same address still on its way ends, or the
+                // two would send against each other.
+                let steps = &self.steps;
+                self.ramps.retain(
+                    |r| !matches!(steps[r.step].act, Act::Osc { address: a, .. } if a == address),
+                );
                 if over > 0.0 {
                     let from = from.or(self.addresses[address].last).unwrap_or(value);
-                    self.ramps.retain(|r| r.step != step);
                     self.ramps.push(Ramp {
                         step,
                         start: due,
@@ -454,8 +493,9 @@ impl Performer {
             } else {
                 1.0
             };
-            let v = from + (to - from) * u;
             let last = u >= 1.0;
+            // The end is the step's value itself, not a sum that is near it.
+            let v = if last { to } else { from + (to - from) * u };
             match address {
                 Some(address) => self.send(e, address, v),
                 None => self.write(e, step, v, last),

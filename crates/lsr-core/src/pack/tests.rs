@@ -671,6 +671,10 @@ fn nested_packs_promote_through_and_rewrite_expressions() {
     assert_eq!(flat.targets(a, "level"), [(a_mix, "gain".to_owned())]);
     assert!(flat.targets(a, "nope").is_empty());
     assert!(flat.targets(tail_b.id, "gain").is_empty());
+    // And back, from the inner parameter to the promoted one.
+    assert_eq!(flat.origin(b_mix, "gain"), Some((b, "level")));
+    assert_eq!(flat.origin(b_mix, "nope"), None);
+    assert_eq!(flat.origin(tail_b.id, "gain"), None);
     let mut inside: Vec<NodeId> = flat.inside(a).collect();
     inside.sort();
     let mut names: Vec<&str> = inside

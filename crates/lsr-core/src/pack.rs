@@ -1607,6 +1607,20 @@ impl Flat {
             .get(&(instance, param.to_owned()))
             .map_or(&[], Vec::as_slice)
     }
+
+    /// [`Self::targets`] the other way: the top-level instance and its
+    /// promoted parameter whose value flat parameter `param` of `node`
+    /// took, if any. Looks through every promoted parameter, so it is for
+    /// a save or a fired cue, not for every frame.
+    pub fn origin(&self, node: NodeId, param: &str) -> Option<(NodeId, &str)> {
+        self.targets
+            .iter()
+            .find_map(|((instance, promoted), flat)| {
+                flat.iter()
+                    .any(|(n, p)| *n == node && p == param)
+                    .then_some((*instance, promoted.as_str()))
+            })
+    }
 }
 
 /// The ID in a flat network ([`Flat`]) of node `local` of the network

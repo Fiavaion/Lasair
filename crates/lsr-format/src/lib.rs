@@ -25,6 +25,7 @@
 //! relative to the project folder (`Params::resolve` in `lsr-gpu`).
 
 pub mod batch;
+pub mod cooked;
 pub mod diff;
 pub mod git;
 pub mod mappings;

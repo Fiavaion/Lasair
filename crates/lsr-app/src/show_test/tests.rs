@@ -141,7 +141,7 @@ stop = "accents"
     assert!(
         rows.iter()
             .skip(1)
-            .all(|r| r.gap_ms > 0.0 && r.cook_ms >= 0.0)
+            .all(|r| r.gap_ms > 0.0 && r.parts.cook_ms >= 0.0)
     );
     assert_eq!(f.missed, 0);
 

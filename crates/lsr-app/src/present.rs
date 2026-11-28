@@ -42,6 +42,14 @@ pub struct OutputsReport {
     pub windows: Vec<OutputWindow>,
     /// The first window paced the frame by its display.
     pub paced: bool,
+    /// The frame's wait for a picture to draw into, in milliseconds: the
+    /// first window's (in step with its display, the wait that paces the
+    /// show) and the other windows' together.
+    pub acquire_first_ms: f32,
+    pub acquire_rest_ms: f32,
+    /// Drawing the windows' pictures and handing them over, in
+    /// milliseconds.
+    pub present_ms: f32,
 }
 
 impl OutputsReport {
@@ -203,6 +211,15 @@ fn period(mhz: Option<u32>) -> Duration {
 /// How long a surface that could not be configured is left alone.
 const RETRY: Duration = Duration::from_millis(500);
 
+/// What a window is to show this frame.
+struct Shown<'a> {
+    /// The node's image, if it has one.
+    image: Option<&'a wgpu::Texture>,
+    mode: wgpu::PresentMode,
+    /// Something cooked: there is a new picture.
+    cooked: bool,
+}
+
 /// One window's surface.
 struct Out {
     node: NodeId,
@@ -329,6 +346,7 @@ impl Presenter {
     pub fn frame(&mut self, engine: &Engine, cooked: bool, out: &mut OutputsReport) -> bool {
         let (device, queue) = (engine.device(), engine.queue());
         let mut paced = false;
+        (out.acquire_first_ms, out.acquire_rest_ms, out.present_ms) = (0.0, 0.0, 0.0);
         if let Some(blit) = &self.blit {
             let pacer_mhz = self.outs.first().and_then(|o| o.place.display_mhz);
             for (i, o) in self.outs.iter_mut().enumerate() {
@@ -337,7 +355,17 @@ impl Presenter {
                     _ => follower_mode(o.no_wait, o.place.display_mhz, pacer_mhz),
                 };
                 let image = engine.result(o.node);
-                if o.present(device, queue, blit, image, mode, cooked) && i == 0 {
+                let acquire_ms = match i {
+                    0 => &mut out.acquire_first_ms,
+                    _ => &mut out.acquire_rest_ms,
+                };
+                let shown = Shown {
+                    image,
+                    mode,
+                    cooked,
+                };
+                if o.present(device, queue, blit, shown, acquire_ms, &mut out.present_ms) && i == 0
+                {
                     paced = true;
                 }
             }
@@ -400,21 +428,32 @@ impl Out {
         }
     }
 
-    /// Draws `image` (black without one) over the window and presents it;
-    /// whether a picture was presented.
+    /// Draws the image (black without one) over the window and presents
+    /// it; whether a picture was presented. The wait for a picture to
+    /// draw into is added to `acquire_ms`, the drawing and handing over to
+    /// `present_ms`.
     fn present(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         blit: &Blit,
-        image: Option<&wgpu::Texture>,
-        mode: wgpu::PresentMode,
-        cooked: bool,
+        shown: Shown<'_>,
+        acquire_ms: &mut f32,
+        present_ms: &mut f32,
     ) -> bool {
+        let Shown {
+            image,
+            mode,
+            cooked,
+        } = shown;
         if !self.configure(device, mode) || !(cooked || self.stale) {
             return false;
         }
-        let frame = match self.surface.get_current_texture() {
+        let began = Instant::now();
+        let acquired = self.surface.get_current_texture();
+        let drawing = Instant::now();
+        *acquire_ms += ((drawing - began).as_secs_f64() * 1e3) as f32;
+        let frame = match acquired {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
@@ -479,6 +518,7 @@ impl Out {
         }
         queue.submit([encoder.finish()]);
         queue.present(frame);
+        *present_ms += (drawing.elapsed().as_secs_f64() * 1e3) as f32;
         self.presents += 1;
         self.stale = false;
         true

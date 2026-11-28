@@ -10,6 +10,37 @@ use std::time::Instant;
 
 use crate::frame_stats::RATE;
 
+/// Where a frame's time went, in milliseconds, as the show timed it
+/// (`Show::frame`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Parts {
+    /// From the frame's start to the cook: the editor's commands, the
+    /// controls, the timeline and the Stage.
+    pub before_ms: f32,
+    /// The engine's cook: the graph's evaluation and its GPU commands.
+    pub cook_ms: f32,
+    /// Waiting for a picture to draw into, for the first output window:
+    /// in step with its display, this is the wait that paces the show.
+    pub acquire_first_ms: f32,
+    /// The same wait for the other output windows together.
+    pub acquire_rest_ms: f32,
+    /// Drawing the windows' pictures and handing them over.
+    pub present_ms: f32,
+}
+
+impl Parts {
+    /// What a frame of `frame_ms` did besides: the report, the editor's
+    /// pictures and the recording.
+    pub fn rest_ms(&self, frame_ms: f32) -> f32 {
+        let named = self.before_ms
+            + self.cook_ms
+            + self.acquire_first_ms
+            + self.acquire_rest_ms
+            + self.present_ms;
+        (frame_ms - named).max(0.0)
+    }
+}
+
 /// One frame of the show.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameRow {
@@ -18,8 +49,7 @@ pub struct FrameRow {
     /// The time since the frame before started, in milliseconds (0 for
     /// the first): what the audience sees between two pictures.
     pub gap_ms: f32,
-    /// The engine's cook: the graph's evaluation and its GPU commands.
-    pub cook_ms: f32,
+    pub parts: Parts,
     /// The whole frame, with the wait for the first output window's
     /// display when one paces the show.
     pub frame_ms: f32,
@@ -58,9 +88,9 @@ impl FrameLog {
         }
     }
 
-    /// A frame that started at `began`, cooked for `cook_ms` and is over
-    /// now.
-    pub fn frame(&mut self, began: Instant, cook_ms: f32) {
+    /// A frame that started at `began`, spent its time as `parts` say
+    /// and is over now.
+    pub fn frame(&mut self, began: Instant, parts: Parts) {
         let gap = self.last.map_or(0.0, |l| (began - l).as_secs_f64() * 1e3);
         self.last = Some(began);
         if self.rows.len() == self.rows.capacity() {
@@ -70,7 +100,7 @@ impl FrameLog {
         self.rows.push(FrameRow {
             at: began.saturating_duration_since(self.started).as_secs_f64(),
             gap_ms: gap as f32,
-            cook_ms,
+            parts,
             frame_ms: (began.elapsed().as_secs_f64() * 1e3) as f32,
         });
     }
@@ -119,6 +149,27 @@ mod tests {
 
     use super::*;
 
+    fn cook(cook_ms: f32) -> Parts {
+        Parts {
+            cook_ms,
+            ..Parts::default()
+        }
+    }
+
+    #[test]
+    fn what_is_not_named_is_the_rest() {
+        let parts = Parts {
+            before_ms: 0.5,
+            cook_ms: 2.0,
+            acquire_first_ms: 4.0,
+            acquire_rest_ms: 0.25,
+            present_ms: 1.0,
+        };
+        assert_eq!(parts.rest_ms(8.25), 0.5);
+        // Timed separately, the parts can come to a hair more than the whole.
+        assert_eq!(parts.rest_ms(7.7), 0.0);
+    }
+
     #[test]
     fn a_gap_counts_the_slots_it_skipped() {
         assert_eq!(dropped(0.0), 0);
@@ -137,13 +188,13 @@ mod tests {
     fn rows_are_timed_from_frame_start_to_frame_start() {
         let mut log = FrameLog::with_room(4);
         let t0 = Instant::now();
-        log.frame(t0, 1.5);
-        log.frame(t0 + Duration::from_millis(20), 2.5);
+        log.frame(t0, cook(1.5));
+        log.frame(t0 + Duration::from_millis(20), cook(2.5));
         let rows = log.rows();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].gap_ms, 0.0, "nothing came before the first");
         assert!((rows[1].gap_ms - 20.0).abs() < 1e-3, "{}", rows[1].gap_ms);
-        assert_eq!((rows[0].cook_ms, rows[1].cook_ms), (1.5, 2.5));
+        assert_eq!((rows[0].parts.cook_ms, rows[1].parts.cook_ms), (1.5, 2.5));
         assert!(rows[1].at >= rows[0].at);
     }
 
@@ -153,7 +204,7 @@ mod tests {
         let room = log.rows.capacity();
         let t0 = Instant::now();
         for i in 0..room as u64 + 3 {
-            log.frame(t0 + Duration::from_millis(16 * i), 1.0);
+            log.frame(t0 + Duration::from_millis(16 * i), cook(1.0));
         }
         assert_eq!(log.rows().len(), room);
         assert_eq!(log.rows.capacity(), room);

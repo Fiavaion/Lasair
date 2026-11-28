@@ -25,7 +25,7 @@ use crate::output_windows::OutputHub;
 use crate::pictures::{Pictures, PicturesReport};
 use crate::present::{OutputsReport, Presenter};
 use crate::record::{RecordCommand, RecordReport, RecordRun, RecordStatus};
-use crate::show_test::log::SharedLog;
+use crate::show_test::log::{Parts, SharedLog};
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 use crate::viewer::Mode;
 
@@ -392,6 +392,7 @@ impl Show {
         self.extra.extend(self.stage.frame(&mut self.engine, time));
         let viewed = self.viewed;
         let cook_began = std::time::Instant::now();
+        let before_ms = ((cook_began - began).as_secs_f64() * 1e3) as f32;
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
         let cook_ms = (cook_began.elapsed().as_secs_f64() * 1e3) as f32;
         let report = &mut self.report;
@@ -437,7 +438,15 @@ impl Show {
             || report.record.status != RecordStatus::Idle
             || report.timeline.transport.state() == PlayState::Playing;
         if let Some(log) = &self.log {
-            log.lock().frame(began, cook_ms);
+            let outputs = &report.outputs;
+            let parts = Parts {
+                before_ms,
+                cook_ms,
+                acquire_first_ms: outputs.acquire_first_ms,
+                acquire_rest_ms: outputs.acquire_rest_ms,
+                present_ms: outputs.present_ms,
+            };
+            log.lock().frame(began, parts);
         }
     }
 

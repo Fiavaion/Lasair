@@ -6,7 +6,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use super::fixture::Universe;
-use super::log::{FrameRow, dropped};
+use super::log::{FrameRow, Parts, dropped};
 
 /// Dropped frames listed one by one in the report (all are counted, and
 /// all are in `frames.csv`).
@@ -61,12 +61,23 @@ impl Spread {
     }
 }
 
+/// The frame a gap began with: the one whose time, with the pause after
+/// it, the gap is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slow {
+    /// The whole frame, in milliseconds.
+    pub frame_ms: f32,
+    pub parts: Parts,
+}
+
 /// A gap in which frames were dropped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Drop {
+    /// When the gap ended: the start of the frame that came late.
     pub at: f64,
     pub gap_ms: f32,
-    pub cook_ms: f32,
+    /// The frame the gap began with (none for a log's first row).
+    pub slow: Option<Slow>,
     pub frames: u64,
     /// The script step carried out last before it, and how many seconds
     /// before.
@@ -84,6 +95,9 @@ pub struct Frames {
     pub gap: Spread,
     pub cook: Spread,
     pub dropped: u64,
+    /// Frames that came late: after a gap of more than one and a half
+    /// times the median gap. Those that dropped frames are among them.
+    pub late: u64,
     /// Gaps with dropped frames.
     pub gaps: u64,
     /// The first [`MAX_DROPS`] of them.
@@ -108,7 +122,7 @@ impl Frames {
             measured: measured().count() as u64,
             missed,
             gap: Spread::of(measured().map(|r| (r.at, r.gap_ms))),
-            cook: Spread::of(measured().map(|r| (r.at, r.cook_ms))),
+            cook: Spread::of(measured().map(|r| (r.at, r.parts.cook_ms))),
             ..Self::default()
         };
         // The last gap is still open when the run ends: a row for it.
@@ -118,10 +132,17 @@ impl Frames {
             .map(|last| FrameRow {
                 at: end,
                 gap_ms: ((end - last.at) * 1e3) as f32,
-                cook_ms: 0.0,
+                parts: Parts::default(),
                 frame_ms: 0.0,
             });
-        for r in measured().chain(&open) {
+        let late_over = out.gap.median * 1.5;
+        // Each row with the one before it: the frame its gap began with.
+        let before = std::iter::once(None).chain(rows.iter().map(Some));
+        let judged = rows.iter().chain(&open).zip(before);
+        for (r, slow) in judged.filter(|(r, _)| r.at >= warmup) {
+            if f64::from(r.gap_ms) > late_over {
+                out.late += 1;
+            }
             let n = dropped(r.gap_ms);
             if n == 0 {
                 continue;
@@ -136,7 +157,10 @@ impl Frames {
                 out.drops.push(Drop {
                     at: r.at,
                     gap_ms: r.gap_ms,
-                    cook_ms: r.cook_ms,
+                    slow: slow.map(|s| Slow {
+                        frame_ms: s.frame_ms,
+                        parts: s.parts,
+                    }),
                     frames: n,
                     after: after(r.at),
                 });
@@ -387,24 +411,59 @@ impl Outcome {
             fr.cook.worst,
             hms(fr.cook.worst_at)
         );
+        let _ = writeln!(
+            s,
+            "\nFrames that came late (after a gap of more than one and a half times the \
+             median): {}. Those that dropped frames are among them.",
+            fr.late
+        );
         if !fr.drops.is_empty() {
             let _ = writeln!(s, "\n## Dropped frames\n");
             let _ = writeln!(
                 s,
-                "| At | Gap ms | Cook ms | Frames | Last script step before |\n|---|---:|---:|---:|---|"
+                "A gap is the frame it began with and the pause after it. The columns from \
+                 \"Frame\" to \"Rest\" are that frame, in milliseconds: all of it, then its \
+                 parts. \"Before\" is what comes before the cook (commands, controls, the \
+                 timeline, the Stage). The two waits are for a picture to draw into, for the \
+                 first output window and for the others; in step with a display, that wait \
+                 lasts until the display has taken the picture before. \"Hand-over\" is \
+                 drawing the windows' pictures and handing them over. \"Rest\" is the report, \
+                 the editor's pictures and the recording. \"Pause\" is the time from that \
+                 frame's end to the next one's start.\n"
+            );
+            let _ = writeln!(
+                s,
+                "| At | Gap ms | Frames | Frame | Before | Cook | Wait, first | Wait, others | \
+                 Hand-over | Rest | Pause | Last script step before |\n\
+                 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
             );
             for d in &fr.drops {
                 let after = d.after.as_ref().map_or_else(
                     || "none".to_owned(),
                     |(step, ago)| format!("`{step}`, {ago:.2} s before"),
                 );
+                let slow = d.slow.map_or_else(
+                    || "| | | | | | | | ".to_owned(),
+                    |Slow { frame_ms, parts }| {
+                        format!(
+                            "{:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1}",
+                            frame_ms,
+                            parts.before_ms,
+                            parts.cook_ms,
+                            parts.acquire_first_ms,
+                            parts.acquire_rest_ms,
+                            parts.present_ms,
+                            parts.rest_ms(frame_ms),
+                            (d.gap_ms - frame_ms).max(0.0)
+                        )
+                    },
+                );
                 let _ = writeln!(
                     s,
-                    "| {} ({:.2} s) | {:.1} | {:.1} | {} | {after} |",
+                    "| {} ({:.2} s) | {:.1} | {} | {slow} | {after} |",
                     hms(d.at),
                     d.at,
                     d.gap_ms,
-                    d.cook_ms,
                     d.frames
                 );
             }
@@ -518,7 +577,8 @@ impl Outcome {
 }
 
 /// The header of `frames.csv`.
-pub const CSV_HEADER: &str = "t_s,phase,gap_ms,cook_ms,frame_ms,dropped";
+pub const CSV_HEADER: &str = "t_s,phase,gap_ms,before_ms,cook_ms,acquire_first_ms,\
+                              acquire_rest_ms,present_ms,frame_ms,dropped";
 
 /// Writes the frame log to `path`, one row per frame.
 pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result<()> {
@@ -528,11 +588,15 @@ pub fn write_csv(path: &Path, rows: &[FrameRow], warmup: f64) -> std::io::Result
         let measured = r.at >= warmup;
         writeln!(
             file,
-            "{:.4},{},{:.3},{:.3},{:.3},{}",
+            "{:.4},{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
             r.at,
             if measured { "measured" } else { "warmup" },
             r.gap_ms,
-            r.cook_ms,
+            r.parts.before_ms,
+            r.parts.cook_ms,
+            r.parts.acquire_first_ms,
+            r.parts.acquire_rest_ms,
+            r.parts.present_ms,
             r.frame_ms,
             if measured { dropped(r.gap_ms) } else { 0 }
         )?;
@@ -574,7 +638,10 @@ mod tests {
         FrameRow {
             at,
             gap_ms,
-            cook_ms,
+            parts: Parts {
+                cook_ms,
+                ..Parts::default()
+            },
             frame_ms: gap_ms,
         }
     }
@@ -632,6 +699,11 @@ mod tests {
         assert_eq!(f.drops.len(), 1);
         let d = &f.drops[0];
         assert_eq!((d.at, d.gap_ms, d.frames), (1.05, 50.0, 2));
+        // The gap began with the frame before: its time is what is shown.
+        let slow = d.slow.unwrap();
+        assert_eq!((slow.frame_ms, slow.parts.cook_ms), (16.0, 2.0));
+        // Late: over one and a half times the median gap of 17 ms.
+        assert_eq!(f.late, 1);
         let (step, ago) = d.after.as_ref().unwrap();
         assert_eq!(step, "column 2");
         assert!((ago - 0.15).abs() < 1e-9);
@@ -700,6 +772,7 @@ mod tests {
         assert_eq!(frozen.dropped, 120, "{frozen:?}");
         let d = &frozen.drops[0];
         assert_eq!(d.at, 7.0);
+        assert_eq!(d.slow.map(|s| s.parts.cook_ms), Some(3.0));
         assert!((d.gap_ms - 2016.7).abs() < 0.1, "{}", d.gap_ms);
         assert!((frozen.gap.worst - 2016.7).abs() < 0.1);
         assert_eq!(frozen.gap.worst_at, 7.0);
@@ -734,8 +807,14 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], CSV_HEADER);
         // A gap in the warm-up drops nothing; the same gap after it does.
-        assert_eq!(lines[1], "0.5000,warmup,40.000,1.000,40.000,0");
-        assert_eq!(lines[2], "1.5000,measured,40.000,2.500,40.000,1");
+        assert_eq!(
+            lines[1],
+            "0.5000,warmup,40.000,0.000,1.000,0.000,0.000,0.000,40.000,0"
+        );
+        assert_eq!(
+            lines[2],
+            "1.5000,measured,40.000,0.000,2.500,0.000,0.000,0.000,40.000,1"
+        );
     }
 
     #[test]

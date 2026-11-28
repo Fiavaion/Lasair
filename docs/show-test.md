@@ -1,0 +1,155 @@
+# Show test (`lasair show-test`)
+
+`lasair show-test` plays a scripted set in the app and counts the frames the show drops. It is
+how the first acceptance criterion of milestone M3 is measured: a 60-minute set of 8 layers and
+64 clips, with beat-synced effects, two mapped outputs and DMX, with no dropped frame.
+
+```sh
+lasair show-test examples/test-set.lasair --out show-test-60min
+```
+
+The test runs in the app, not headless. It opens the project as you would, with its output
+windows, and plays the script on the same show that runs your performances. Run it on an idle
+computer and leave the windows uncovered.
+
+| Option | Meaning |
+|---|---|
+| `<project>` | Project folder (`*.lasair`). |
+| `--script FILE` | The script. Without it, `show-test.toml` in the project folder. |
+| `--minutes M`, `--seconds S` | How long to run; the two add up. Without either the run lasts 60 minutes. |
+| `--warmup S` | Seconds at the start that are not judged (default 10): shaders compile, pools fill. |
+| `--out DIR` | Folder for `show-test.md` and `frames.csv` (default `show-test`, created if missing). |
+| `--allow-python-ops` | Run the project's Python without the app's Allow dialog (see [python-ops.md](python-ops.md)). |
+
+The exit status is 0 when the test passes, 1 when it fails and 2 when it could not start (no
+script, a script that does not fit the project, no app binary). The command starts
+`lasair-app <project> --show-test`, which takes the same options; `lasair-app` must be beside
+`lasair`, or `LSR_APP` must name it.
+
+## What passes
+
+After the warm-up, all of these must hold:
+
+- **No frame is dropped**, counted against 60 frames a second (see below).
+- The show's thread is alive and no node has an error at the end.
+- Every step of the script was carried out, OSC sent by the script moved its parameters, and
+  launches reached the Stage.
+- Every enabled Window node has its window, and each window got pictures.
+- With `timeline = true`: the timeline is playing at the end.
+- With `dmx_port`: Art-Net arrived for at least one universe, and no universe was silent for
+  more than 2.5 seconds.
+
+### A dropped frame
+
+The show times every frame where it runs, from one frame's start to the next. That gap is what
+the audience sees between two pictures. A gap over 25 ms (one and a half frames at 60 a second)
+drops frames: each 1/60 second it skipped counts one, so a gap of 50 ms counts 2. The menu bar's
+readout counts the same way.
+
+The show runs at the rate of the display its first output window is on. On a 120 Hz display it
+makes 120 frames a second, and a single missed refresh (a gap of 16.7 ms) is not a drop.
+
+## The script
+
+A script is a TOML file, written by hand. The app never changes it.
+
+```toml
+format = 1
+length = 128.0      # one pass, in seconds; the pass repeats until the run ends
+timeline = true     # play the project's timeline
+dmx_port = 16454    # listen here for the show's Art-Net
+
+[[step]]
+at = 0.0
+column = 0
+
+[[step]]
+at = 2.0
+press = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 2.25
+release = { layer = "accents", clip = 1 }
+
+[[step]]
+at = 4.0
+osc = { address = "/set/crossfader", from = 0.0, value = 1.0, over = 3.0 }
+
+[[step]]
+at = 14.0
+set = { node = "deck", param = "opacity5", value = 0.5, over = 1.5 }
+```
+
+`at` is the step's time in the pass, in seconds. A step does one thing:
+
+| Key | What it does |
+|---|---|
+| `column = 2` | Launches a column on every layer. |
+| `press = { layer, clip }` | Presses a clip. Its launch mode decides what that does (trigger, toggle, flash, one-shot). |
+| `release = { layer, clip }` | Lets go of a held flash clip. |
+| `stop = "layer"` | Stops a layer. |
+| `stop_all = true` | Stops every layer. |
+| `set = { node, param, value, over }` | Moves a number, whole-number or toggle parameter to `value`, at once or over `over` seconds from what it is. This is an edit, as dragging the slider is: one undo step per move. |
+| `osc = { address, value, from, over }` | Sends one number to the show's own OSC input. With `over`, a ramp from `from` (or from what the test sent there last) to `value`. One of the project's mappings must listen to the address. |
+
+Layers and nodes go by name. Clips and columns count from 0, as in a layer's `clip0` to
+`clip15` inputs. A step must end within the pass. Before anything plays, the script is checked
+against the project: a layer, clip, node, parameter or OSC address that is not there stops the
+test with exit status 2 and names the step.
+
+The steps reach the show as your own actions do. A launch is the command the Stage tab sends.
+An `osc` step is a real datagram on this computer's network, received by the show's OSC input
+and turned into a value by the project's mappings.
+
+### The test fixture
+
+With `dmx_port` the test listens for Art-Net on that UDP port of this computer, as a lighting
+node would. Point the project's DMX at it: set `host` to `127.0.0.1` and `port` to the same
+number on the Pixel Map or DMX Out node. Use a port other than 6454 so that the test does not
+take packets meant for other software. The report lists each universe: packets received, how
+many differed from the one before, how many the show sent that did not arrive, and the longest
+silence.
+
+## The report
+
+`show-test.md` has the verdict and every reason for a failure, the computer and GPU, the frame
+counts, and the mean, median, 99th percentile and worst of the gap and of the engine's cook. It
+lists the first 50 gaps that dropped frames, each with the script step carried out last before
+it. It also has the steps carried out, the output windows with their picture counts, the DMX
+table and any node errors.
+
+`frames.csv` has one row per show frame:
+
+```
+t_s,phase,gap_ms,cook_ms,frame_ms,dropped
+```
+
+`frame_ms` is the whole frame, with the wait for the display. Frames in the warm-up have the
+phase `warmup` and drop nothing.
+
+## The test set
+
+[`examples/test-set.lasair`](../examples/test-set.lasair/) is the reference set: a Stage deck
+of 8 layers with 8 clips each at 1920 x 1080 on a 120 BPM clock, beat-synced effects (one layer
+passes through a Pack), a master chain, two output windows with slices, warps, soft edges and
+masks, a pixel map that sends two universes of Art-Net to this computer, four OSC mappings and
+a looping timeline. Its script launches a column every 16 seconds, so a pass of 128 seconds
+shows all 64 clips. Between two columns it flashes a strobe, crossfades, presses a heavy clip
+and a title, fires a one-shot, dips the master and moves two effect amounts.
+
+## Notes
+
+- **The frame times are the show's, not the glass's.** A frame is timed where the show hands
+  its pictures to the windows. What the display and the system's compositor do after that is
+  not measured.
+- **Keep the output windows visible and the display awake.** A covered or hidden window is not
+  presented to, and the script's steps are sent from the app's main window, which the system
+  slows down when it cannot be seen. The report notes a window that got fewer pictures than the
+  show made frames, and a step that waited long. On macOS, `caffeinate -d lasair show-test ...`
+  keeps the display on for a long run.
+- **Movie clips are not in the reference set.** Its clips are generators, so that the set needs
+  no media files. Decoding is measured by the bench cases `pt7.*`.
+- **MIDI is not played.** The script sends OSC. MIDI needs a device or a virtual port.
+- The 60-minute criterion is judged on the reference PC (RTX 4070). Runs on other computers
+  are indicative; `docs/milestones/M3.md` keeps their results.
+- A short run is a quick check after a change: `--seconds 60`.

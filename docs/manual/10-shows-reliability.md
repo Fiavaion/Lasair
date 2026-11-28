@@ -200,9 +200,24 @@ Python expression results arrive one frame late for the same reason.
 ## Soak testing
 
 A **soak test** runs a show for hours to find memory leaks and slow-downs. The target is a 24
-hour run with no leak over 100 MB and no frame spike over 50 ms. The command that will run it
-(`lasair soak`) is planned for the last milestone and is **not built yet**. Today you can run
-your own show under `lasair run` and watch it.
+hour run with no leak over 100 MB and no frame spike over 50 ms. `lasair soak` runs it headless
+and writes a report ([`docs/soak.md`](../soak.md)).
+
+## Testing a set for dropped frames
+
+A **show test** plays a scripted set in the app and counts the frames the show drops:
+
+```sh
+lasair show-test my-show.lasair --minutes 10
+```
+
+It opens your project with its output windows and plays a script you write
+(`show-test.toml` in the project folder): column and clip launches, parameter moves and OSC
+messages at set times, repeated until the time is up. It can also listen for the show's
+Art-Net, as a stand-in for your lights. The run passes when no frame was dropped, no node had
+an error and the DMX kept arriving. The report names each dropped frame and the script step
+before it. The script format and the report are in [`docs/show-test.md`](../show-test.md);
+[`examples/test-set.lasair`](../../examples/test-set.lasair/) is a full set with its script.
 
 Lasair also keeps its own checks on frame-time memory use: the work done on every frame is
 tested to allocate nothing after warm-up.

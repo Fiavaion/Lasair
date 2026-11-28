@@ -32,6 +32,7 @@ that only if you approved it in the app for that project folder, or pass this op
 | [`run`](#run) | Run the app under a supervisor that restarts it |
 | [`serve`](#serve) | Run a project without a window and offer it over MCP, HTTP and OSC |
 | [`bench`](#bench) | Run the performance suite |
+| [`show-test`](#show-test) | Play a scripted set in the app and count dropped frames |
 | [`check`](#check) | Check that projects load, are valid and are in canonical form |
 | [`bake`](#bake) | Save one node's output: meshes or images |
 | [`batch`](#batch) | Run batch wedges into the media bin |
@@ -126,6 +127,21 @@ lasair bench [--out <FILE>] [--no-gpu]
 
 `--out` writes the results to a file instead of the screen. `--no-gpu` skips cases that need a
 GPU. For meaningful numbers build with `--release`.
+
+## show-test
+
+Plays a project's scripted set in the app, with its output windows, and counts the frames the
+show drops. Reference: [`docs/show-test.md`](../show-test.md).
+
+```sh
+lasair show-test <PROJECT> [--script <FILE>] [--minutes <M>] [--seconds <S>]
+                           [--warmup <S>] [--out <DIR>]
+```
+
+The script is `show-test.toml` in the project folder unless `--script` names another. Without
+`--minutes` or `--seconds` the run lasts 60 minutes. The report is `<DIR>/show-test.md`, with
+every frame's times in `<DIR>/frames.csv` (default folder `show-test`). The command exits with
+0 when the test passes, 1 when it fails and 2 when it could not start.
 
 ## check
 

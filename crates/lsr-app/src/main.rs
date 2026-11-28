@@ -39,6 +39,7 @@ mod session;
 mod settings;
 mod settings_window;
 mod show;
+mod show_test;
 mod show_thread;
 mod smoke;
 mod stage;
@@ -98,12 +99,27 @@ fn main() -> ExitCode {
         }
         None => None,
     };
+    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
+    // A show test (docs/show-test.md) takes its options out first.
+    let show_test = match show_test::ShowTestArgs::take(&mut args) {
+        Ok(test) if test.is_some() && open.is_none() => {
+            eprintln!("error: --show-test needs the project folder first\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        Ok(test) => test,
+        Err(e) => {
+            eprintln!("error: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let smoke = match smoke::SmokeArgs::parse(args) {
+        Ok(smoke) if smoke.is_some() && show_test.is_some() => {
+            eprintln!("error: --smoke and --show-test do not go together\n{USAGE}");
+            return ExitCode::from(2);
+        }
         Ok(smoke) => smoke,
         Err(e) => {
-            eprintln!(
-                "error: {e}\nusage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms]"
-            );
+            eprintln!("error: {e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -122,8 +138,9 @@ fn main() -> ExitCode {
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
     };
-    // Smoke runs use the defaults and leave the user's settings alone.
-    let settings = if smoke.is_some() {
+    // Smoke runs and show tests use the defaults and leave the user's
+    // settings alone.
+    let settings = if smoke.is_some() || show_test.is_some() {
         settings::UiSettings::default()
     } else {
         settings::UiSettings::user()
@@ -139,7 +156,9 @@ fn main() -> ExitCode {
                 .with_fullscreen(kiosk)
                 .with_decorations(!kiosk)
                 .with_icon(window_icon()),
-            settings.window.filter(|_| !kiosk && smoke.is_none()),
+            settings
+                .window
+                .filter(|_| !kiosk && smoke.is_none() && show_test.is_none()),
         ),
         ..Default::default()
     };
@@ -175,7 +194,7 @@ fn main() -> ExitCode {
         "Lasair",
         options,
         Box::new(move |cc| {
-            let app = app::LasairApp::new(cc, smoke, open, oscquery, shell);
+            let app = app::LasairApp::new(cc, smoke, show_test, open, oscquery, shell);
             created.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(Box::new(app))
         }),

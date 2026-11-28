@@ -25,6 +25,7 @@ use crate::output_windows::OutputHub;
 use crate::pictures::{Pictures, PicturesReport};
 use crate::present::{OutputsReport, Presenter};
 use crate::record::{RecordCommand, RecordReport, RecordRun, RecordStatus};
+use crate::show_test::log::SharedLog;
 use crate::stage_run::{StageCommand, StageReport, StageRun};
 use crate::viewer::Mode;
 
@@ -64,6 +65,9 @@ pub enum Command {
     },
     /// Where the output windows' surfaces come from (once).
     Outputs(OutputHub),
+    /// Time every frame into this log, or stop (a show test,
+    /// `show_test`).
+    FrameLog(Option<SharedLog>),
 }
 
 /// What the timeline's transport bar can ask for.
@@ -211,6 +215,8 @@ pub struct Show {
     extra: Vec<NodeId>,
     /// See [`Self::animating`].
     animating: bool,
+    /// See [`Command::FrameLog`].
+    log: Option<SharedLog>,
 }
 
 // The show moves to a thread of its own (A78): everything in it must be
@@ -251,6 +257,7 @@ impl Show {
             paced: false,
             extra: Vec::new(),
             animating: true,
+            log: None,
         }
     }
 
@@ -340,6 +347,7 @@ impl Show {
                 self.outputs = outputs;
             }
             Command::Outputs(hub) => self.presenter.set_hub(hub),
+            Command::FrameLog(log) => self.log = log,
         }
     }
 
@@ -353,6 +361,7 @@ impl Show {
     /// [`Engine::cook_frame_with`]), draws their pictures and fills the
     /// report.
     pub fn frame(&mut self, time: f64) {
+        let began = std::time::Instant::now();
         self.run_pending();
         self.presenter.intake(self.engine.device());
         self.extra.clear();
@@ -382,7 +391,9 @@ impl Show {
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
         let viewed = self.viewed;
+        let cook_began = std::time::Instant::now();
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
+        let cook_ms = (cook_began.elapsed().as_secs_f64() * 1e3) as f32;
         let report = &mut self.report;
         report.error.clear();
         let any = match &cooked {
@@ -425,6 +436,9 @@ impl Show {
             || report.control.waiting
             || report.record.status != RecordStatus::Idle
             || report.timeline.transport.state() == PlayState::Playing;
+        if let Some(log) = &self.log {
+            log.lock().frame(began, cook_ms);
+        }
     }
 
     /// Whether the next frame has something to do without the show being

@@ -18,6 +18,7 @@ mod project;
 mod pt8;
 mod render;
 mod serve;
+mod show_test;
 mod soak;
 mod storage;
 mod supervise;
@@ -214,6 +215,14 @@ enum Command {
     /// warm-up. Writes <OUT>/soak.md and <OUT>/soak.csv; exits non-zero on
     /// a failure. See docs/soak.md.
     Soak(soak::SoakArgs),
+    /// Play a project's scripted set in the app and count the frames the
+    /// show drops (M3): launches, parameter moves and OSC from
+    /// <PROJECT>/show-test.toml, the project's output windows open, its
+    /// DMX received by a listener on this computer. Writes
+    /// <OUT>/show-test.md and <OUT>/frames.csv; exits 0 when no frame was
+    /// dropped after the warm-up, 1 when the test failed, 2 when it could
+    /// not start. See docs/show-test.md.
+    ShowTest(show_test::ShowTestArgs),
     /// The assistant: build a request into a project, or run the eval (FR-G4, M5).
     #[command(subcommand)]
     Agent(agent::AgentCommand),
@@ -560,6 +569,7 @@ fn main() -> ExitCode {
         ),
         Command::Serve(args) => serve::run(args),
         Command::Soak(args) => soak::run(&args),
+        Command::ShowTest(args) => return show_test::run(&args, allow_file_writes),
         Command::Agent(cmd) => agent::run(cmd),
         Command::Batch { action } => batch::run(action),
     };

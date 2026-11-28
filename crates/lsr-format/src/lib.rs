@@ -34,6 +34,7 @@ pub mod merge;
 pub mod models;
 mod network;
 pub mod pack;
+pub mod show_test;
 pub mod timeline;
 
 use std::collections::BTreeMap;

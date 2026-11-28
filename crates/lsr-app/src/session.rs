@@ -1279,6 +1279,11 @@ impl Session {
         self.send(Command::Outputs(hub));
     }
 
+    /// Has the show time every frame into `log`, or stop (a show test).
+    pub fn frame_log(&mut self, log: Option<crate::show_test::log::SharedLog>) {
+        self.send(Command::FrameLog(log));
+    }
+
     /// The output windows as of the last frame.
     pub fn outputs_report(&self) -> &crate::present::OutputsReport {
         &self.raw_report().outputs

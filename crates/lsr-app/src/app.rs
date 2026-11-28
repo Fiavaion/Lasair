@@ -83,6 +83,8 @@ pub struct LasairApp {
     dock: DockState<Tab>,
     panels: Panels,
     smoke: Option<Smoke>,
+    /// A show test in progress (`--show-test`, `show_test`).
+    show_test: Option<crate::show_test::ShowTest>,
     start: Instant,
     /// The latest uncaptured GPU error, shown until dismissed.
     gpu_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
@@ -164,10 +166,13 @@ impl LasairApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         smoke: Option<SmokeArgs>,
+        show_test: Option<crate::show_test::ShowTestArgs>,
         open: Option<std::path::PathBuf>,
         oscquery: bool,
         mut shell: Shell,
     ) -> Self {
+        // Nobody answers in a smoke run or a show test.
+        let unattended = smoke.is_some() || show_test.is_some();
         let rs = cc.wgpu_render_state.as_ref();
         let info = rs.map(|rs| rs.adapter.get_info());
         let platform = info
@@ -244,7 +249,7 @@ impl LasairApp {
         // Nobody answers in a smoke run or a show: no autosave, no
         // recovery. Started with no project, an untitled autosave left by
         // a crash is offered.
-        let autosave = if smoke.is_some() || shell.kiosk || engine.is_none() {
+        let autosave = if unattended || shell.kiosk || engine.is_none() {
             crate::autosave::Autosave::off()
         } else {
             crate::autosave::Autosave::user(open.is_none())
@@ -259,10 +264,11 @@ impl LasairApp {
             }
             if let Some((msg, true)) = &project.message {
                 log::error!("{msg}");
-                if smoke.is_some() {
-                    // Smoke runs must fail loudly on a project that does not load.
+                if unattended {
+                    // Smoke runs and show tests must fail loudly on a
+                    // project that does not load.
                     eprintln!("error: {msg}");
-                    std::process::exit(1);
+                    std::process::exit(if show_test.is_some() { 2 } else { 1 });
                 }
             }
         }
@@ -272,7 +278,7 @@ impl LasairApp {
         cc.egui_ctx.set_zoom_factor(settings.scale);
 
         // The layout is kept between runs, except in shows and smoke runs.
-        let keep_layout = smoke.is_none() && !shell.kiosk;
+        let keep_layout = !unattended && !shell.kiosk;
         let mut dock = if keep_layout {
             if settings.window.is_some_and(|w| w.position.is_some()) {
                 crate::layout::keep_on_screen(cc, settings.scale);
@@ -302,6 +308,10 @@ impl LasairApp {
                 }
                 None => ai_hosts.show_storage(),
             }
+        }
+        if show_test.is_some() {
+            // The operator's view of a show.
+            dock.focus(|t| crate::layout::tab_id(t) == "stage");
         }
         let launched = shell.launched;
         // The show runs on its own thread from here on (A78), timed from
@@ -360,6 +370,7 @@ impl LasairApp {
                 assistant: Default::default(),
             },
             smoke: smoke.map(|args| Smoke::new(args, launched)),
+            show_test: show_test.map(crate::show_test::ShowTest::new),
             start,
             project,
             title: String::new(),
@@ -714,7 +725,7 @@ impl eframe::App for LasairApp {
         p.ai_hosts
             .window(ui.ctx(), &mut meta.ai, &mut self.settings);
         // A show has nobody to answer: safe AI settings stay on (A76).
-        if !self.shell.kiosk && self.smoke.is_none() {
+        if !self.shell.kiosk && self.smoke.is_none() && self.show_test.is_none() {
             p.ai_hosts.confirm(ui.ctx(), &mut meta.ai);
         }
         p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
@@ -782,6 +793,25 @@ impl eframe::App for LasairApp {
                 }
             });
             smoke.tick(ui.ctx(), show);
+        }
+        if let Some(test) = &mut self.show_test {
+            let dir = self.project.dir.as_deref();
+            let name = dir.and_then(|d| d.file_name()).map_or_else(
+                || self.project.meta.name.clone(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let gpu = self.panels.adapter.as_ref().map_or_else(
+                || "unknown".to_owned(),
+                |a| format!("{} ({})", a.name, a.backend),
+            );
+            test.tick(
+                ui.ctx(),
+                self.panels.engine.as_mut(),
+                &name,
+                dir,
+                &self.project.meta.mappings,
+                &gpu,
+            );
         }
     }
 }
@@ -953,6 +983,7 @@ impl LasairApp {
             && dirty
             && !self.quitting
             && self.smoke.is_none()
+            && self.show_test.is_none()
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.project.confirm = Some(Action::Quit);
@@ -1089,7 +1120,7 @@ impl LasairApp {
             }
             self.project.message = Some(message);
         }
-        if !self.project.python_ask || self.smoke.is_some() {
+        if !self.project.python_ask || self.smoke.is_some() || self.show_test.is_some() {
             return;
         }
         let (items, scripts): (Vec<lsr_py::allow::Item>, Vec<String>) =
@@ -1223,6 +1254,7 @@ impl LasairApp {
         if !self.project.write_ask
             || self.project.python_ask
             || self.smoke.is_some()
+            || self.show_test.is_some()
             || self.shell.kiosk
         {
             return;

@@ -1,6 +1,15 @@
 # Handoff: continuing M1 locally
 
-> **2026-11-28 (newest; read this first):** Mark accepted PRD A91 and asked for the next phase as recommended. One phase was built: **Packs driven by controls** (M2). `docs/milestones/M2.md`, "Packs driven by controls", has the plan, the results, the limits and the hand checks.
+> **2026-11-28, later (newest; read this first):** Mark accepted PRD A92 and asked for the next phase as recommended. One phase was built: **the scripted set and its runner** (M3 AC1). `docs/milestones/M3.md`, "The scripted set and its runner (AC1): results", has the results, the review, the limits and the hand checks; `docs/show-test.md` is the reference.
+> - `lasair show-test <project>` plays a script (`show-test.toml`) in the app, on the app's own show with its output windows, and counts dropped frames. `examples/test-set.lasair` is the reference set (8 layers, 64 clips, two mapped outputs, Art-Net, OSC, a timeline).
+> - **The 60-minute run on the M5 Pro failed: 5 frames dropped in 430,766.** Each was a frame of 25 to 29 ms with a cook of 1 to 2 ms: the time went in the hand-over to the output windows, not in the engine. Cause not established. AC1 itself names the RTX 4070 and waits for the Windows port.
+> - A wgpu defect was found: a surface configure that fails (two threads on one device) loses `map_async` callbacks. Worked around for the Pixel Map, Analyze and the points read-back (`ca10ee0`); open for recording, the mesh read-back and three more, and the configure still fails and is retried. Three cures are set out in M3.md, for Mark.
+> - Design: PRD A93 (**Proposed**, for Mark). A92 is recorded as accepted.
+> - Commits `303728a`, `ca10ee0`, `4af54ee`, `2498b71`, review fixes `11b73b4`. Gate on `2498b71`: `cargo test --workspace --no-fail-fast` 1571 passed, 0 failed; clippy, fmt, `docs --check`, `cargo deny` clean; `check --gpu` 70/70. One review (1 blocker, 1 high, 6 medium, 7 low), fixed in one pass; after it the three touched crates: 478 passed.
+> - For Mark: A93; the cure for the configure defect; the four hand checks in M3.md; still open from before: the hand checks of 27 and 28 November, R14, multi-file save, B1, and whether to push.
+> - **Nothing is pushed**, as before. The next phase waits for Mark's word.
+
+> **2026-11-28:** Mark accepted PRD A91 and asked for the next phase as recommended. One phase was built: **Packs driven by controls** (M2). `docs/milestones/M2.md`, "Packs driven by controls", has the plan, the results, the limits and the hand checks.
 > - A MIDI or OSC mapping, a timeline track and a cue action on a Pack's promoted parameter now drive it, in the app and (tracks, cues) in `lasair render`. The files name the instance; what cooks gets a translated copy (`lsr_format::cooked`).
 > - A bug was found and fixed: with a Pack between a Stage layer and its Mixer the tab showed the layer and a press did nothing.
 > - Design (PRD A92, **Proposed**, for Mark), including a change to how a deck finds its layers.

@@ -21,7 +21,7 @@ None.
 | `label` | Label | string | `""` |  | The text shown with the widget in a Panel. Empty: the node's name. |
 | `name` | Channel | string | `"button"` |  | The name of the channel it puts out. |
 | `mode` | Mode | menu | `"momentary"` | `momentary`, `toggle` | `momentary`: on while it is held. `toggle`: each press turns it on or off. |
-| `value` | Value | toggle | `false` |  | Whether it is on. Pressing it in a Panel sets this as a live value: no undo step, and Save stores it. |
+| `value` | Value | toggle | `false` |  | Whether it is on. Pressing it in a Panel sets this as a live value: no undo step. Save stores a `toggle` Button as it is and a `momentary` one off. |
 
 ## Platforms
 

@@ -35,9 +35,9 @@ parameter, or write an expression such as `op('flash')['flash']`
 
 | Widget | Channels | In a Panel |
 |---|---|---|
-| Button | one: 1 while on, 0 while off | `momentary`: on while held. `toggle`: each press turns it on or off. |
+| Button | one: 1 while on, 0 while off | `momentary`: on while held, and for at least one frame of the show. `toggle`: each press turns it on or off. |
 | Slider | one: Value, kept between Minimum and Maximum | Drag it, or type in the box beside it. Step makes it move in steps. |
-| XY Pad | two: X and Y, each 0 to 1 (x to the right, y upwards) | Drag in the square. With the keyboard: click it, then the arrow keys. |
+| XY Pad | two: X and Y, each 0 to 1 (x to the right, y upwards) | Drag in the square. With the keyboard: click it or reach it with Tab, then the arrow keys move it. |
 | Field | one: the text as a number, 0 when it is not a number. The text itself is on the `text` output | Type and press Enter. Esc leaves it unchanged. |
 | List | one: the number of the chosen item, the first being 0. The item's text is on the `text` output | Click an item. Items is one item on each line. |
 
@@ -57,12 +57,14 @@ do. That means:
   undo a move.
 - **Save stores where the widgets are**, in the same "Store mapped values" step that stores
   mapped values and what the Stage plays. A saved project reopens with its widgets where you
-  left them. Undoing that step changes the stored values back and leaves the widgets where they
+  left them. A momentary Button is stored off, also when it is held while you save. Undoing
+  that step changes the stored values back and leaves the widgets where they
   are.
 - Editing a widget's Value in the Parameters panel (or by undo, the agent or a cue) takes the
   widget back: it shows the edited value.
 - A MIDI or OSC mapping to a widget's Value moves the widget on screen, and so does a timeline
-  track on it. Whoever set it last holds it.
+  track on it. Whoever set it last holds it, and Save stores a widget you moved last as you
+  left it.
 - A widget whose Value follows a channel or an expression shows where that puts it and cannot
   be moved.
 
@@ -72,6 +74,10 @@ do. That means:
 Panel with nothing else: no menu, no tabs, no tool windows. The widgets are larger than in the
 Viewer. **Esc** comes back to the editor; while you type in a Field, the first Esc leaves the
 Field. Dialogs that need an answer (unsaved changes on quit, a project's Python) still appear.
+
+The editor's keys do nothing in perform mode: Save, Open, New, Undo and Redo wait until you are
+back in the editor. Save there to keep where the widgets are; moving a widget does not mark the
+project unsaved, so quitting does not ask.
 
 Which Panel: the first one marked **Perform Panel**; with none marked, the first that is not
 wired into another Panel. A project with no Panel shows a line that says so.
@@ -98,4 +104,5 @@ Esc does not leave ([`docs/run.md`](run.md)).
   editor stays on the first.
 - A Field's text reaches other nodes over its `text` output (a DAT wire). A text parameter
   cannot follow it.
-- A momentary Button pressed with the keyboard is on for one frame of the interface.
+- A widget wired into two Panels, or twice into one, is drawn twice, and each follows the
+  other.

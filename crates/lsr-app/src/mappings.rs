@@ -656,7 +656,7 @@ fn store_edits<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lsr_core::registry::ParamKind;
     use lsr_format::mappings::{MidiControl, Source};
@@ -749,7 +749,7 @@ mod tests {
     }
 
     /// Show frames around `x` arriving on `address`.
-    fn osc(c: &mut Control, e: &mut Session, maps: &Mappings, address: &str, x: f64) {
+    pub(crate) fn osc(c: &mut Control, e: &mut Session, maps: &Mappings, address: &str, x: f64) {
         // The hub matches against the mappings the last update synced.
         apply(c, e, maps);
         c.hub.push_osc(address, &[x]);

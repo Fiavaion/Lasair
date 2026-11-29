@@ -949,6 +949,8 @@ impl Session {
         self.expansion += 1;
         self.full = full.map(|f| (f, self.registry.version()));
         self.load_sent = self.send(Command::Load(self.cooked()));
+        // Node IDs start again: nothing set on the old widgets is shown.
+        self.panel_set.clear();
     }
 
     /// The project's Packs.
@@ -1055,6 +1057,8 @@ impl Session {
         {
             self.resent = Some(self.doc.revision);
             self.load_sent = self.send(Command::Load(self.cooked()));
+            // Node IDs start again: nothing set on the old widgets is shown.
+            self.panel_set.clear();
         }
     }
 

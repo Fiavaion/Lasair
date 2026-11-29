@@ -20,8 +20,8 @@ None.
 |---|---|---|---|---|---|
 | `label` | Label | string | `""` |  | The text shown with the widget in a Panel. Empty: the node's name. |
 | `name` | Channel | string | `"slider"` |  | The name of the channel it puts out. |
-| `min` | Minimum | float | `0.0` |  | The value at the slider's start. |
-| `max` | Maximum | float | `1.0` |  | The value at the slider's end. |
+| `min` | Minimum | float | `0.0` |  | The lowest value. If it is above Maximum, the two change places. |
+| `max` | Maximum | float | `1.0` |  | The highest value. |
 | `step` | Step | float | `0.0` | ≥ 0 | The slider moves in steps of this size in a Panel. 0: smoothly. |
 | `value` | Value | float | `0.0` |  | Where the slider is. Moving it in a Panel sets this as a live value: no undo step, and Save stores it. |
 

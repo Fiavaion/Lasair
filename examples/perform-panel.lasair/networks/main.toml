@@ -50,7 +50,7 @@ id = 4
 name = "sides"
 type = "cmp.field"
 pos = [0.0, 360.0]
-params.label = "Sides (3 to 64)"
+params.label = "Sides"
 params.name = "sides"
 params.value = "6"
 

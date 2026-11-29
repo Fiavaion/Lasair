@@ -94,7 +94,7 @@ pub fn button_schema() -> OperatorSchema {
             ParamSchema::menu("mode", "Mode", &MODES, "momentary")
                 .help("`momentary`: on while it is held. `toggle`: each press turns it on or off."),
             ParamSchema::toggle(VALUE, "Value", false)
-                .help("Whether it is on. Pressing it in a Panel sets this as a live value: no undo step, and Save stores it."),
+                .help("Whether it is on. Pressing it in a Panel sets this as a live value: no undo step. Save stores a `toggle` Button as it is and a `momentary` one off."),
         ],
         false,
     )
@@ -110,9 +110,9 @@ pub fn slider_schema() -> OperatorSchema {
             ParamSchema::string("name", "Channel", "slider")
                 .help("The name of the channel it puts out."),
             ParamSchema::float("min", "Minimum", 0.0, None, None)
-                .help("The value at the slider's start."),
+                .help("The lowest value. If it is above Maximum, the two change places."),
             ParamSchema::float("max", "Maximum", 1.0, None, None)
-                .help("The value at the slider's end."),
+                .help("The highest value."),
             ParamSchema::float("step", "Step", 0.0, Some(0.0), None)
                 .help("The slider moves in steps of this size in a Panel. 0: smoothly."),
             ParamSchema::float(VALUE, "Value", 0.0, None, None)

@@ -15,7 +15,7 @@
 use egui::{Key, Sense, Ui, vec2};
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_ops_cmp::panel::{Item, Kind, Layout, Panel};
-use lsr_ops_cmp::widgets::{VALUE, list_index, slider_value};
+use lsr_ops_cmp::widgets::{self, VALUE, list_index, slider_value};
 use serde_json::{Value, json};
 
 use crate::panel_run::PanelCommand;
@@ -32,6 +32,25 @@ struct Held {
     let_go: bool,
 }
 
+/// The momentary Button that is on.
+#[derive(Debug)]
+struct Pressed {
+    /// Where it is drawn: one widget may be wired into two Panels.
+    at: egui::Id,
+    widget: NodeId,
+    /// Drawn since the last [`PanelView::frame`].
+    seen: bool,
+}
+
+/// The Field being typed into.
+#[derive(Debug)]
+struct Draft {
+    at: egui::Id,
+    text: String,
+    /// Drawn since the last [`PanelView::frame`].
+    seen: bool,
+}
+
 /// See the module docs.
 #[derive(Debug, Default)]
 pub struct PanelView {
@@ -44,39 +63,32 @@ pub struct PanelView {
     revision: u64,
     /// The newest undo step seen: one newer was committed since.
     newest_step: u64,
+    /// The undo and the redo step at the last frame: which step moved
+    /// since says whether it was Save's.
+    steps: (Option<u64>, Option<u64>),
     /// The undo step the last save stored live values in.
     store_step: Option<u64>,
-    /// The momentary Button that is on.
-    pressed: Option<NodeId>,
-    /// A Panel was drawn since the last [`Self::frame`].
-    shown: bool,
-    /// The Field being typed into and its text so far.
-    draft: Option<(NodeId, String)>,
+    pressed: Option<Pressed>,
+    draft: Option<Draft>,
 }
 
 /// The edits a save applies to store live state: mapped values, what the
-/// Stage plays, then what the Panels' widgets are set to.
+/// Stage plays, then what the Panels' widgets are set to. A widget a Panel
+/// holds is stored as the Panel set it: a mapping that wrote it earlier
+/// reports what it wrote then, not what the widget is at now.
 pub fn stored_values(
     stage: &crate::stage::StagePanel,
     panel: &PanelView,
     engine: &Session,
 ) -> Vec<Edit> {
     let mut store = crate::stage::stored_values(stage, engine);
-    for edit in panel.stored_values(engine) {
-        let same = |e: &Edit| match (e, &edit) {
-            (
-                Edit::SetParam { node, param, .. },
-                Edit::SetParam {
-                    node: n, param: p, ..
-                },
-            ) => node == n && param == p,
-            _ => false,
-        };
-        // A widget a mapping has written too is the mapping's.
-        if !store.iter().any(same) {
-            store.push(edit);
+    store.retain(|edit| match edit {
+        Edit::SetParam { node, param, .. } => {
+            param != VALUE || !panel.holding(engine).any(|w| w == *node)
         }
-    }
+        _ => true,
+    });
+    store.extend(panel.stored_values(engine));
     store
 }
 
@@ -122,25 +134,42 @@ impl PanelView {
         self.store_step = store_step;
     }
 
+    /// Whether a Field is being typed into: Esc then leaves the Field, not
+    /// perform mode.
+    pub fn typing(&self) -> bool {
+        self.draft.is_some()
+    }
+
     /// The view's part of a frame, a Panel shown or not: lets go of
     /// widgets a real edit has taken back, takes in what the show holds,
-    /// and lets a held Button go when its Panel is no longer drawn.
-    /// Allocates nothing while the document does not change and no widget
-    /// is moved.
+    /// and ends a held Button and a Field's typing when they are no longer
+    /// drawn. Allocates nothing while the document does not change and no
+    /// widget is moved.
     pub fn frame(&mut self, engine: &mut Session) {
+        let history = engine.history();
+        let steps = (history.undo_stamp(), history.redo_stamp());
         if self.generation != engine.generation() {
             *self = Self {
                 generation: engine.generation(),
+                steps,
                 ..Self::default()
             };
         }
-        if !std::mem::take(&mut self.shown)
-            && let Some(widget) = self.pressed.take()
+        if let Some(pressed) = &mut self.pressed
+            && !std::mem::take(&mut pressed.seen)
         {
+            let widget = pressed.widget;
+            self.pressed = None;
             engine.panel(PanelCommand::Set {
                 widget,
                 value: json!(false),
             });
+        }
+        if let Some(draft) = &mut self.draft
+            && !std::mem::take(&mut draft.seen)
+        {
+            // Typed into a Field that is gone from the screen: not set.
+            self.draft = None;
         }
         let revision = engine.revision();
         if revision != self.revision {
@@ -148,6 +177,7 @@ impl PanelView {
             self.release_edited(engine);
         }
         self.follow_show(engine);
+        self.steps = steps;
     }
 
     /// After the document changed: the Panel lets go of a widget whose
@@ -159,8 +189,8 @@ impl PanelView {
     fn release_edited(&mut self, engine: &mut Session) {
         let history = engine.history();
         let (undo, redo) = (history.undo_stamp(), history.redo_stamp());
-        let by_save =
-            self.store_step.is_some() && (undo == self.store_step || redo == self.store_step);
+        let by_save = self.store_step.is_some()
+            && crate::stage::moved_step(self.steps, (undo, redo)) == self.store_step;
         let committed = undo.is_some_and(|step| step > self.newest_step);
         if let Some(step) = undo {
             self.newest_step = self.newest_step.max(step);
@@ -232,31 +262,46 @@ impl PanelView {
         }
     }
 
-    /// Edits storing what each widget a Panel set is set to as its
-    /// `value`, for saving. Widgets another writer has set since are left
-    /// to it, and so are widgets a real edit has taken back; a binding or
-    /// an expression stays.
-    pub fn stored_values(&self, engine: &Session) -> Vec<Edit> {
-        let (net, reg) = (engine.network(), engine.registry());
+    /// The widgets a Panel holds now: their live value is the one a Panel
+    /// set, and no real edit has taken them back.
+    fn holding<'a>(&'a self, engine: &'a Session) -> impl Iterator<Item = NodeId> + 'a {
         engine
             .panel_report()
             .held
             .iter()
-            .filter(|w| !self.held.iter().any(|h| h.widget == **w && h.let_go))
+            .copied()
+            .filter(|w| !self.held.iter().any(|h| h.widget == *w && h.let_go))
+    }
+
+    /// Edits storing what each widget a Panel holds is set to as its
+    /// `value`, for saving; a momentary Button is stored off, held or not,
+    /// so a project does not reopen with it on. A binding or an expression
+    /// stays.
+    pub fn stored_values(&self, engine: &Session) -> Vec<Edit> {
+        let (net, reg) = (engine.network(), engine.registry());
+        let off = json!(false);
+        self.holding(engine)
             .filter_map(|widget| {
-                let value = engine.live_values().get(*widget, VALUE)?;
-                if net.param_value(reg, *widget, VALUE) == Some(value) {
+                let node = net.node(widget)?;
+                let momentary = node.type_id == widgets::BUTTON
+                    && net.param_value(reg, widget, "mode").and_then(Value::as_str)
+                        != Some("toggle");
+                let value = if momentary {
+                    &off
+                } else {
+                    engine.live_values().get(widget, VALUE)?
+                };
+                if net.param_value(reg, widget, VALUE) == Some(value) {
                     return None;
                 }
-                let mut stored = net
-                    .node(*widget)?
+                let mut stored = node
                     .params
                     .get(VALUE)
                     .cloned()
                     .unwrap_or_else(|| Param::constant(value.clone()));
                 stored.value = value.clone();
                 Some(Edit::SetParam {
-                    node: *widget,
+                    node: widget,
                     param: VALUE.into(),
                     value: Some(stored),
                 })
@@ -267,7 +312,6 @@ impl PanelView {
     /// Draws the Panel `panel`; `big` for perform mode, where the widgets
     /// are larger.
     pub fn ui(&mut self, ui: &mut Ui, engine: &mut Session, panel: NodeId, big: bool) {
-        self.shown = true;
         let revision = engine.revision();
         let model = match self.model.take() {
             Some(m) if m.0 == revision && m.1 == panel => m,
@@ -312,16 +356,21 @@ impl PanelView {
             ui.weak("Nothing is wired into this Panel.");
             return;
         }
+        // Each thing by its place: a widget wired into two inputs is drawn
+        // twice, each with an identity of its own.
+        let mut place = |view: &mut Self, ui: &mut Ui, i: usize, item: &Item| {
+            ui.push_id((panel.node, i), |ui| view.item(ui, engine, item, big));
+        };
         match panel.layout {
             Layout::Column => {
-                for item in &panel.items {
-                    self.item(ui, engine, item, big);
+                for (i, item) in panel.items.iter().enumerate() {
+                    place(self, ui, i, item);
                 }
             }
             Layout::Row => {
                 ui.horizontal_top(|ui| {
-                    for item in &panel.items {
-                        ui.vertical(|ui| self.item(ui, engine, item, big));
+                    for (i, item) in panel.items.iter().enumerate() {
+                        ui.vertical(|ui| place(self, ui, i, item));
                     }
                 });
             }
@@ -330,7 +379,7 @@ impl PanelView {
                     .num_columns(columns)
                     .show(ui, |ui| {
                         for (i, item) in panel.items.iter().enumerate() {
-                            ui.vertical(|ui| self.item(ui, engine, item, big));
+                            ui.vertical(|ui| place(self, ui, i, item));
                             if (i + 1) % columns == 0 {
                                 ui.end_row();
                             }
@@ -343,112 +392,133 @@ impl PanelView {
     fn item(&mut self, ui: &mut Ui, engine: &mut Session, item: &Item, big: bool) {
         let scale = if big { 1.5 } else { 1.0 };
         let node = item.node;
+        // This place in the Panel (`Self::panel` gives each its own).
+        let at = ui.scope_id();
+        if item.driven && self.pressed.as_ref().is_some_and(|p| p.at == at) {
+            // Held when its Value began to follow a channel: the channel
+            // has it from now.
+            self.pressed = None;
+            engine.panel(PanelCommand::LetGo { widget: node });
+        }
         let mut set = None;
-        ui.push_id(node, |ui| {
-            let inner = ui.add_enabled_ui(!item.driven, |ui| match &item.kind {
-                Kind::Button { toggle } => {
-                    let on = number(engine, node, None) > 0.5;
-                    let r = ui.add(
-                        egui::Button::new(&item.label)
-                            .selected(on)
-                            .min_size(vec2(96.0, 32.0) * scale),
-                    );
-                    if *toggle {
-                        if r.clicked() {
-                            set = Some(json!(!on));
-                        }
-                        return;
+        let inner = ui.add_enabled_ui(!item.driven, |ui| match &item.kind {
+            Kind::Button { toggle } => {
+                let on = number(engine, node, None) > 0.5;
+                let r = ui.add(
+                    egui::Button::new(&item.label)
+                        .selected(on)
+                        .min_size(vec2(96.0, 32.0) * scale),
+                );
+                if *toggle {
+                    if r.clicked() {
+                        set = Some(json!(!on));
                     }
-                    let down = r.is_pointer_button_down_on();
-                    if self.pressed == Some(node) {
-                        if !down {
+                    return;
+                }
+                let down = r.is_pointer_button_down_on();
+                match &mut self.pressed {
+                    Some(pressed) if pressed.at == at => {
+                        pressed.seen = true;
+                        // Up again: off, but not before the show has
+                        // cooked it on, or a short press would be lost.
+                        let cooked = engine.panel_pending(node).is_none() || engine.show_stopped();
+                        if !down && cooked {
                             self.pressed = None;
                             set = Some(json!(false));
                         }
-                    } else if down || r.clicked() {
-                        // Held by the pointer, or pressed with the
-                        // keyboard: on until the next frame finds it up.
-                        self.pressed = Some(node);
+                    }
+                    // Held by the pointer, or pressed with the keyboard.
+                    None if down || r.clicked() => {
+                        self.pressed = Some(Pressed {
+                            at,
+                            widget: node,
+                            seen: true,
+                        });
                         set = Some(json!(true));
                     }
+                    _ => {}
                 }
-                Kind::Slider { min, max, step } => {
-                    ui.label(&item.label);
-                    let (lo, hi) = (min.min(*max), min.max(*max));
-                    let mut v = slider_value(number(engine, node, None), lo, hi);
-                    let mut slider =
-                        egui::Slider::new(&mut v, lo..=hi).clamping(egui::SliderClamping::Always);
-                    if *step > 0.0 {
-                        slider = slider.step_by(*step);
-                    }
-                    if ui.add(slider).changed() {
-                        set = Some(json!(v));
-                    }
+            }
+            Kind::Slider { min, max, step } => {
+                let label = ui.label(&item.label);
+                let (lo, hi) = (min.min(*max), min.max(*max));
+                let mut v = slider_value(number(engine, node, None), lo, hi);
+                let mut slider =
+                    egui::Slider::new(&mut v, lo..=hi).clamping(egui::SliderClamping::Always);
+                if *step > 0.0 {
+                    slider = slider.step_by(*step);
                 }
-                Kind::Xy => {
-                    ui.label(&item.label);
-                    let at = [
-                        number(engine, node, Some(0)).clamp(0.0, 1.0),
-                        number(engine, node, Some(1)).clamp(0.0, 1.0),
-                    ];
-                    if let Some(to) = xy_pad(ui, &item.label, at, 160.0 * scale) {
-                        set = Some(json!(to));
-                    }
+                if ui.add(slider).labelled_by(label.id).changed() {
+                    set = Some(json!(v));
                 }
-                Kind::Field => {
-                    ui.label(&item.label);
-                    let current = text(engine, node);
-                    let mut draft = match &self.draft {
-                        Some((n, d)) if *n == node => d.clone(),
-                        _ => current.clone(),
-                    };
-                    let r =
-                        ui.add(egui::TextEdit::singleline(&mut draft).desired_width(240.0 * scale));
-                    if r.has_focus() {
-                        self.draft = Some((node, draft));
-                    } else if self.draft.as_ref().is_some_and(|d| d.0 == node) {
-                        // Enter or a click elsewhere sets it; Esc does not.
-                        self.draft = None;
-                        let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
-                        if !cancelled && draft != current {
-                            set = Some(json!(draft));
-                        }
-                    }
+            }
+            Kind::Xy => {
+                let label = ui.label(&item.label);
+                let value = [
+                    number(engine, node, Some(0)).clamp(0.0, 1.0),
+                    number(engine, node, Some(1)).clamp(0.0, 1.0),
+                ];
+                if let Some(to) = xy_pad(ui, &item.label, label.id, value, 160.0 * scale) {
+                    set = Some(json!(to));
                 }
-                Kind::List { items } => {
-                    ui.label(&item.label);
-                    let at = list_index(number(engine, node, None).round() as i64, items.len());
-                    ui.group(|ui| {
-                        for (i, name) in items.iter().enumerate() {
-                            if ui.selectable_label(i == at, name).clicked() && i != at {
-                                set = Some(json!(i));
-                            }
-                        }
+            }
+            Kind::Field => {
+                let label = ui.label(&item.label);
+                let current = text(engine, node);
+                let typed = self.draft.as_ref().filter(|d| d.at == at);
+                let mine = typed.is_some();
+                let mut draft = typed.map_or_else(|| current.clone(), |d| d.text.clone());
+                let r = ui
+                    .add(egui::TextEdit::singleline(&mut draft).desired_width(240.0 * scale))
+                    .labelled_by(label.id);
+                if r.has_focus() {
+                    self.draft = Some(Draft {
+                        at,
+                        text: draft,
+                        seen: true,
                     });
-                }
-                Kind::Panel(inner) => {
-                    ui.group(|ui| self.panel(ui, engine, inner, big));
-                }
-                Kind::Readout => {
-                    ui.label(&item.label);
-                    match engine.channels(node).filter(|ch| !ch.is_empty()) {
-                        Some(ch) => {
-                            for c in 0..ch.len() {
-                                ui.monospace(format!("{} {:.3}", ch.name(c), ch.last(c)));
-                            }
-                        }
-                        None => {
-                            ui.weak("no channels");
-                        }
+                } else if mine {
+                    // Enter or a click elsewhere sets it; Esc does not.
+                    self.draft = None;
+                    let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+                    if !cancelled && draft != current {
+                        set = Some(json!(draft));
                     }
                 }
-            });
-            if item.driven {
-                inner
-                    .response
-                    .on_disabled_hover_text("Follows a channel or an expression.");
+            }
+            Kind::List { items } => {
+                ui.label(&item.label);
+                let chosen = list_index(number(engine, node, None).round() as i64, items.len());
+                ui.group(|ui| {
+                    for (i, name) in items.iter().enumerate() {
+                        if ui.selectable_label(i == chosen, name).clicked() && i != chosen {
+                            set = Some(json!(i));
+                        }
+                    }
+                });
+            }
+            Kind::Panel(inner) => {
+                ui.group(|ui| self.panel(ui, engine, inner, big));
+            }
+            Kind::Readout => {
+                ui.label(&item.label);
+                match engine.channels(node).filter(|ch| !ch.is_empty()) {
+                    Some(ch) => {
+                        for c in 0..ch.len() {
+                            ui.monospace(format!("{} {:.3}", ch.name(c), ch.last(c)));
+                        }
+                    }
+                    None => {
+                        ui.weak("no channels");
+                    }
+                }
             }
         });
+        if item.driven {
+            inner
+                .response
+                .on_disabled_hover_text("Follows a channel or an expression.");
+        }
         if let Some(value) = set {
             engine.panel(PanelCommand::Set {
                 widget: node,
@@ -460,16 +530,37 @@ impl PanelView {
 
 /// An XY Pad at `at` (each part 0 to 1, y upwards): where the pointer or
 /// the arrow keys moved it to, if they did.
-fn xy_pad(ui: &mut Ui, label: &str, at: [f64; 2], side: f32) -> Option<[f64; 2]> {
+fn xy_pad(
+    ui: &mut Ui,
+    label: &str,
+    labelled_by: egui::Id,
+    at: [f64; 2],
+    side: f32,
+) -> Option<[f64; 2]> {
     let (rect, r) = ui.allocate_exact_size(vec2(side, side), Sense::click_and_drag());
+    let r = r.labelled_by(labelled_by);
     let enabled = ui.is_enabled();
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, enabled, label));
+    r.widget_info(|| {
+        let says = format!("{label}: x {:.2}, y {:.2}", at[0], at[1]);
+        egui::WidgetInfo::labeled(egui::Role::Slider, enabled, says)
+    });
     let mut to = None;
     if let Some(p) = r.interact_pointer_pos() {
         let x = f64::from(((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0));
         let y = f64::from(1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0));
         to = Some([x, y]);
     } else if r.has_focus() {
+        // The arrow keys move the pad, not the focus.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                r.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
         let (dx, dy) = ui.input(|i| {
             let key = |k: Key| f64::from(u8::from(i.key_pressed(k)));
             (
@@ -760,14 +851,26 @@ mod tests {
         assert_eq!(model.items.len(), 5, "every widget is in the model drawn");
         draw(&mut view, &mut e, vec![egui::Event::PointerMoved(at)]);
         draw(&mut view, &mut e, vec![pointer(at, true)]);
-        assert_eq!(view.pressed, Some(button));
+        assert_eq!(view.pressed.as_ref().map(|p| p.widget), Some(button));
         step(&mut view, &mut e, panel, 0.1);
         assert_eq!(e.live_value(button, VALUE), Some(&json!(true)), "pressed");
         assert_eq!(channel(&e, button, "button"), Some(1.0));
         draw(&mut view, &mut e, vec![pointer(at, false)]);
-        assert_eq!(view.pressed, None);
+        assert!(view.pressed.is_none());
         step(&mut view, &mut e, panel, 0.2);
         assert_eq!(e.live_value(button, VALUE), Some(&json!(false)), "let go");
+
+        // A press shorter than a frame of the show is not lost: the
+        // Button goes off only when the show has cooked it on.
+        draw(&mut view, &mut e, vec![pointer(at, true)]);
+        draw(&mut view, &mut e, vec![pointer(at, false)]);
+        assert!(view.pressed.is_some(), "waits for the show");
+        step(&mut view, &mut e, panel, 0.25);
+        assert_eq!(channel(&e, button, "button"), Some(1.0), "cooked on");
+        draw(&mut view, &mut e, vec![]);
+        assert!(view.pressed.is_none());
+        step(&mut view, &mut e, panel, 0.27);
+        assert_eq!(channel(&e, button, "button"), Some(0.0));
 
         // Held, and then the Panel is not drawn any more.
         draw(&mut view, &mut e, vec![pointer(at, true)]);
@@ -775,12 +878,237 @@ mod tests {
         assert_eq!(channel(&e, button, "button"), Some(1.0));
         step(&mut view, &mut e, panel, 0.4);
         step(&mut view, &mut e, panel, 0.5);
-        assert_eq!(view.pressed, None);
+        assert!(view.pressed.is_none());
         assert_eq!(channel(&e, button, "button"), Some(0.0), "not left on");
     }
 
+    /// One widget wired into two inputs is drawn twice; a press on one of
+    /// the two is one press, and the other does not end it.
+    #[test]
+    fn a_widget_wired_in_twice_is_two_controls_of_one_value() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let panel = node(&mut e, "cmp.panel", "panel1", &[]);
+        let button = node(&mut e, widgets::BUTTON, "button1", &[]);
+        wire(&mut e, button, panel, &input_name(0));
+        wire(&mut e, button, panel, &input_name(1));
+        let mut view = PanelView::default();
+        step(&mut view, &mut e, panel, 0.0);
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 900.0)));
+        let draw = |view: &mut PanelView, e: &mut Session, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            let mut at = Pos2::ZERO;
+            ctx.run_ui(input, |ui| {
+                at = ui.cursor().min + egui::vec2(12.0, 12.0);
+                view.ui(ui, e, panel, false);
+            })
+            .textures_delta
+            .clear();
+            at
+        };
+        let at = draw(&mut view, &mut e, vec![]);
+        draw(&mut view, &mut e, vec![egui::Event::PointerMoved(at)]);
+        let down = egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut view, &mut e, vec![down]);
+        step(&mut view, &mut e, panel, 0.1);
+        // Held over several frames: the second copy, which is not under
+        // the pointer, leaves it on.
+        for f in 0..3 {
+            draw(&mut view, &mut e, vec![]);
+            step(&mut view, &mut e, panel, 0.2 + f64::from(f) / 10.0);
+        }
+        assert!(view.pressed.is_some());
+        assert_eq!(channel(&e, button, "button"), Some(1.0));
+    }
+
+    /// Typing into a Field sets nothing until Enter; Esc leaves the Field
+    /// as it was, and the view says that it is being typed into, which is
+    /// what keeps Esc from leaving perform mode.
+    #[test]
+    fn a_field_is_set_on_enter_and_left_alone_on_escape() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let panel = node(&mut e, "cmp.panel", "panel1", &[]);
+        let field = node(&mut e, widgets::FIELD, "field1", &[]);
+        wire(&mut e, field, panel, &input_name(0));
+        let mut view = PanelView::default();
+        step(&mut view, &mut e, panel, 0.0);
+        let ctx = egui::Context::default();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 900.0)));
+        let draw = |view: &mut PanelView, e: &mut Session, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            };
+            let mut at = Pos2::ZERO;
+            ctx.run_ui(input, |ui| {
+                // Under the Field's label.
+                at = ui.cursor().min + egui::vec2(20.0, 30.0);
+                view.ui(ui, e, panel, false);
+            })
+            .textures_delta
+            .clear();
+            at
+        };
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let at = draw(&mut view, &mut e, vec![]);
+        let focus = |view: &mut PanelView, e: &mut Session| {
+            draw(view, e, vec![egui::Event::PointerMoved(at)]);
+            draw(view, e, vec![click(at, true)]);
+            draw(view, e, vec![click(at, false)]);
+            draw(view, e, vec![]);
+        };
+        focus(&mut view, &mut e);
+        assert!(view.typing(), "the click put the caret in the Field");
+        draw(
+            &mut view,
+            &mut e,
+            vec![egui::Event::Text("a red moon".into())],
+        );
+        step(&mut view, &mut e, panel, 0.1);
+        assert!(view.typing());
+        assert_eq!(e.live_value(field, VALUE), None, "not set while typing");
+        // Esc: the frame's shortcuts see a Field being typed into, and the
+        // Field drops what was typed.
+        draw(&mut view, &mut e, vec![key(Key::Escape)]);
+        assert!(!view.typing());
+        step(&mut view, &mut e, panel, 0.2);
+        step(&mut view, &mut e, panel, 0.3);
+        assert_eq!(e.live_value(field, VALUE), None, "Esc set nothing");
+
+        focus(&mut view, &mut e);
+        draw(&mut view, &mut e, vec![egui::Event::Text("12".into())]);
+        draw(&mut view, &mut e, vec![key(Key::Enter)]);
+        assert!(!view.typing());
+        step(&mut view, &mut e, panel, 0.4);
+        step(&mut view, &mut e, panel, 0.5);
+        assert_eq!(e.live_value(field, VALUE), Some(&json!("12")));
+        assert_eq!(channel(&e, field, "field"), Some(12.0));
+
+        // Typed into, and then the Panel is no longer drawn: not set later.
+        focus(&mut view, &mut e);
+        draw(&mut view, &mut e, vec![egui::Event::Text("7".into())]);
+        assert!(view.typing());
+        step(&mut view, &mut e, panel, 0.6);
+        step(&mut view, &mut e, panel, 0.7);
+        assert!(!view.typing(), "the typing ended with the drawing");
+        draw(&mut view, &mut e, vec![]);
+        step(&mut view, &mut e, panel, 0.8);
+        assert_eq!(e.live_value(field, VALUE), Some(&json!("12")));
+    }
+
+    /// Save after a mapped controller and then the Panel moved a widget
+    /// stores what the Panel set, the last to move it; a momentary Button
+    /// is stored off although it is held; and an edit made after a save
+    /// and undone is a real edit, although Save's step is on top again.
+    #[test]
+    fn save_stores_the_last_move_and_an_undone_edit_shows() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (panel, [button, slider, ..]) = self::panel(&mut e);
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.mappings.add(
+            lsr_format::mappings::Source::Osc {
+                address: "/size".into(),
+                arg: 0,
+            },
+            lsr_format::mappings::Target {
+                node: slider,
+                param: VALUE.into(),
+                component: None,
+            },
+            [0.0, 10.0],
+        );
+        let maps = state.meta.mappings.clone();
+        let stage = crate::stage::StagePanel::default();
+        let mut view = PanelView::default();
+        let mut control = crate::mappings::Control::new(false);
+        step(&mut view, &mut e, panel, 0.0);
+        crate::mappings::tests::osc(&mut control, &mut e, &maps, "/size", 0.3);
+        assert_eq!(e.live_value(slider, VALUE), Some(&json!(3.0)), "mapped");
+        set(&mut e, slider, json!(7.5));
+        set(&mut e, button, json!(true));
+        for f in 1..4 {
+            step(&mut view, &mut e, panel, f64::from(f) / 10.0);
+        }
+        let store = stored_values(&stage, &view, &e);
+        let values: Vec<(NodeId, Value)> = store
+            .iter()
+            .map(|edit| match edit {
+                Edit::SetParam { node, value, .. } => (*node, value.clone().unwrap().value),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(values, [(slider, json!(7.5))], "the Panel's, and no Button");
+
+        let dir =
+            std::env::temp_dir().join(format!("lsr-app-panel-undo-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.save_to(&mut e, &dir, store);
+        view.saved_in(state.store_step());
+        std::fs::remove_dir_all(&dir).ok();
+        step(&mut view, &mut e, panel, 0.5);
+        assert_eq!(stored(&e, slider), json!(7.5));
+
+        // An edit, a move, and the edit undone: Save's step is on top
+        // again, but it is not the step that moved.
+        e.edit(
+            "set",
+            [Edit::SetParam {
+                node: slider,
+                param: VALUE.into(),
+                value: Some(Param::constant(json!(2.0))),
+            }],
+        )
+        .unwrap();
+        for f in 6..9 {
+            step(&mut view, &mut e, panel, f64::from(f) / 10.0);
+        }
+        set(&mut e, slider, json!(9.0));
+        for f in 9..12 {
+            step(&mut view, &mut e, panel, f64::from(f) / 10.0);
+        }
+        assert_eq!(channel(&e, slider, "slider"), Some(9.0));
+        assert!(e.undo().unwrap());
+        assert_eq!(e.history().undo_label(), Some("Store mapped values"));
+        for f in 12..16 {
+            step(&mut view, &mut e, panel, f64::from(f) / 10.0);
+        }
+        assert_eq!(stored(&e, slider), json!(7.5));
+        assert_eq!(channel(&e, slider, "slider"), Some(7.5), "the undo shows");
+    }
+
     /// Rule 2: the show's part of a Panel allocates nothing in a frame,
-    /// with a widget moved or without, and neither does the view's.
+    /// with a widget moved or without, and neither does the view's. The
+    /// widgets' and the Panel's own cooks are counted in `lsr-ops-cmp`
+    /// (`tests/widgets_alloc.rs`), where an engine's frame is not in the
+    /// count.
     #[test]
     fn a_running_panel_allocates_nothing() {
         let Some(mut e) = crate::project::tests::engine() else {

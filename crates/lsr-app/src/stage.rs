@@ -63,6 +63,9 @@ pub struct StagePanel {
     /// The newest undo step seen on top of the history (stamps only grow):
     /// a newer one was committed since.
     newest_step: u64,
+    /// The undo and the redo step when the history was last looked at:
+    /// which step moved since ([`moved_step`]).
+    steps: (Option<u64>, Option<u64>),
     /// Edit clips: the grid shows each clip's fields instead of launching.
     editing: bool,
     /// Batch results to use as clips (FR-B3).
@@ -108,6 +111,23 @@ pub fn stored_values(stage: &StagePanel, engine: &Session) -> Vec<Edit> {
     let mut store = crate::mappings::stored_values(engine);
     store.extend(stage.stored_values(engine));
     store
+}
+
+/// The undo step that moved between two looks at the history, each the
+/// (undo, redo) steps then: the one undone (it is the redo step now), or
+/// the one committed or redone (the undo step now). `None` when nothing
+/// moved.
+pub(crate) fn moved_step(
+    before: (Option<u64>, Option<u64>),
+    now: (Option<u64>, Option<u64>),
+) -> Option<u64> {
+    if now.1.is_some() && now.1 == before.0 {
+        now.1
+    } else if now.0 != before.0 {
+        now.0
+    } else {
+        None
+    }
 }
 
 /// Puts the layers' live targets on `stage` (allocates nothing).
@@ -175,10 +195,12 @@ impl StagePanel {
     fn release_edited(&mut self, engine: &mut Session) {
         let history = engine.history();
         let (undo, redo) = (history.undo_stamp(), history.redo_stamp());
-        // Save's step is the newest thing in the history: just committed
-        // or redone (undo would revert it), or just undone.
+        // Save's step is the one that moved: just committed or redone
+        // (undo would revert it), or just undone. A step above it that was
+        // undone leaves it at the top without having moved it.
         let by_save =
-            self.store_step.is_some() && (undo == self.store_step || redo == self.store_step);
+            self.store_step.is_some() && moved_step(self.steps, (undo, redo)) == self.store_step;
+        self.steps = (undo, redo);
         let committed = undo.is_some_and(|step| step > self.newest_step);
         if let Some(step) = undo {
             self.newest_step = self.newest_step.max(step);
@@ -295,6 +317,8 @@ impl StagePanel {
         let model = self.take_model(engine);
         self.model = Some(model);
         self.follow_show(engine);
+        let history = engine.history();
+        self.steps = (history.undo_stamp(), history.redo_stamp());
     }
 
     /// Gives egui the clips' pictures, as the show drew them.
@@ -1734,6 +1758,57 @@ pub(crate) mod tests {
             target(&mut panel, &mut e, layer),
             Some(2),
             "a real edit after it plays"
+        );
+    }
+
+    /// Save's step lying on top of the history does not make every undo
+    /// Save's: an edit made after the save and then undone is a real edit,
+    /// although the step left on top is the one Save stored in.
+    #[test]
+    fn undoing_an_edit_made_after_a_save_is_a_real_edit() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, layer, 3);
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.15);
+        let dir = std::env::temp_dir().join(format!(
+            "lsr-app-stage-undo-edit-{}.lasair",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = stored_values(&panel, &e);
+        state.save_to(&mut e, &dir, store);
+        panel.saved_in(state.store_step());
+        std::fs::remove_dir_all(&dir).ok();
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(stored(&e, layer), json!(3));
+
+        set_target(&mut e, layer, 0);
+        step(&mut panel, &mut e, 0.3);
+        step(&mut panel, &mut e, 0.35);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(0), "the edit plays");
+        press(&mut e, layer, 2);
+        for f in 0..4 {
+            step(&mut panel, &mut e, 0.4 + f64::from(f) / 20.0);
+        }
+        assert_eq!(e.live_values().get(layer, "target"), Some(&json!(2)));
+        // Undo takes the edit back: Save's step is on top again, but it is
+        // not the step that moved.
+        assert!(e.undo().unwrap());
+        assert_eq!(e.history().undo_label(), Some("Store mapped values"));
+        for f in 0..4 {
+            step(&mut panel, &mut e, 0.7 + f64::from(f) / 20.0);
+        }
+        assert_eq!(stored(&e, layer), json!(3));
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(3),
+            "the undone edit plays, not the launch"
         );
     }
 

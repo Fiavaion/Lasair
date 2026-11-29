@@ -287,8 +287,11 @@ pub struct Clip {
 pub struct Layer {
     pub node: NodeId,
     pub name: String,
-    /// The mixer input it reaches (`layer{input}`).
+    /// The deck's mixer input it reaches (`layer{input}`), itself or
+    /// through its group.
     pub input: usize,
+    /// The group it is in ([`Deck::groups`]), if any.
+    pub group: Option<usize>,
     /// What plays: the live `target` once [`Stage::follow_live`] has put
     /// it on, else [`Self::stored`].
     pub target: Option<usize>,
@@ -339,6 +342,19 @@ pub struct Autopilot {
     pub after: AutopilotAfter,
 }
 
+/// A group of layers (FR-S1): an `img.mixer` wired into a deck's layer
+/// input, directly or through effects. Its layers composite in it, and
+/// what lies between it and the deck is the group's effect chain (FR-S3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub mixer: NodeId,
+    pub name: String,
+    /// The deck's mixer input it reaches.
+    pub input: usize,
+    /// The group's level: its mixer's `master`.
+    pub level: f64,
+}
+
 /// A deck: an `img.mixer` and the layers wired into it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Deck {
@@ -346,8 +362,14 @@ pub struct Deck {
     pub name: String,
     /// Marked as the deck the Stage shows.
     pub stage: bool,
-    /// Layers by mixer input, bottom first.
+    /// This mixer is a group of another deck: the Stage shows it as a
+    /// deck of its own only when it is marked.
+    pub grouped: bool,
+    /// Layers in composite order, bottom first: by mixer input, a group's
+    /// layers together in the place of the group's input.
     pub layers: Vec<Layer>,
+    /// The deck's groups, by mixer input.
+    pub groups: Vec<Group>,
     pub crossfader: f64,
     pub master: f64,
     pub autopilot: Autopilot,
@@ -382,6 +404,11 @@ impl Deck {
 
     pub fn layer(&self, node: NodeId) -> Option<&Layer> {
         self.layers.iter().find(|l| l.node == node)
+    }
+
+    /// The layers of group `group` ([`Self::groups`]), bottom first.
+    pub fn group_layers(&self, group: usize) -> impl Iterator<Item = &Layer> {
+        self.layers.iter().filter(move |l| l.group == Some(group))
     }
 }
 
@@ -429,6 +456,9 @@ fn source(net: &Network, node: NodeId, socket: &str) -> Option<NodeId> {
 /// blend of two) are no layer of this input. Nothing is looked for above a
 /// layer, nor further than [`MAX_UPSTREAM`] nodes.
 ///
+/// `groups`: a mixer upstream is found as a layer is (the input's group,
+/// [`Group`]); otherwise it is looked through as an effect.
+///
 /// `own`: the mixer is a node of the project's own network. A layer inside
 /// a Pack (in a cooked network) is then part of an effect and is looked
 /// through, as the instance is in the network as written. `seen` and
@@ -437,6 +467,7 @@ fn find_layer<'a>(
     net: &'a Network,
     source: NodeId,
     own: bool,
+    groups: bool,
     seen: &mut BTreeSet<NodeId>,
     todo: &mut Vec<NodeId>,
 ) -> Option<&'a Node> {
@@ -447,7 +478,8 @@ fn find_layer<'a>(
     todo.push(source);
     while let Some(id) = todo.pop() {
         let n = net.node(id)?;
-        if n.type_id == LAYER && !(own && is_inner(id)) {
+        let found_here = n.type_id == LAYER || (groups && n.type_id == MIXER);
+        if found_here && !(own && is_inner(id)) {
             if found.is_some_and(|f| f.id != n.id) {
                 return None;
             }
@@ -468,21 +500,32 @@ fn find_layer<'a>(
 
 impl Stage {
     pub fn read(net: &Network, reg: &Registry) -> Self {
-        let decks = net
+        let mut decks: Vec<Deck> = net
             .nodes()
             .filter(|n| n.type_id == MIXER)
             .map(|m| read_deck(net, reg, m))
             .collect();
+        let groups: BTreeSet<NodeId> = decks
+            .iter()
+            .flat_map(|d| d.groups.iter().map(|g| g.mixer))
+            .collect();
+        for deck in &mut decks {
+            deck.grouped = groups.contains(&deck.mixer);
+        }
         Self { decks }
     }
 
-    /// The deck the Stage shows: the one marked `stage`, else the first,
-    /// of the decks in the project's own network. A deck inside a Pack (in
-    /// a cooked network) is never it: the network as written, which the
-    /// Stage tab reads, does not have it.
+    /// The deck the Stage shows: the one marked `stage`, else the first
+    /// that is not a group of another, else the first, of the decks in the
+    /// project's own network. A deck inside a Pack (in a cooked network)
+    /// is never it: the network as written, which the Stage tab reads,
+    /// does not have it.
     pub fn deck(&self) -> Option<&Deck> {
         let mut own = self.decks.iter().filter(|d| !is_inner(d.mixer));
-        own.clone().find(|d| d.stage).or_else(|| own.next())
+        own.clone()
+            .find(|d| d.stage)
+            .or_else(|| own.clone().find(|d| !d.grouped))
+            .or_else(|| own.next())
     }
 
     /// Puts what plays on every layer: `live` gives a layer's live
@@ -526,14 +569,41 @@ impl Launch {
 
 fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
     let id = mixer.id;
+    let own = !is_inner(id);
     let mut layers = Vec::new();
+    let mut groups = Vec::new();
     let (mut seen, mut todo) = (BTreeSet::new(), Vec::new());
     for input in 0..SLOTS {
         let Some(src) = source(net, id, &format!("layer{input}")) else {
             continue;
         };
-        if let Some(layer) = find_layer(net, src, !is_inner(id), &mut seen, &mut todo) {
-            layers.push(read_layer(net, reg, layer, input));
+        let Some(found) = find_layer(net, src, own, true, &mut seen, &mut todo) else {
+            continue;
+        };
+        if found.type_id == LAYER {
+            layers.push(read_layer(net, reg, found, input, None));
+            continue;
+        }
+        // A mixer: a group, unless it is this deck (through a feedback).
+        if found.id == id {
+            continue;
+        }
+        let group = groups.len();
+        groups.push(Group {
+            mixer: found.id,
+            name: found.name.clone(),
+            input,
+            level: float(net, reg, found.id, "master"),
+        });
+        for inner in 0..SLOTS {
+            let Some(src) = source(net, found.id, &format!("layer{inner}")) else {
+                continue;
+            };
+            // A mixer further up is an effect of that layer: groups do
+            // not nest.
+            if let Some(layer) = find_layer(net, src, own, false, &mut seen, &mut todo) {
+                layers.push(read_layer(net, reg, layer, input, Some(group)));
+            }
         }
     }
     let beats = int(net, reg, id, "autopilot_beats").clamp(1, i64::from(u32::MAX)) as u32;
@@ -557,14 +627,22 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
         stage: param(net, reg, id, "stage")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        grouped: false,
         layers,
+        groups,
         crossfader: float(net, reg, id, "crossfader"),
         master: float(net, reg, id, "master"),
         autopilot: Autopilot { mode, after },
     }
 }
 
-fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Layer {
+fn read_layer(
+    net: &Network,
+    reg: &Registry,
+    layer: &Node,
+    input: usize,
+    group: Option<usize>,
+) -> Layer {
     let id = layer.id;
     let (settings, warnings) = parse_slots(text(net, reg, id, "slots"));
     let mut clips = Vec::new();
@@ -598,6 +676,7 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
         node: id,
         name: layer.name.clone(),
         input,
+        group,
         target,
         stored: target,
         target_driven: driven,
@@ -1188,6 +1267,109 @@ mod tests {
         let (slots, errors) = parse_slots("1,trigger/dissolve,0,x\n2,trigger/fade/-1,0,y\n");
         assert!(slots.is_empty(), "{slots:?}");
         assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    /// FR-S1, FR-S3: a mixer wired into a deck's layer input, here through
+    /// an effect, is a group. Its layers are the deck's, in composite
+    /// order; column launch and Stop all reach them; it is not the deck
+    /// the Stage shows unless it is marked.
+    #[test]
+    fn a_mixer_wired_into_a_deck_is_a_group_of_layers() {
+        let mut f = Fixture::new();
+        // Made first: the lower ID, and yet not the deck shown.
+        let group = f.node("img.mixer", "accents", &[("master", json!(0.5))]);
+        let deck = f.node("img.mixer", "deck", &[]);
+        let [backs, sparks, strobes, deep, titles] =
+            ["backs", "sparks", "strobes", "deep", "titles"].map(|n| f.node("img.layer", n, &[]));
+        for layer in [backs, sparks, strobes, deep, titles] {
+            for s in 0..2 {
+                let c = f.node("img.noise", &format!("n{}_{s}", layer.0), &[]);
+                f.wire(c, layer, &format!("clip{s}"));
+            }
+        }
+        let fx = f.node("img.level", "group_fx", &[]);
+        // A mixer inside a group is an effect of its layer: no group.
+        let inner = f.node("img.mixer", "inner", &[]);
+        f.wire(backs, deck, "layer0");
+        f.wire(sparks, group, "layer0");
+        f.wire(strobes, group, "layer3");
+        f.wire(deep, inner, "layer0");
+        f.wire(inner, group, "layer5");
+        f.wire(group, fx, "in");
+        f.wire(fx, deck, "layer1");
+        f.wire(titles, deck, "layer2");
+
+        let stage = Stage::read(&f.net, &f.reg);
+        let d = stage.deck().unwrap();
+        assert_eq!(d.mixer, deck, "a group is not the deck shown");
+        let order: Vec<_> = d
+            .layers
+            .iter()
+            .map(|l| (l.node, l.input, l.group))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (backs, 0, None),
+                (sparks, 1, Some(0)),
+                (strobes, 1, Some(0)),
+                (deep, 1, Some(0)),
+                (titles, 2, None)
+            ]
+        );
+        assert_eq!(
+            d.groups,
+            [Group {
+                mixer: group,
+                name: "accents".into(),
+                input: 1,
+                level: 0.5
+            }]
+        );
+        let grouped: Vec<_> = d.group_layers(0).map(|l| l.node).collect();
+        assert_eq!(grouped, [sparks, strobes, deep]);
+        let as_deck = stage.decks.iter().find(|d| d.mixer == group).unwrap();
+        assert!(as_deck.grouped && !d.grouped);
+        assert_eq!(as_deck.layers.len(), 3, "read as a deck too");
+        assert_eq!(
+            as_deck.groups.len(),
+            1,
+            "shown as a deck, the mixer inside it is its group"
+        );
+
+        // Marked, it is shown as a deck of its own.
+        f.set(group, "stage", json!(true));
+        assert_eq!(Stage::read(&f.net, &f.reg).deck().unwrap().mixer, group);
+        f.set(group, "stage", json!(false));
+
+        // A column and Stop all reach the grouped layers.
+        let mut launch = Launcher::default();
+        let launches = launch.column(&f.deck(), 1, 0.0);
+        assert_eq!(launches.len(), 5, "{launches:?}");
+        f.apply(launches);
+        assert!(f.deck().layers.iter().all(|l| l.target == Some(1)));
+        let stops = launch.stop_all(&f.deck());
+        assert_eq!(stops.len(), 5, "{stops:?}");
+        f.apply(stops);
+        assert!(f.deck().layers.iter().all(|l| l.target.is_none()));
+
+        // A deck that reaches itself through a feedback is no group of
+        // itself.
+        let mut f = Fixture::new();
+        let deck = f.node("img.mixer", "deck", &[]);
+        let fx = f.node("img.level", "fx", &[]);
+        f.wire(deck, fx, "in");
+        let looped = f.net.apply(
+            &f.reg,
+            Edit::Connect {
+                wire: Wire::new(Endpoint::new(fx, "out"), Endpoint::new(deck, "layer0")),
+            },
+        );
+        if looped.is_ok() {
+            let stage = Stage::read(&f.net, &f.reg);
+            let d = stage.deck().unwrap();
+            assert!(d.groups.is_empty() && d.layers.is_empty());
+        }
     }
 
     #[test]

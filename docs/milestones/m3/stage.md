@@ -30,7 +30,7 @@
 
 - **Thumbnails** (FR-S2 "live-updating"): the app's only texture helper (`viewer::TextureViewer`) is one display pass per instance and needs the eframe renderer, which the tab UI does not get. A thumbnail pool (one small display texture per visible clip, registered once) is a follow-up.
 - ~~All wired clips cook every frame.~~ Done 2026-10-30: operators name the inputs they read (`GpuOp::needed_inputs`), and a layer cooks only the playing clip, the outgoing one in a transition and the target. Clips not shown do not cook, so a stateful clip (feedback, a simulation, a movie) pauses while hidden. A `target` bound to a channel or driven by an expression reads every clip (its value is only known after the plan). Preroll of neighbouring columns is not done.
-- Legato and layer groups (FR-S1) are not implemented.
+- ~~Layer groups (FR-S1) are not implemented.~~ Done 2026-11-29, with clip pictures and per-clip transitions: `../M3.md`, "The Stage's clips and groups: results". Legato is not implemented: it waits for a decision (same section).
 - Launching a clip on a layer whose `target` is bound to a channel replaces the binding (the tooltip says so); column launch skips such layers.
 - Autopilot, one-shot returns and flash releases are app behaviour: they write edits (undo steps) and do not run in `lasair render`.
 

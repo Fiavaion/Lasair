@@ -386,10 +386,11 @@ impl StagePanel {
     ) {
         ui.horizontal_wrapped(|ui| {
             ui.strong(&deck.name);
-            if stage.decks.len() > 1 {
+            // A group of another deck is no deck to choose, unless marked.
+            let decks = stage.decks.iter().filter(|d| d.stage || !d.grouped).count();
+            if decks > 1 {
                 ui.weak(format!(
-                    "(1 of {} decks: set Stage Deck on a Mixer to show another)",
-                    stage.decks.len()
+                    "(1 of {decks} decks: set Stage Deck on a Mixer to show another)"
                 ));
             }
             ui.separator();
@@ -419,7 +420,24 @@ impl StagePanel {
                 let edits = add_layer(engine, deck.mixer, input);
                 self.apply(engine, "Add layer", edits);
             }
-            ui.separator();
+            if ui
+                .add_enabled(input.is_some(), egui::Button::new("Add group"))
+                .on_hover_text(
+                    "Adds a group of layers: a Mixer wired into the deck's next free input, \
+                     with one Layer in it (one undo step). A group has a level and a Stop of \
+                     its own, and effects wired after its Mixer work on all its layers",
+                )
+                .on_disabled_hover_text("Every Mixer input is in use")
+                .clicked()
+                && let Some(input) = input
+            {
+                self.message = None;
+                let edits = add_group(engine, deck.mixer, input);
+                self.apply(engine, "Add group", edits);
+            }
+        });
+        // A row of their own: a slider does not wrap in a narrow tab.
+        ui.horizontal_wrapped(|ui| {
             for (param, label, value) in [
                 ("crossfader", "Crossfader A/B", deck.crossfader),
                 ("master", "Master", deck.master),
@@ -460,7 +478,10 @@ impl StagePanel {
 
     fn grid(&mut self, ui: &mut Ui, engine: &mut Session, deck: &Deck) {
         let columns = deck.columns().max(1);
-        let mut launch: Option<StageCommand> = None;
+        // What the grid asks of the show (a group's Stop is several).
+        let mut launches: Vec<StageCommand> = Vec::new();
+        // A group's level, changed: its mixer, name and the new value.
+        let mut level: Option<(NodeId, &str, f64)> = None;
         let mut edits: Option<(&str, Vec<Edit>)> = None;
         let mut clip_change: Option<ClipChange> = None;
         let mut seal = false;
@@ -478,22 +499,90 @@ impl StagePanel {
                         .on_disabled_hover_text("Turn Edit clips off to launch")
                         .clicked()
                     {
-                        launch = Some(StageCommand::Column(col));
+                        launches.push(StageCommand::Column(col));
                     }
                 }
                 ui.end_row();
                 // Top layer first, as it sits on top of the composite.
+                let mut heading = None;
                 for layer in deck.layers.iter().rev() {
+                    // A group's layers follow its heading row.
+                    if layer.group != heading {
+                        heading = layer.group;
+                        if let Some(index) = layer.group
+                            && let Some(group) = deck.groups.get(index)
+                        {
+                            ui.vertical(|ui| {
+                                ui.strong(format!("{} (group)", group.name));
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(!editing, egui::Button::new("Stop").small())
+                                        .on_hover_text("Stops every layer of this group")
+                                        .on_disabled_hover_text(
+                                            "Turn Edit clips off to launch and stop",
+                                        )
+                                        .clicked()
+                                    {
+                                        launches.extend(
+                                            deck.group_layers(index)
+                                                .map(|l| StageCommand::Stop { layer: l.node }),
+                                        );
+                                    }
+                                    let input = free_input(engine, group.mixer);
+                                    if ui
+                                        .add_enabled(
+                                            input.is_some(),
+                                            egui::Button::new("Add layer").small(),
+                                        )
+                                        .on_hover_text("Adds a Layer to this group (one undo step)")
+                                        .on_disabled_hover_text(
+                                            "Every input of the group's Mixer is in use",
+                                        )
+                                        .clicked()
+                                        && let Some(input) = input
+                                    {
+                                        edits = Some((
+                                            "Add layer",
+                                            add_layer(engine, group.mixer, input),
+                                        ));
+                                    }
+                                });
+                            });
+                            let mut v = group.level;
+                            let r = ui
+                                .add(
+                                    egui::DragValue::new(&mut v)
+                                        .range(0.0..=1.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(2)
+                                        .prefix("level "),
+                                )
+                                .on_hover_text(
+                                    "The group's level: its Mixer's Master. The effects \
+                                     between that Mixer and the deck are the group's chain",
+                                );
+                            if r.changed() {
+                                level = Some((group.mixer, &group.name, v));
+                            }
+                            // A drag, or typing a value, is one undo step.
+                            seal |= r.drag_stopped() || r.lost_focus();
+                            ui.end_row();
+                        }
+                    }
                     let status = engine.status(layer.node).and_then(LayerStatus::parse);
                     ui.vertical(|ui| {
-                        ui.strong(&layer.name);
+                        if layer.group.is_some() {
+                            ui.strong(format!("· {}", layer.name));
+                        } else {
+                            ui.strong(&layer.name);
+                        }
                         if ui
                             .add_enabled(!editing, egui::Button::new("Stop").small())
                             .on_hover_text("Stops this layer")
                             .on_disabled_hover_text("Turn Edit clips off to launch and stop")
                             .clicked()
                         {
-                            launch = Some(StageCommand::Stop { layer: layer.node });
+                            launches.push(StageCommand::Stop { layer: layer.node });
                         }
                         for w in &layer.warnings {
                             ui.colored_label(ui.visuals().warn_fg_color, w);
@@ -587,13 +676,13 @@ impl StagePanel {
                         if clip.mode == LaunchMode::Flash {
                             if r.is_pointer_button_down_on() && self.held.is_none() {
                                 self.held = Some((layer.node, col));
-                                launch = Some(StageCommand::Press {
+                                launches.push(StageCommand::Press {
                                     layer: layer.node,
                                     slot: col,
                                 });
                             }
                         } else if r.clicked() {
-                            launch = Some(StageCommand::Press {
+                            launches.push(StageCommand::Press {
                                 layer: layer.node,
                                 slot: col,
                             });
@@ -602,9 +691,23 @@ impl StagePanel {
                     ui.end_row();
                 }
             });
-        if let Some(command) = launch {
+        if !launches.is_empty() {
             self.message = None;
+        }
+        for command in launches {
             engine.stage(command);
+        }
+        if let Some((mixer, name, v)) = level {
+            self.message = None;
+            let edit = Edit::SetParam {
+                node: mixer,
+                param: "master".into(),
+                value: Some(Param::constant(json!(v))),
+            };
+            let key = format!("{mixer}:master");
+            if let Err(e) = engine.edit_coalesced(&format!("{name}.master"), &key, [edit]) {
+                self.message = Some(e.to_string());
+            }
         }
         if let Some((label, e)) = edits {
             self.message = None;
@@ -951,6 +1054,34 @@ fn add_layer(engine: &mut Session, mixer: NodeId, input: usize) -> Vec<Edit> {
 }
 
 /// Edits adding a deck: a Mixer with one Layer wired into its first input.
+/// The edits adding a group to `mixer`'s input `input` (FR-S1): a Mixer
+/// wired into it, with one Layer wired into that.
+fn add_group(engine: &mut Session, mixer: NodeId, input: usize) -> Vec<Edit> {
+    let group = engine.alloc_id();
+    let layer = engine.alloc_id();
+    let net = engine.network();
+    let at = net.node(mixer).map_or([0.0, 0.0], |m| {
+        [m.pos[0] - 220.0, m.pos[1] + 120.0 * input as f32]
+    });
+    let mut g = Node::new(group, lsr_stage::MIXER, net.unique_name("group"));
+    g.pos = at;
+    let mut l = Node::new(layer, lsr_stage::LAYER, net.unique_name("layer"));
+    l.pos = [at[0] - 220.0, at[1]];
+    vec![
+        Edit::AddNode { node: g },
+        Edit::AddNode { node: l },
+        Edit::Connect {
+            wire: Wire::new(Endpoint::new(layer, "out"), Endpoint::new(group, "layer0")),
+        },
+        Edit::Connect {
+            wire: Wire::new(
+                Endpoint::new(group, "out"),
+                Endpoint::new(mixer, format!("layer{input}")),
+            ),
+        },
+    ]
+}
+
 fn create_deck(engine: &mut Session) -> Vec<Edit> {
     let [x, y] = free_position(engine);
     let mixer = engine.alloc_id();
@@ -1909,5 +2040,41 @@ pub(crate) mod tests {
         let n = count(|| frames(&mut e, 240..360));
         assert_eq!(n, 0, "allocations in 120 frames of the clip pictures");
         assert_eq!(out.len(), 4, "a picture for each clip");
+    }
+
+    /// FR-S1: Add group makes a group of the deck, and a launch on a layer
+    /// of a group plays as on any other.
+    #[test]
+    fn a_layer_of_a_group_launches() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, _) = deck(&mut e);
+        let input = free_input(&e, mixer).expect("a free input");
+        let edits = add_group(&mut e, mixer, input);
+        e.edit("Add group", edits).unwrap();
+        let model = Stage::read(e.network(), e.registry());
+        let d = model.deck().expect("a deck");
+        assert_eq!(d.mixer, mixer, "the deck, not its group");
+        assert_eq!(d.groups.len(), 1);
+        let grouped = d.group_layers(0).next().expect("its layer").node;
+        assert_eq!(d.layers.last().map(|l| l.node), Some(grouped), "on top");
+
+        let clip = node(&mut e, "img.constant", "accent", &[]);
+        wire(&mut e, clip, grouped, "clip2");
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        press(&mut e, grouped, 2);
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(target(&mut panel, &mut e, grouped), Some(2));
+        assert_eq!(e.live_values().get(grouped, "target"), Some(&json!(2)));
+        assert_eq!(
+            e.status(grouped)
+                .and_then(LayerStatus::parse)
+                .map(|s| s.playing),
+            Some(Some(2)),
+            "the group cooks with the deck"
+        );
     }
 }

@@ -42,23 +42,42 @@ through them as long as it is the only layer feeding that Mixer input.
 
 The Learn quest [Your first clip deck](../../learn/quests/03-first-clip-deck.toml) walks
 through exactly this. The example
-[`stage-deck`](../../examples/stage-deck.lasair/) is a finished deck of three layers by four
-columns. If the Stage shows "No deck yet", there is no Mixer in the project: press **Create a
-deck** there to add a Mixer with one Layer wired in (one undo step). **Add layer** in the Stage
-toolbar adds a Layer wired into the deck's next free Mixer input (one undo step).
+[`stage-deck`](../../examples/stage-deck.lasair/) is a finished deck of four layers by four
+columns, two of them in a group. If the Stage shows "No deck yet", there is no Mixer in the
+project: press **Create a deck** there to add a Mixer with one Layer wired in (one undo step).
+**Add layer** in the Stage toolbar adds a Layer wired into the deck's next free Mixer input
+(one undo step).
+
+### Groups of layers
+
+A group is a second Mixer wired into one of the deck's layer inputs, with its own Layers wired
+into it. **Add group** in the Stage toolbar adds one with a first Layer (one undo step). The
+grid shows a group as a heading row above its layers, which are marked with a dot:
+
+- **Stop** on the heading stops every layer of the group.
+- **level** is the group Mixer's Master: it fades the group as a whole.
+- **Add layer** on the heading adds a Layer to the group.
+- Effects wired between the group's Mixer and the deck work on all of its layers at once. On
+  the deck's Mixer the group has one opacity, one blend and one crossfader group, as a layer
+  has.
+
+Column buttons, **Stop all** and the autopilot reach the layers of a group as they reach any
+other. A group inside a group is not shown as one: a Mixer wired into a group's input is taken
+for an effect of the layer above it. A Mixer that is a group is not offered as a deck of its
+own unless you turn on its **Stage Deck**.
 
 ### Playing the Stage
 
 | Control | What it does |
 |---|---|
-| Click a cell | Launches that clip. The cell shows `>` while it plays and `...` while it waits for the next beat or bar. The colour helps, but the mark carries the meaning. |
+| Click a cell | Launches that clip. The cell shows the clip's picture over its label, and `>` in the label while it plays and `...` while it waits for the next beat or bar. The colour helps, but the mark carries the meaning. |
 | **Column N** buttons | Launch a whole column, on every layer at once |
 | **Stop** (per layer), **Stop all** | Stop a layer, or the whole deck |
 | **Crossfader A/B** | Fades between the layers in crossfader group A and group B. Set a layer's group on the Mixer (`group0`, `group1`, ...) |
 | **Master** | Fades the whole composite to black |
 | Autopilot | Shows the Mixer's autopilot mode. Set it on the Mixer: it can launch the next or a random column by itself every N beats or when the longest clip ends |
 | Beat | The deck's clock position |
-| **Edit clips** | Turns each clip into its fields: label, launch mode and length. Clips, columns and Stop do not launch while it is on |
+| **Edit clips** | Turns each clip into its fields: label, launch mode, length and its own transition. Clips, columns and Stop do not launch while it is on |
 
 Launching is live, not an edit: a launch, a stop, a one-shot or flash returning and an autopilot
 step take no undo step and do not mark the project as having unsaved changes, so Undo in a show
@@ -72,6 +91,16 @@ puts the stored values back and does not change what plays.
 
 The crossfader and master sliders are ordinary edits of the Mixer: one undo step per drag.
 
+### Clip pictures
+
+Every clip's cell shows a small picture of the clip. A clip that plays is drawn as it plays.
+A clip that does not play shows a still: what it last put out. When a project opens, and after
+an edit, clips that do not play are cooked a few times for a fresh still, one clip in a frame,
+so a movie's first frame or a shader that was still compiling gets in. After that they do not
+cook again until they are launched or the patch is edited. A clip that passes through an AI node
+is never cooked for a still, because a request there costs time or money: its picture is what
+it last showed. The pictures are made only while the Stage tab is on screen.
+
 ### Launch modes, transitions and timing
 
 Set these on the Layer node:
@@ -83,9 +112,16 @@ Set these on the Layer node:
 - **Slots**: one line per clip, `slot,mode,beats,label`. The modes are `trigger` (the default),
   `toggle` (launching again stops it), `flash` (plays while you hold the cell) and `one_shot`
   (plays for its length in beats, then returns). Example: `2,one_shot,4,Strobe hit`.
+- **A clip's own transition** goes after its mode in the same line: `2,one_shot/cut,4,Strobe
+  hit` cuts to that clip on a layer that fades, and `3,trigger/fade/0.5,0,Clouds` fades it in
+  over 0.5 (beats or seconds, the layer's Transition Unit). Without a length the layer's
+  Transition Length is used. The layer uses a clip's own transition when that clip is launched.
+  Stopping the layer, and clips without one, use the layer's Transition.
 
-You can also set a clip's label, mode and length in the Stage itself: turn on **Edit clips** and
-each clip shows a label field (empty: the source node's name), a mode menu and a length in beats.
+You can also set a clip's label, mode, length and transition in the Stage itself: turn on
+**Edit clips** and each clip shows a label field (empty: the source node's name), a mode menu,
+a length in beats and a transition menu (the layer's, or a cut, fade or wipe of its own, with
+its length; 0 means the layer's Transition Length).
 Tab moves between the fields, so the keyboard reaches all of them. A label is stored when you
 press Enter or leave the field (Escape cancels); each change is one undo step and edits the same
 `slots` text, keeping its other lines and comments. A one-shot with length 0 plays 4 beats; the

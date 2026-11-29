@@ -53,5 +53,5 @@ All platforms.
 ## Examples
 
 - [Soak show](../../../examples/soak-show.lasair/) — `backs`, `shapes`, `accents`
-- [Stage deck](../../../examples/stage-deck.lasair/) — `backs`, `shapes`, `accents`
+- [Stage deck](../../../examples/stage-deck.lasair/) — `backs`, `shapes`, `accents`, `sparks`
 - [Test set](../../../examples/test-set.lasair/) — `backs`, `textures`, `shapes`, `lines`, `motion`, `heavy`, `titles`, `accents`

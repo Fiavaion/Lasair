@@ -111,7 +111,7 @@ stop = "accents"
     assert_eq!(but_speed(&outcome), Vec::<String>::new());
     assert_eq!(outcome.problems, Vec::<String>::new());
     assert_eq!(outcome.errors, Vec::<String>::new());
-    assert_eq!(outcome.deck, Some((3, 12)));
+    assert_eq!(outcome.deck, Some((4, 14)));
     assert_eq!(outcome.passes, 2);
     // Two passes began; the second ended well after its crossfade (3.0 to
     // 3.3 s) and well before its stop (3.9 s).
@@ -181,7 +181,7 @@ fn a_script_must_fit_the_project() {
     let no_layer = refused("press = { layer = \"lights\", clip = 0 }");
     assert_eq!(
         no_layer,
-        "step at 1.5 s (press): the deck has no layer `lights` (it has backs, shapes, accents)"
+        "step at 1.5 s (press): the deck has no layer `lights` (it has backs, shapes, accents, sparks)"
     );
     assert!(refused("press = { layer = \"backs\", clip = 9 }").contains("has no clip 9"));
     assert!(refused("column = 7").contains("the deck has 4 columns (0 to 3)"));

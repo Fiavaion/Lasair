@@ -125,21 +125,20 @@ impl TimelinePanel {
             engine.set_timeline(self.doc.clone(), false);
             sent = true;
         }
+        // A take is an undo step of its own: an edit made in the tab
+        // meanwhile is written first.
         for take in engine.take_stage_takes() {
+            sent |= self.write_change(engine, project, history);
             let before = self.doc.clone();
             lsr_timeline::record::write(&take, "target", &mut self.doc);
             if self.doc != before {
                 // Keys came and went: a selection would name another.
                 self.selected = None;
                 self.edited("Record Stage", None);
+                sent |= self.write_change(engine, project, history);
             }
         }
-        if let Some((label, gesture)) = self.change.take() {
-            let before = project.replace(self.doc.clone());
-            history.timeline_changed(label, gesture, before, project);
-            engine.set_timeline(self.doc.clone(), false);
-            sent = true;
-        }
+        sent |= self.write_change(engine, project, history);
         if !sent && self.expansion != Some(engine.expansion()) {
             // What a Pack's promoted parameter drives changed: the show
             // gets the timeline for the network as it cooks now.
@@ -154,6 +153,23 @@ impl TimelinePanel {
                 self.message = Some(format!("{label}: {e}"));
             }
         }
+    }
+
+    /// Writes the edit waiting in `change`, if any, to the project (an
+    /// undo step) and gives the show the document. Whether it did.
+    fn write_change(
+        &mut self,
+        engine: &mut Session,
+        project: &mut Option<TimelineDoc>,
+        history: &mut MetaHistory,
+    ) -> bool {
+        let Some((label, gesture)) = self.change.take() else {
+            return false;
+        };
+        let before = project.replace(self.doc.clone());
+        history.timeline_changed(label, gesture, before, project);
+        engine.set_timeline(self.doc.clone(), false);
+        true
     }
 
     /// Whether the playhead moves (the app keeps frames coming).
@@ -1182,8 +1198,6 @@ impl TimelinePanel {
     }
 }
 
-/// The value a new key takes: what the parameter shows now (a live value
-/// if one is set, else the stored one).
 /// The Record Stage toggle, with the take's count while one runs. In the
 /// Timeline tab's transport and in the Stage tab.
 pub fn record_button(ui: &mut Ui, engine: &mut Session) {
@@ -1214,6 +1228,8 @@ pub fn record_button(ui: &mut Ui, engine: &mut Session) {
     }
 }
 
+/// The value a new key takes: what the parameter shows now (a live value
+/// if one is set, else the stored one).
 fn current_value(engine: &Session, node: NodeId, param: &str, comp: Option<usize>) -> f64 {
     let v = engine
         .live_value(node, param)
@@ -1306,10 +1322,12 @@ mod tests {
         };
         frame(&mut panel, &mut e, &mut state, &mut h, 0);
         assert_eq!(e.timeline_report().recording, None);
+        assert!(!e.taking());
 
         // The set: clip 3 at 0.5 s, the one-shot at 1 s (back to 3 at
         // 2 s), stop at 2.5 s; the take ends at 3 s.
         e.transport(TransportCommand::RecordStage(true));
+        assert!(e.taking(), "asked for, before the show says so");
         let mut performed = Vec::new();
         for f in 0..=192 {
             match f {
@@ -1325,8 +1343,10 @@ mod tests {
         assert_eq!(recording.launches, 4);
         assert_eq!(state.meta.timeline.as_ref().unwrap().tracks.len(), 0);
         e.transport(TransportCommand::RecordStage(false));
+        assert!(e.taking(), "until the show has ended it");
         // The take ends in the show's frame; the tab writes it at its next.
         frame(&mut panel, &mut e, &mut state, &mut h, 257);
+        assert!(!e.taking());
         frame(&mut panel, &mut e, &mut state, &mut h, 258);
         assert_eq!(e.timeline_report().recording, None);
         let doc = state.meta.timeline.clone().expect("the take was written");
@@ -1363,6 +1383,87 @@ mod tests {
         assert!(h.redo(&mut e, &mut state));
         frame(&mut panel, &mut e, &mut state, &mut h, 601);
         assert_eq!(Some(&panel.doc), Some(&doc));
+    }
+
+    /// Stop ends a take. A take that leaves the timeline as it was is no
+    /// undo step, and a take is a step of its own beside an edit made in
+    /// the tab in the same frame.
+    #[test]
+    fn stop_ends_a_take_and_a_take_is_a_step_of_its_own() {
+        use crate::stage::tests::{deck, press};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     f: u32| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], f64::from(f) / 64.0).unwrap();
+        };
+        let keys = |state: &crate::project::ProjectState| -> Vec<(f64, f64)> {
+            let doc = state.meta.timeline.as_ref().unwrap();
+            let track = doc.track(layer, "target", None).unwrap();
+            track.keys.iter().map(|k| (k.t, k.v)).collect()
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0);
+
+        // A take with no launch, ended by Stop: the state at its start.
+        e.transport(TransportCommand::RecordStage(true));
+        for f in 1..=32 {
+            frame(&mut panel, &mut e, &mut state, &mut h, f);
+        }
+        e.transport(TransportCommand::Stop);
+        frame(&mut panel, &mut e, &mut state, &mut h, 33);
+        frame(&mut panel, &mut e, &mut state, &mut h, 34);
+        let report = e.timeline_report();
+        assert_eq!(report.recording, None, "Stop ended the take");
+        assert_eq!(report.transport.state(), PlayState::Stopped);
+        assert_eq!(keys(&state), [(0.0, 0.0)]);
+        assert_eq!(h.labels(Some(&e)).0, Some("Record Stage"));
+
+        // An edit in the tab, then the same take again: nothing changes,
+        // so the edit is still the last step.
+        panel.doc.length = 30.0;
+        panel.change = Some(("Timeline length", None));
+        frame(&mut panel, &mut e, &mut state, &mut h, 35);
+        let before = state.meta.timeline.clone();
+        e.transport(TransportCommand::RecordStage(true));
+        for f in 36..=68 {
+            frame(&mut panel, &mut e, &mut state, &mut h, f);
+        }
+        e.transport(TransportCommand::RecordStage(false));
+        frame(&mut panel, &mut e, &mut state, &mut h, 69);
+        frame(&mut panel, &mut e, &mut state, &mut h, 70);
+        assert_eq!(state.meta.timeline, before);
+        assert_eq!(h.labels(Some(&e)).0, Some("Timeline length"));
+
+        // A take arrives in the frame of an edit: two steps, the edit first.
+        e.transport(TransportCommand::RecordStage(true));
+        press(&mut e, layer, 3);
+        for f in 71..=80 {
+            frame(&mut panel, &mut e, &mut state, &mut h, f);
+        }
+        e.transport(TransportCommand::RecordStage(false));
+        frame(&mut panel, &mut e, &mut state, &mut h, 81);
+        panel.doc.length = 40.0;
+        panel.change = Some(("Timeline length", None));
+        frame(&mut panel, &mut e, &mut state, &mut h, 82);
+        assert_eq!(h.labels(Some(&e)).0, Some("Record Stage"));
+        // The launch, and after the stretch what the track played before.
+        let recorded: Vec<f64> = keys(&state).iter().map(|k| k.1).collect();
+        assert_eq!(recorded, [0.0, 3.0, 0.0]);
+        assert!(h.undo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h, 83);
+        assert_eq!(keys(&state), [(0.0, 0.0)], "the take alone is undone");
+        assert_eq!(panel.doc.length, 40.0, "the edit stays");
+        assert_eq!(h.labels(Some(&e)).0, Some("Timeline length"));
     }
 
     /// A cue that sets a parameter is one undo step in the document, and

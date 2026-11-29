@@ -63,20 +63,26 @@ impl Take {
     }
 }
 
-/// Changes a take holds before its buffer grows: a set of an hour with a
-/// launch every few seconds.
-const RESERVE: usize = 1024;
+/// What a take holds before its buffers grow: changes (a pass's start
+/// counts one for each parameter) and passes. Eight layers in a two-second
+/// loop fill them in an hour.
+const CHANGES: usize = 16384;
+const PASSES: usize = 2048;
 
-/// See the module docs. One frame allocates nothing until a take holds
-/// more than [`RESERVE`] changes.
+/// See the module docs. A frame allocates nothing until a take holds more
+/// than [`CHANGES`] changes or [`PASSES`] passes; from there its buffers
+/// double.
 #[derive(Debug, Default)]
 pub struct Recorder {
     armed: bool,
     take: Take,
     /// The take's last pass is still running.
     open: bool,
-    /// What each parameter was when last read in this pass.
+    /// What each parameter was at the frame before, whether or not the
+    /// playhead moved: a pass begins with it, and with these parameters.
     last: Vec<(NodeId, f64)>,
+    /// This frame's readings.
+    now: Vec<(NodeId, f64)>,
     /// Changes after a pass's start, in this take.
     changed: usize,
 }
@@ -91,9 +97,10 @@ impl Recorder {
             armed: true,
             ..Self::default()
         };
-        self.take.passes.reserve(16);
-        self.take.changes.reserve(RESERVE);
+        self.take.passes.reserve(PASSES);
+        self.take.changes.reserve(CHANGES);
         self.last.reserve(64);
+        self.now.reserve(64);
     }
 
     pub fn armed(&self) -> bool {
@@ -113,7 +120,10 @@ impl Recorder {
     }
 
     /// One frame: `motion` is how the playhead moved to where it is, and
-    /// `read` gives each of `nodes`' parameter as it is now.
+    /// `read` gives each of `nodes`' parameter as it is now. Call it every
+    /// frame while armed, also while the playhead stands still: what the
+    /// parameters were at the frame before is where a pass begins, so a
+    /// change made in a pass's first frame is at that frame's time.
     pub fn frame(
         &mut self,
         motion: Motion,
@@ -123,59 +133,81 @@ impl Recorder {
         if !self.armed {
             return;
         }
-        // Whether this frame begins a pass, and where the playhead is.
-        let (begins, to) = match motion {
-            Motion::Still => return,
-            Motion::Forward { from, to, .. } => {
-                let begins = !self.open;
-                if begins {
-                    self.begin(from);
-                }
-                (begins, to)
+        self.now.clear();
+        for node in nodes {
+            if let Some(v) = read(node) {
+                self.now.push((node, v));
             }
-            Motion::Wrapped { end, start, to, .. } => {
-                self.close(Some(end));
-                self.begin(start);
-                (true, to)
-            }
+        }
+        // A pass is over one set of parameters: with another set (another
+        // deck shown, a Target bound) it ends where it was, and the next
+        // begins there, so that keys of a parameter no longer read stay.
+        let same = self.now.len() == self.last.len()
+            && self
+                .now
+                .iter()
+                .all(|n| self.last.iter().any(|l| l.0 == n.0));
+        let ended = self.take.passes.last().filter(|_| self.open).map(|p| p.to);
+        if !same {
+            self.close(None);
+        }
+        let to = match motion {
+            // Paused in a pass: a change is at the time the playhead
+            // stands at.
+            Motion::Still => self.span().map(|(_, to)| to),
             // The pass ends where the playhead was; the next one begins
             // when it moves on from where it is now.
             Motion::Jumped { .. } => {
                 self.close(None);
-                return;
+                None
             }
-        };
-        let Some(pass) = self.take.passes.last_mut() else {
-            return;
-        };
-        // What a pass finds in its first frame is its state at the start.
-        let at = if begins { pass.from } else { to };
-        pass.to = to;
-        for node in nodes {
-            let Some(v) = read(node) else { continue };
-            match self.last.iter_mut().find(|l| l.0 == node) {
-                Some(l) if l.1 == v => continue,
-                Some(l) => {
-                    l.1 = v;
-                    self.changed += 1;
+            Motion::Forward { from, to, .. } => {
+                if !self.open {
+                    // After another set of parameters, where that pass
+                    // ended; with no reading from before, at this frame.
+                    let from = match ended {
+                        Some(ended) => ended,
+                        None if self.last.is_empty() => to,
+                        None => from,
+                    };
+                    self.begin(from);
                 }
-                // New to the pass (its start, or a node added since).
-                None => self.last.push((node, v)),
+                Some(to)
             }
-            self.take.changes.push(Change { t: at, node, v });
+            Motion::Wrapped { end, start, to, .. } => {
+                self.close(Some(end));
+                self.begin(start);
+                Some(to)
+            }
+        };
+        if let (Some(to), Some(pass)) = (to, self.take.passes.last_mut()) {
+            pass.to = to;
+            for &(node, v) in &self.now {
+                let before = self.last.iter().find(|l| l.0 == node).map(|l| l.1);
+                if before.is_some_and(|b| b != v) {
+                    self.changed += 1;
+                    self.take.changes.push(Change { t: to, node, v });
+                }
+            }
+            pass.end = self.take.changes.len();
         }
-        pass.end = self.take.changes.len();
+        std::mem::swap(&mut self.last, &mut self.now);
     }
 
+    /// Begins a pass at `from` over this frame's parameters, each with
+    /// the value it had at the frame before (its own, when it is new).
     fn begin(&mut self, from: f64) {
         let first = self.take.changes.len();
+        for &(node, v) in &self.now {
+            let v = self.last.iter().find(|l| l.0 == node).map_or(v, |l| l.1);
+            self.take.changes.push(Change { t: from, node, v });
+        }
         self.take.passes.push(Pass {
             from,
             to: from,
             first,
-            end: first,
+            end: self.take.changes.len(),
         });
-        self.last.clear();
         self.open = true;
     }
 
@@ -206,19 +238,29 @@ impl Recorder {
 
 /// Puts `take` into `doc` as step keys on each node's `param`, pass by
 /// pass in the order recorded, so a later pass over the same stretch
-/// replaces the earlier one. In a pass's stretch the track's old keys go
-/// and the recorded values come, the first of them at the start of the
-/// stretch; where the track has keys after the stretch, what played there
-/// plays again from one frame after it. A value the track already has at
-/// that time is not written again. The document grows to hold the take.
-/// Returns how many keys were written.
+/// replaces the earlier one.
+///
+/// In a pass's stretch the track's old keys go and the recorded values
+/// come, the first of them at the start of the stretch (a value the track
+/// already has there is not written again). One frame after the stretch
+/// the track plays again what it played there before: before the take,
+/// or, where an earlier pass of the take ran over that time, in that pass.
+/// A track that had no keys before the take keeps the take's last value.
+/// The document grows to hold the take. Returns how many keys were
+/// written.
 pub fn write(take: &Take, param: &str, doc: &mut TimelineDoc) -> usize {
     let frame = 1.0 / doc.fps.max(1.0);
+    let length = doc.length.max(take.end().ceil());
+    let before = doc.clone();
     let mut written = 0;
     let mut nodes: Vec<NodeId> = Vec::new();
     let mut keys: Vec<Key> = Vec::new();
-    for pass in &take.passes {
+    for (i, pass) in take.passes.iter().enumerate() {
         let changes = take.changes(pass);
+        // An earlier pass ran over the end of this one (a loop).
+        let inside = take.passes[..i]
+            .iter()
+            .any(|p| p.from <= pass.to && pass.to <= p.to);
         nodes.clear();
         for c in changes {
             if !nodes.contains(&c.node) {
@@ -228,10 +270,15 @@ pub fn write(take: &Take, param: &str, doc: &mut TimelineDoc) -> usize {
         for &node in &nodes {
             let track = doc.track_mut(node, param, None);
             track.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
-            // What the old keys played at the end of the stretch, when
-            // there are keys after it to go on to.
+            // What played at the end of the stretch.
+            let resume = if inside {
+                curve::sample(&track.keys, pass.to)
+            } else {
+                before
+                    .track(node, param, None)
+                    .and_then(|t| curve::sample(&t.keys, pass.to))
+            };
             let later = track.keys.iter().find(|k| k.t > pass.to).map(|k| k.t);
-            let resume = later.and_then(|_| curve::sample(&track.keys, pass.to));
             let mut now = track.keys.iter().rfind(|k| k.t < pass.from).map(|k| k.v);
             track.keys.retain(|k| k.t < pass.from || k.t > pass.to);
             keys.clear();
@@ -245,18 +292,22 @@ pub fn write(take: &Take, param: &str, doc: &mut TimelineDoc) -> usize {
                     _ => keys.push(Key::new(c.t, c.v).with_interp(Interp::Step)),
                 }
             }
-            if let (Some(old), Some(later)) = (resume, later)
+            // Not where a key of the track's own takes over within the
+            // frame, and not past the end of the timeline.
+            let back = pass.to + frame;
+            if let Some(old) = resume
                 && now != Some(old)
-                && later > pass.to + frame
+                && later.is_none_or(|l| l > back)
+                && back < length
             {
-                keys.push(Key::new(pass.to + frame, old).with_interp(Interp::Step));
+                keys.push(Key::new(back, old).with_interp(Interp::Step));
             }
             written += keys.len();
             let at = track.keys.partition_point(|k| k.t < pass.from);
             track.keys.splice(at..at, keys.drain(..));
         }
     }
-    doc.length = doc.length.max(take.end().ceil());
+    doc.length = length;
     doc.canonicalize();
     written
 }
@@ -357,14 +408,100 @@ mod tests {
         );
         assert_eq!(doc.length, 60.0, "long enough already");
 
-        // With nothing after the stretch, what was played last stays.
+        // Past the last key the track's last value held, and it holds
+        // again after the stretch; the document grows to hold the take.
         let take = record(&[
             (forward(30.0, 30.0), 2.0, 0.0),
-            (forward(30.0, 70.5), 5.0, 0.0),
+            (forward(30.0, 40.0), 5.0, 0.0),
+            (forward(40.0, 70.5), 5.0, 0.0),
         ]);
         write(&take, "target", &mut doc);
-        assert_eq!(keys(&doc, A).last(), Some(&(70.5, 5.0)));
-        assert_eq!(doc.length, 71.0, "the document grows to hold the take");
+        assert_eq!(
+            keys(&doc, A)[3..],
+            [(20.0, 2.0), (40.0, 5.0), (70.5 + frame, 2.0)]
+        );
+        assert_eq!(keys(&doc, B), [(5.0, 0.0)], "never changed: one key");
+        assert_eq!(doc.length, 71.0);
+
+        // A take that runs to the end of the timeline has nothing after it.
+        let take = record(&[
+            (forward(70.0, 70.0), 2.0, 0.0),
+            (forward(70.0, 71.0), 6.0, 0.0),
+        ]);
+        write(&take, "target", &mut doc);
+        assert_eq!(keys(&doc, A).last(), Some(&(71.0, 6.0)));
+    }
+
+    #[test]
+    fn after_a_stretch_the_track_plays_what_it_played_before() {
+        // One key long before: clip 1 from the start on.
+        let mut doc = TimelineDoc::default();
+        doc.track_mut(A, "target", None)
+            .keys
+            .push(Key::new(0.0, 1.0).with_interp(Interp::Step));
+        let take = record(&[
+            (forward(10.0, 10.0), 1.0, 0.0),
+            (forward(10.0, 12.0), 3.0, 0.0),
+            (forward(12.0, 20.0), 3.0, 0.0),
+        ]);
+        write(&take, "target", &mut doc);
+        let frame = 1.0 / doc.fps;
+        assert_eq!(
+            keys(&doc, A),
+            [(0.0, 1.0), (12.0, 3.0), (20.0 + frame, 1.0)]
+        );
+        // B had no track: it keeps what the take left it on.
+        assert_eq!(keys(&doc, B), [(10.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_change_in_a_pass_s_first_frame_is_at_that_frame() {
+        // Armed while playing: nothing was read before, so the pass
+        // begins with this frame.
+        let take = record(&[(forward(3.0, 3.5), 0.0, 0.0), (forward(3.5, 4.0), 1.0, 0.0)]);
+        assert_eq!(take.passes()[0].from, 3.5);
+        // After a jump: what was read at the jump is the state at the
+        // start, and a launch in the first frame is one frame on.
+        let jumped = Motion::Jumped {
+            to: 10.0,
+            chase: false,
+        };
+        let take = record(&[
+            (forward(0.0, 0.0), 0.0, 0.0),
+            (forward(0.0, 1.0), 0.0, 0.0),
+            (jumped, 0.0, 0.0),
+            (forward(10.0, 10.5), 5.0, 0.0),
+            (forward(10.5, 11.0), 5.0, 0.0),
+        ]);
+        let mut doc = TimelineDoc::default();
+        write(&take, "target", &mut doc);
+        assert_eq!(keys(&doc, A), [(0.0, 0.0), (10.5, 5.0)]);
+        assert_eq!(take.changes(&take.passes()[1])[0].t, 10.0);
+    }
+
+    #[test]
+    fn a_parameter_no_longer_read_keeps_its_later_keys() {
+        let mut doc = TimelineDoc::default();
+        let track = doc.track_mut(B, "target", None);
+        for (t, v) in [(0.0, 0.0), (8.0, 4.0)] {
+            track.keys.push(Key::new(t, v).with_interp(Interp::Step));
+        }
+        // B is read up to 5 s (then, say, its Target follows a channel).
+        let mut r = Recorder::default();
+        r.arm();
+        let zero = |_| Some(0.0);
+        r.frame(forward(0.0, 0.0), [A, B], zero);
+        r.frame(forward(0.0, 5.0), [A, B], zero);
+        r.frame(forward(5.0, 6.0), [A], zero);
+        r.frame(forward(6.0, 10.0), [A], |_| Some(1.0));
+        let take = r.finish();
+        let passes = take.passes();
+        assert_eq!(passes.len(), 2, "another pass for another set");
+        assert_eq!((passes[0].from, passes[0].to), (0.0, 5.0));
+        assert_eq!((passes[1].from, passes[1].to), (5.0, 10.0));
+        write(&take, "target", &mut doc);
+        assert_eq!(keys(&doc, B), [(0.0, 0.0), (8.0, 4.0)]);
+        assert_eq!(keys(&doc, A), [(0.0, 0.0), (10.0, 1.0)]);
     }
 
     #[test]
@@ -381,8 +518,8 @@ mod tests {
             (forward(6.0, 7.5), 1.0, 0.0),
             // Over the loop's end: clip 1 plays on into the second pass.
             (wrapped, 1.0, 0.0),
-            (forward(4.25, 5.0), 2.0, 0.0),
-            (forward(5.0, 5.5), 2.0, 0.0),
+            (forward(4.25, 5.0), 2.0, 7.0),
+            (forward(5.0, 5.5), 2.0, 7.0),
         ]);
         let passes = take.passes();
         assert_eq!(passes.len(), 2);
@@ -397,6 +534,8 @@ mod tests {
             keys(&doc, A),
             [(4.0, 1.0), (5.0, 2.0), (5.5 + frame, 0.0), (6.0, 1.0)]
         );
+        // So is a first pass that had no key after it: B was 0 all loop.
+        assert_eq!(keys(&doc, B), [(4.0, 0.0), (5.0, 7.0), (5.5 + frame, 0.0)]);
     }
 
     #[test]
@@ -408,7 +547,7 @@ mod tests {
         let take = record(&[
             (forward(0.0, 0.0), 0.0, 0.0),
             (forward(0.0, 1.0), 0.0, 0.0),
-            // Paused: launched meanwhile, written when the playhead moves.
+            // Paused: launched meanwhile, at the time the playhead stands at.
             (Motion::Still, 1.0, 0.0),
             (Motion::Still, 1.0, 0.0),
             (forward(1.0, 1.5), 1.0, 0.0),
@@ -426,7 +565,7 @@ mod tests {
         assert_eq!((passes[1].from, passes[1].to), (20.0, 21.0));
         let mut doc = TimelineDoc::default();
         write(&take, "target", &mut doc);
-        assert_eq!(keys(&doc, A), [(0.0, 0.0), (1.5, 1.0), (21.0, 2.0)]);
+        assert_eq!(keys(&doc, A), [(0.0, 0.0), (1.0, 1.0), (21.0, 2.0)]);
         assert_eq!(keys(&doc, B), [(0.0, 0.0)]);
     }
 }

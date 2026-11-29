@@ -93,6 +93,9 @@ pub struct LasairApp {
     title: String,
     /// The user confirmed quitting with unsaved changes.
     quitting: bool,
+    /// What was asked for while a take of the Stage ran, and whether the
+    /// take was seen to have ended (`take_frame`).
+    held: Option<(Action, bool)>,
     /// A file shortcut pressed while a text field had focus, and the
     /// frames to wait before it runs (see `shortcuts`).
     deferred: Option<(FileKey, u8)>,
@@ -375,6 +378,7 @@ impl LasairApp {
             project,
             title: String::new(),
             quitting: false,
+            held: None,
             deferred: None,
             settings,
             accessibility: false,
@@ -509,6 +513,7 @@ impl eframe::App for LasairApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
         self.shortcuts(ui);
+        self.take_frame(ui.ctx());
         self.project_frame(ui.ctx());
         self.quit_frame(ui.ctx());
         let (ai, opened) = (&self.project.meta.ai, self.project.opened);
@@ -935,6 +940,12 @@ impl LasairApp {
 
     fn request(&mut self, action: Action) {
         if let Some(engine) = &mut self.panels.engine {
+            if engine.taking() {
+                // The take first: it is not in the document yet.
+                engine.transport(crate::show::TransportCommand::RecordStage(false));
+                self.held = Some((action, false));
+                return;
+            }
             let view = self.project.request(engine, action);
             self.show_loaded(view);
         }
@@ -961,6 +972,43 @@ impl LasairApp {
         if loaded {
             self.panels.patch = PatchEditor::with_selection(view).frame_all();
             self.panels.viewed = view;
+        }
+    }
+
+    /// A take of the Stage under way is not in the document yet, so
+    /// nothing would ask about it when the project is left. Before New,
+    /// Open or Quit the take is ended and waited for; what was asked for
+    /// is then done as if asked now, with the take among the unsaved
+    /// changes (PRD A98).
+    fn take_frame(&mut self, ctx: &egui::Context) {
+        let Some(engine) = &mut self.panels.engine else {
+            return;
+        };
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if self.held.is_none() {
+            let attended = !self.quitting && self.smoke.is_none() && self.show_test.is_none();
+            if !(closing && attended && engine.taking()) {
+                return;
+            }
+            engine.transport(crate::show::TransportCommand::RecordStage(false));
+            self.held = Some((Action::Quit, false));
+        }
+        if closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        ctx.request_repaint();
+        let Some((action, ended)) = self.held.take() else {
+            return;
+        };
+        if engine.taking() {
+            self.held = Some((action, false));
+        } else if !ended {
+            // The Timeline tab writes the take at its next frame.
+            self.held = Some((action, true));
+        } else if action == Action::Quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.request(action);
         }
     }
 
@@ -994,6 +1042,7 @@ impl LasairApp {
         let dirty = self.project.dirty(engine);
         if ctx.input(|i| i.viewport().close_requested())
             && dirty
+            && self.held.is_none()
             && !self.quitting
             && self.smoke.is_none()
             && self.show_test.is_none()
@@ -1514,6 +1563,7 @@ impl LasairApp {
         let now = Instant::now();
         if ctx.input(|i| i.viewport().close_requested())
             && self.project.confirm.is_none()
+            && self.held.is_none()
             && self.quit_stop.close_requested(now)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);

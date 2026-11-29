@@ -264,6 +264,8 @@ pub struct Session {
     /// The show's events not yet asked for ([`Self::take_cue_edits`],
     /// [`Self::take_stage_takes`]).
     events: Vec<Event>,
+    /// The last Record Stage command sent ([`Self::taking`]).
+    take_sent: u64,
     /// The last Stage command sent ([`Self::stage_settled`]).
     stage_sent: u64,
     /// The last Record command sent ([`Self::record_settled`]).
@@ -323,6 +325,7 @@ impl Session {
             sent: 0,
             load_sent: 0,
             events: Vec::new(),
+            take_sent: 0,
             stage_sent: 0,
             record_sent: 0,
             viewer: None,
@@ -1217,7 +1220,19 @@ impl Session {
     }
 
     pub fn transport(&mut self, command: TransportCommand) {
-        self.send(Command::Transport(command));
+        let at = self.send(Command::Transport(command));
+        if matches!(command, TransportCommand::RecordStage(_)) {
+            self.take_sent = at;
+        }
+    }
+
+    /// A take of the Stage runs, or was asked for or ended a moment ago
+    /// and the show has not said so yet. Once this is false, a take that
+    /// ended is on its way to [`Self::take_stage_takes`] (the show sends
+    /// the take before its report). A show that stopped takes nothing.
+    pub fn taking(&self) -> bool {
+        !self.show_stopped()
+            && (!self.done(self.take_sent) || self.timeline_report().recording.is_some())
     }
 
     /// The timeline player as of the last frame.
@@ -2166,6 +2181,37 @@ pub(crate) mod tests {
         let sent = s.sent;
         let _ = s.cook_frame_with(None, &[], 0.2);
         assert_eq!(s.sent, sent, "and only once");
+    }
+
+    /// A take of the Stage that ended in the show just before another
+    /// project was loaded names the old project's layers: it is not
+    /// handed to the new document's timeline.
+    #[test]
+    fn a_take_of_the_project_before_is_dropped() {
+        use lsr_format::timeline::TimelineDoc;
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::stage::tests::deck(&mut s);
+        s.set_timeline(TimelineDoc::default(), true);
+        let mut time = 0.0;
+        let mut take = |s: &mut Session| {
+            s.transport(TransportCommand::RecordStage(true));
+            for _ in 0..10 {
+                time += 1.0 / 60.0;
+                s.cook_frame_with(None, &[], time).unwrap();
+            }
+            assert!(s.taking());
+            s.transport(TransportCommand::RecordStage(false));
+            time += 1.0 / 60.0;
+            s.cook_frame_with(None, &[], time).unwrap();
+            assert!(!s.taking());
+        };
+        take(&mut s);
+        assert_eq!(s.take_stage_takes().len(), 1, "of the open project");
+        take(&mut s);
+        s.load(Network::default()).unwrap();
+        assert!(s.take_stage_takes().is_empty(), "ended before the load");
     }
 
     /// A cue that fired in the show just before another project was

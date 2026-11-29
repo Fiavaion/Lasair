@@ -90,15 +90,25 @@ The value is the clip's slot, and -1 for a stopped layer. A press, a flash let g
 return, Stop, a column and the autopilot all change what a layer plays, so all are recorded.
 
 Playing the timeline then plays the set. A track sets the layer's Target as a live value, which
-is what a launch is: no undo step, nothing to save into the layer, and the same in
-`lasair render`. A scrub shows the clips of that time.
+is what a launch is: no undo step and nothing to save into the layer. `lasair render` plays the
+same launches (a movie clip does not restart on a launch there, as in any offline render). A
+scrub shows the clips of that time.
 
 - **Quantise still applies.** A key is at the time of the press, not of the switch. When the
   take plays, a layer with Quantise waits for its beat again, so launches stay on the beat
   whatever the clock does.
 - **Recording over keys.** In the stretch the playhead ran over, the old keys on those tracks
   go and the take's come. Keys that were there play while you record, and what they launched is
-  part of the take unless you launch over it. After the stretch, what was there plays as before.
+  part of the take unless you launch over it.
+- **After the stretch** a track plays what it played there before the take: one frame after the
+  take's end a key puts the layer back on that clip. So a take in the middle of a set leaves the
+  rest of the set alone, and a take that goes on from the end of an earlier one hands back to
+  that one's last clips when it ends; record on to the end of the timeline, or delete that last
+  key, if they should stay. A layer that had no track before the take stays on the take's last
+  clip.
+- **Before the first key** a track holds that key's value. A first take that begins later than
+  the start of the timeline has the layers on its first clips from the start on.
+- **Paused**, a launch is recorded at the time the playhead stands at.
 - **With Loop on**, each pass replaces the pass before over the stretch it covers. An earlier
   pass of the same take is not played back while you record.
 - **The timeline grows** when a take runs past its end.
@@ -108,6 +118,8 @@ is what a launch is: no undo step, nothing to save into the layer, and the same 
 - **Autopilot** launches during playback too if it is on; turn it off to see the take alone.
 - With **Follow Stage**, a launch that fires a cue moves the playhead; the take goes on from
   there as a new stretch.
+- **New, Open and Quit** end a take that runs before they do anything, so the take is among the
+  unsaved changes you are asked about.
 
 Not recorded: a layer whose Target follows a channel or an expression (nothing launches it),
 decks other than the one the Stage shows, and the crossfader, levels and other parameters.

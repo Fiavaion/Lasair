@@ -268,6 +268,26 @@ fn shape(net: &Network) -> (usize, u64) {
     (net.nodes().count(), sum)
 }
 
+/// One frame of a take of the Stage: what each layer of `deck` plays
+/// (its `target`, live values included). A layer whose Target follows a
+/// channel is not launched, so it is left out. Allocates nothing
+/// ([`Recorder`]).
+pub(crate) fn record_stage(
+    recorder: &mut Recorder,
+    motion: lsr_timeline::Motion,
+    deck: Option<&lsr_stage::Deck>,
+    engine: &Engine,
+) {
+    let layers = deck
+        .into_iter()
+        .flat_map(|d| &d.layers)
+        .filter(|l| !l.target_driven)
+        .map(|l| l.node);
+    recorder.frame(motion, layers, |layer| {
+        engine.param_number(layer, "target", true)
+    });
+}
+
 impl Show {
     pub fn new(engine: Engine) -> Self {
         let mut report = ShowReport::default();
@@ -340,8 +360,6 @@ impl Show {
                 // nodes must not play on the new ones.
                 self.stage.forget_network();
                 self.clip_pictures.forget_network();
-                // A take of the old network's layers is no use here.
-                self.recorder.finish();
             }
             Command::Operators(operators) => {
                 let (registry, library) = *operators;
@@ -356,6 +374,8 @@ impl Show {
             Command::Timeline { doc, fresh } => {
                 if fresh && let Some(mut old) = self.player.take() {
                     old.stop(&mut self.engine);
+                    // A take of the project before is no use to this one
+                    // (the app ends a take before it leaves a project).
                     self.recorder.finish();
                 }
                 match &mut self.player {
@@ -473,21 +493,14 @@ impl Show {
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
         // A take reads what the layers play now, launches of this frame
-        // included; a layer whose Target follows a channel is not launched.
-        if self.recorder.armed()
-            && let Some(p) = &self.player
-        {
-            let engine = &self.engine;
-            let layers = self
-                .stage
-                .deck()
-                .into_iter()
-                .flat_map(|d| &d.layers)
-                .filter(|l| !l.target_driven)
-                .map(|l| l.node);
-            self.recorder.frame(p.motion(), layers, |layer| {
-                engine.param_number(layer, "target", true)
-            });
+        // included.
+        if let Some(p) = &self.player {
+            record_stage(
+                &mut self.recorder,
+                p.motion(),
+                self.stage.deck(),
+                &self.engine,
+            );
         }
         // A clip that has not played cooks once in a while for its still.
         self.extra.extend(

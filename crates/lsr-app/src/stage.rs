@@ -2065,6 +2065,46 @@ pub(crate) mod tests {
         assert_eq!(out.len(), 4, "a picture for each clip");
     }
 
+    /// The show's part of a take of the Stage (PRD A98) allocates nothing
+    /// in a frame, with a launch or without (rule 2).
+    #[test]
+    fn recording_the_stage_allocates_nothing() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, layer) = deck(&mut e);
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        let mut run = StageRun::default();
+        let mut recorder = lsr_timeline::Recorder::default();
+        recorder.arm();
+        let mut frames = |e: &mut Session,
+                          recorder: &mut lsr_timeline::Recorder,
+                          frames: std::ops::Range<u32>| {
+            for f in frames {
+                // A launch, as the Stage makes one (a parameter's first
+                // live value allocates: in the warm-up).
+                if f == 30 || f == 100 {
+                    let slot = if f == 30 { 1 } else { 3 };
+                    e.engine_mut().set_live(layer, "target", Some(&json!(slot)));
+                }
+                let time = f64::from(f) / 60.0;
+                assert_eq!(run.frame(e.engine_mut(), time), Some(mixer));
+                let motion = lsr_timeline::Motion::Forward {
+                    from: time,
+                    to: time,
+                    include_from: false,
+                };
+                crate::show::record_stage(recorder, motion, run.deck(), e.engine());
+            }
+        };
+        frames(&mut e, &mut recorder, 1..60);
+        let n = count(|| frames(&mut e, &mut recorder, 60..180));
+        assert_eq!(n, 0, "allocations in 120 frames of a take");
+        assert_eq!(recorder.changed(), 2, "the launches at frames 30 and 100");
+        assert_eq!(recorder.span(), Some((1.0 / 60.0, 179.0 / 60.0)));
+    }
+
     /// FR-S1: Add group makes a group of the deck, and a launch on a layer
     /// of a group plays as on any other.
     #[test]

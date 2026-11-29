@@ -2413,6 +2413,7 @@ dependencies = [
  "lsr-core",
  "lsr-format",
  "lsr-kernel",
+ "lsr-ops-cmp",
  "lsr-ops-dat",
  "lsr-ops-img",
  "lsr-ops-sig",

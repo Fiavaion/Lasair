@@ -94,7 +94,11 @@ lasair serve show.lasair --osc 9000                  # /lsr/<node>/<param> <valu
 **MCP** (Model Context Protocol) is the standard way for AI programs, such as editors and coding
 assistants, to use tools. Lasair's tools include `list_ops`, `get_schema`, `get_network`,
 `create_node`, `connect`, `set_param`, `review_changes`, `accept_changes`, `screenshot_viewer`,
-`write_kernel`, `stage_launch`, `stage_crossfader` and `cue`. Each tool needs a **scope**
+`write_kernel`, `cue`, the Stage tools (`stage_launch`, `stage_column`, `stage_stop`,
+`stage_crossfader`, `stage_level`) and the Panel tools (`panel_list`, `panel_set`, which set
+the widgets of your own interface). The Stage and Panel tools play the show: they act at once
+and are not held for your review, so start a session without the `stage` scope if an agent
+should only build. Each tool that changes something needs a **scope**
 (`edit`, `accept`, `files`, `stage`, or `python.exec`). The agent's changes, a kernel file
 included, are staged and reviewed first, and the agent accepts its own changes only if you
 start the server with `--auto-accept`. With `--scope python.exec` the agent may also write

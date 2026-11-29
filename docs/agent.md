@@ -25,7 +25,11 @@ session allows it as it is written (there is no dialog).
 | `accept_changes` | apply the staged changes as **one undo step**, cook, return errors | `accept` |
 | `screenshot_viewer`, `run_bench` | a PNG of an image node; per-node cook times against their budgets | – |
 | `write_kernel` | stage `kernels/<name>.atk` (source at most 64 KiB); written on accept, then it is `kernel.<name>`; compile errors come back | `files` |
-| `stage_list`, `stage_launch`, `stage_crossfader` | the Stage decks; launch a clip; move the crossfader | `stage` |
+| `stage_list` | the Stage decks: layers with their clips, launch modes and levels, what each layer plays, groups, the crossfader and the master (the faders as stored, see below) | – |
+| `stage_launch`, `stage_column`, `stage_stop` | launch a clip (slot -1 stops the layer); launch a column on every layer of a deck; stop a deck. One undo step each. A layer whose Target follows a channel or an expression is not launched: a column names it under `left_alone` | `stage` |
+| `stage_crossfader`, `stage_level` | move a deck's crossfader; set the level of a layer, of a group (pass its Mixer) or of a deck (its Master). A fader that follows a channel or an expression cannot be set | `stage` |
+| `panel_list` | the project's Panels and what is wired into each: widgets with kind, label, value (as stored) and range or items; inner Panels as groups; other sources as readouts | – |
+| `panel_set` | set a Panel widget, at once: true/false for a Button (it stays as set, also a momentary one), a number for a Slider (kept in its range), `[x, y]` for an XY Pad, text for a Field, an item's index or text for a List. A widget that follows a channel or an expression cannot be set | `stage` |
 | `cue` | an in-show cue: words to whitelisted parameter moves, quantised to the clock (see Cues) | `stage` |
 
 **Staging (FR-G2).** Graph changes are made on a preview of the network. `review_changes` lists
@@ -55,7 +59,7 @@ kernels.
 ```toml
 [show_lock]
 engaged = true
-stage = false          # launches and the crossfader
+stage = false          # launches, columns, Stop, the crossfader and the levels
 
 [[show_lock.allow]]
 node = "level1"
@@ -70,6 +74,38 @@ pack = "colour-grade"  # any promoted parameter of its instances
 While engaged, every graph edit is refused, expressions and bindings cannot be set, and only
 whitelisted parameters move, within their ranges, at once (each move one undo step). The red-team
 test is `crates/lsr-agent/tests/show_lock.rs`.
+
+The Stage tools (`stage_launch`, `stage_column`, `stage_stop`, `stage_crossfader`,
+`stage_level`) need `stage = true` while the lock is engaged. If the whitelist also names a
+fader (a Mixer's `crossfader`, `master` or `opacity3`) with a range, the range holds for the
+Stage tools too. A Panel widget is a parameter like any other: `panel_set` needs the widget's
+`value` on the whitelist, and its numbers have to be inside the range given there: a Slider's
+number, both parts of an XY Pad, a Button as 0 or 1, a List as its index. A Field's text has no
+range.
+
+```toml
+[[show_lock.allow]]
+node = "speed"         # a Slider wired into the show's Panel
+param = "value"
+min = 0.5
+max = 2.0
+```
+
+The test is `crates/lsr-agent/tests/stage_tools.rs`.
+
+**The `stage` scope plays the show** (PRD A101). Its tools apply at once, each as one undo
+step, and are not staged for review: a launch, a fader and a Panel widget are moves of a
+performance, and a move that waits for Accept is no use to one. With the default scopes an
+agent can therefore move, unreviewed, what a Panel's widgets drive; a session that should not
+is started without `stage` (`--scopes edit,files`). None of these tools takes a binding or an
+expression off a parameter: a fader, a Target or a widget that follows a channel or an
+expression is refused.
+
+**What the lists read.** `stage_list` and `panel_list` give the faders and the widgets' values
+as the project stores them. In `lasair serve` that is what plays. In the app a value moved by
+hand in a Panel, by a mapped controller or by the timeline is a live value over the stored one,
+which these lists do not show; `playing` in `stage_list` is the exception and is read from the
+layer's cook where there is one.
 
 ## Cues (FR-G5)
 

@@ -402,7 +402,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "stage_list",
-            description: "The Stage decks: layers, their clips by slot, what each layer plays, the crossfader.",
+            description: "The Stage decks: layers, their clips by slot, what each layer plays, the crossfader, the master and the levels (as stored in the project).",
             schema: obj(json!({}), &[]),
             scope: None,
         },
@@ -419,8 +419,47 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "stage_crossfader",
             description: "Moves a deck's crossfader (0 = side A, 1 = side B).",
             schema: obj(
-                json!({"mixer": node, "value": {"type": "number", "minimum": 0, "maximum": 1}}),
+                json!({"mixer": node.clone(), "value": {"type": "number", "minimum": 0, "maximum": 1}}),
                 &["mixer", "value"],
+            ),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "stage_column",
+            description: "Launches a column of a Stage deck: every layer with a clip in that slot plays it and the other layers stop, in one undo step.",
+            schema: obj(
+                json!({"mixer": node.clone(), "column": {"type": "integer", "minimum": 0, "maximum": 15}}),
+                &["mixer", "column"],
+            ),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "stage_stop",
+            description: "Stops every layer of a Stage deck, in one undo step (one layer: `stage_launch` with slot -1).",
+            schema: obj(json!({"mixer": node.clone()}), &["mixer"]),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "stage_level",
+            description: "Sets a level of the Stage between 0 and 1: of a layer (pass the layer: its opacity in the Mixer it is wired into), of a group (pass the group's Mixer) or of a whole deck (pass the deck's Mixer: its Master). A level that follows a channel or an expression cannot be set.",
+            schema: obj(
+                json!({"node": node.clone(), "value": {"type": "number", "minimum": 0, "maximum": 1}}),
+                &["node", "value"],
+            ),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "panel_list",
+            description: "The project's Panels (`cmp.panel`) and what is wired into each, in the order drawn: widgets with their kind, label, value and range or items, Panels inside as groups, other channel sources as read-only readouts.",
+            schema: obj(json!({}), &[]),
+            scope: None,
+        },
+        ToolSpec {
+            name: "panel_set",
+            description: "Sets a Panel widget at once: true or false for a Button (it stays as set, also a momentary one: set it false again to let go), a number for a Slider (kept within its range), [x, y] from 0 to 1 for an XY Pad, text for a Field, an item's index (from 0) or its text for a List. One undo step. A widget that follows a channel or an expression cannot be set.",
+            schema: obj(
+                json!({"widget": node, "value": {"description": "The value, of the type the widget takes."}}),
+                &["widget", "value"],
             ),
             scope: Some(Scope::Stage),
         },
@@ -830,6 +869,7 @@ impl Agent {
                     .and_then(Value::as_i64)
                     .ok_or("missing argument `slot`")?;
                 let target = usize::try_from(slot).ok();
+                refuse_driven(ws.network(), layer, "target")?;
                 ws.apply("Agent: launch", vec![lsr_stage::set_target(layer, target)])?;
                 Ok(Output::Json(json!({"launched": slot})))
             }
@@ -839,16 +879,131 @@ impl Agent {
                 let v = a
                     .get("value")
                     .and_then(Value::as_f64)
-                    .ok_or("missing argument `value`")?;
+                    .filter(|v| v.is_finite())
+                    .ok_or("`value` is a number from 0 to 1")?
+                    .clamp(0.0, 1.0);
+                let edit = self.fader_edit(ws.network(), mixer, "crossfader", v)?;
+                ws.apply("Agent: crossfader", vec![edit])?;
+                Ok(Output::Json(json!({"crossfader": v})))
+            }
+            "stage_column" | "stage_stop" => {
+                self.lock.check_stage().map_err(|e| e.to_string())?;
+                let r = need("mixer")?;
+                let mixer = find(ws.network(), r)?;
+                let column = match name {
+                    "stage_stop" => None,
+                    _ => Some(
+                        a.get("column")
+                            .and_then(Value::as_u64)
+                            .and_then(|c| usize::try_from(c).ok())
+                            .filter(|c| *c < lsr_stage::SLOTS)
+                            .ok_or("`column` is a slot from 0 to 15")?,
+                    ),
+                };
+                let stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+                let deck = stage
+                    .decks
+                    .iter()
+                    .find(|d| d.mixer == mixer)
+                    .ok_or_else(|| format!("`{r}` is not a Stage deck (a Mixer)"))?;
+                // As the Stage's own column does: a layer whose Target
+                // follows a channel is not launched.
+                let layers = || deck.layers.iter().filter(|l| !l.target_driven);
+                let slot = |l: &lsr_stage::Layer| column.and_then(|c| l.clip(c)).map(|c| c.slot);
+                let names = |playing: bool| -> Vec<&str> {
+                    layers()
+                        .filter(|l| slot(l).is_some() == playing)
+                        .map(|l| l.name.as_str())
+                        .collect()
+                };
+                let mut out = json!({"playing": names(true), "stopped": names(false)});
+                let left: Vec<&str> = deck
+                    .layers
+                    .iter()
+                    .filter(|l| l.target_driven)
+                    .map(|l| l.name.as_str())
+                    .collect();
+                if !left.is_empty() {
+                    out["left_alone"] = json!(left);
+                }
+                let edits: Vec<Edit> = layers()
+                    .map(|l| lsr_stage::set_target(l.node, slot(l)))
+                    .collect();
+                if edits.is_empty() {
+                    return Err(format!(
+                        "`{r}` has no layers to launch (a layer whose Target follows a channel \
+                         or an expression is left alone)"
+                    ));
+                }
+                let label = if column.is_some() {
+                    "Agent: column"
+                } else {
+                    "Agent: stop"
+                };
+                ws.apply(label, edits)?;
+                Ok(Output::Json(out))
+            }
+            "stage_level" => {
+                self.lock.check_stage().map_err(|e| e.to_string())?;
+                let r = need("node")?;
+                let node = find(ws.network(), r)?;
+                let v = a
+                    .get("value")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or("`value` is a number from 0 to 1")?
+                    .clamp(0.0, 1.0);
+                let stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+                let layer = stage
+                    .decks
+                    .iter()
+                    .flat_map(|d| &d.layers)
+                    .find(|l| l.node == node);
+                let (mixer, param, of) = if let Some(l) = layer {
+                    (l.mixer, lsr_stage::LEVELS[l.mixer_input], "layer")
+                } else if let Some(d) = stage.decks.iter().find(|d| d.mixer == node) {
+                    (node, "master", if d.grouped { "group" } else { "deck" })
+                } else {
+                    return Err(format!(
+                        "`{r}` is not a Stage layer, a group's Mixer or a deck's Mixer"
+                    ));
+                };
+                let edit = self.fader_edit(ws.network(), mixer, param, v)?;
+                ws.apply("Agent: level", vec![edit])?;
+                Ok(Output::Json(json!({"level": v, "of": of})))
+            }
+            "panel_list" => Ok(Output::Json(panels_json(ws.network(), ws.registry()))),
+            "panel_set" => {
+                let r = need("widget")?;
+                let id = find(ws.network(), r)?;
+                let value = a.get("value").ok_or("missing argument `value`")?;
+                let (net, reg) = (ws.network(), ws.registry());
+                let node = net.node(id).expect("found");
+                let value = widget_value(net, reg, node, value)?;
+                // Under Show Lock a widget is a parameter like any other:
+                // its `value` has to be on the show's whitelist, and every
+                // number of it (both parts of an XY Pad) within the range
+                // given there. A Field's text has no range.
+                let numbers: Vec<Option<f64>> = match &value {
+                    Value::Bool(b) => vec![Some(f64::from(u8::from(*b)))],
+                    Value::Array(parts) => parts.iter().map(Value::as_f64).collect(),
+                    v => vec![v.as_f64()],
+                };
+                for number in numbers {
+                    self.lock
+                        .check_param(&node.name, None, WIDGET_VALUE, number)
+                        .map_err(|e| e.to_string())?;
+                }
+                let out = json!({"widget": node.name, "value": value});
                 ws.apply(
-                    "Agent: crossfader",
+                    &format!("Agent: set {}", node.name),
                     vec![Edit::SetParam {
-                        node: mixer,
-                        param: "crossfader".into(),
-                        value: Some(Param::constant(json!(v.clamp(0.0, 1.0)))),
+                        node: id,
+                        param: WIDGET_VALUE.into(),
+                        value: Some(Param::constant(value)),
                     }],
                 )?;
-                Ok(Output::Json(json!({"crossfader": v.clamp(0.0, 1.0)})))
+                Ok(Output::Json(out))
             }
             "cue" => {
                 let text = need("text")?;
@@ -969,6 +1124,26 @@ impl Agent {
         }
         self.stage(ws, net, vec![edit], note)?;
         Ok(Output::Json(json!({"staged": true})))
+    }
+
+    /// A fader of the Stage set at once: `node.param` to `v`. Refused when
+    /// the parameter follows a channel or an expression, and, under Show
+    /// Lock, when the show's whitelist names the parameter and `v` is
+    /// outside the range given there (`stage = true` lets the Stage be
+    /// played; a range written for a fader still holds).
+    fn fader_edit(&self, net: &Network, node: NodeId, param: &str, v: f64) -> Result<Edit, String> {
+        refuse_driven(net, node, param)?;
+        let name = net.node(node).map_or("", |n| n.name.as_str());
+        if self.lock.engaged && self.lock.rule(name, None, param).is_some() {
+            self.lock
+                .check_param(name, None, param, Some(v))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Edit::SetParam {
+            node,
+            param: param.to_owned(),
+            value: Some(Param::constant(json!(v))),
+        })
     }
 
     /// Rule 9: an expression outside the native subset is Python (PRD A22),
@@ -1668,7 +1843,7 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                     let clips: Vec<Value> = l
                         .clips
                         .iter()
-                        .map(|c| json!({"slot": c.slot, "clip": c.label}))
+                        .map(|c| json!({"slot": c.slot, "clip": c.label, "mode": c.mode.name()}))
                         .collect();
                     // What plays, as the layer's cook reports it: a Stage
                     // launch is a live value, not the stored target (A80).
@@ -1677,13 +1852,226 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                         .as_deref()
                         .and_then(lsr_stage::LayerStatus::parse)
                         .map_or(l.target, |s| s.playing);
-                    json!({"layer": l.name, "playing": playing, "clips": clips})
+                    let mut layer = json!({
+                        "layer": l.name, "playing": playing, "level": l.level, "clips": clips,
+                    });
+                    if let Some(g) = l.group.and_then(|g| d.groups.get(g)) {
+                        layer["group"] = json!(g.name);
+                    }
+                    layer
                 })
                 .collect();
-            json!({"mixer": d.name, "crossfader": d.crossfader, "layers": layers})
+            let groups: Vec<Value> = d
+                .groups
+                .iter()
+                .map(|g| json!({"mixer": g.name, "level": g.level}))
+                .collect();
+            let mut deck = json!({
+                "mixer": d.name, "crossfader": d.crossfader, "master": d.master, "layers": layers,
+            });
+            if !groups.is_empty() {
+                deck["groups"] = json!(groups);
+            }
+            deck
         })
         .collect();
     json!({"decks": decks})
+}
+
+/// The Panel and its widgets (`lsr-ops-cmp`, which this crate does not
+/// build on: `tests/stage_tools.rs` holds these names against it).
+pub const PANEL: &str = "cmp.panel";
+pub const PANEL_INPUTS: usize = 12;
+pub const WIDGET_BUTTON: &str = "cmp.button";
+pub const WIDGET_SLIDER: &str = "cmp.slider";
+pub const WIDGET_XY: &str = "cmp.xy";
+pub const WIDGET_FIELD: &str = "cmp.field";
+pub const WIDGET_LIST: &str = "cmp.list";
+pub const WIDGETS: [&str; 5] = [
+    WIDGET_BUTTON,
+    WIDGET_SLIDER,
+    WIDGET_XY,
+    WIDGET_FIELD,
+    WIDGET_LIST,
+];
+pub const WIDGET_VALUE: &str = "value";
+
+/// Whether `node.param` follows a channel or an expression.
+fn driven(net: &Network, node: NodeId, param: &str) -> bool {
+    net.node(node)
+        .and_then(|n| n.params.get(param))
+        .is_some_and(|p| p.bind.is_some() || p.expr.is_some())
+}
+
+/// A tool that plays the show sets a constant, which would take a binding
+/// or an expression off the parameter: an edit of the graph, not a move.
+/// So a parameter that follows something is refused.
+fn refuse_driven(net: &Network, node: NodeId, param: &str) -> Result<(), String> {
+    if !driven(net, node, param) {
+        return Ok(());
+    }
+    let name = net.node(node).map_or("", |n| n.name.as_str());
+    Err(format!(
+        "{name}.{param} follows a channel or an expression: nothing can set it"
+    ))
+}
+
+/// A List's items: the lines of its `items` with something in them.
+fn list_items(net: &Network, reg: &Registry, node: NodeId) -> Vec<String> {
+    net.param_value(reg, node, "items")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A Slider's ends, lowest first.
+fn slider_ends(net: &Network, reg: &Registry, node: NodeId) -> (f64, f64) {
+    let end = |name: &str| {
+        net.param_value(reg, node, name)
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let (a, b) = (end("min"), end("max"));
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// What `value` sets the widget `node` to, of the type its `value` takes.
+fn widget_value(
+    net: &Network,
+    reg: &Registry,
+    node: &Node,
+    value: &Value,
+) -> Result<Value, String> {
+    let name = &node.name;
+    if driven(net, node.id, WIDGET_VALUE) {
+        return Err(format!(
+            "`{name}` follows a channel or an expression: nothing can set it"
+        ));
+    }
+    match node.type_id.as_str() {
+        WIDGET_BUTTON => match value {
+            Value::Bool(b) => Ok(json!(b)),
+            v => Err(format!("a Button takes true or false, not {v}")),
+        },
+        WIDGET_SLIDER => {
+            let v = value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("a Slider takes a number, not {value}"))?;
+            let (lo, hi) = slider_ends(net, reg, node.id);
+            Ok(json!(v.clamp(lo, hi)))
+        }
+        WIDGET_XY => {
+            let part = |i: usize| {
+                value
+                    .get(i)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+            };
+            match (part(0), part(1), value.as_array().map(Vec::len)) {
+                (Some(x), Some(y), Some(2)) => Ok(json!([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])),
+                _ => Err(format!("an XY Pad takes [x, y], not {value}")),
+            }
+        }
+        WIDGET_FIELD => match value {
+            Value::String(s) => Ok(json!(s)),
+            Value::Number(n) => Ok(json!(n.to_string())),
+            v => Err(format!("a Field takes text, not {v}")),
+        },
+        WIDGET_LIST => {
+            let items = list_items(net, reg, node.id);
+            let at = match value {
+                Value::String(s) => items.iter().position(|i| i == s),
+                v => v
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| *i < items.len()),
+            };
+            at.map(|i| json!(i)).ok_or_else(|| {
+                format!(
+                    "`{name}` has the items {items:?}: pass one of them, or its index from 0, not {value}"
+                )
+            })
+        }
+        _ => Err(format!(
+            "`{name}` is not a Panel widget (a Button, Slider, XY Pad, Field or List)"
+        )),
+    }
+}
+
+/// One thing wired into a Panel. `depth` ends a loop of Panels.
+fn panel_item(net: &Network, reg: &Registry, node: &Node, depth: usize) -> Value {
+    let text = |name: &str| {
+        net.param_value(reg, node.id, name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let value = || net.param_value(reg, node.id, WIDGET_VALUE).cloned();
+    let label = || match text("label") {
+        "" => node.name.as_str(),
+        l => l,
+    };
+    let mut item = match node.type_id.as_str() {
+        PANEL => {
+            let mut group = json!({"panel": node.name, "kind": "group", "title": text("title")});
+            if depth > 0 {
+                group["items"] = json!(panel_items(net, reg, node, depth - 1));
+            }
+            return group;
+        }
+        WIDGET_BUTTON => json!({"kind": "button", "mode": text("mode"), "value": value()}),
+        WIDGET_SLIDER => {
+            let (lo, hi) = slider_ends(net, reg, node.id);
+            json!({"kind": "slider", "min": lo, "max": hi, "value": value()})
+        }
+        WIDGET_XY => json!({"kind": "xy", "value": value()}),
+        WIDGET_FIELD => json!({"kind": "field", "value": value()}),
+        WIDGET_LIST => {
+            json!({"kind": "list", "items": list_items(net, reg, node.id), "value": value()})
+        }
+        _ => return json!({"node": node.name, "kind": "readout"}),
+    };
+    item["widget"] = json!(node.name);
+    item["label"] = json!(label());
+    if driven(net, node.id, WIDGET_VALUE) {
+        // Its stored value is not what it shows, and it cannot be set.
+        item["driven"] = json!(true);
+    }
+    item
+}
+
+/// What is wired into `panel`, in input order.
+fn panel_items(net: &Network, reg: &Registry, panel: &Node, depth: usize) -> Vec<Value> {
+    (1..=PANEL_INPUTS)
+        .filter_map(|i| {
+            let input = format!("in{i}");
+            let (_, from) = net.inputs_of(panel.id).find(|(name, _)| *name == input)?;
+            Some(panel_item(net, reg, net.node(from.node)?, depth))
+        })
+        .collect()
+}
+
+/// Every Panel of the project, by node ID.
+fn panels_json(net: &Network, reg: &Registry) -> Value {
+    let panels: Vec<Value> = net
+        .nodes()
+        .filter(|n| n.type_id == PANEL)
+        .map(|n| {
+            let get = |name: &str| net.param_value(reg, n.id, name).cloned();
+            json!({
+                "panel": n.name,
+                "title": get("title"),
+                "layout": get("layout"),
+                "perform": get("perform"),
+                "items": panel_items(net, reg, n, 4),
+            })
+        })
+        .collect();
+    json!({"panels": panels})
 }
 
 /// A short text form of a tool's output (for logs and plain transports).

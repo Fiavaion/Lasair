@@ -15,14 +15,16 @@
 //! seen as an edit after the launch, and the launch plays on.
 //!
 //! **Edit clips** turns each clip into its fields (label, launch mode,
-//! length): ordinary undoable edits of the layer's `slots` text, and no
-//! launch happens while it is on.
+//! length, its own transition): ordinary undoable edits of the layer's
+//! `slots` text, and no launch happens while it is on.
 
 use crate::session::Session;
 use crate::stage_run::StageCommand;
 use egui::Ui;
 use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
-use lsr_stage::{Deck, Launch, LaunchMode, Layer, LayerStatus, SlotSettings, Stage};
+use lsr_stage::{
+    ClipTransition, Deck, Launch, LaunchMode, Layer, LayerStatus, SlotSettings, Stage,
+};
 use serde_json::{Value, json};
 
 /// Grid cell size: a clip's picture over its label.
@@ -573,8 +575,9 @@ impl StagePanel {
                             LaunchMode::OneShot => "one-shot: returns after its length",
                         };
                         let r = clip_cell(ui, &label, picture, fill).on_hover_text(format!(
-                            "{} · slot {col} · {mode}{}",
+                            "{} · slot {col} · {mode}{}{}",
                             clip.label,
+                            transition_note(clip.transition),
                             if layer.target_driven {
                                 " · target follows a channel; launching replaces it"
                             } else {
@@ -695,6 +698,31 @@ fn mode_label(mode: LaunchMode) -> &'static str {
     }
 }
 
+/// How a clip's transition reads in the clip editor.
+fn transition_label(transition: Option<ClipTransition>) -> &'static str {
+    match transition.map(|t| t.kind) {
+        None => "Layer's transition",
+        Some(0) => "Cut",
+        Some(1) => "Fade",
+        Some(_) => "Wipe",
+    }
+}
+
+/// What a clip's hover text says of its own transition (empty without
+/// one).
+fn transition_note(transition: Option<ClipTransition>) -> String {
+    match transition {
+        None => String::new(),
+        Some(t) => {
+            let name = lsr_stage::TRANSITIONS.get(t.kind).copied().unwrap_or("cut");
+            match t.length.filter(|_| t.kind != 0) {
+                Some(length) => format!(" · its own {name} over {length}"),
+                None => format!(" · its own {name}"),
+            }
+        }
+    }
+}
+
 /// The edit setting `slot`'s settings in `layer`'s `slots` text.
 fn slot_edit(layer: NodeId, text: &str, slot: usize, settings: &SlotSettings) -> Edit {
     Edit::SetParam {
@@ -714,8 +742,8 @@ struct ClipChange {
     key: Option<String>,
 }
 
-/// A clip's fields in Edit clips: label, launch mode and length, all
-/// reachable with Tab. Typing a label is one undo step (on Enter or leaving
+/// A clip's fields in Edit clips: label, launch mode, length and its own
+/// transition, all reachable with Tab. Typing a label is one undo step (on Enter or leaving
 /// the field; Escape cancels), a mode one step, a length drag or typed
 /// value one step. Returns the change to make, and whether a length
 /// gesture ended.
@@ -819,6 +847,67 @@ fn clip_fields(
             });
         }
         sealed = r.drag_stopped() || r.lost_focus();
+        let mut transition = current.transition;
+        egui::ComboBox::from_id_salt(("stage-clip-transition", layer.node, slot))
+            .selected_text(transition_label(transition))
+            .width(CELL.x * 1.4)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut transition, None, transition_label(None));
+                for kind in 0..lsr_stage::TRANSITIONS.len() {
+                    // A cut has no length; a fade or wipe keeps the one set.
+                    let length = current.transition.and_then(|t| t.length);
+                    let own = Some(ClipTransition {
+                        kind,
+                        length: length.filter(|_| kind != 0),
+                    });
+                    ui.selectable_value(&mut transition, own, transition_label(own));
+                }
+            })
+            .response
+            .on_hover_text(
+                "How the layer changes to this clip when it is launched: the layer's \
+                 Transition, or one of the clip's own",
+            );
+        if transition != current.transition {
+            let s = SlotSettings {
+                transition,
+                ..current.clone()
+            };
+            out = Some(ClipChange {
+                label: "Stage clip transition",
+                edit: slot_edit(layer.node, text, slot, &s),
+                key: None,
+            });
+        }
+        if let Some(own) = current.transition.filter(|t| t.kind != 0) {
+            let mut length = own.length.unwrap_or(0.0);
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut length)
+                        .range(0.0..=1024.0)
+                        .speed(0.05)
+                        .prefix("over "),
+                )
+                .on_hover_text(
+                    "Length of the clip's own fade or wipe, in the layer's Transition Unit; \
+                     0: the layer's Transition Length",
+                );
+            if length != own.length.unwrap_or(0.0) {
+                let s = SlotSettings {
+                    transition: Some(ClipTransition {
+                        kind: own.kind,
+                        length: (length > 0.0).then_some(length),
+                    }),
+                    ..current.clone()
+                };
+                out = Some(ClipChange {
+                    label: "Stage clip transition length",
+                    edit: slot_edit(layer.node, text, slot, &s),
+                    key: Some(format!("{}:slots:{slot}:transition", layer.node)),
+                });
+            }
+            sealed |= r.drag_stopped() || r.lost_focus();
+        }
     });
     (out, sealed)
 }

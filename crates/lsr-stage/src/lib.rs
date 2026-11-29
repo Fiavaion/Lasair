@@ -76,10 +76,94 @@ impl LaunchMode {
     }
 }
 
+/// How a layer changes clip, as its `transition` parameter and a slot's
+/// line name it.
+pub const TRANSITIONS: &[&str] = &["cut", "fade", "wipe"];
+
+/// A clip's own transition, from its slot's line in `slots`: the layer
+/// uses it when that clip is launched, in place of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipTransition {
+    /// Index into [`TRANSITIONS`].
+    pub kind: usize,
+    /// In the layer's Transition Unit; `None`: the layer's Transition
+    /// Length.
+    pub length: Option<f64>,
+}
+
+/// One line of a `slots` parameter, as read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlotLine<'a> {
+    pub slot: usize,
+    pub mode: LaunchMode,
+    pub transition: Option<ClipTransition>,
+    /// The clip's length in beats; 0 when not given.
+    pub beats: f64,
+    /// May contain commas; empty when not given.
+    pub label: &'a str,
+}
+
+/// Reads one line of a `slots` parameter: `slot,mode,beats,label`. The
+/// mode may be followed by the clip's own transition, `mode/transition`
+/// or `mode/transition/length` (`one_shot/fade/0.5`). `None` for a blank
+/// line or a `#` comment; an error for a line that cannot be read, which
+/// then sets nothing. The layer operator and [`parse_slots`] both read
+/// with this, so they agree on every line. Allocates nothing.
+pub fn slot_line(line: &str) -> Option<Result<SlotLine<'_>, ()>> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    Some(read_slot_line(line).ok_or(()))
+}
+
+fn read_slot_line(line: &str) -> Option<SlotLine<'_>> {
+    let mut parts = line.splitn(4, ',').map(str::trim);
+    let slot = parts.next()?.parse::<usize>().ok().filter(|s| *s < SLOTS)?;
+    let mut field = parts.next().unwrap_or("").split('/').map(str::trim);
+    let mode = match field.next() {
+        None | Some("") => LaunchMode::Trigger,
+        Some(mode) => LaunchMode::parse(mode)?,
+    };
+    let transition = match field.next() {
+        None => None,
+        Some(name) => {
+            let kind = TRANSITIONS.iter().position(|t| *t == name)?;
+            let length = match field.next() {
+                None | Some("") => None,
+                Some(length) => Some(
+                    length
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|l| l.is_finite() && *l >= 0.0)?,
+                ),
+            };
+            Some(ClipTransition { kind, length })
+        }
+    };
+    if field.next().is_some() {
+        return None;
+    }
+    let beats = match parts.next() {
+        None | Some("") => 0.0,
+        Some(beats) => beats.parse::<f64>().ok().filter(|b| *b >= 0.0)?,
+    };
+    Some(SlotLine {
+        slot,
+        mode,
+        transition,
+        beats,
+        label: parts.next().unwrap_or(""),
+    })
+}
+
 /// Per-slot clip settings, from a layer's `slots` parameter.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlotSettings {
     pub mode: LaunchMode,
+    /// The clip's own transition (FR-S3): the layer uses it when this
+    /// clip is launched. `None`: the layer's.
+    pub transition: Option<ClipTransition>,
     /// Clip length in beats; 0 when not given.
     pub beats: f64,
     /// Empty: the source node's name.
@@ -88,45 +172,34 @@ pub struct SlotSettings {
 
 /// Parses a `slots` parameter: one `slot,mode,beats,label` line per slot
 /// (the label may contain commas; blank lines and `#` comments are
-/// skipped). Returns the settings by slot and a message per line that
-/// could not be read.
+/// skipped). The mode may be followed by the clip's own transition:
+/// `mode/transition` or `mode/transition/length`. Returns the settings by
+/// slot and a message per line that could not be read. The layer reads the
+/// same lines the same way ([`slot_line`]).
 pub fn parse_slots(text: &str) -> (BTreeMap<usize, SlotSettings>, Vec<String>) {
     let mut slots = BTreeMap::new();
     let mut errors = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let Some(read) = slot_line(line) else {
             continue;
-        }
-        let mut parts = line.splitn(4, ',').map(str::trim);
-        let slot = parts.next().and_then(|s| s.parse::<usize>().ok());
-        let mode = parts.next().unwrap_or("trigger");
-        let beats = parts.next().unwrap_or("0");
-        let label = parts.next().unwrap_or("");
-        let parsed = (
-            slot.filter(|s| *s < SLOTS),
-            LaunchMode::parse(if mode.is_empty() { "trigger" } else { mode }),
-            if beats.is_empty() {
-                Some(0.0)
-            } else {
-                beats.parse::<f64>().ok().filter(|b| *b >= 0.0)
-            },
-        );
-        match parsed {
-            (Some(slot), Some(mode), Some(beats)) => {
+        };
+        match read.ok() {
+            Some(l) => {
                 slots.insert(
-                    slot,
+                    l.slot,
                     SlotSettings {
-                        mode,
-                        beats,
-                        label: label.to_owned(),
+                        mode: l.mode,
+                        transition: l.transition,
+                        beats: l.beats,
+                        label: l.label.to_owned(),
                     },
                 );
             }
-            _ => errors.push(format!(
-                "slots line {}: expected `slot,mode,beats,label` with slot 0–{} and mode trigger, toggle, flash or one_shot: `{line}`",
+            None => errors.push(format!(
+                "slots line {}: expected `slot,mode,beats,label` with slot 0–{}, mode trigger, toggle, flash or one_shot, and after the mode at most `/cut`, `/fade` or `/wipe` and `/length`: `{}`",
                 n + 1,
-                SLOTS - 1
+                SLOTS - 1,
+                line.trim()
             )),
         }
     }
@@ -138,22 +211,36 @@ pub fn parse_slots(text: &str) -> (BTreeMap<usize, SlotSettings>, Vec<String>) {
 pub fn format_slots(slots: &BTreeMap<usize, SlotSettings>) -> String {
     let mut out = String::new();
     for (slot, s) in slots {
-        out.push_str(&slot_line(*slot, s));
+        out.push_str(&write_slot_line(*slot, s));
         out.push('\n');
     }
     out
 }
 
-/// One `slot,mode,beats,label` line (without its line break).
-fn slot_line(slot: usize, s: &SlotSettings) -> String {
-    let beats = if s.beats.fract() == 0.0 {
-        format!("{}", s.beats as i64)
+/// A number as a `slots` line has it: whole numbers without a fraction.
+fn number(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
     } else {
-        format!("{}", s.beats)
-    };
+        format!("{n}")
+    }
+}
+
+/// One `slot,mode,beats,label` line (without its line break); the clip's
+/// own transition, if any, after its mode.
+fn write_slot_line(slot: usize, s: &SlotSettings) -> String {
+    let mut mode = s.mode.name().to_owned();
+    if let Some(t) = s.transition {
+        mode.push('/');
+        mode.push_str(TRANSITIONS.get(t.kind).copied().unwrap_or(TRANSITIONS[0]));
+        if let Some(length) = t.length {
+            mode.push('/');
+            mode.push_str(&number(length.max(0.0)));
+        }
+    }
     // A label is one line, read back trimmed.
     let label = s.label.replace(['\n', '\r'], " ");
-    format!("{slot},{},{beats},{}", s.mode.name(), label.trim())
+    format!("{slot},{mode},{},{}", number(s.beats), label.trim())
 }
 
 /// A `slots` parameter with `slot`'s settings replaced by `settings` (the
@@ -161,7 +248,7 @@ fn slot_line(slot: usize, s: &SlotSettings) -> String {
 /// is rewritten in place, or a line is added; comments, other slots and
 /// lines it cannot read are kept as they are.
 pub fn with_slot(text: &str, slot: usize, settings: &SlotSettings) -> String {
-    let line = slot_line(slot, settings);
+    let line = write_slot_line(slot, settings);
     // The last readable line for the slot is the one that counts.
     let reads_slot = |l: &str| {
         parse_slots(l)
@@ -189,6 +276,8 @@ pub struct Clip {
     pub source: NodeId,
     pub label: String,
     pub mode: LaunchMode,
+    /// The clip's own transition, if its slot gives one.
+    pub transition: Option<ClipTransition>,
     /// Length in beats; 0 when not given.
     pub beats: f64,
 }
@@ -494,6 +583,7 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
             source: src,
             label,
             mode: s.mode,
+            transition: s.transition,
             beats: s.beats,
         });
     }
@@ -1062,11 +1152,94 @@ mod tests {
         assert_eq!(parse_slots(&text).0, slots);
     }
 
+    /// Rule 8: a clip's own transition round-trips; a line without one is
+    /// written as it was before there were any.
+    #[test]
+    fn a_clips_own_transition_round_trips() {
+        let own = |kind, length| Some(ClipTransition { kind, length });
+        let text = "0,trigger,0,Tunnel\n1,one_shot/cut,4,Hit\n2,trigger/fade/0.5,0,Clouds\n3,flash/wipe,0,\n";
+        let (slots, errors) = parse_slots(text);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(slots[&0].transition, None);
+        assert_eq!(slots[&1].transition, own(0, None));
+        assert_eq!(slots[&2].transition, own(1, Some(0.5)));
+        assert_eq!(slots[&3].transition, own(2, None));
+        assert_eq!(format_slots(&slots), text, "written as read");
+
+        // An edit of one clip's transition leaves the other lines alone.
+        let wipe = SlotSettings {
+            transition: own(2, Some(2.0)),
+            ..slots[&0].clone()
+        };
+        assert_eq!(
+            with_slot(text, 0, &wipe),
+            text.replace("0,trigger,0,Tunnel", "0,trigger/wipe/2,0,Tunnel")
+        );
+        let none = SlotSettings {
+            transition: None,
+            ..slots[&1].clone()
+        };
+        assert_eq!(
+            with_slot(text, 1, &none),
+            text.replace("1,one_shot/cut,4,Hit", "1,one_shot,4,Hit")
+        );
+
+        // What cannot be read is reported and sets nothing.
+        let (slots, errors) = parse_slots("1,trigger/dissolve,0,x\n2,trigger/fade/-1,0,y\n");
+        assert!(slots.is_empty(), "{slots:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn a_slot_line_may_name_the_clips_own_transition() {
+        let read = |line| slot_line(line).map(|l| l.map(|l| (l.slot, l.mode, l.transition)));
+        let own = |kind, length| Some(ClipTransition { kind, length });
+        let (trigger, one_shot) = (LaunchMode::Trigger, LaunchMode::OneShot);
+        assert_eq!(
+            read("2,one_shot,4,Strobe hit"),
+            Some(Ok((2, one_shot, None)))
+        );
+        assert_eq!(
+            read("2,one_shot/cut,4,Hit"),
+            Some(Ok((2, one_shot, own(0, None))))
+        );
+        assert_eq!(
+            read("3, trigger / fade / 0.5 ,0,Clouds"),
+            Some(Ok((3, trigger, own(1, Some(0.5)))))
+        );
+        assert_eq!(read("4,/wipe/2"), Some(Ok((4, trigger, own(2, Some(2.0))))));
+        assert_eq!(
+            read("5,flash/fade/"),
+            Some(Ok((5, LaunchMode::Flash, own(1, None))))
+        );
+        // The label is the rest of the line, slashes and commas included.
+        let line = slot_line("1,toggle,8,A/B, mixed").unwrap().unwrap();
+        assert_eq!(
+            (line.beats, line.label, line.transition),
+            (8.0, "A/B, mixed", None)
+        );
+        assert_eq!(read(""), None);
+        assert_eq!(read("# 1,trigger"), None);
+        for bad in [
+            "16,trigger",
+            "x,trigger",
+            "1,loop",
+            "1,trigger/dissolve",
+            "1,trigger/fade/-1",
+            "1,trigger/fade/long",
+            "1,trigger/fade/1/2",
+            "1,trigger,-4",
+        ] {
+            assert_eq!(read(bad), Some(Err(())), "{bad}");
+        }
+    }
+
     #[test]
     fn slot_edits_rewrite_one_line_and_round_trip() {
         let text = "# backs\n0,trigger,0,Tunnel\n1,spin,0,bad\n2,flash,0,Strobe\n";
         let hit = SlotSettings {
             mode: LaunchMode::OneShot,
+            transition: None,
             beats: 2.5,
             label: " Hit, big ".into(),
         };

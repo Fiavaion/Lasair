@@ -11,16 +11,17 @@ use std::fmt::Write as _;
 use lsr_core::registry::{OperatorSchema, ParamSchema, SocketSchema, WireType};
 use lsr_gpu::engine::{CookCtx, GpuOp, Params};
 use lsr_gpu::fullscreen::FullscreenPass;
+use lsr_stage::{ClipTransition, slot_line};
 
 use crate::ops::{COMPOSITE_OPS, COMPOSITE_WGSL, img};
 
 /// Clip slots per layer and layers per mixer.
-pub const SLOTS: usize = 16;
+pub const SLOTS: usize = lsr_stage::SLOTS;
 
 /// Tempo assumed for beat lengths when a layer has no clock.
 const DEFAULT_BPM: f64 = 120.0;
 
-pub(crate) const TRANSITIONS: &[&str] = &["cut", "fade", "wipe"];
+pub(crate) use lsr_stage::TRANSITIONS;
 const UNITS: &[&str] = &["beats", "seconds"];
 pub(crate) const QUANTISE: &[&str] = &["off", "beat", "bar"];
 const GROUPS: &[&str] = &["none", "a", "b"];
@@ -30,6 +31,18 @@ const AUTOPILOT_AFTER: &[&str] = &["beats", "clip_end"];
 fn index(p: &Params<'_>, name: &str, options: &[&str]) -> usize {
     let v = p.str(name);
     options.iter().position(|o| *o == v).unwrap_or(0)
+}
+
+/// Each slot's own transition in a `slots` text: the last readable line
+/// of a slot counts.
+fn clip_transitions(text: &str) -> [Option<ClipTransition>; SLOTS] {
+    let mut out = [None; SLOTS];
+    for line in text.lines() {
+        if let Some(Ok(line)) = slot_line(line) {
+            out[line.slot] = line.transition;
+        }
+    }
+    out
 }
 
 pub fn layer_schema() -> OperatorSchema {
@@ -44,7 +57,7 @@ pub fn layer_schema() -> OperatorSchema {
             ParamSchema::int("target", "Target", -1, Some(-1), Some(SLOTS as i64 - 1))
                 .help("The clip slot to play; −1 plays nothing. Launching a clip sets this (an undoable edit); the layer switches when quantise allows."),
             ParamSchema::menu("transition", "Transition", TRANSITIONS, "cut")
-                .help("How the layer changes clip: `cut` at once, `fade` through the blend, `wipe` from left to right."),
+                .help("How the layer changes clip: `cut` at once, `fade` through the blend, `wipe` from left to right. A clip may have its own (Slots)."),
             ParamSchema::float("transition_length", "Transition Length", 1.0, Some(0.0), None)
                 .help("Length of a fade or wipe, in Transition Unit; 0 cuts."),
             ParamSchema::menu("transition_unit", "Transition Unit", UNITS, "beats")
@@ -59,7 +72,7 @@ pub fn layer_schema() -> OperatorSchema {
                 .help("Outputs nothing (transparent) while on; launches still queue and switch."),
             ParamSchema::string("slots", "Slots", "")
                 .multiline()
-                .help("Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). Slots without a line are trigger clips named after their source node."),
+                .help("Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node."),
         ],
         80,
     );
@@ -155,6 +168,8 @@ pub(crate) struct Settings {
     pub seconds: bool,
     /// Index into [`QUANTISE`].
     pub quantise: usize,
+    /// The clips' own transitions, by slot.
+    pub clips: [Option<ClipTransition>; SLOTS],
 }
 
 /// The layer's playback state: which slot plays, the transition in
@@ -170,6 +185,8 @@ pub(crate) struct Switcher {
     pub progress: f64,
     /// A launch waiting for the clock: (target, quantum count when queued).
     pub queued: Option<(Option<u8>, f64)>,
+    /// The own transition of the clip launched last, if it has one.
+    own: Option<ClipTransition>,
     last_time: Option<f64>,
     last_pos: Option<f64>,
 }
@@ -182,6 +199,7 @@ impl Default for Switcher {
             from: None,
             progress: 1.0,
             queued: None,
+            own: None,
             last_time: None,
             last_pos: None,
         }
@@ -189,6 +207,17 @@ impl Default for Switcher {
 }
 
 impl Switcher {
+    /// The transition of the launch that runs: the launched clip's own,
+    /// else the layer's (an index into [`TRANSITIONS`]).
+    pub fn kind(&self, s: &Settings) -> usize {
+        self.own.map_or(s.transition, |o| o.kind)
+    }
+
+    /// Its length, in the layer's unit.
+    fn length(&self, s: &Settings) -> f64 {
+        self.own.and_then(|o| o.length).unwrap_or(s.length)
+    }
+
     /// Advances one cook at `time`; true while it must cook again next
     /// frame (a transition runs or a launch waits).
     pub fn step(&mut self, s: &Settings, clock: Option<Clock>, time: f64) -> bool {
@@ -209,8 +238,9 @@ impl Switcher {
         }
         if self.progress < 1.0 {
             let d = if s.seconds { dt } else { beats };
-            self.progress = if s.length > 0.0 {
-                (self.progress + d / s.length).min(1.0)
+            let length = self.length(s);
+            self.progress = if length > 0.0 {
+                (self.progress + d / length).min(1.0)
             } else {
                 1.0
             };
@@ -247,7 +277,9 @@ impl Switcher {
         if target == self.playing {
             return;
         }
-        if s.transition == 0 || s.length <= 0.0 {
+        // The incoming clip's own transition; a stop takes the layer's.
+        self.own = target.and_then(|t| s.clips[usize::from(t)]);
+        if self.kind(s) == 0 || self.length(s) <= 0.0 {
             self.from = None;
             self.progress = 1.0;
         } else {
@@ -281,6 +313,8 @@ pub(crate) fn create_layer(device: &wgpu::Device, format: wgpu::TextureFormat) -
         state: Switcher::default(),
         status: String::with_capacity(48),
         shown: None,
+        slots: String::new(),
+        clips: [None; SLOTS],
     })
 }
 
@@ -290,6 +324,10 @@ struct Layer {
     status: String,
     /// (playing, queued) the status line was written for.
     shown: Option<(Option<u8>, Option<Option<u8>>)>,
+    /// The `slots` text [`Self::clips`] was read from: read again only
+    /// when it changes, so a cook allocates nothing.
+    slots: String,
+    clips: [Option<ClipTransition>; SLOTS],
 }
 
 /// `playing 2`, `playing none · queued 3`: the Stage reads this format
@@ -349,6 +387,12 @@ impl GpuOp for Layer {
 
     fn cook(&mut self, ctx: &mut CookCtx<'_>) -> Result<(), String> {
         let p = &ctx.params;
+        let slots = p.str("slots");
+        if slots != self.slots {
+            self.slots.clear();
+            self.slots.push_str(slots);
+            self.clips = clip_transitions(slots);
+        }
         let target = p.i64("target");
         let settings = Settings {
             target: (0..SLOTS as i64).contains(&target).then_some(target as u8),
@@ -356,6 +400,7 @@ impl GpuOp for Layer {
             length: f64::from(p.f32("transition_length")),
             seconds: index(p, "transition_unit", UNITS) == 1,
             quantise: index(p, "quantise", QUANTISE),
+            clips: self.clips,
         };
         let clock = read_clock(ctx);
         ctx.cook_again |= self.state.step(&settings, clock, ctx.time);
@@ -375,7 +420,7 @@ impl GpuOp for Layer {
         let kind = if s.progress >= 1.0 {
             0.0
         } else {
-            settings.transition as f32
+            s.kind(&settings) as f32
         };
         self.pass.draw(
             ctx.device,
@@ -498,6 +543,61 @@ mod tests {
             length,
             seconds: false,
             quantise,
+            clips: [None; SLOTS],
+        }
+    }
+
+    #[test]
+    fn the_last_readable_line_of_a_slot_gives_its_transition() {
+        let clips =
+            clip_transitions("1,trigger/cut\n2,trigger/wipe/4\n1,trigger\n9,nonsense/fade\n");
+        assert_eq!(clips[1], None, "the last line of a slot counts");
+        assert_eq!(
+            clips[2],
+            Some(ClipTransition {
+                kind: 2,
+                length: Some(4.0)
+            })
+        );
+        assert_eq!(clips[9], None, "an unreadable line sets nothing");
+    }
+
+    /// FR-S3: the launched clip's own transition replaces the layer's; a
+    /// stop, and a clip without one, take the layer's.
+    #[test]
+    fn a_clip_brings_its_own_transition() {
+        // The layer fades over 2 beats.
+        let set = |target: i8| {
+            let mut s = settings(target, 1, 2.0, 0);
+            s.clips = clip_transitions("1,trigger/cut\n2,trigger/wipe/4\n3,trigger/wipe\n");
+            s
+        };
+        let mut s = Switcher::default();
+        s.step(&set(0), clock(0.0), 0.0);
+        // Its own cut on a fading layer.
+        assert!(!s.step(&set(1), clock(0.0), 0.0));
+        assert_eq!((s.from, s.playing, s.progress), (None, Some(1), 1.0));
+        // Its own wipe over 4 beats.
+        assert!(s.step(&set(2), clock(0.0), 0.0));
+        assert_eq!((s.from, s.playing, s.kind(&set(2))), (Some(1), Some(2), 2));
+        s.step(&set(2), clock(1.0), 0.5);
+        assert!((s.progress - 0.25).abs() < 1e-9, "{}", s.progress);
+        s.step(&set(2), clock(4.0), 2.0);
+        assert_eq!((s.from, s.progress), (None, 1.0));
+        // A wipe of its own, over the layer's length.
+        s.step(&set(3), clock(4.0), 2.0);
+        assert_eq!(s.kind(&set(3)), 2);
+        s.step(&set(3), clock(5.0), 2.5);
+        assert!((s.progress - 0.5).abs() < 1e-9, "{}", s.progress);
+        s.step(&set(3), clock(6.0), 3.0);
+        // A clip without one, and a stop: the layer's fade.
+        for target in [0, -1] {
+            assert!(s.step(&set(target), clock(6.0), 3.0), "{target}");
+            assert_eq!(s.kind(&set(target)), 1, "{target}");
+            s.step(&set(target), clock(7.0), 3.5);
+            assert!((s.progress - 0.5).abs() < 1e-9, "{target}: {}", s.progress);
+            s.step(&set(target), clock(8.0), 4.0);
+            assert_eq!(s.progress, 1.0);
         }
     }
 

@@ -2678,6 +2678,7 @@ dependencies = [
  "lsr-kernel",
  "lsr-ops-dat",
  "lsr-ops-sig",
+ "lsr-stage",
  "naga",
  "png",
  "pollster 0.4.0",

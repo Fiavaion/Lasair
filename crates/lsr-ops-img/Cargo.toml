@@ -15,6 +15,8 @@ lsr-gpu.workspace = true
 lsr-io.workspace = true
 lsr-interop.workspace = true
 lsr-kernel.workspace = true
+# The text of a layer's `slots` parameter is read as the Stage reads it.
+lsr-stage.workspace = true
 ab_glyph_rasterizer.workspace = true
 skrifa.workspace = true
 epaint_default_fonts.workspace = true

@@ -102,7 +102,9 @@ Esc does not leave ([`docs/run.md`](run.md)).
 - Widgets inside a Pack are not drawn by a Panel outside it.
 - Perform mode takes over the editor's window. It does not open on a second screen while the
   editor stays on the first.
-- A Field's text reaches other nodes over its `text` output (a DAT wire). A text parameter
-  cannot follow it.
+- A Field's text reaches other nodes over its `text` output (a DAT wire): wire it into the
+  `prompt` input of Diffusion, Video Model or LLM Chat to type a prompt in perform mode
+  ([`ai-live`](../examples/ai-live.lasair/) has one). A text parameter cannot follow it, so
+  text reaches only operators that have a text input.
 - A widget wired into two Panels, or twice into one, is drawn twice, and each follows the
   other.

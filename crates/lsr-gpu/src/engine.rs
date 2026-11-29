@@ -710,6 +710,9 @@ pub struct CookCtx<'a> {
     pub geo_inputs: GeoInputs<'a>,
     /// MAT inputs by input index, for operators that render geometry.
     pub mat_inputs: MatInputs<'a>,
+    /// DAT inputs by input index, for operators that take a text (a
+    /// prompt) by wire.
+    pub dat_inputs: DatInputs<'a>,
     /// The engine's attribute buffer pool (for uploading CPU-only inputs).
     pub buffers: &'a BufferPool,
     /// A 1×1 transparent black texture, for unconnected inputs.
@@ -2891,6 +2894,7 @@ impl Engine {
             sig_sources.clear();
             geo_sources.clear();
             mat_sources.clear();
+            dat_sources.clear();
             // Size of the first connected IMG input (feedback inputs carry
             // last frame's image and do not set the size), and which it is.
             let mut input_size = None;
@@ -2916,6 +2920,7 @@ impl Engine {
                 sig_sources.push(src.filter(|_| socket.wire == WireType::Sig));
                 geo_sources.push(src.filter(|_| socket.wire == WireType::Geo));
                 mat_sources.push(src.filter(|_| socket.wire == WireType::Mat));
+                dat_sources.push(src.filter(|_| socket.wire == WireType::Dat));
             }
 
             let project = (config.width, config.height);
@@ -2993,6 +2998,10 @@ impl Engine {
                     sources: mat_sources,
                     mat,
                     images: results,
+                },
+                dat_inputs: DatInputs {
+                    sources: dat_sources,
+                    dat: Some(dat),
                 },
                 buffers,
                 black,

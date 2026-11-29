@@ -2622,6 +2622,8 @@ dependencies = [
  "lsr-gpu",
  "lsr-interop",
  "lsr-io",
+ "lsr-ops-cmp",
+ "lsr-ops-dat",
  "lsr-ops-img",
  "lsr-stage",
  "png",

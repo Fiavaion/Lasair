@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 use lsr_ai::link::{FrameParams, Link, LinkConfig, LinkState, ModelSpec, NoResult, PVal};
 use lsr_ai::router::Route;
 use lsr_ai::supervisor::Supervisor;
+use lsr_core::dat::Dat;
 use lsr_gpu::capture::Capture;
 use lsr_gpu::engine::{CookCtx, GpuOp, Params};
 use lsr_gpu::fullscreen::FullscreenPass;
 
-use crate::schemas::{Kind, PROMPTS};
+use crate::schemas::{Kind, PROMPTS, prompt_input_index};
 
 /// How often the status line is refreshed.
 const STATUS_EVERY: Duration = Duration::from_millis(500);
@@ -470,8 +471,14 @@ impl AiOp {
         Ok(true)
     }
 
-    /// Fills the per-frame parameters in place.
-    fn frame_params(&mut self, p: &Params<'_>) {
+    /// Fills the per-frame parameters in place. `wired`: the text on the
+    /// `prompt` input, which is Prompt 1 while it is not empty. Allocates
+    /// only when a text changes.
+    fn frame_params(&mut self, p: &Params<'_>, wired: Option<&Dat>) {
+        let wired = wired
+            .filter(|d| d.is_text())
+            .map(Dat::as_text)
+            .filter(|t| !t.trim().is_empty());
         let set_text = |slot: &mut Arc<str>, text: &str| {
             if &**slot != text {
                 *slot = Arc::from(text);
@@ -480,7 +487,11 @@ impl AiOp {
         match self.kind {
             Kind::Diffusion | Kind::Video => {
                 for (i, (prompt, weight)) in PROMPT_PARAM.iter().enumerate() {
-                    set_text(&mut self.texts[i], p.str(prompt));
+                    let text = match &wired {
+                        Some(text) if i == 0 => text.trim(),
+                        _ => p.str(prompt),
+                    };
+                    set_text(&mut self.texts[i], text);
                     self.params
                         .set(PROMPT_TEXT[i], PVal::S(self.texts[i].clone()));
                     self.params
@@ -585,7 +596,8 @@ impl GpuOp for AiOp {
                 return Err(e);
             }
         }
-        self.frame_params(&ctx.params);
+        let wired = prompt_input_index(self.kind).and_then(|i| ctx.dat_inputs.get(i));
+        self.frame_params(&ctx.params, wired);
         let size = self.applied.size;
         if self
             .send

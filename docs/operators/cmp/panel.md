@@ -42,4 +42,5 @@ All platforms.
 
 ## Examples
 
+- [Live AI](../../../examples/ai-live.lasair/) — `prompt_panel`
 - [Perform panel](../../../examples/perform-panel.lasair/) — `controls`, `look`

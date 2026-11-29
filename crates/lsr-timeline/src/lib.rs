@@ -31,7 +31,7 @@ pub mod transport;
 
 pub use chase::{Chase, ChaseConfig, ChaseState, LtcInput, MtcInput};
 pub use eval::{NoSignals, Op, OpKind, Signals, Slot, Timeline};
-pub use moves::{Fader, MoveRecorder, Moves};
+pub use moves::{Fader, MoveRecorder, Moves, Reading};
 pub use player::{EngineSignals, Player};
 pub use record::{Recorder, Take};
 pub use transport::{ClockSource, Motion, PlayState, Transport};

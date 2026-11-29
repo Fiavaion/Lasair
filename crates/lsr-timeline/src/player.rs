@@ -333,6 +333,17 @@ impl Player {
         }
     }
 
+    /// What the timeline has set on `param` of `node` and not cleared
+    /// since: a live value there that differs is another writer's.
+    pub fn applied(&self, node: NodeId, param: &str) -> Option<&Value> {
+        self.timeline
+            .slots()
+            .iter()
+            .zip(&self.applied)
+            .find(|(slot, _)| slot.node == node && slot.param == param)
+            .and_then(|(_, value)| value.as_ref())
+    }
+
     /// Every parameter held is the timeline's again from the next tick.
     pub fn release(&mut self) {
         self.held.fill(false);

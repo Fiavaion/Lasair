@@ -18,7 +18,9 @@ use lsr_core::registry::Registry;
 use lsr_format::timeline::TimelineDoc;
 use lsr_gpu::engine::{Engine, OpLibrary};
 use lsr_gpu::report::Report;
-use lsr_timeline::{Fader, MoveRecorder, Moves, PlayState, Player, Recorder, Take, Transport};
+use lsr_timeline::{
+    Fader, MoveRecorder, Moves, PlayState, Player, Reading, Recorder, Take, Transport,
+};
 
 use crate::clip_pictures::ClipPictures;
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
@@ -314,6 +316,7 @@ pub(crate) fn touch_faders(
     faders: &mut Vec<Fader>,
     deck: Option<&lsr_stage::Deck>,
     engine: &Engine,
+    player: &Player,
 ) {
     faders.clear();
     faders.extend(
@@ -322,26 +325,27 @@ pub(crate) fn touch_faders(
             .map(|(node, param)| Fader { node, param })
             .filter(|f| !fader_driven(engine, *f)),
     );
-    mover.touch(faders.iter().copied(), |f| read_fader(engine, f));
+    mover.touch(faders.iter().copied(), |f| read_fader(engine, player, f));
 }
 
 /// The take's second part, when every value of the frame is set: what the
 /// faders in a hand are now.
-pub(crate) fn record_faders(
-    mover: &mut MoveRecorder,
-    motion: lsr_timeline::Motion,
-    engine: &Engine,
-) {
-    mover.frame(motion, |f| read_fader(engine, f));
+pub(crate) fn record_faders(mover: &mut MoveRecorder, engine: &Engine, player: &Player) {
+    mover.frame(player.motion(), |f| read_fader(engine, player, f));
 }
 
-/// A fader's stored value and what it is with live values, for a take
-/// (`lsr_timeline::moves`).
-fn read_fader(engine: &Engine, fader: Fader) -> Option<(f64, f64)> {
-    Some((
-        engine.param_number(fader.node, fader.param, false)?,
-        engine.param_number(fader.node, fader.param, true)?,
-    ))
+/// A fader as a take reads it (`lsr_timeline::moves`). A live value on it
+/// that the timeline did not set is a hand's (a mapped controller's).
+fn read_fader(engine: &Engine, player: &Player, fader: Fader) -> Option<Reading> {
+    let live = engine.live_values().get(fader.node, fader.param);
+    let hand = live
+        .filter(|l| player.applied(fader.node, fader.param) != Some(*l))
+        .and_then(serde_json::Value::as_f64);
+    Some(Reading {
+        stored: engine.param_number(fader.node, fader.param, false)?,
+        hand,
+        value: engine.param_number(fader.node, fader.param, true)?,
+    })
 }
 
 /// The fader follows a channel or an expression: no hand moves it.
@@ -566,6 +570,7 @@ impl Show {
                     &mut self.faders,
                     self.stage.deck(),
                     &self.engine,
+                    p,
                 );
                 p.release();
                 for f in self.mover.held() {
@@ -574,12 +579,31 @@ impl Show {
             }
             p.tick(&mut self.engine, time);
             let commands = self.commands;
-            self.events
-                .extend(p.take_cue_edits().map(|(label, edits)| Event::CueEdit {
+            for (label, edits) in p.take_cue_edits() {
+                // A cue that sets a fader of the deck is the timeline's
+                // doing: when its edit comes back from the document, a
+                // take does not read it as a hand.
+                for edit in &edits {
+                    if let Edit::SetParam {
+                        node,
+                        param,
+                        value: Some(value),
+                    } = edit
+                        && let Some(stored) = value.value.as_f64()
+                        && let Some(f) = self
+                            .faders
+                            .iter()
+                            .find(|f| f.node == *node && f.param == param)
+                    {
+                        self.mover.expect(*f, stored);
+                    }
+                }
+                self.events.push(Event::CueEdit {
                     commands,
                     label,
                     edits,
-                }));
+                });
+            }
             // What cue conditions and the chased clock read cooks too.
             self.extra.extend_from_slice(p.watched());
         }
@@ -594,7 +618,7 @@ impl Show {
                 self.stage.deck(),
                 &self.engine,
             );
-            record_faders(&mut self.mover, p.motion(), &self.engine);
+            record_faders(&mut self.mover, &self.engine, p);
         }
         // A clip that has not played cooks once in a while for its still.
         self.extra.extend(

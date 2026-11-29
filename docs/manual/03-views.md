@@ -224,8 +224,8 @@ press Stop). The take is one undo step: a track on each layer's Target with a ke
 the layer changed what it plays. Press Play and the timeline plays the set, in the app and in
 `lasair render`. Recording again over the same stretch replaces what was there. The crossfader,
 the master and the levels are recorded too, each from the moment you move it in the take: the
-timeline leaves a fader you moved alone until the take ends, and a fader you did not move
-keeps its track. The details are in
+timeline leaves a fader you moved alone until the take ends (or the loop wraps, or the
+playhead jumps), and a fader you did not move keeps its track. The details are in
 [`docs/timeline.md`](../timeline.md#recording-the-stage);
 [`movie-deck`](../../examples/movie-deck.lasair/) has a recorded set with a fade.
 

@@ -1570,6 +1570,87 @@ mod tests {
         assert_eq!(Some(&panel.doc), Some(&doc));
     }
 
+    /// What the timeline does itself in a take is no hand on a fader: its
+    /// document replaced under the take (an edit in the tab, an undo: the
+    /// player lets go of every value for a moment), and a cue that sets a
+    /// fader. Nothing is recorded, and the faders' tracks stay.
+    #[test]
+    fn the_timeline_s_own_doing_is_not_recorded_as_a_hand() {
+        use crate::stage::tests::deck;
+        use lsr_format::timeline::{Cue, CueAction, Key};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, _) = deck(&mut e);
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        let mut doc = TimelineDoc {
+            length: 4.0,
+            fps: 64.0,
+            ..TimelineDoc::default()
+        };
+        let crossfader = doc.track_mut(mixer, "crossfader", None);
+        crossfader
+            .keys
+            .extend([Key::new(0.0, 0.0), Key::new(2.0, 1.0)]);
+        doc.cues.push(Cue {
+            id: 1,
+            name: "dim".into(),
+            t: Some(0.5),
+            when: None,
+            actions: vec![CueAction::Set {
+                node: mixer,
+                param: "master".into(),
+                value: serde_json::json!(0.3),
+            }],
+        });
+        state.meta.timeline = Some(doc.clone());
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     f: u32| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], f64::from(f) / 64.0).unwrap();
+            let is = |p: &str| e.engine().param_number(mixer, p, true).unwrap();
+            [is("master"), is("crossfader")]
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0);
+        e.transport(TransportCommand::RecordStage(true));
+        let mut played = Vec::new();
+        for f in 0..=128 {
+            if f == 80 {
+                // The same document again, as an edit in the tab sends it.
+                e.set_timeline(doc.clone(), false);
+            }
+            played.push(frame(&mut panel, &mut e, &mut state, &mut h, 64 + f));
+        }
+        assert_eq!(played[30][0], 1.0);
+        assert_eq!(played[40][0], 0.3, "the cue set the master");
+        for f in [79, 80, 81, 100] {
+            let want = f64::from(f) / 128.0;
+            assert!(
+                (played[f as usize][1] - want).abs() < 1e-6,
+                "frame {f}: the crossfader's track plays on"
+            );
+        }
+        let recording = e.timeline_report().recording.expect("a take runs");
+        assert_eq!(recording.faders, 0, "nobody moved a fader");
+        e.transport(TransportCommand::RecordStage(false));
+        frame(&mut panel, &mut e, &mut state, &mut h, 193);
+        frame(&mut panel, &mut e, &mut state, &mut h, 194);
+        let now = state.meta.timeline.as_ref().unwrap();
+        // The take wrote what the layer played, and no fader.
+        assert!(now.track(mixer, "master", None).is_none());
+        assert_eq!(
+            now.track(mixer, "crossfader", None),
+            doc.track(mixer, "crossfader", None),
+            "its track is as it was"
+        );
+    }
+
     /// Stop ends a take. A take that leaves the timeline as it was is no
     /// undo step, and a take is a step of its own beside an edit made in
     /// the tab in the same frame.

@@ -131,11 +131,13 @@ you want to keep.
 - **A fader is recorded from the moment you move it**, and not before. Moving it means: you
   drag it in the Stage tab, you edit the value anywhere else (the Parameters panel, Undo), or a
   mapped controller sends a new value. A fader nobody moves is not recorded: if it has a track,
-  the track plays on during the take and stays as it is.
+  the track plays on during the take and stays as it is. What the timeline does itself is not
+  a move: its tracks, and a cue that sets a fader.
 - **From that moment to the end of the pass the fader is yours.** The timeline stops setting
   it, so it stays where you put it, also when you let go. A pass ends when the take ends, when
   the loop wraps or when the playhead jumps; after a wrap you have to move the fader again to
-  record it again.
+  record it again. A second pass over a stretch goes on from what the first recorded there,
+  although you did not see that while recording (a take plays back when it has ended).
 - **What is written** is a track on the fader's parameter with linear keys: one at the frame
   before your move with the value the fader had there, so the track up to your move plays as
   it did; then your moves; then, one frame after the stretch, the value the track has there, so
@@ -146,9 +148,12 @@ you want to keep.
   keys. A controller sends a fade in steps; steps of up to 1/64 of the travel that follow each
   other within a quarter of a second are written as one ramp, so a recorded MIDI fade is smooth
   and may be up to one step off what the controller sent.
-- **Outside a take the track has the fader.** A fader the timeline plays goes back to its
-  track when you move it; record a take, or stop the timeline, to change it. The Stage tab's
-  faders show what plays.
+- **Outside a take the track has the fader.** A drag in the Stage tab changes the stored
+  value, which does not show while the timeline has a value on the fader. A controller's value
+  shows until the track's next change: at once on a ramp, until the next key on a flat stretch
+  or while paused. Record a take, or stop the timeline, to change a fader for good. The Stage
+  tab's faders show what plays.
+- **Paused**, a move is a jump at the time the playhead stands at.
 - **A Bezier key** next to a recorded stretch keeps its handles, but the curve from it to the
   take's first key, or from the take's last key to it, is not the curve it was.
 - A drag in the Stage tab is also an undo step of its own, as always: it changes the stored

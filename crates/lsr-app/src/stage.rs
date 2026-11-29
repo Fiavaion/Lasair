@@ -147,8 +147,8 @@ fn with_value(base: Option<&Param>, value: &Value) -> Param {
 }
 
 const FADER_HELP: &str = "While a take is recorded (the disc), a move of this fader is kept in \
-     the timeline from the moment you move it. A fader the timeline plays goes back to its \
-     track when you move it outside a take";
+     the timeline from the moment you move it. Outside a take a fader the timeline plays \
+     stays with its track: record a take, or stop the timeline, to change it";
 
 const LEVEL_HELP: &str = "The layer's level: its opacity in the Mixer it is wired into. Recorded \
      in a take like the deck's faders";
@@ -483,8 +483,15 @@ impl StagePanel {
                 ("master", "Master", deck.master),
             ] {
                 let mut v = fader_now(engine, deck.mixer, param, value);
+                // What plays is shown as it is, also outside the range (a
+                // curve that overshoots): only a move of the slider is an
+                // edit.
                 let r = ui
-                    .add(egui::Slider::new(&mut v, 0.0..=1.0).text(label))
+                    .add(
+                        egui::Slider::new(&mut v, 0.0..=1.0)
+                            .clamping(egui::SliderClamping::Edits)
+                            .text(label),
+                    )
                     .on_hover_text(FADER_HELP);
                 if r.changed() {
                     let edit = Edit::SetParam {
@@ -598,6 +605,7 @@ impl StagePanel {
                                 .add(
                                     egui::DragValue::new(&mut v)
                                         .range(0.0..=1.0)
+                                        .clamp_existing_to_range(false)
                                         .speed(0.01)
                                         .fixed_decimals(2)
                                         .prefix("level "),
@@ -656,6 +664,7 @@ impl StagePanel {
                                 .add(
                                     egui::DragValue::new(&mut v)
                                         .range(0.0..=1.0)
+                                        .clamp_existing_to_range(false)
                                         .speed(0.01)
                                         .fixed_decimals(2)
                                         .prefix("level "),
@@ -2231,6 +2240,19 @@ pub(crate) mod tests {
         let mut mover = lsr_timeline::MoveRecorder::default();
         mover.arm();
         let mut faders = Vec::with_capacity(64);
+        // A timeline that plays the crossfader, so the player has a slot
+        // to keep off and one to set.
+        let mut doc = lsr_format::timeline::TimelineDoc {
+            length: 60.0,
+            ..Default::default()
+        };
+        for param in ["crossfader", "master"] {
+            let track = doc.track_mut(mixer, param, None);
+            track.keys.push(lsr_format::timeline::Key::new(0.0, 0.0));
+            track.keys.push(lsr_format::timeline::Key::new(60.0, 1.0));
+        }
+        let mut player = lsr_timeline::Player::new(doc, e.engine());
+        player.transport.play();
         let mut frames = |e: &mut Session,
                           mover: &mut lsr_timeline::MoveRecorder,
                           frames: std::ops::Range<u32>| {
@@ -2241,14 +2263,16 @@ pub(crate) mod tests {
                 e.engine_mut().set_live(mixer, "master", Some(&v));
                 let time = f64::from(f) / 60.0;
                 assert_eq!(run.frame(e.engine_mut(), time), Some(mixer));
-                crate::show::touch_faders(mover, &mut faders, run.deck(), e.engine());
+                crate::show::touch_faders(mover, &mut faders, run.deck(), e.engine(), &player);
                 assert_eq!(mover.held().count(), usize::from(f > 1), "frame {f}");
-                let motion = lsr_timeline::Motion::Forward {
-                    from: time,
-                    to: time + 1.0 / 60.0,
-                    include_from: false,
-                };
-                crate::show::record_faders(mover, motion, e.engine());
+                // The player's part of a take's frame: it lets go of
+                // every fader, keeps off those in a hand, and ticks.
+                player.release();
+                for f in mover.held() {
+                    player.hold(e.engine_mut(), f.node, f.param);
+                }
+                player.tick(e.engine_mut(), time);
+                crate::show::record_faders(mover, e.engine(), &player);
             }
         };
         frames(&mut e, &mut mover, 1..60);

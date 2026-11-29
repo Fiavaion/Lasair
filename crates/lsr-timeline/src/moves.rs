@@ -6,6 +6,9 @@
 //! **Touch.** A fader is recorded from the frame a hand moves it: its
 //! stored value was edited, or something other than the timeline set a
 //! live value on it (a mapped controller), since the last frame ended.
+//! What the timeline itself does to a fader is no hand: its tracks, a
+//! value it clears when its document changes, and a cue's `set`
+//! ([`MoveRecorder::expect`]).
 //! From there to the end of the pass (the take's end, a loop's wrap, a
 //! jump of the playhead) the hand has the fader: the caller keeps the
 //! timeline off it ([`MoveRecorder::held`], `Player::hold`) and each frame's
@@ -82,12 +85,23 @@ impl Moves {
 const SAMPLES: usize = 262_144;
 const RUNS: usize = 4096;
 
+/// A fader as it is now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reading {
+    /// Its stored value.
+    pub stored: f64,
+    /// The live value on it that the timeline did not set (a mapped
+    /// controller's), if there is one.
+    pub hand: Option<f64>,
+    /// What it is, live values included.
+    pub value: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Slot {
     fader: Fader,
-    /// Its stored value, and what it was with live values, when the last
-    /// frame ended.
-    before: Option<(f64, f64)>,
+    /// What it was when the last frame ended.
+    before: Option<Reading>,
     /// It is among this frame's faders.
     seen: bool,
     /// A hand moved it since the last frame ended.
@@ -110,7 +124,13 @@ pub struct MoveRecorder {
     slots: Vec<Slot>,
     /// Where the playhead is in the pass being recorded.
     at: Option<f64>,
+    /// Stored values a cue of the timeline is about to set
+    /// ([`Self::expect`]).
+    expected: Vec<(Fader, f64)>,
 }
+
+/// How many cue edits may be on their way at once.
+const EXPECTED: usize = 64;
 
 impl MoveRecorder {
     /// Starts a take.
@@ -125,6 +145,19 @@ impl MoveRecorder {
         self.moves.runs.reserve(RUNS);
         self.moves.samples.reserve(SAMPLES);
         self.slots.reserve(128);
+        self.expected.reserve(EXPECTED);
+    }
+
+    /// A cue of the timeline sets `fader`'s stored value to `stored`: when
+    /// that arrives, it is not a hand.
+    pub fn expect(&mut self, fader: Fader, stored: f64) {
+        if !self.armed {
+            return;
+        }
+        if self.expected.len() >= EXPECTED {
+            self.expected.remove(0);
+        }
+        self.expected.push((fader, stored));
     }
 
     pub fn armed(&self) -> bool {
@@ -136,29 +169,46 @@ impl MoveRecorder {
         self.moves.runs.len()
     }
 
-    /// The frame's faders, before the timeline sets its values: `read`
-    /// gives a fader's stored value and what it is with live values. One
-    /// that differs from what it was when the last frame ended was moved
-    /// by a hand.
+    /// The frame's faders, before the timeline sets its values. One whose
+    /// stored value, or whose value from another writer than the timeline,
+    /// differs from what it was when the last frame ended was moved by a
+    /// hand.
     pub fn touch(
         &mut self,
         faders: impl IntoIterator<Item = Fader>,
-        read: impl Fn(Fader) -> Option<(f64, f64)>,
+        read: impl Fn(Fader) -> Option<Reading>,
     ) {
         if !self.armed {
             return;
         }
-        for s in &mut self.slots {
+        let Self {
+            slots, expected, ..
+        } = self;
+        for s in slots.iter_mut() {
             s.seen = false;
         }
         for fader in faders {
             let Some(now) = read(fader) else { continue };
-            match self.slots.iter_mut().find(|s| s.fader == fader) {
+            match slots.iter_mut().find(|s| s.fader == fader) {
                 Some(s) => {
                     s.seen = true;
-                    s.touched |= s.before.is_some_and(|b| b != now);
+                    let Some(b) = s.before else { continue };
+                    if b.hand != now.hand {
+                        s.touched = true;
+                    } else if b.stored != now.stored {
+                        // A cue's edit, come back from the document.
+                        let cue = expected
+                            .iter()
+                            .position(|e| e.0 == fader && e.1 == now.stored);
+                        match cue {
+                            Some(i) => {
+                                expected.remove(i);
+                            }
+                            None => s.touched = true,
+                        }
+                    }
                 }
-                None => self.slots.push(Slot {
+                None => slots.push(Slot {
                     fader,
                     before: None,
                     seen: true,
@@ -181,7 +231,7 @@ impl MoveRecorder {
     /// The frame's values, when the timeline and everything else has set
     /// them: `motion` is how the playhead moved to where it is, `read` as
     /// in [`Self::touch`].
-    pub fn frame(&mut self, motion: Motion, read: impl Fn(Fader) -> Option<(f64, f64)>) {
+    pub fn frame(&mut self, motion: Motion, read: impl Fn(Fader) -> Option<Reading>) {
         if !self.armed {
             return;
         }
@@ -190,9 +240,11 @@ impl MoveRecorder {
         // The time of the frame before in this pass, and of this frame.
         let times = match motion {
             Motion::Still => self.at.map(|t| (t, t)),
-            Motion::Jumped { .. } => {
+            // Every hand lets go; one that moves a fader in this frame,
+            // or while the playhead stands here, has it from here.
+            Motion::Jumped { to, .. } => {
                 self.close(None);
-                None
+                Some((to, to))
             }
             Motion::Forward { from, to, .. } => Some((self.at.unwrap_or(from), to)),
             Motion::Wrapped { end, start, to, .. } => {
@@ -204,11 +256,11 @@ impl MoveRecorder {
         let Moves { runs, samples } = &mut self.moves;
         for s in &mut self.slots {
             let now = read(s.fader);
-            if let (Some((before, t)), Some((_, v))) = (times, now) {
+            if let (Some((before, t)), Some(v)) = (times, now.map(|n| n.value)) {
                 if s.touched && s.run.is_none() {
                     // What it was before the hand came: the line begins
                     // there, so that the track up to it stays as it is.
-                    let was = s.before.map_or(v, |b| b.1);
+                    let was = s.before.map_or(v, |b| b.value);
                     let run = runs.len() as u32;
                     runs.push(Run {
                         fader: s.fader,
@@ -315,8 +367,9 @@ fn thin(points: &mut Vec<(f64, f64)>, tolerance: f64) {
 ///
 /// In a run's stretch the track's old keys go and the recorded line comes
 /// as linear keys, the first of them what the fader was at the frame
-/// before the touch, so the track before it plays as it did. One frame
-/// after the stretch the track plays again what it has there. A track
+/// before the touch (in a later pass of a loop, what the earlier pass
+/// wrote there), so the track before it plays as it did. One frame after
+/// the stretch the track plays again what it has there. A track
 /// with no keys keeps the run's last value. The document grows to hold
 /// the take. Returns how many keys were written.
 pub fn write(moves: &Moves, doc: &mut TimelineDoc) -> usize {
@@ -328,16 +381,27 @@ pub fn write(moves: &Moves, doc: &mut TimelineDoc) -> usize {
     for (i, run) in moves.runs.iter().enumerate() {
         points.clear();
         for (t, v) in moves.points(i) {
-            match points.len() {
-                // Touched while the playhead stood: the line begins a
-                // frame earlier, and the move is where the playhead is.
-                1 if t <= points[0].0 => {
-                    points[0].0 = t - frame;
+            let n = points.len();
+            if n == 0 || t > points[n - 1].0 {
+                points.push((t, v));
+                continue;
+            }
+            // Not later than the corner before it: the playhead stood.
+            // Where the fader stood until this move (the line's first
+            // point, or the end of a stand), that corner is a frame
+            // earlier, so the move is a jump where the playhead is.
+            if n == 1 || points[n - 1].1 == points[n - 2].1 {
+                let back = t - frame;
+                if n == 1 || back > points[n - 2].0 {
+                    points[n - 1].0 = back;
                     points.push((t, v));
+                } else {
+                    // It stood for less than a frame.
+                    points[n - 1] = (t, v);
                 }
+            } else {
                 // Several moves at one time: the last one holds.
-                n if n > 1 && t <= points[n - 1].0 => points[n - 1].1 = v,
-                _ => points.push((t, v)),
+                points[n - 1].1 = v;
             }
         }
         // Touched, and never different from what it was (an edit under a
@@ -350,8 +414,20 @@ pub fn write(moves: &Moves, doc: &mut TimelineDoc) -> usize {
         if last.0 < run.to {
             points.push((run.to, last.1));
         }
-        thin(&mut points, TOLERANCE);
+        // An earlier run of the take over this fader reaches the start of
+        // this one (a loop): the track there is what that run wrote, which
+        // did not play back while the take ran. The line begins with it.
         let from = points[0].0;
+        let over = moves.runs[..i]
+            .iter()
+            .any(|r| r.fader == run.fader && r.from <= from && from <= r.to);
+        if over
+            && let Some(track) = doc.track(run.fader.node, run.fader.param, None)
+            && let Some(v) = curve::sample(&track.keys, from)
+        {
+            points[0].1 = v;
+        }
+        thin(&mut points, TOLERANCE);
         let to = points[points.len() - 1].0;
         let back = to + frame;
         let track = doc.track_mut(run.fader.node, run.fader.param, None);
@@ -402,6 +478,15 @@ mod tests {
     };
     const DT: f64 = 1.0 / 64.0;
 
+    /// A fader with nothing live on it.
+    fn reading(stored: f64) -> Reading {
+        Reading {
+            stored,
+            hand: None,
+            value: stored,
+        }
+    }
+
     fn forward(from: f64, to: f64) -> Motion {
         Motion::Forward {
             from,
@@ -426,8 +511,15 @@ mod tests {
         for f in 0..frames {
             let (a, b) = hand(f);
             let stored = |x: Fader| if x == A { a } else { b };
+            // What the timeline set is no hand's.
             let read = |live: Option<f64>| {
-                move |x: Fader| Some((stored(x), live.filter(|_| x == A).unwrap_or(stored(x))))
+                move |x: Fader| {
+                    Some(Reading {
+                        stored: stored(x),
+                        hand: None,
+                        value: live.filter(|_| x == A).unwrap_or(stored(x)),
+                    })
+                }
             };
             r.touch([A, B], read(live));
             let hold = r.held().any(|x| x == A);
@@ -567,7 +659,7 @@ mod tests {
         let mut r = MoveRecorder::default();
         r.arm();
         let stored = std::cell::Cell::new(0.0);
-        let read = |_: Fader| Some((stored.get(), stored.get()));
+        let read = |_: Fader| Some(reading(stored.get()));
         let step = |r: &mut MoveRecorder, v: f64, motion: Motion| {
             stored.set(v);
             r.touch([A], read);
@@ -603,7 +695,8 @@ mod tests {
         assert_eq!(
             keys(&d, A),
             [
-                (0.5, 0.4),
+                // What the first pass wrote there, where the second began.
+                (0.5, 0.0),
                 (0.75, 0.8),
                 (1.25, 0.8),
                 // The first pass again, to its end.
@@ -640,7 +733,7 @@ mod tests {
         let mut r = MoveRecorder::default();
         r.arm();
         let stored = std::cell::Cell::new(0.2);
-        let read = |_: Fader| Some((stored.get(), stored.get()));
+        let read = |_: Fader| Some(reading(stored.get()));
         let step = |r: &mut MoveRecorder, v: f64, motion: Motion| {
             stored.set(v);
             r.touch([A], read);
@@ -656,6 +749,181 @@ mod tests {
         assert_eq!(keys(&d, A), [(1.0 - frame, 0.2), (1.0, 0.7), (2.0, 0.7)]);
     }
 
+    /// A second move while the playhead stands is a jump there too: the
+    /// fader stood where the first move left it until then.
+    #[test]
+    fn a_move_while_paused_after_an_earlier_move_keeps_the_stand() {
+        let mut r = MoveRecorder::default();
+        r.arm();
+        let stored = std::cell::Cell::new(0.0);
+        let read = |_: Fader| Some(reading(stored.get()));
+        let step = |r: &mut MoveRecorder, v: f64, motion: Motion| {
+            stored.set(v);
+            r.touch([A], read);
+            r.frame(motion, read);
+        };
+        step(&mut r, 0.0, forward(0.0, 0.5));
+        step(&mut r, 0.3, forward(0.5, 1.0));
+        step(&mut r, 0.3, forward(1.0, 2.0));
+        step(&mut r, 0.3, forward(2.0, 3.0));
+        step(&mut r, 0.9, Motion::Still);
+        step(&mut r, 0.8, Motion::Still);
+        step(&mut r, 0.8, forward(3.0, 4.0));
+        let mut d = doc();
+        write(&r.finish(), &mut d);
+        let frame = 1.0 / 64.0;
+        assert_eq!(
+            keys(&d, A),
+            [
+                (0.5, 0.0),
+                (1.0, 0.3),
+                (3.0 - frame, 0.3),
+                (3.0, 0.8),
+                (4.0, 0.8)
+            ]
+        );
+    }
+
+    /// A hand that comes while the playhead stands after a jump has the
+    /// fader from there, and so has one that comes in the frame of a jump.
+    #[test]
+    fn a_touch_after_a_jump_is_kept() {
+        let jump = |to: f64| Motion::Jumped { to, chase: false };
+        for in_the_jump in [false, true] {
+            let mut r = MoveRecorder::default();
+            r.arm();
+            let stored = std::cell::Cell::new(0.0);
+            let read = |_: Fader| Some(reading(stored.get()));
+            let step = |r: &mut MoveRecorder, v: f64, motion: Motion| {
+                stored.set(v);
+                r.touch([A], read);
+                let held = r.held().count();
+                r.frame(motion, read);
+                held
+            };
+            step(&mut r, 0.0, forward(0.0, 1.0));
+            if in_the_jump {
+                step(&mut r, 0.6, jump(5.0));
+            } else {
+                step(&mut r, 0.0, jump(5.0));
+                step(&mut r, 0.6, Motion::Still);
+            }
+            assert_eq!(step(&mut r, 0.6, Motion::Still), 1, "in hand");
+            assert_eq!(step(&mut r, 0.6, forward(5.0, 6.0)), 1);
+            let mut d = doc();
+            write(&r.finish(), &mut d);
+            let frame = 1.0 / 64.0;
+            assert_eq!(keys(&d, A), [(5.0 - frame, 0.0), (5.0, 0.6), (6.0, 0.6)]);
+        }
+    }
+
+    /// In a loop the timeline plays the old track again after the wrap,
+    /// and not what the pass before recorded. The second pass's line
+    /// begins with what the first wrote, and with nothing nobody played.
+    #[test]
+    fn a_later_pass_goes_on_from_what_the_earlier_wrote() {
+        let mut r = MoveRecorder::default();
+        r.arm();
+        // (stored, what the timeline plays unless a hand has the fader)
+        let now = std::cell::Cell::new((0.0, Some(0.0)));
+        let held = std::cell::Cell::new(false);
+        let read = |_: Fader| {
+            let (stored, track) = now.get();
+            Some(Reading {
+                stored,
+                hand: None,
+                value: track.filter(|_| !held.get()).unwrap_or(stored),
+            })
+        };
+        let step = |r: &mut MoveRecorder, stored: f64, motion: Motion| {
+            now.set((stored, Some(0.0)));
+            // Before the tick the timeline's value of the frame before
+            // is still on the fader.
+            r.touch([A], read);
+            held.set(r.held().count() > 0);
+            r.frame(motion, read);
+        };
+        step(&mut r, 0.2, forward(0.0, 0.5));
+        step(&mut r, 1.0, forward(0.5, 1.0));
+        step(&mut r, 1.0, forward(1.0, 1.5));
+        let wrap = Motion::Wrapped {
+            from: 1.5,
+            end: 2.0,
+            start: 0.0,
+            to: 0.5,
+        };
+        step(&mut r, 1.0, wrap);
+        step(&mut r, 1.0, forward(0.5, 1.0));
+        step(&mut r, 1.0, forward(1.0, 1.5));
+        step(&mut r, 0.5, forward(1.5, 2.0));
+        let mut d = doc();
+        d.track_mut(A.node, A.param, None)
+            .keys
+            .push(Key::new(0.0, 0.0));
+        write(&r.finish(), &mut d);
+        let got = keys(&d, A);
+        let track = &d.track(A.node, A.param, None).unwrap().keys;
+        // The first pass's 1.0 holds up to the second's touch.
+        for t in [1.0, 1.25, 1.5] {
+            assert_eq!(curve::sample(track, t), Some(1.0), "at {t}: {got:?}");
+        }
+        assert_eq!(curve::sample(track, 2.0), Some(0.5), "{got:?}");
+    }
+
+    /// What the timeline does to a fader is no hand: its own value on it,
+    /// that value cleared (its document changed), and a cue's edit.
+    #[test]
+    fn the_timeline_s_own_changes_are_no_touch() {
+        let mut r = MoveRecorder::default();
+        r.arm();
+        let now = std::cell::Cell::new(reading(0.5));
+        let read = |_: Fader| Some(now.get());
+        let step = |r: &mut MoveRecorder, before: Reading, after: Reading, t: f64| {
+            now.set(before);
+            r.touch([A], read);
+            let held = r.held().count();
+            now.set(after);
+            r.frame(forward(t, t + 1.0), read);
+            held
+        };
+        let playing = |value: f64| Reading {
+            stored: 0.5,
+            hand: None,
+            value,
+        };
+        // A track plays; then the player lets its value go for a frame.
+        assert_eq!(step(&mut r, playing(0.5), playing(0.1), 0.0), 0);
+        assert_eq!(step(&mut r, playing(0.1), playing(0.2), 1.0), 0);
+        assert_eq!(step(&mut r, playing(0.5), playing(0.3), 2.0), 0, "cleared");
+        // A cue sets the stored value; the edit comes back a frame later.
+        r.expect(A, 0.9);
+        let cue = Reading {
+            stored: 0.9,
+            hand: None,
+            value: 0.3,
+        };
+        assert_eq!(step(&mut r, playing(0.3), playing(0.4), 3.0), 0);
+        assert_eq!(step(&mut r, cue, cue, 4.0), 0, "the cue's edit");
+        assert_eq!(r.runs(), 0);
+        // An edit no cue announced is a hand's.
+        let hand = Reading { stored: 0.7, ..cue };
+        assert_eq!(step(&mut r, hand, hand, 5.0), 1);
+        // A controller under the track: a hand when its value changes.
+        let mut r = MoveRecorder::default();
+        r.arm();
+        let under = |hand: Option<f64>, value: f64| Reading {
+            stored: 0.5,
+            hand,
+            value,
+        };
+        assert_eq!(step(&mut r, playing(0.1), playing(0.2), 0.0), 0);
+        assert_eq!(
+            step(&mut r, under(Some(0.8), 0.8), under(Some(0.8), 0.8), 1.0),
+            1
+        );
+        assert_eq!(r.runs(), 1);
+    }
+
     /// The recorder allocates nothing in a frame, with faders moving.
     #[test]
     fn frames_stay_within_the_reserved_buffers() {
@@ -668,7 +936,7 @@ mod tests {
         );
         for f in 0..10_000u32 {
             let v = f64::from(f % 100) / 100.0;
-            let read = |_: Fader| Some((v, v));
+            let read = |_: Fader| Some(reading(v));
             r.touch([A, B], read);
             let t = f64::from(f) * DT;
             r.frame(forward(t, t + DT), read);

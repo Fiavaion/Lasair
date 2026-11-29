@@ -1608,19 +1608,9 @@ impl LasairApp {
         if ui.input_mut(|i| i.consume_shortcut(&SETTINGS)) {
             self.settings_window.open = true;
         }
-        if ui.input_mut(|i| i.consume_shortcut(&crate::help::PERFORM)) && !self.shell.kiosk {
-            self.set_perform(ui.ctx(), self.perform.is_none());
-        }
-        // Esc leaves perform mode, unless a Field is being typed into:
-        // then it leaves the Field (egui has taken the focus from it by
-        // now, so the view is asked, not the focus). A kiosk has no editor
-        // to go back to.
-        if self.perform.is_some()
-            && !self.shell.kiosk
-            && !self.panels.panel.typing()
-            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-        {
-            self.set_perform(ui.ctx(), false);
+        let on = self.perform.is_some();
+        if let Some(to) = crate::panel::perform_keys(ui, &self.panels.panel, on, self.shell.kiosk) {
+            self.set_perform(ui.ctx(), to);
         }
         // Perform mode shows the Panel only: the editor's keys (Save,
         // Open, New, Undo, Redo) wait for the editor, where what they do

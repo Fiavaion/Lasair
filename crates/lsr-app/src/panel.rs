@@ -100,6 +100,27 @@ pub fn is_panel(engine: &Session, node: NodeId) -> bool {
         .is_some_and(|n| n.type_id == lsr_ops_cmp::panel::TYPE_ID)
 }
 
+/// What perform mode's keys ask for in this frame, `on` being whether it
+/// is on: `Some(true)` to enter it, `Some(false)` to leave. The app asks
+/// before it draws the Panel. The shortcut switches it. Esc leaves it,
+/// unless a Field is being typed into: then Esc leaves the Field (egui has
+/// taken the focus from it by now, so the view is asked, not the focus).
+/// A kiosk has no editor to go back to, so neither key does anything there.
+pub fn perform_keys(ui: &Ui, view: &PanelView, on: bool, kiosk: bool) -> Option<bool> {
+    let mut to = None;
+    if ui.input_mut(|i| i.consume_shortcut(&crate::help::PERFORM)) && !kiosk {
+        to = Some(!on);
+    }
+    if to.unwrap_or(on)
+        && !kiosk
+        && !view.typing()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+    {
+        to = Some(false);
+    }
+    to
+}
+
 /// What `widget` is set to, as a number (a part of it for an XY Pad).
 fn number(engine: &Session, widget: NodeId, part: Option<usize>) -> f64 {
     let of = |v: &Value| v.as_f64().or_else(|| v.as_bool().map(f64::from));
@@ -1020,6 +1041,208 @@ mod tests {
         draw(&mut view, &mut e, vec![]);
         step(&mut view, &mut e, panel, 0.8);
         assert_eq!(e.live_value(field, VALUE), Some(&json!("12")));
+    }
+
+    /// A key pressed in a frame.
+    fn key(key: Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Frames of the app in perform mode, as it runs them: the keys
+    /// first, then the Panel if perform mode is on. Gives back whether it
+    /// is on after the last frame.
+    fn perform_frames(
+        ctx: &egui::Context,
+        view: &mut PanelView,
+        e: &mut Session,
+        panel: NodeId,
+        (mut on, kiosk): (bool, bool),
+        frames: Vec<Vec<egui::Event>>,
+    ) -> bool {
+        for events in frames {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                if let Some(to) = perform_keys(ui, view, on, kiosk) {
+                    on = to;
+                }
+                if on {
+                    view.ui(ui, e, panel, true);
+                }
+            })
+            .textures_delta
+            .clear();
+        }
+        on
+    }
+
+    /// Esc in perform mode, with the keys asked as the app asks them:
+    /// while a Field is typed into it leaves the Field, sets nothing and
+    /// perform mode stays; the next Esc leaves perform mode. The shortcut
+    /// switches perform mode both ways.
+    #[test]
+    fn esc_leaves_the_field_first_and_perform_mode_second() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let panel = node(&mut e, "cmp.panel", "panel1", &[]);
+        let field = node(&mut e, widgets::FIELD, "field1", &[]);
+        wire(&mut e, field, panel, &input_name(0));
+        let mut view = PanelView::default();
+        step(&mut view, &mut e, panel, 0.0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let run = |view: &mut PanelView, e: &mut Session, on, frames| {
+            perform_frames(&ctx, view, e, panel, (on, false), frames)
+        };
+        // Tab puts the caret in the Field, the only control there.
+        let on = run(
+            &mut view,
+            &mut e,
+            true,
+            vec![vec![], vec![key(Key::Tab, none)], vec![], vec![]],
+        );
+        assert!(on && view.typing(), "the Field is being typed into");
+        let on = run(
+            &mut view,
+            &mut e,
+            on,
+            vec![vec![egui::Event::Text("7".into())]],
+        );
+        assert!(on && view.typing());
+        // Esc: the Field is left, perform mode is not.
+        let on = run(&mut view, &mut e, on, vec![vec![key(Key::Escape, none)]]);
+        assert!(on, "Esc left the Field, not perform mode");
+        assert!(!view.typing());
+        step(&mut view, &mut e, panel, 0.1);
+        step(&mut view, &mut e, panel, 0.2);
+        assert_eq!(e.live_value(field, VALUE), None, "Esc set nothing");
+        // Esc again: perform mode is left.
+        let on = run(&mut view, &mut e, on, vec![vec![key(Key::Escape, none)]]);
+        assert!(!on, "the second Esc leaves perform mode");
+        // Esc in the editor asks for nothing.
+        let on = run(&mut view, &mut e, on, vec![vec![key(Key::Escape, none)]]);
+        assert!(!on);
+        // The shortcut enters and leaves.
+        let shortcut = || {
+            vec![vec![key(
+                crate::help::PERFORM.logical_key,
+                crate::help::PERFORM.modifiers,
+            )]]
+        };
+        let on = run(&mut view, &mut e, on, shortcut());
+        assert!(on, "the shortcut enters perform mode");
+        let on = run(&mut view, &mut e, on, shortcut());
+        assert!(!on, "and leaves it");
+    }
+
+    /// A kiosk has no editor to go back to: neither Esc nor the shortcut
+    /// leaves perform mode there, and the shortcut does not enter it.
+    #[test]
+    fn a_kiosk_stays_in_perform_mode() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (panel, _) = self::panel(&mut e);
+        let mut view = PanelView::default();
+        step(&mut view, &mut e, panel, 0.0);
+        let ctx = egui::Context::default();
+        let shortcut = key(
+            crate::help::PERFORM.logical_key,
+            crate::help::PERFORM.modifiers,
+        );
+        let frames = || {
+            vec![
+                vec![],
+                vec![key(Key::Escape, egui::Modifiers::NONE)],
+                vec![shortcut.clone()],
+                vec![],
+            ]
+        };
+        assert!(perform_frames(
+            &ctx,
+            &mut view,
+            &mut e,
+            panel,
+            (true, true),
+            frames()
+        ));
+        assert!(!perform_frames(
+            &ctx,
+            &mut view,
+            &mut e,
+            panel,
+            (false, true),
+            frames()
+        ));
+        // The same keys without the kiosk flag do leave it.
+        assert!(!perform_frames(
+            &ctx,
+            &mut view,
+            &mut e,
+            panel,
+            (true, false),
+            frames()[..2].to_vec()
+        ));
+    }
+
+    /// The XY Pad with the keyboard: Tab reaches it, an arrow key moves
+    /// it by a step, and the focus stays on the pad although there is a
+    /// control below it that the arrow would otherwise go to.
+    #[test]
+    fn the_arrow_keys_move_a_focused_pad_and_keep_the_focus() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let panel = node(&mut e, "cmp.panel", "panel1", &[]);
+        let xy = node(&mut e, widgets::XY, "xy1", &[]);
+        let slider = node(&mut e, widgets::SLIDER, "slider1", &[]);
+        wire(&mut e, xy, panel, &input_name(0));
+        wire(&mut e, slider, panel, &input_name(1));
+        let mut view = PanelView::default();
+        step(&mut view, &mut e, panel, 0.0);
+        let ctx = egui::Context::default();
+        let none = egui::Modifiers::NONE;
+        let run = |view: &mut PanelView, e: &mut Session, frames| {
+            perform_frames(&ctx, view, e, panel, (true, false), frames)
+        };
+        let before = [number(&e, xy, Some(0)), number(&e, xy, Some(1))];
+        run(
+            &mut view,
+            &mut e,
+            vec![vec![], vec![key(Key::Tab, none)], vec![], vec![]],
+        );
+        let focused = ctx.memory(|m| m.focused());
+        assert!(focused.is_some(), "Tab reached the pad");
+        run(&mut view, &mut e, vec![vec![key(Key::ArrowDown, none)]]);
+        step(&mut view, &mut e, panel, 0.1);
+        run(&mut view, &mut e, vec![vec![]]);
+        let after = [number(&e, xy, Some(0)), number(&e, xy, Some(1))];
+        assert_eq!(after[0], before[0]);
+        assert!(
+            (after[1] - (before[1] - 0.02)).abs() < 1e-9,
+            "down by a step: {before:?} to {after:?}"
+        );
+        assert_eq!(ctx.memory(|m| m.focused()), focused, "the focus stayed");
+        run(
+            &mut view,
+            &mut e,
+            vec![vec![key(Key::ArrowRight, none)], vec![]],
+        );
+        step(&mut view, &mut e, panel, 0.2);
+        let right = number(&e, xy, Some(0));
+        assert!((right - (before[0] + 0.02)).abs() < 1e-9, "right by a step");
+        assert_eq!(e.param_number(slider, VALUE, true), Some(0.0), "not moved");
+        assert_eq!(ctx.memory(|m| m.focused()), focused);
     }
 
     /// Save after a mapped controller and then the Panel moved a widget

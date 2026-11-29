@@ -57,6 +57,8 @@ grid shows a group as a heading row above its layers, which are marked with a do
 
 - **Stop** on the heading stops every layer of the group.
 - **level** is the group Mixer's Master: it fades the group as a whole.
+- The two menus under the heading are the group's **blend** and its **crossfader side** in the
+  deck. The layers of a group have a blend of their own and are on a side with their group.
 - **Add layer** on the heading adds a Layer to the group.
 - Effects wired between the group's Mixer and the deck work on all of its layers at once. On
   the deck's Mixer the group has one opacity, one blend and one crossfader group, as a layer
@@ -76,7 +78,9 @@ turn on its **Stage Deck**.
 | Click a cell | Launches that clip. The cell shows the clip's picture over its label, and `>` in the label while it plays and `...` while it waits for the next beat or bar. The colour helps, but the mark carries the meaning. |
 | **Column N** buttons | Launch a whole column, on every layer at once |
 | **Stop** (per layer), **Stop all** | Stop a layer, or the whole deck |
-| **Crossfader A/B** | Fades between the layers in crossfader group A and group B. Set a layer's group on the Mixer (`group0`, `group1`, ...) |
+| **Crossfader A/B** | Fades between the layers on side A and the layers on side B: A shows at 0, B at 1, both in the middle. A layer on no side is left alone |
+| **side** menu (per layer of the deck, per group) | Puts the layer on side A or B of the crossfader, or on no side. It is the Mixer's `group0`, `group1`, ... for the layer's input, so you do not have to count inputs. One undo step |
+| **blend** menu (per layer, per group) | How the layer is combined with what is below it: `over`, `add`, `multiply`, `screen` and the Mixer's other blends (its `blend0`, `blend1`, ...). One undo step |
 | **Master** | Fades the whole composite to black |
 | **level** (per layer, per group) | The layer's opacity in its Mixer; a group's is its Mixer's Master. Drag it, or double-click to type |
 | Autopilot | Shows the Mixer's autopilot mode. Set it on the Mixer: it can launch the next or a random column by itself every N beats or when the longest clip ends |
@@ -93,7 +97,10 @@ or a cue), your change plays and the Stage lets go of that layer, also when it s
 that was already stored. Save's own step is listed in Undo as "Store mapped values"; undoing it
 puts the stored values back and does not change what plays.
 
-The crossfader and master sliders are ordinary edits of the Mixer: one undo step per drag.
+The crossfader and master sliders are ordinary edits of the Mixer: one undo step per drag. A
+fader that follows a channel or an expression (the crossfader, the master or a level) shows
+what it reads and cannot be moved in the Stage tab; change it in Parameters, where its binding
+is.
 
 ### Clip pictures
 

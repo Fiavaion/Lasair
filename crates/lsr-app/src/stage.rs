@@ -162,6 +162,102 @@ fn fader_now(engine: &Session, node: NodeId, param: &str, stored: f64) -> f64 {
         .unwrap_or(stored)
 }
 
+const DRIVEN_HELP: &str = "Follows a channel or an expression: change it in the Parameters \
+     panel, where the binding is";
+const BLEND_HELP: &str = "How this is combined with what is below it in the Mixer (its Blend \
+     for this input)";
+const SIDE_HELP: &str = "The side of the deck's crossfader this is on: A shows at 0, B at 1, \
+     both in the middle. With no side the crossfader leaves it alone";
+
+/// Whether `node.param` follows a channel or an expression: the tab shows
+/// it and does not change it (an edit here would take the binding away).
+fn driven(engine: &Session, node: NodeId, param: &str) -> bool {
+    engine
+        .network()
+        .node(node)
+        .and_then(|n| n.params.get(param))
+        .is_some_and(|p| p.bind.is_some() || p.expr.is_some())
+}
+
+/// A fader as the tab shows it, and whether it can be moved here: what a
+/// driven fader read at the last cook, else [`fader_now`].
+fn fader_shown(engine: &Session, node: NodeId, param: &str, stored: f64) -> (f64, bool) {
+    if driven(engine, node, param) {
+        let v = engine.param_number(node, param, true).unwrap_or(stored);
+        return (v, false);
+    }
+    (fader_now(engine, node, param, stored), true)
+}
+
+/// A menu parameter of a Mixer's input as a strip of the tab shows it. (A
+/// menu cannot follow a channel or an expression, so it is never driven.)
+#[derive(Debug, PartialEq)]
+struct StripMenu<'a> {
+    options: &'a [String],
+    /// What plays: a live value on it, else the stored one.
+    now: &'a str,
+}
+
+fn strip_menu<'a>(engine: &'a Session, node: NodeId, param: &str) -> Option<StripMenu<'a>> {
+    let (net, reg) = (engine.network(), engine.registry());
+    let schema = reg.get(&net.node(node)?.type_id)?;
+    let lsr_core::registry::ParamKind::Menu { options } =
+        &schema.params.iter().find(|p| p.name == param)?.kind
+    else {
+        return None;
+    };
+    let now = engine
+        .live_value(node, param)
+        .or_else(|| net.param_value(reg, node, param))
+        .and_then(Value::as_str)?;
+    Some(StripMenu { options, now })
+}
+
+/// A crossfader side in words.
+fn side_label(side: &str) -> &str {
+    match side {
+        "a" => "side A",
+        "b" => "side B",
+        _ => "no side",
+    }
+}
+
+/// Draws the menu of `node.param` in a strip; gives the option chosen, if
+/// another than the one it has was.
+fn strip_combo(
+    ui: &mut Ui,
+    engine: &Session,
+    (node, param): (NodeId, &'static str),
+    label: fn(&str) -> &str,
+    help: &str,
+) -> Option<Edit> {
+    let menu = strip_menu(engine, node, param)?;
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(("strip", node, param))
+        .selected_text(label(menu.now))
+        .width(72.0)
+        .show_ui(ui, |ui| {
+            for option in menu.options {
+                let on = option == menu.now;
+                if ui.selectable_label(on, label(option)).clicked() && !on {
+                    chosen = Some(option.clone());
+                }
+            }
+        })
+        .response
+        .on_hover_text(help);
+    chosen.map(|option| strip_edit(node, param, &option))
+}
+
+/// The edit a strip's menu makes.
+fn strip_edit(node: NodeId, param: &str, option: &str) -> Edit {
+    Edit::SetParam {
+        node,
+        param: param.into(),
+        value: Some(Param::constant(json!(option))),
+    }
+}
+
 impl StagePanel {
     /// The Stage model, taken out of the cache (put it back after use),
     /// with what plays now; read again only if the network changed since,
@@ -482,17 +578,19 @@ impl StagePanel {
                 ("crossfader", "Crossfader A/B", deck.crossfader),
                 ("master", "Master", deck.master),
             ] {
-                let mut v = fader_now(engine, deck.mixer, param, value);
+                let (mut v, free) = fader_shown(engine, deck.mixer, param, value);
                 // What plays is shown as it is, also outside the range (a
                 // curve that overshoots): only a move of the slider is an
                 // edit.
                 let r = ui
-                    .add(
+                    .add_enabled(
+                        free,
                         egui::Slider::new(&mut v, 0.0..=1.0)
                             .clamping(egui::SliderClamping::Edits)
                             .text(label),
                     )
-                    .on_hover_text(FADER_HELP);
+                    .on_hover_text(FADER_HELP)
+                    .on_disabled_hover_text(DRIVEN_HELP);
                 if r.changed() {
                     let edit = Edit::SetParam {
                         node: deck.mixer,
@@ -599,10 +697,26 @@ impl StagePanel {
                                         ));
                                     }
                                 });
+                                // The group as a whole, in the deck.
+                                ui.horizontal(|ui| {
+                                    let at = (deck.mixer, lsr_stage::BLENDS[group.input]);
+                                    if let Some(e) = strip_combo(ui, engine, at, |b| b, BLEND_HELP)
+                                    {
+                                        edits = Some(("Blend", vec![e]));
+                                    }
+                                    let at = (deck.mixer, lsr_stage::SIDES[group.input]);
+                                    if let Some(e) =
+                                        strip_combo(ui, engine, at, side_label, SIDE_HELP)
+                                    {
+                                        edits = Some(("Crossfader side", vec![e]));
+                                    }
+                                });
                             });
-                            let mut v = fader_now(engine, group.mixer, "master", group.level);
+                            let (mut v, free) =
+                                fader_shown(engine, group.mixer, "master", group.level);
                             let r = ui
-                                .add(
+                                .add_enabled(
+                                    free,
                                     egui::DragValue::new(&mut v)
                                         .range(0.0..=1.0)
                                         .clamp_existing_to_range(false)
@@ -613,7 +727,8 @@ impl StagePanel {
                                 .on_hover_text(
                                     "The group's level: its Mixer's Master. The effects \
                                      between that Mixer and the deck are the group's chain",
-                                );
+                                )
+                                .on_disabled_hover_text(DRIVEN_HELP);
                             if r.changed() {
                                 let name = format!("{}.master", group.name);
                                 level = Some((group.mixer, "master", name, v));
@@ -659,9 +774,11 @@ impl StagePanel {
                                 ));
                             }
                             let param = lsr_stage::LEVELS[layer.mixer_input];
-                            let mut v = fader_now(engine, layer.mixer, param, layer.level);
+                            let (mut v, free) =
+                                fader_shown(engine, layer.mixer, param, layer.level);
                             let r = ui
-                                .add(
+                                .add_enabled(
+                                    free,
                                     egui::DragValue::new(&mut v)
                                         .range(0.0..=1.0)
                                         .clamp_existing_to_range(false)
@@ -669,13 +786,29 @@ impl StagePanel {
                                         .fixed_decimals(2)
                                         .prefix("level "),
                                 )
-                                .on_hover_text(LEVEL_HELP);
+                                .on_hover_text(LEVEL_HELP)
+                                .on_disabled_hover_text(DRIVEN_HELP);
                             if r.changed() {
                                 let name = format!("{} level", layer.name);
                                 level = Some((layer.mixer, param, name, v));
                             }
                             // A drag, or typing a value, is one undo step.
                             seal |= r.drag_stopped() || r.lost_focus();
+                        });
+                        ui.horizontal(|ui| {
+                            let at = (layer.mixer, lsr_stage::BLENDS[layer.mixer_input]);
+                            if let Some(e) = strip_combo(ui, engine, at, |b| b, BLEND_HELP) {
+                                edits = Some(("Blend", vec![e]));
+                            }
+                            // The crossfader is the deck's: a layer of a
+                            // group is on a side with its group.
+                            if layer.group.is_none() {
+                                let at = (layer.mixer, lsr_stage::SIDES[layer.mixer_input]);
+                                if let Some(e) = strip_combo(ui, engine, at, side_label, SIDE_HELP)
+                                {
+                                    edits = Some(("Crossfader side", vec![e]));
+                                }
+                            }
                         });
                         for w in &layer.warnings {
                             ui.colored_label(ui.visuals().warn_fg_color, w);
@@ -2319,6 +2452,92 @@ pub(crate) mod tests {
             Some(Some(2)),
             "the group cooks with the deck"
         );
+    }
+
+    /// A strip's menus read the Mixer's blend and crossfader side for the
+    /// layer's input and for a group's, and an edit of one shows; a level
+    /// that follows a channel is shown as driven, and the drawn tab leaves
+    /// the binding alone.
+    #[test]
+    fn a_strip_reads_and_sets_blend_and_side() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, _) = deck(&mut e);
+        let input = free_input(&e, mixer).expect("a free input");
+        let edits = add_group(&mut e, mixer, input);
+        e.edit("Add group", edits).unwrap();
+        let model = Stage::read(e.network(), e.registry());
+        let d = model.deck().expect("a deck");
+        let layer = d.layers.first().expect("a layer of the deck").clone();
+        assert!(layer.group.is_none());
+        let group = d.groups[0].clone();
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+
+        let blend = (layer.mixer, lsr_stage::BLENDS[layer.mixer_input]);
+        let side = (layer.mixer, lsr_stage::SIDES[layer.mixer_input]);
+        let menu = strip_menu(&e, blend.0, blend.1).expect("the blend menu");
+        assert_eq!(menu.now, "over");
+        assert!(menu.options.iter().any(|o| o == "add"));
+        let menu = strip_menu(&e, side.0, side.1).expect("the side menu");
+        assert_eq!(menu.now, "none");
+        assert_eq!(menu.options, ["none", "a", "b"]);
+        assert_eq!(side_label(menu.now), "no side");
+        assert!(strip_menu(&e, layer.mixer, "master").is_none(), "no menu");
+
+        // The edits the menus make, for the layer and for the group.
+        let of_group = (mixer, lsr_stage::SIDES[group.input]);
+        e.edit(
+            "sides",
+            [
+                strip_edit(blend.0, blend.1, "add"),
+                strip_edit(side.0, side.1, "a"),
+                strip_edit(of_group.0, of_group.1, "b"),
+            ],
+        )
+        .unwrap();
+        step(&mut panel, &mut e, 0.1);
+        assert_eq!(strip_menu(&e, blend.0, blend.1).unwrap().now, "add");
+        assert_eq!(strip_menu(&e, side.0, side.1).unwrap().now, "a");
+        assert_eq!(strip_menu(&e, of_group.0, of_group.1).unwrap().now, "b");
+
+        // Driven: the level follows a channel.
+        let lfo = node(&mut e, "sig.lfo", "lfo1", &[]);
+        let level = lsr_stage::LEVELS[layer.mixer_input];
+        assert_eq!(fader_shown(&e, layer.mixer, level, 1.0), (1.0, true));
+        e.edit(
+            "drive",
+            [Edit::SetParam {
+                node: layer.mixer,
+                param: level.into(),
+                value: Some(Param::bound(json!(1.0), lfo, "lfo")),
+            }],
+        )
+        .unwrap();
+        step(&mut panel, &mut e, 0.2);
+        step(&mut panel, &mut e, 0.3);
+        let (_, free) = fader_shown(&e, layer.mixer, level, 1.0);
+        assert!(!free, "a driven level is not moved in the tab");
+
+        // The tab draws with all of this, and drawing changes nothing.
+        let before = e.network().clone();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| panel.ui(ui, &mut e, 0.4))
+                .textures_delta
+                .clear();
+            step(&mut panel, &mut e, 0.4);
+        }
+        assert_eq!(e.network(), &before);
+        assert!(panel.message.is_none(), "{:?}", panel.message);
     }
 
     /// PRD A97: the show tells a pressed clip's movie to wait, then the

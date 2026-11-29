@@ -56,6 +56,20 @@ pub const LEVELS: [&str; SLOTS] = [
     "opacity15",
 ];
 
+/// A mixer's blend parameter for each of its layer inputs: how the layer
+/// combines with the layers below it.
+pub const BLENDS: [&str; SLOTS] = [
+    "blend0", "blend1", "blend2", "blend3", "blend4", "blend5", "blend6", "blend7", "blend8",
+    "blend9", "blend10", "blend11", "blend12", "blend13", "blend14", "blend15",
+];
+
+/// A mixer's crossfader-group parameter for each of its layer inputs: the
+/// side of the crossfader the layer is on (`a`, `b` or `none`).
+pub const SIDES: [&str; SLOTS] = [
+    "group0", "group1", "group2", "group3", "group4", "group5", "group6", "group7", "group8",
+    "group9", "group10", "group11", "group12", "group13", "group14", "group15",
+];
+
 /// Operator types the Stage reads.
 pub const LAYER: &str = "img.layer";
 pub const MIXER: &str = "img.mixer";
@@ -1050,6 +1064,22 @@ pub fn beat_position(beat: Option<f32>, beat_phase: Option<f32>, seconds: f64) -
 mod tests {
     use super::*;
     use lsr_core::graph::{Endpoint, Wire};
+
+    /// The names by input are the Mixer's own parameters.
+    #[test]
+    fn the_mixers_parameters_by_input_exist() {
+        let f = Fixture::new();
+        let mixer = f.reg.get(MIXER).unwrap();
+        for names in [LEVELS, BLENDS, SIDES] {
+            for (i, name) in names.iter().enumerate() {
+                assert!(name.ends_with(&i.to_string()), "{name} is input {i}'s");
+                assert!(
+                    mixer.params.iter().any(|p| p.name == *name),
+                    "the Mixer has {name}"
+                );
+            }
+        }
+    }
 
     /// A network and the live `target` values launches set on it (as the
     /// app's engine holds them): launches never edit the network.

@@ -21,6 +21,7 @@ same graph as the Patch: it owns no media and no second model. Try it with
 | Area | What it does |
 |---|---|
 | Transport | Buttons drawn as shapes, each named when you point at it and to screen readers: **Stop** (square: back to the start, or the loop start; clears values), **Play/Pause** (triangle while stopped or paused, two bars while playing; also Space over the tracks), **Go** (triangle against a bar: fires the next manual cue), timecode `hh:mm:ss:ff` at the timeline's frame rate, then seconds |
+| Record Stage | The disc: records what the Stage's layers play as keys, from the playhead on, until you click it again or press Stop. See [Recording the Stage](#recording-the-stage). The same button is in the Stage tab |
 | Loop, Length | **Loop** (two arrows in a circle; a bar under it while it is on) turns the loop region on and sets its start and end; the timeline's length (playback pauses there) |
 | Drive / Follow Stage | *Drive*: cues launch clips and columns. *Follow*: launches on the Stage move the cue list. The next cue that launches what the Stage just launched fires (its other actions run, its launch is not repeated), and the playhead jumps to it |
 | Clock | *Internal clock*, or *Chase* a Timecode In node (`sig.timecode_in`, MTC or LTC). Shows the chase state (no code, locking, locked, freewheel) and an offset: timeline time = timecode + offset |
@@ -71,6 +72,48 @@ change through cues only.
   native subset is reported, and its cue never fires.
 - When several cues hold a live value on the same parameter, the last fired wins. A track on that
   parameter wins over all of them.
+
+## Recording the Stage
+
+**Record Stage** (the disc in the transport, and in the top row of the Stage tab) writes a set
+you play on the Stage into the timeline.
+
+1. Put the playhead where the take should begin and click the disc. The timeline starts
+   playing if it was not. "recording" and a count of launches show beside the button, and a
+   red line on the ruler marks the stretch recorded so far.
+2. Play the Stage as usual.
+3. Click the disc again, or press Stop. The take is written into the timeline as one undo step.
+
+What a take writes is a track on each layer's **Target**, with step keys: the clip each layer
+played when the take began, at its start, then a key each time a layer changed what it plays.
+The value is the clip's slot, and -1 for a stopped layer. A press, a flash let go, a one-shot's
+return, Stop, a column and the autopilot all change what a layer plays, so all are recorded.
+
+Playing the timeline then plays the set. A track sets the layer's Target as a live value, which
+is what a launch is: no undo step, nothing to save into the layer, and the same in
+`lasair render`. A scrub shows the clips of that time.
+
+- **Quantise still applies.** A key is at the time of the press, not of the switch. When the
+  take plays, a layer with Quantise waits for its beat again, so launches stay on the beat
+  whatever the clock does.
+- **Recording over keys.** In the stretch the playhead ran over, the old keys on those tracks
+  go and the take's come. Keys that were there play while you record, and what they launched is
+  part of the take unless you launch over it. After the stretch, what was there plays as before.
+- **With Loop on**, each pass replaces the pass before over the stretch it covers. An earlier
+  pass of the same take is not played back while you record.
+- **The timeline grows** when a take runs past its end.
+- **You can launch over a playing track.** Your clip plays until the track's next key.
+- **Stop** takes the timeline's values away: a layer the timeline set last goes back to the
+  clip stored in the project.
+- **Autopilot** launches during playback too if it is on; turn it off to see the take alone.
+- With **Follow Stage**, a launch that fires a cue moves the playhead; the take goes on from
+  there as a new stretch.
+
+Not recorded: a layer whose Target follows a channel or an expression (nothing launches it),
+decks other than the one the Stage shows, and the crossfader, levels and other parameters.
+
+Try it with [`movie-deck`](../examples/movie-deck.lasair/), which has a recorded set: press
+Play.
 
 ## Timecode chase
 

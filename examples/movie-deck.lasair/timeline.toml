@@ -1,0 +1,29 @@
+# Lasair timeline. Times are in seconds; tracks and cues refer to node IDs.
+format = 1
+length = 16.0
+fps = 60.0
+
+[[track]]
+node = 5
+param = "target"
+keys = [
+    { t = 0.0, v = 0.0, interp = "step" },
+    { t = 1.9, v = 1.0, interp = "step" },
+    { t = 3.9, v = 2.0, interp = "step" },
+    { t = 5.9, v = 0.0, interp = "step" },
+    { t = 7.9, v = 2.0, interp = "step" },
+    { t = 11.9, v = 1.0, interp = "step" },
+    { t = 14.4, v = -1.0, interp = "step" },
+]
+
+[[track]]
+node = 11
+param = "target"
+keys = [
+    { t = 0.0, v = 0.0, interp = "step" },
+    { t = 2.9, v = 1.0, interp = "step" },
+    { t = 4.9, v = 2.0, interp = "step" },
+    { t = 8.9, v = 0.0, interp = "step" },
+    { t = 10.9, v = 1.0, interp = "step" },
+    { t = 12.9, v = 2.0, interp = "step" },
+]

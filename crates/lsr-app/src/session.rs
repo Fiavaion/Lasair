@@ -261,6 +261,9 @@ pub struct Session {
     /// The last [`Command::Load`] sent, by that count: reports made before
     /// the show carried it out are about another network.
     load_sent: u64,
+    /// The show's events not yet asked for ([`Self::take_cue_edits`],
+    /// [`Self::take_stage_takes`]).
+    events: Vec<Event>,
     /// The last Stage command sent ([`Self::stage_settled`]).
     stage_sent: u64,
     /// The last Record command sent ([`Self::record_settled`]).
@@ -319,6 +322,7 @@ impl Session {
             config: engine.config(),
             sent: 0,
             load_sent: 0,
+            events: Vec::new(),
             stage_sent: 0,
             record_sent: 0,
             viewer: None,
@@ -1224,6 +1228,7 @@ impl Session {
     /// The label and edits of each cue that fired and sets parameters,
     /// oldest first, for the caller to commit: one undo step each.
     pub fn take_cue_edits(&mut self) -> Vec<(String, Vec<Edit>)> {
+        self.pull_events();
         // A cue that fired before the show loaded the network the document
         // has now belongs to the project before: its edits name that
         // project's nodes.
@@ -1253,10 +1258,38 @@ impl Session {
                 }
                 (label, written)
             }),
+            Event::Take { .. } => None,
         };
+        let (cues, rest) = std::mem::take(&mut self.events)
+            .into_iter()
+            .partition(|e| matches!(e, Event::CueEdit { .. }));
+        self.events = rest;
+        Vec::into_iter(cues).filter_map(edits).collect()
+    }
+
+    /// The takes of the Stage that ended, oldest first, for the caller to
+    /// put into the timeline ([`TransportCommand::RecordStage`]). A take of
+    /// the project before is left out, as a cue's edits are.
+    pub fn take_stage_takes(&mut self) -> Vec<lsr_timeline::Take> {
+        self.pull_events();
+        let loaded = self.load_sent;
+        let (takes, rest) = std::mem::take(&mut self.events)
+            .into_iter()
+            .partition(|e| matches!(e, Event::Take { .. }));
+        self.events = rest;
+        Vec::into_iter(takes)
+            .filter_map(|e| match e {
+                Event::Take { commands, take } => (commands >= loaded).then_some(take),
+                Event::CueEdit { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Takes in what happened in the show since the last call.
+    fn pull_events(&mut self) {
         match &mut self.link {
-            Link::Inline(show) => show.take_events().filter_map(edits).collect(),
-            Link::Thread(remote) => remote.take_events().filter_map(edits).collect(),
+            Link::Inline(show) => self.events.extend(show.take_events()),
+            Link::Thread(remote) => self.events.extend(remote.take_events()),
         }
     }
 

@@ -214,6 +214,17 @@ clears every live value the timeline set.
 - **Drive / Follow Stage**: in *Drive*, cues launch Stage clips. In *Follow*, launches on the
   Stage move the cue list.
 
+### Recording a set
+
+**Record Stage**, the disc in the Timeline's transport and in the top row of the Stage tab,
+writes what you play on the Stage into the timeline. Click it, play, and click it again (or
+press Stop). The take is one undo step: a track on each layer's Target with a key each time
+the layer changed what it plays. Press Play and the timeline plays the set, in the app and in
+`lasair render`. Recording again over the same stretch replaces what was there. The crossfader
+and the levels are not recorded. The details are in
+[`docs/timeline.md`](../timeline.md#recording-the-stage);
+[`movie-deck`](../../examples/movie-deck.lasair/) has a recorded set.
+
 ### Clock and timecode
 
 The Timeline can run on its own clock, or **Chase** a **Timecode In** node that reads MIDI

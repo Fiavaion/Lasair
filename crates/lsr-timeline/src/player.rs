@@ -90,6 +90,8 @@ pub struct Player {
     /// Nodes to cook every frame: condition references and the Timecode
     /// In node.
     watched: Vec<NodeId>,
+    /// How the playhead moved at the last tick.
+    motion: Motion,
     /// Problems from the last edit a cue made.
     pub last_error: Option<String>,
     /// When set, the edits of fired cues wait here for the owner to commit
@@ -114,6 +116,7 @@ impl Player {
             timecode_node: None,
             cooked_at: None,
             watched: Vec::new(),
+            motion: Motion::Still,
             last_error: None,
             cue_edits: None,
         }
@@ -185,6 +188,12 @@ impl Player {
         &self.timeline
     }
 
+    /// How the playhead moved at the last [`Self::tick`] (a launch the
+    /// timeline followed the Stage to counts as a jump).
+    pub fn motion(&self) -> Motion {
+        self.motion
+    }
+
     /// Fires the next manual cue on the next tick.
     pub fn go(&mut self) {
         self.timeline.go();
@@ -236,6 +245,7 @@ impl Player {
         }
         self.cooked_at = Some(now);
         let motion = self.transport.advance(now);
+        self.motion = motion;
         if self.transport.state() == PlayState::Stopped {
             self.clear(engine);
             return;
@@ -272,6 +282,10 @@ impl Player {
             // cues after it can fire again.
             self.timeline.rearm(at, f64::INFINITY, false);
             self.transport.relocate(at);
+            self.motion = Motion::Jumped {
+                to: at,
+                chase: false,
+            };
         }
         let t = self.transport.time();
         self.timeline.finish(t, &EngineSignals(engine));

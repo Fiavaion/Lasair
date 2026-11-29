@@ -18,7 +18,7 @@ use lsr_core::registry::Registry;
 use lsr_format::timeline::TimelineDoc;
 use lsr_gpu::engine::{Engine, OpLibrary};
 use lsr_gpu::report::Report;
-use lsr_timeline::{PlayState, Player, Transport};
+use lsr_timeline::{PlayState, Player, Recorder, Take, Transport};
 
 use crate::clip_pictures::ClipPictures;
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
@@ -93,6 +93,10 @@ pub enum TransportCommand {
     Go,
     Seek(f64),
     Looping(bool),
+    /// Record what the Stage's layers play into the timeline (PRD A98):
+    /// on starts a take and the playhead; off ends the take, which reaches
+    /// the editor as [`Event::Take`]. Stop ends it too.
+    RecordStage(bool),
 }
 
 /// Something that happened in the show that the editor must not miss (a
@@ -108,6 +112,9 @@ pub enum Event {
         label: String,
         edits: Vec<Edit>,
     },
+    /// A take of the Stage ended: what the layers played, for the document
+    /// to put into its timeline as one undo step. `commands` as above.
+    Take { commands: u64, take: Take },
 }
 
 /// One cue as the player has it.
@@ -121,6 +128,16 @@ pub struct CueState {
     pub error: String,
 }
 
+/// A take of the Stage under way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Recording {
+    /// The stretch of the timeline recorded since the playhead last
+    /// jumped or wrapped; `None` while it waits for the playhead to move.
+    pub span: Option<(f64, f64)>,
+    /// How often a layer changed what it plays.
+    pub launches: usize,
+}
+
 /// The timeline player, as the Timeline tab shows it.
 #[derive(Debug)]
 pub struct TimelineReport {
@@ -132,6 +149,8 @@ pub struct TimelineReport {
     pub cues: Vec<CueState>,
     /// The cue the playhead is at.
     pub current: Option<usize>,
+    /// The Stage is being recorded.
+    pub recording: Option<Recording>,
 }
 
 impl Default for TimelineReport {
@@ -141,6 +160,7 @@ impl Default for TimelineReport {
             problems: Vec::new(),
             cues: Vec::new(),
             current: None,
+            recording: None,
         }
     }
 }
@@ -216,6 +236,8 @@ pub struct Show {
     /// The network shape the player was bound at.
     bound: (usize, u64),
     stage: StageRun,
+    /// The take of the Stage under way ([`TransportCommand::RecordStage`]).
+    recorder: Recorder,
     control: ControlRun,
     pictures: Pictures,
     clip_pictures: ClipPictures,
@@ -263,6 +285,7 @@ impl Show {
             player: None,
             bound: (0, 0),
             stage: StageRun::default(),
+            recorder: Recorder::default(),
             control: ControlRun::default(),
             pictures: Pictures::default(),
             clip_pictures: ClipPictures::default(),
@@ -317,6 +340,8 @@ impl Show {
                 // nodes must not play on the new ones.
                 self.stage.forget_network();
                 self.clip_pictures.forget_network();
+                // A take of the old network's layers is no use here.
+                self.recorder.finish();
             }
             Command::Operators(operators) => {
                 let (registry, library) = *operators;
@@ -331,6 +356,7 @@ impl Show {
             Command::Timeline { doc, fresh } => {
                 if fresh && let Some(mut old) = self.player.take() {
                     old.stop(&mut self.engine);
+                    self.recorder.finish();
                 }
                 match &mut self.player {
                     Some(p) => p.rebind(*doc, &mut self.engine),
@@ -344,6 +370,12 @@ impl Show {
                 self.bound = shape(self.engine.network());
             }
             Command::Transport(command) => {
+                if matches!(
+                    command,
+                    TransportCommand::Stop | TransportCommand::RecordStage(false)
+                ) {
+                    self.end_take();
+                }
                 let Some(p) = &mut self.player else { return };
                 match command {
                     TransportCommand::Stop => p.stop(&mut self.engine),
@@ -351,6 +383,11 @@ impl Show {
                     TransportCommand::Go => p.go(),
                     TransportCommand::Seek(t) => p.transport.seek(t, false),
                     TransportCommand::Looping(on) => p.transport.looping = on,
+                    TransportCommand::RecordStage(true) => {
+                        self.recorder.arm();
+                        p.transport.play();
+                    }
+                    TransportCommand::RecordStage(false) => {}
                 }
             }
             Command::Stage(command) => self.stage.send(command),
@@ -364,6 +401,24 @@ impl Show {
             Command::ClipPictures(wanted) => self.clip_pictures.want(wanted),
             Command::Outputs(hub) => self.presenter.set_hub(hub),
             Command::FrameLog(log) => self.log = log,
+        }
+    }
+
+    /// Ends the take under way, if any, and hands it to the editor. The
+    /// timeline is as long again as its document says, or as the take.
+    fn end_take(&mut self) {
+        if !self.recorder.armed() {
+            return;
+        }
+        let take = self.recorder.finish();
+        if let Some(p) = &mut self.player {
+            p.transport.length = p.timeline().doc().length.max(take.end().ceil());
+        }
+        if !take.is_empty() {
+            self.events.push(Event::Take {
+                commands: self.commands,
+                take,
+            });
         }
     }
 
@@ -400,6 +455,10 @@ impl Show {
                 let doc = p.timeline().doc().clone();
                 p.rebind(doc, &mut self.engine);
             }
+            // A take does not end where the timeline does: it grows.
+            if self.recorder.armed() && p.transport.time() + 1.0 >= p.transport.length {
+                p.transport.length = p.transport.time() + 60.0;
+            }
             p.tick(&mut self.engine, time);
             let commands = self.commands;
             self.events
@@ -413,6 +472,23 @@ impl Show {
         }
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
+        // A take reads what the layers play now, launches of this frame
+        // included; a layer whose Target follows a channel is not launched.
+        if self.recorder.armed()
+            && let Some(p) = &self.player
+        {
+            let engine = &self.engine;
+            let layers = self
+                .stage
+                .deck()
+                .into_iter()
+                .flat_map(|d| &d.layers)
+                .filter(|l| !l.target_driven)
+                .map(|l| l.node);
+            self.recorder.frame(p.motion(), layers, |layer| {
+                engine.param_number(layer, "target", true)
+            });
+        }
         // A clip that has not played cooks once in a while for its still.
         self.extra.extend(
             self.clip_pictures
@@ -444,6 +520,10 @@ impl Show {
         if let Some(p) = &self.player {
             report.timeline.fill(p);
         }
+        report.timeline.recording = self.recorder.armed().then(|| Recording {
+            span: self.recorder.span(),
+            launches: self.recorder.changed(),
+        });
         self.stage.report(&mut report.stage);
         self.control.report(&mut report.control);
         self.pictures.frame(

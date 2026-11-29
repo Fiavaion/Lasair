@@ -12,6 +12,11 @@
 //! typing in one field carries a [`Gesture`], so it is one step. Undo,
 //! redo and Merge replace the project's timeline, and the panel then takes
 //! it back in.
+//!
+//! Record Stage (PRD A98): the show keeps what the Stage's layers play
+//! while the playhead moves, and the take comes back here when it ends, to
+//! be written into the document as step keys on the layers' `target`: one
+//! undo step.
 
 use crate::session::Session;
 use egui::{Align2, FontId, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
@@ -119,6 +124,15 @@ impl TimelinePanel {
             self.selected = None;
             engine.set_timeline(self.doc.clone(), false);
             sent = true;
+        }
+        for take in engine.take_stage_takes() {
+            let before = self.doc.clone();
+            lsr_timeline::record::write(&take, "target", &mut self.doc);
+            if self.doc != before {
+                // Keys came and went: a selection would name another.
+                self.selected = None;
+                self.edited("Record Stage", None);
+            }
         }
         if let Some((label, gesture)) = self.change.take() {
             let before = project.replace(self.doc.clone());
@@ -232,6 +246,7 @@ impl TimelinePanel {
             {
                 self.send.push(TransportCommand::Go);
             }
+            record_button(ui, engine);
             let t = transport.time();
             let tc = Timecode::from_frame_count((t * fps).round() as i64, fps as f32);
             ui.monospace(format!(
@@ -560,6 +575,14 @@ impl TimelinePanel {
                 ruler.top()..=ruler.top() + 4.0,
             );
             painter.rect_filled(r, 0.0, crate::theme::Theme::of(ui).views.meter);
+        }
+        // The stretch a take has recorded so far.
+        if let Some((a, b)) = engine.timeline_report().recording.and_then(|r| r.span) {
+            let r = Rect::from_x_y_ranges(
+                x_of(a).max(left)..=x_of(b).max(left),
+                ruler.bottom() - 4.0..=ruler.bottom(),
+            );
+            painter.rect_filled(r, 0.0, crate::theme::Theme::of(ui).error_text);
         }
         let ruler_r = ui.interact(
             ruler,
@@ -1161,6 +1184,36 @@ impl TimelinePanel {
 
 /// The value a new key takes: what the parameter shows now (a live value
 /// if one is set, else the stored one).
+/// The Record Stage toggle, with the take's count while one runs. In the
+/// Timeline tab's transport and in the Stage tab.
+pub fn record_button(ui: &mut Ui, engine: &mut Session) {
+    let recording = engine.timeline_report().recording;
+    let mut on = recording.is_some();
+    if crate::icons::toggle(
+        ui,
+        crate::icons::Icon::Record,
+        &mut on,
+        "Record Stage",
+        "Record Stage: starts the timeline and keeps what each layer plays as keys on its \
+         Target, from the playhead on. Click again, or Stop, to end the take (one undo \
+         step). Keys already in the stretch are replaced",
+    )
+    .changed()
+    {
+        engine.transport(TransportCommand::RecordStage(on));
+    }
+    if let Some(r) = recording {
+        let launches = match r.launches {
+            1 => "1 launch".to_owned(),
+            n => format!("{n} launches"),
+        };
+        ui.colored_label(
+            crate::theme::Theme::of(ui).error_text,
+            format!("recording · {launches}"),
+        );
+    }
+}
+
 fn current_value(engine: &Session, node: NodeId, param: &str, comp: Option<usize>) -> f64 {
     let v = engine
         .live_value(node, param)
@@ -1203,6 +1256,113 @@ mod tests {
         assert_eq!(clock(75.0), "1:15");
         assert_eq!(clock(2.5), "0:02.5");
         assert_eq!(snap(1.0 / 60.0 + 0.003, 60.0), 1.0 / 60.0);
+    }
+
+    /// PRD A98: a set played on the Stage while Record Stage is on becomes
+    /// step keys on the layer's Target, as one undo step, and the timeline
+    /// then plays the same clips in the same frames with nobody launching.
+    /// The take runs on past the timeline's end, and a layer whose Target
+    /// follows a channel is left alone.
+    #[test]
+    fn a_recorded_set_plays_back_as_it_was_played() {
+        use crate::stage::tests::{deck, node, press, wire};
+        use crate::stage_run::StageCommand;
+        use lsr_core::graph::{Edit, Param};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        // One layer playing clip 0; clip 1 is a two-beat one-shot, and
+        // without a clock a beat is half a second.
+        let (mixer, layer) = deck(&mut e);
+        let beat = node(&mut e, "sig.beat", "beat1", &[]);
+        let driven = node(&mut e, "img.layer", "driven", &[]);
+        let bound = Edit::SetParam {
+            node: driven,
+            param: "target".into(),
+            value: Some(Param::bound(serde_json::json!(0), beat, "beat")),
+        };
+        e.edit("bind", [bound]).unwrap();
+        wire(&mut e, driven, mixer, "layer1");
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.timeline = Some(TimelineDoc {
+            length: 2.0,
+            ..TimelineDoc::default()
+        });
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        // One app frame, 64 to the second (so that times add up exactly):
+        // the tab's part, then the show's. Gives the playhead and what
+        // the layer plays.
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     f: u32| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], f64::from(f) / 64.0).unwrap();
+            let plays = e.engine().param_number(layer, "target", true).unwrap();
+            (e.timeline_report().transport.time(), plays)
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0);
+        assert_eq!(e.timeline_report().recording, None);
+
+        // The set: clip 3 at 0.5 s, the one-shot at 1 s (back to 3 at
+        // 2 s), stop at 2.5 s; the take ends at 3 s.
+        e.transport(TransportCommand::RecordStage(true));
+        let mut performed = Vec::new();
+        for f in 0..=192 {
+            match f {
+                32 => press(&mut e, layer, 3),
+                64 => press(&mut e, layer, 1),
+                160 => e.stage(StageCommand::Stop { layer }),
+                _ => {}
+            }
+            performed.push(frame(&mut panel, &mut e, &mut state, &mut h, 64 + f));
+        }
+        let recording = e.timeline_report().recording.expect("a take runs");
+        assert_eq!(recording.span, Some((0.0, 3.0)), "past the timeline's end");
+        assert_eq!(recording.launches, 4);
+        assert_eq!(state.meta.timeline.as_ref().unwrap().tracks.len(), 0);
+        e.transport(TransportCommand::RecordStage(false));
+        // The take ends in the show's frame; the tab writes it at its next.
+        frame(&mut panel, &mut e, &mut state, &mut h, 257);
+        frame(&mut panel, &mut e, &mut state, &mut h, 258);
+        assert_eq!(e.timeline_report().recording, None);
+        let doc = state.meta.timeline.clone().expect("the take was written");
+        let keys: Vec<(f64, f64)> = doc
+            .track(layer, "target", None)
+            .expect("the layer's track")
+            .keys
+            .iter()
+            .map(|k| (k.t, k.v))
+            .collect();
+        assert_eq!(
+            keys,
+            [(0.0, 0.0), (0.5, 3.0), (1.0, 1.0), (2.0, 3.0), (2.5, -1.0)]
+        );
+        assert_eq!(doc.tracks.len(), 1, "the driven layer is not recorded");
+        assert_eq!(doc.length, 3.0, "the timeline grew to hold the take");
+        assert_eq!(h.labels(Some(&e)).0, Some("Record Stage"));
+        assert!(state.dirty(&e));
+
+        // Stop gives the layer back; then the timeline plays the set.
+        e.transport(TransportCommand::Stop);
+        frame(&mut panel, &mut e, &mut state, &mut h, 259);
+        e.transport(TransportCommand::Toggle);
+        for (f, was) in performed.iter().enumerate() {
+            let now = frame(&mut panel, &mut e, &mut state, &mut h, 320 + f as u32);
+            assert_eq!(now, *was, "frame {f} of the playback");
+        }
+
+        // One undo step, there and back.
+        assert!(h.undo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h, 600);
+        assert!(panel.doc.tracks.is_empty());
+        assert_eq!(panel.doc.length, 2.0);
+        assert!(h.redo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h, 601);
+        assert_eq!(Some(&panel.doc), Some(&doc));
     }
 
     /// A cue that sets a parameter is one undo step in the document, and

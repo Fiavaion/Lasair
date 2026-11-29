@@ -13,6 +13,8 @@ pub enum Icon {
     /// Fire the next cue: a triangle against a bar.
     Next,
     Loop,
+    /// Record: a disc.
+    Record,
 }
 
 /// The button size, in points (text-button height, a little wider).
@@ -96,6 +98,7 @@ fn shapes(icon: Icon, r: Rect, c: Color32) -> Vec<Shape> {
             ]
         }
         Icon::Stop => vec![Shape::rect_filled(r.shrink(0.5), 1.0, c)],
+        Icon::Record => vec![Shape::circle_filled(r.center(), 4.5, c)],
         Icon::Next => vec![
             fill(vec![
                 r.left_top(),

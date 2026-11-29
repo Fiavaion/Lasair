@@ -23,6 +23,7 @@
 //! is still a parameter value on the layer, deterministic offline.
 
 pub mod ai;
+pub mod handover;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -304,6 +305,9 @@ pub struct Layer {
     pub target_driven: bool,
     /// The SIG node wired into `clock`, if any.
     pub clock: Option<NodeId>,
+    /// A clip launched over another takes over its place in time
+    /// ([`handover`]).
+    pub legato: bool,
     /// Clips by slot, in slot order.
     pub clips: Vec<Clip>,
     /// Problems reading the layer's `slots` parameter.
@@ -697,6 +701,9 @@ fn read_layer(
         stored: target,
         target_driven: driven,
         clock: source(net, id, "clock"),
+        legato: param(net, reg, id, "legato")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         clips,
         warnings,
     }

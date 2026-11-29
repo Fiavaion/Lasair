@@ -45,6 +45,7 @@ All platforms.
 
 - [Beat clock](../../../examples/beat-clock.lasair/) — `clock`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `clock`
+- [Movie deck](../../../examples/movie-deck.lasair/) — `clock`
 - [Soak show](../../../examples/soak-show.lasair/) — `clock`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `clock`
 - [Test set](../../../examples/test-set.lasair/) — `clock`

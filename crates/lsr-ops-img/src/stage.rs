@@ -51,7 +51,7 @@ pub fn layer_schema() -> OperatorSchema {
     let mut s = img(
         "layer",
         "Layer",
-        "A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation) pauses while hidden.",
+        "A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation) pauses while hidden; a Movie In clip restarts, continues or runs on by its On Launch setting.",
         &inputs,
         vec![
             ParamSchema::int("target", "Target", -1, Some(-1), Some(SLOTS as i64 - 1))
@@ -70,6 +70,8 @@ pub fn layer_schema() -> OperatorSchema {
                 .help("How the incoming clip combines with the outgoing one half-way through a fade (`over` is a plain crossfade for opaque clips). Blending onto the layers below is set on the Mixer."),
             ParamSchema::toggle("bypass", "Bypass", false)
                 .help("Outputs nothing (transparent) while on; launches still queue and switch."),
+            ParamSchema::toggle("legato", "Legato", false)
+                .help("A clip launched over a playing clip takes over its place in time: its Movie In nodes play as if they had been launched with the clip before (those that restart On Launch). After a stop the next clip starts afresh. The Stage's doing, like launch modes: not in `lasair render`."),
             ParamSchema::string("slots", "Slots", "")
                 .multiline()
                 .help("Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, or with 0, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node."),

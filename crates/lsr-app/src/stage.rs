@@ -576,14 +576,35 @@ impl StagePanel {
                         } else {
                             ui.strong(&layer.name);
                         }
-                        if ui
-                            .add_enabled(!editing, egui::Button::new("Stop").small())
-                            .on_hover_text("Stops this layer")
-                            .on_disabled_hover_text("Turn Edit clips off to launch and stop")
-                            .clicked()
-                        {
-                            launches.push(StageCommand::Stop { layer: layer.node });
-                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!editing, egui::Button::new("Stop").small())
+                                .on_hover_text("Stops this layer")
+                                .on_disabled_hover_text("Turn Edit clips off to launch and stop")
+                                .clicked()
+                            {
+                                launches.push(StageCommand::Stop { layer: layer.node });
+                            }
+                            let mut legato = layer.legato;
+                            if ui
+                                .checkbox(&mut legato, "Legato")
+                                .on_hover_text(
+                                    "A clip launched over a playing clip takes over its place \
+                                     in time: its movies play as if launched with the clip \
+                                     before (movies that restart On Launch)",
+                                )
+                                .changed()
+                            {
+                                edits = Some((
+                                    if legato { "Legato on" } else { "Legato off" },
+                                    vec![Edit::SetParam {
+                                        node: layer.node,
+                                        param: "legato".into(),
+                                        value: Some(Param::constant(json!(legato))),
+                                    }],
+                                ));
+                            }
+                        });
                         for w in &layer.warnings {
                             ui.colored_label(ui.visuals().warn_fg_color, w);
                         }
@@ -2076,6 +2097,166 @@ pub(crate) mod tests {
             Some(Some(2)),
             "the group cooks with the deck"
         );
+    }
+
+    /// PRD A97: the show tells a pressed clip's movie to wait, then the
+    /// time at which its layer switched to it; with Legato on the layer,
+    /// the time the clip before was launched, and already at the press.
+    /// Steady frames of the running Stage still allocate nothing.
+    #[test]
+    fn a_launched_clips_movie_is_told_when() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[]);
+        let a = node(&mut e, "img.movie_in", "a", &[]);
+        let b = node(&mut e, "img.movie_in", "b", &[]);
+        wire(&mut e, a, layer, "clip0");
+        wire(&mut e, b, layer, "clip1");
+        wire(&mut e, layer, mixer, "layer0");
+        let launched = |e: &Session, movie| e.live_values().get(movie, "launched").cloned();
+        let at = |f: u32| f64::from(f) / 60.0;
+
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, at(0));
+        step(&mut panel, &mut e, at(1));
+        assert_eq!(launched(&e, a), None, "nothing was launched");
+        press(&mut e, layer, 0);
+        step(&mut panel, &mut e, at(2));
+        assert_eq!(launched(&e, a), Some(json!(lsr_stage::handover::WAIT)));
+        step(&mut panel, &mut e, at(3));
+        assert_eq!(
+            launched(&e, a),
+            Some(json!(at(2))),
+            "the frame it switched in"
+        );
+        assert_eq!(launched(&e, b), None);
+
+        e.edit(
+            "legato",
+            [Edit::SetParam {
+                node: layer,
+                param: "legato".into(),
+                value: Some(Param::constant(json!(true))),
+            }],
+        )
+        .unwrap();
+        for f in 4..60 {
+            step(&mut panel, &mut e, at(f));
+        }
+        press(&mut e, layer, 1);
+        step(&mut panel, &mut e, at(60));
+        assert_eq!(launched(&e, b), Some(json!(at(2))), "legato: at the press");
+        step(&mut panel, &mut e, at(61));
+        assert_eq!(launched(&e, b), Some(json!(at(2))));
+        assert_eq!(launched(&e, a), Some(json!(at(2))), "left as it was");
+
+        let mut run = StageRun::default();
+        let mut frames = |e: &mut Session, frames: std::ops::Range<u32>| {
+            for f in frames {
+                assert_eq!(run.frame(e.engine_mut(), at(f)), Some(mixer));
+            }
+        };
+        frames(&mut e, 62..92);
+        let n = count(|| frames(&mut e, 92..212));
+        assert_eq!(n, 0, "allocations in 120 frames with movie clips");
+    }
+
+    /// PRD A97, with a real movie: a clip launched on a beat starts at Cue
+    /// on that beat, though the layer reads it (it prerolls) from the
+    /// press on.
+    #[test]
+    fn a_quantised_movie_clip_starts_on_its_beat() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lsr-io/tests/data");
+        let file = data.join("hap1.mov").to_string_lossy().into_owned();
+        let clock = node(&mut e, "sig.beat", "clock", &[]);
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(
+            &mut e,
+            "img.layer",
+            "layer",
+            &[("target", json!(0)), ("quantise", json!("beat"))],
+        );
+        let still = node(&mut e, "img.constant", "still", &[]);
+        let movie = node(&mut e, "img.movie_in", "movie", &[("file", json!(file))]);
+        wire(&mut e, clock, layer, "clock");
+        wire(&mut e, still, layer, "clip0");
+        wire(&mut e, movie, layer, "clip1");
+        wire(&mut e, layer, mixer, "layer0");
+        let at = |f: u32| f64::from(f) / 60.0;
+        let playing = |e: &Session| {
+            e.status(layer)
+                .and_then(LayerStatus::parse)
+                .and_then(|s| s.playing)
+        };
+
+        // The movie's picture once decoding has caught up with frame `f`.
+        let settled = |panel: &mut StagePanel, e: &mut Session, f: u32| {
+            let start = std::time::Instant::now();
+            let (mut last, mut same) = (Vec::new(), 0);
+            loop {
+                step(panel, e, at(f));
+                let engine = e.engine();
+                let px = lsr_interop::readback::read_rgba8(
+                    engine.device(),
+                    engine.queue(),
+                    engine.result(movie).expect("the movie cooks"),
+                )
+                .unwrap();
+                same = if px == last { same + 1 } else { 0 };
+                if same >= 4 && px.iter().any(|v| *v != 0) {
+                    return px;
+                }
+                last = px;
+                assert!(start.elapsed().as_secs() < 10, "no picture at frame {f}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let worst = |a: &[u8], b: &[u8]| {
+            assert_eq!(a.len(), b.len());
+            a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+        };
+
+        let mut panel = StagePanel::default();
+        for f in 0..78 {
+            step(&mut panel, &mut e, at(f));
+        }
+        // Pressed at 1.3 s; at 120 BPM the next beat is at 1.5 s.
+        press(&mut e, layer, 1);
+        for f in 78..80 {
+            step(&mut panel, &mut e, at(f));
+        }
+        let first = settled(&mut panel, &mut e, 80);
+        for f in 81..89 {
+            step(&mut panel, &mut e, at(f));
+        }
+        // Just before the beat. A movie that had started at the press
+        // would be 0.18 s in by now, on its second frame.
+        let waiting = settled(&mut panel, &mut e, 89);
+        assert_eq!(playing(&e), Some(0), "still queued");
+        assert!(worst(&waiting, &first) <= 2, "it waits at Cue");
+        let mut switched = None;
+        for f in 90..96 {
+            step(&mut panel, &mut e, at(f));
+            if playing(&e) == Some(1) {
+                switched = Some(f);
+                break;
+            }
+        }
+        let switched = switched.expect("the clip was launched on the beat");
+        // 0.3 s after its launch the movie shows frame 2 (0.25 to 0.375 s
+        // at 8 frames a second).
+        for f in switched + 1..switched + 18 {
+            step(&mut panel, &mut e, at(f));
+        }
+        let later = settled(&mut panel, &mut e, switched + 18);
+        let want = std::fs::read(data.join("hap1.f2.rgba")).unwrap();
+        assert!(worst(&later, &want) <= 2, "it counts from the launch");
+        assert!(worst(&later, &first) > 20, "and the frames differ");
     }
 
     /// Another project opened in the same session: its nodes have the old

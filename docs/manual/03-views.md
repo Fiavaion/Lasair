@@ -136,6 +136,41 @@ Clips that are not showing do not cook, so a clip with memory (a feedback loop, 
 pauses while hidden, but for the few cooks for its picture while the Stage tab is on screen
 (see Clip pictures above).
 
+### Movie clips and legato
+
+A movie clip is a [Movie In](../operators/img/movie_in.md) node wired into a layer's slot,
+directly or through effects. Its **On Launch** setting says what it does when its clip is
+launched:
+
+- `restart` (the default): the movie starts at its Cue. With Quantise it starts on the beat
+  or bar the layer switches on; while the clip is queued the movie waits at Cue.
+- `continue`: the movie goes on from where it was when it was last shown.
+- `run_on`: the movie plays as if it had never been hidden.
+
+**Legato** is a setting of the layer: a checkbox in the layer's row of the Stage tab, and the
+Layer node's Legato parameter. With it on, a clip launched over a playing clip takes over its
+place in time: a movie that restarts On Launch plays as if it had been launched together with
+the clip before it. Several movies of the same length, or one movie with different effects,
+then follow on from each other without a jump. The place in time counts from the first launch
+of an unbroken run of clips on that layer, so it holds through a clip that is no movie. After a
+stop the next clip starts afresh. [`examples/movie-deck.lasair`](../../examples/movie-deck.lasair/)
+has a layer of each kind.
+
+On Launch also works outside the Stage: a movie behind a Switch, or one you view again after
+a while, restarts, continues or runs on in the same way, once nothing has read it for more
+than a tenth of a second.
+
+What to know:
+
+- Legato moves movies only. A generator or a simulation keeps the show's time.
+- A movie wired into two clips follows the clip launched last.
+- Pressing the clip that already plays does not restart it.
+- On a layer whose Target follows a channel or an expression every clip is read all the
+  time, so its movies do not notice being hidden; a movie that restarts does so one frame
+  after its clip appears.
+- These are the app's doing, like launch modes. In an offline render a movie's position
+  follows the render's time ([chapter 13](13-command-line.md)).
+
 Autopilot, one-shot returns and flash releases are app behaviour. They do not run in an offline
 render ([chapter 13](13-command-line.md)).
 

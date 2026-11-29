@@ -5,6 +5,9 @@
 //! as-is; HAP Q's YCoCg becomes RGB in the shader. Without BC support, the
 //! CPU decodes BC1/BC3/BC4 to RGBA (rule 6); HAP R (BC7) then reports an
 //! error.
+//!
+//! Where the movie is in time is [`Transport`]'s business: it knows when
+//! the movie was hidden and what the Stage said about its launch (PRD A97).
 
 use lsr_core::registry::{OpFamily, OperatorSchema, ParamSchema, SocketSchema, WireType};
 use lsr_gpu::engine::{CookCtx, GpuOp};
@@ -35,6 +38,10 @@ pub fn schema() -> OperatorSchema {
                 .help("Position in seconds while stopped; playback starts from here."),
             ParamSchema::menu("size", "Size", &["native", "project"], "native")
                 .help("`native` outputs at the file's resolution; `project` at the project resolution."),
+            ParamSchema::menu("on_launch", "On Launch", ON_LAUNCH, "restart")
+                .help("What playback does when the movie is shown again after a time in which nothing read it (its clip is launched on a Stage layer, a Switch turns to it, it is viewed again): `restart` starts at Cue, `continue` goes on where it stopped, `run_on` plays as if it had never been hidden. Not in `lasair render`, where the position follows the render's time."),
+            ParamSchema::float("launched", "Launched At", -1.0, None, None)
+                .help("The Stage's, while the movie is a clip on a layer; leave it at −1. The show's time in seconds at which the clip was launched: a movie that restarts On Launch plays from Cue as of that time (with Legato on the layer, the time of the clip it took over from). A time still to come makes the movie wait: the clip is queued for its beat or bar."),
         ],
         inputs: vec![],
         outputs: vec![SocketSchema {
@@ -68,6 +75,90 @@ const BODY: &str = r#"
     return c;
 "#;
 
+pub(crate) const ON_LAUNCH: &[&str] = &["restart", "continue", "run_on"];
+
+/// The shortest time without a cook that counts as having been hidden: a
+/// few frames missed are not a launch.
+const HIDDEN: f64 = 0.1;
+
+/// One cook, as the [`Transport`] sees it.
+#[derive(Debug, Clone, Copy)]
+struct Step {
+    time: f64,
+    frame: u64,
+    offline: bool,
+    play: bool,
+    cue: f64,
+    speed: f64,
+    /// Index into [`ON_LAUNCH`].
+    on_launch: usize,
+    /// `launched`, when the Stage set it.
+    launched: Option<f64>,
+    duration: f64,
+    looped: bool,
+}
+
+/// Where the movie is in time. Pure, so it is tested without a file.
+#[derive(Debug, Default)]
+struct Transport {
+    playhead: f64,
+    /// Play was on at the last cook.
+    playing: bool,
+    /// Time and frame of the last cook.
+    last: Option<(f64, u64)>,
+    /// The Stage's launch acted on last.
+    launched: Option<f64>,
+}
+
+impl Transport {
+    /// Advances to this cook and returns the position to show.
+    fn step(&mut self, s: &Step) -> f64 {
+        let (dt, hidden) = match self.last {
+            Some((t, f)) => {
+                let dt = (s.time - t).max(0.0);
+                (dt, s.frame > f + 1 && dt > HIDDEN)
+            }
+            None => (0.0, false),
+        };
+        self.last = Some((s.time, s.frame));
+        // Queued on a Stage layer: the launch is still to come.
+        let waiting = s.launched.is_some_and(|l| s.time < l);
+        // A launch not acted on yet. The Stage tells it a frame late, and
+        // with legato it lies further back.
+        let launch = s.launched.filter(|l| !waiting && self.launched != Some(*l));
+        self.launched = if waiting { None } else { s.launched };
+        let start = !self.playing;
+        self.playing = s.play;
+        let run = dt * s.speed;
+        self.playhead = if s.offline {
+            // A function of time alone (FR-H1): Cue plus the time since
+            // the start of the render's timeline, times Speed.
+            if s.play {
+                s.cue + s.time * s.speed
+            } else {
+                s.cue
+            }
+        } else if !s.play {
+            s.cue
+        } else {
+            match (s.on_launch, launch) {
+                (0, Some(l)) => s.cue + (s.time - l) * s.speed,
+                (0, None) if waiting || hidden || start => s.cue,
+                (2, _) if !start => self.playhead + run,
+                (1, _) if !start && (waiting || hidden) => self.playhead,
+                _ if start => s.cue,
+                _ => self.playhead + run,
+            }
+        };
+        self.playhead = if s.looped {
+            self.playhead.rem_euclid(s.duration)
+        } else {
+            self.playhead.clamp(0.0, s.duration - 1e-6)
+        };
+        self.playhead
+    }
+}
+
 /// The texture holding the current frame.
 #[derive(Debug)]
 struct Upload {
@@ -84,9 +175,7 @@ pub struct MovieIn {
     bc: bool,
     path: String,
     player: Option<MoviePlayer>,
-    playing: bool,
-    playhead: f64,
-    last_time: Option<f64>,
+    transport: Transport,
     shown: Option<usize>,
     upload: Option<Upload>,
     rgba: Vec<u8>,
@@ -100,9 +189,7 @@ pub fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> Box<dyn Gpu
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         path: String::new(),
         player: None,
-        playing: false,
-        playhead: 0.0,
-        last_time: None,
+        transport: Transport::default(),
         shown: None,
         upload: None,
         rgba: Vec::new(),
@@ -245,10 +332,8 @@ impl GpuOp for MovieIn {
             self.player = (!path.is_empty()).then(|| MoviePlayer::open(p.resolve(path)));
             self.shown = None;
             self.upload = None;
-            self.playing = false;
+            self.transport.playing = false;
         }
-        let dt = self.last_time.map_or(0.0, |t| (ctx.time - t).max(0.0));
-        self.last_time = Some(ctx.time);
         let offline = p.mode().is_offline();
         let Some(player) = &self.player else {
             clear(ctx.encoder, ctx.output);
@@ -269,30 +354,20 @@ impl GpuOp for MovieIn {
             return Ok(());
         };
 
-        // Playhead: Cue while stopped; advances from Cue when playing.
-        // Offline it is a function of time alone (FR-H1): Cue plus the
-        // time since the start of the render's timeline, times Speed.
-        let cue = f64::from(p.f32("cue"));
-        let play = p.bool("play");
-        if offline {
-            self.playhead = if play {
-                cue + ctx.time * f64::from(p.f32("speed"))
-            } else {
-                cue
-            };
-        } else if !play || !self.playing {
-            self.playhead = cue;
-        } else {
-            self.playhead += dt * f64::from(p.f32("speed"));
-        }
-        self.playing = play;
-        let duration = info.duration.max(1e-6);
-        if p.bool("loop") {
-            self.playhead = self.playhead.rem_euclid(duration);
-        } else {
-            self.playhead = self.playhead.clamp(0.0, duration - 1e-6);
-        }
-        let index = info.frame_at(self.playhead);
+        let on_launch = p.str("on_launch");
+        let playhead = self.transport.step(&Step {
+            time: ctx.time,
+            frame: ctx.frame,
+            offline,
+            play: p.bool("play"),
+            cue: f64::from(p.f32("cue")),
+            speed: f64::from(p.f32("speed")),
+            on_launch: ON_LAUNCH.iter().position(|o| *o == on_launch).unwrap_or(0),
+            launched: p.number("launched").filter(|l| *l >= 0.0),
+            duration: info.duration.max(1e-6),
+            looped: p.bool("loop"),
+        });
+        let index = info.frame_at(playhead);
         let (w, h) = (info.width, info.height);
         player.request(index);
         if self.shown != Some(index) {
@@ -328,5 +403,135 @@ impl GpuOp for MovieIn {
             ctx.output,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cook at `time` on frame `frame` of a playing 10-second loop.
+    fn at(time: f64, frame: u64, on_launch: usize) -> Step {
+        Step {
+            time,
+            frame,
+            offline: false,
+            play: true,
+            cue: 1.0,
+            speed: 1.0,
+            on_launch,
+            launched: None,
+            duration: 10.0,
+            looped: true,
+        }
+    }
+
+    /// A transport that has played two seconds from Cue, frame after frame.
+    fn played(on_launch: usize) -> Transport {
+        let mut t = Transport::default();
+        assert_eq!(t.step(&at(0.0, 0, on_launch)), 1.0, "starts at Cue");
+        assert_eq!(
+            t.step(&at(2.0, 1, on_launch)),
+            3.0,
+            "a slow frame is no gap"
+        );
+        t
+    }
+
+    #[test]
+    fn a_hidden_movie_restarts_continues_or_runs_on() {
+        // Not cooked from frame 1 to frame 300, five seconds later.
+        assert_eq!(played(0).step(&at(7.0, 300, 0)), 1.0, "restart");
+        assert_eq!(played(1).step(&at(7.0, 300, 1)), 3.0, "continue");
+        assert_eq!(played(2).step(&at(7.0, 300, 2)), 8.0, "run on");
+        // It plays on from there.
+        let mut t = played(0);
+        t.step(&at(7.0, 300, 0));
+        assert_eq!(t.step(&at(7.5, 301, 0)), 1.5);
+        // A few frames missed are not a launch.
+        assert_eq!(played(0).step(&at(2.05, 4, 0)), 3.05);
+    }
+
+    #[test]
+    fn a_queued_movie_waits_and_starts_at_its_launch() {
+        let wait = |time, frame, on_launch| Step {
+            launched: Some(1e18),
+            ..at(time, frame, on_launch)
+        };
+        // Pressed at 7 s, launched by the layer at 8 s; the Stage tells
+        // the launch a frame later.
+        let mut t = played(0);
+        assert_eq!(t.step(&wait(7.0, 300, 0)), 1.0, "prerolls at Cue");
+        assert_eq!(t.step(&wait(8.0, 360, 0)), 1.0, "shown at Cue");
+        let told = Step {
+            launched: Some(8.0),
+            ..at(8.02, 361, 0)
+        };
+        assert!(
+            (t.step(&told) - 1.02).abs() < 1e-9,
+            "counts from the launch"
+        );
+        let next = Step {
+            launched: Some(8.0),
+            ..at(8.04, 362, 0)
+        };
+        assert!((t.step(&next) - 1.04).abs() < 1e-9, "the launch acts once");
+
+        // A movie that continues stays where it stopped while it waits.
+        let mut t = played(1);
+        assert_eq!(t.step(&wait(7.0, 300, 1)), 3.0);
+        assert_eq!(t.step(&wait(8.0, 360, 1)), 3.0);
+        let told = Step {
+            launched: Some(8.0),
+            ..at(8.02, 361, 1)
+        };
+        assert!((t.step(&told) - 3.02).abs() < 1e-9);
+
+        // One that runs on does not listen to the Stage.
+        let mut t = played(2);
+        assert_eq!(t.step(&wait(7.0, 300, 2)), 8.0);
+    }
+
+    #[test]
+    fn a_legato_launch_counts_from_the_clip_before() {
+        // Never cooked before; the clip it replaces was launched at 4 s.
+        let mut t = Transport::default();
+        let legato = |time, frame| Step {
+            launched: Some(4.0),
+            ..at(time, frame, 0)
+        };
+        assert_eq!(t.step(&legato(7.0, 300)), 4.0, "Cue plus three seconds");
+        assert_eq!(t.step(&legato(7.5, 301)), 4.5);
+        // Launched again with the same origin after a wait: it acts again.
+        let wait = Step {
+            launched: Some(1e18),
+            ..at(20.0, 900, 0)
+        };
+        assert_eq!(t.step(&wait), 1.0);
+        assert_eq!(t.step(&legato(21.0, 901)), 8.0, "1 + 17 s, in a 10 s loop");
+    }
+
+    #[test]
+    fn play_off_holds_cue_and_offline_follows_time() {
+        let mut t = played(0);
+        let stopped = Step {
+            play: false,
+            ..at(2.5, 2, 0)
+        };
+        assert_eq!(t.step(&stopped), 1.0);
+        assert_eq!(t.step(&at(3.0, 3, 0)), 1.0, "playback starts from Cue");
+        assert_eq!(t.step(&at(3.5, 4, 0)), 1.5);
+        let offline = Step {
+            offline: true,
+            launched: Some(1e18),
+            ..at(4.0, 900, 0)
+        };
+        assert_eq!(Transport::default().step(&offline), 5.0);
+        // A movie that does not loop stops on its last frame.
+        let end = Step {
+            looped: false,
+            ..at(60.0, 2, 2)
+        };
+        assert!(played(2).step(&end) > 9.99);
     }
 }

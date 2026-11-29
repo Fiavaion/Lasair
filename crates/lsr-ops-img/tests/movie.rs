@@ -170,6 +170,37 @@ fn playback_advances_and_loops() {
     }
 }
 
+/// A movie that nothing read for a while was hidden: it restarts at Cue,
+/// or with On Launch `continue` goes on where it stopped (PRD A97).
+#[test]
+fn a_movie_hidden_for_a_while_restarts_or_continues() {
+    for (on_launch, back_at_the_start) in [("restart", true), ("continue", false)] {
+        let Some(mut e) = engine(false) else {
+            require_gpu();
+            return;
+        };
+        let node = movie(&mut e, "hap1.mov", &[("on_launch", json!(on_launch))]);
+        let other = e.alloc_id();
+        e.edit(
+            "add",
+            vec![Edit::AddNode {
+                node: Node::new(other, "img.constant", "other"),
+            }],
+        )
+        .unwrap();
+        let first = frame(&mut e, node, 0.0);
+        let stopped = frame(&mut e, node, 0.25);
+        assert!(worst(&first, &stopped) > 20, "{on_launch}: it played");
+        // Something else is viewed for a second and a quarter.
+        for i in 1..=5 {
+            e.cook(&[other], 0.25 + 0.25 * f64::from(i)).unwrap();
+        }
+        let again = frame(&mut e, node, 1.5);
+        let want = if back_at_the_start { &first } else { &stopped };
+        assert!(worst(&again, want) <= 2, "{on_launch}");
+    }
+}
+
 fn set_file(e: &mut Engine, node: NodeId, file: &str) {
     let path = data(file).to_string_lossy().into_owned();
     e.edit(

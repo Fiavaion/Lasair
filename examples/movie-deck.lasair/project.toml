@@ -1,0 +1,21 @@
+# Lasair project. The patch is in networks/main.toml.
+format = 1
+name = "Movie deck"
+description = '''
+Movie clips on the Stage: what a movie does when its clip is launched, and legato. Open the
+Stage tab to play it. media/testsrc.mov is a one-second HAP movie made from FFmpeg's test
+pattern, played here at a quarter of its speed so that its place in time is easy to see.
+
+Both layers switch on the beat of a 120 BPM clock. On "restarts" a launched clip starts at
+its first frame, on the beat, though the layer reads it (it prerolls) from the press on.
+The third clip there, "Keeps place", is a Movie In with On Launch set to `continue`: it goes
+on from where it was when it was last shown.
+
+"legato" has Legato on: a clip launched over a playing clip takes over its place in time,
+so Plain, Hue and Edges are three looks of one run of the movie. Stop the layer and the
+next clip starts afresh.
+
+Try: launch Plain and Hue in turn on each layer and watch the pattern jump back on
+"restarts" and run on through the change on "legato".
+'''
+resolution = [640, 320]

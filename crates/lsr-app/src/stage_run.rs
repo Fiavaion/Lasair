@@ -17,7 +17,8 @@
 use lsr_core::graph::NodeId;
 use lsr_gpu::engine::Engine;
 use lsr_stage::ai::{Feeds, LiveValue};
-use lsr_stage::{Deck, Launch, Launcher, Stage};
+use lsr_stage::handover::{Handover, LAUNCHED, Tell, WAIT};
+use lsr_stage::{Deck, Launch, Launcher, LayerStatus, Stage};
 use serde_json::{Value, json};
 
 /// What the Stage tab asks for. Layers are those of the deck the Stage
@@ -85,6 +86,10 @@ pub struct StageRun {
     crossfaders: Vec<(NodeId, f64)>,
     /// The live `target` set on each layer launched on.
     launched: Vec<(NodeId, Value)>,
+    /// What tells the clips' movies of their launch (PRD A97).
+    handover: Handover,
+    /// What it told this frame (keeps its capacity).
+    told: Vec<(NodeId, Tell)>,
 }
 
 /// The deck's beat position: its clock's `beat` + `beat_phase`, or seconds
@@ -104,6 +109,22 @@ fn follow_live(engine: &Engine, stage: &mut Stage) {
     stage.follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
 }
 
+/// Puts what the hand-over told on the movies, as live values of their
+/// `launched` (allocates nothing).
+fn tell(engine: &mut Engine, told: &[(NodeId, Tell)]) {
+    for (movie, tell) in told {
+        match tell {
+            Tell::At(time) => engine.set_live(*movie, LAUNCHED, Some(&json!(time))),
+            Tell::Wait => engine.set_live(*movie, LAUNCHED, Some(&json!(WAIT))),
+            Tell::NoWait => {
+                if engine.network().node(*movie).is_some() {
+                    engine.clear_live_if(*movie, LAUNCHED, &json!(WAIT));
+                }
+            }
+        }
+    }
+}
+
 impl StageRun {
     /// Queues `command` for the next frame.
     pub fn send(&mut self, command: StageCommand) {
@@ -120,6 +141,8 @@ impl StageRun {
         self.model = None;
         self.feeds = None;
         self.launched.clear();
+        self.handover = Handover::default();
+        self.told.clear();
     }
 
     /// The one place a [`Launch`] reaches the engine: as the live value of
@@ -185,7 +208,13 @@ impl StageRun {
                     }
                     there
                 });
-                (rev, Stage::read(engine.network(), engine.registry()))
+                let stage = Stage::read(engine.network(), engine.registry());
+                self.told.clear();
+                let told = &mut self.told;
+                self.handover
+                    .read(engine.network(), stage.deck(), |m, t| told.push((m, t)));
+                tell(engine, &self.told);
+                (rev, stage)
             }
         };
         follow_live(engine, &mut model.1);
@@ -224,6 +253,19 @@ impl StageRun {
                 self.launch(engine, launches);
                 follow_live(engine, &mut model.1);
             }
+        }
+        // The clips' movies learn what the layers did in the frame before
+        // and what was launched in this one.
+        if let Some(deck) = model.1.deck() {
+            self.told.clear();
+            let told = &mut self.told;
+            self.handover.frame(
+                deck,
+                time,
+                |layer| engine.status(layer).and_then(LayerStatus::parse),
+                |m, t| told.push((m, t)),
+            );
+            tell(engine, &self.told);
         }
         self.feed_ai(engine, &model, time);
         self.model = Some(model);

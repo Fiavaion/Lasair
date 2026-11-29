@@ -32,6 +32,7 @@ All platforms.
 
 - [Beat clock](../../../examples/beat-clock.lasair/) — `colour`
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `colour`
+- [Movie deck](../../../examples/movie-deck.lasair/) — `hue`, `hue_b`
 - [Pack: Audio Pulse](../../../examples/pack-audio-pulse.lasair/) — `colour`
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `hue`
 - [Soak show](../../../examples/soak-show.lasair/) — `glow`

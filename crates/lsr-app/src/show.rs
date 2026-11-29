@@ -18,7 +18,7 @@ use lsr_core::registry::Registry;
 use lsr_format::timeline::TimelineDoc;
 use lsr_gpu::engine::{Engine, OpLibrary};
 use lsr_gpu::report::Report;
-use lsr_timeline::{PlayState, Player, Recorder, Take, Transport};
+use lsr_timeline::{Fader, MoveRecorder, Moves, PlayState, Player, Recorder, Take, Transport};
 
 use crate::clip_pictures::ClipPictures;
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
@@ -115,9 +115,14 @@ pub enum Event {
         label: String,
         edits: Vec<Edit>,
     },
-    /// A take of the Stage ended: what the layers played, for the document
+    /// A take of the Stage ended: what the layers played and what a hand
+    /// did with the faders (`moves`), for the document
     /// to put into its timeline as one undo step. `commands` as above.
-    Take { commands: u64, take: Take },
+    Take {
+        commands: u64,
+        take: Take,
+        moves: Moves,
+    },
 }
 
 /// One cue as the player has it.
@@ -139,6 +144,8 @@ pub struct Recording {
     pub span: Option<(f64, f64)>,
     /// How often a layer changed what it plays.
     pub launches: usize,
+    /// How often a fader was taken in hand.
+    pub faders: usize,
 }
 
 /// The timeline player, as the Timeline tab shows it.
@@ -242,6 +249,10 @@ pub struct Show {
     stage: StageRun,
     /// The take of the Stage under way ([`TransportCommand::RecordStage`]).
     recorder: Recorder,
+    /// The take's part for the deck's faders (PRD A100).
+    mover: MoveRecorder,
+    /// This frame's faders (keeps its capacity).
+    faders: Vec<Fader>,
     panel: PanelRun,
     control: ControlRun,
     pictures: Pictures,
@@ -293,6 +304,55 @@ pub(crate) fn record_stage(
     });
 }
 
+/// A take's first part of a frame for the faders of `deck` (PRD A100),
+/// before the timeline sets its values: which of them a hand has moved
+/// since the last frame ended. A fader that follows a channel or an
+/// expression is left out. `faders` is scratch space; allocates nothing
+/// ([`MoveRecorder`]).
+pub(crate) fn touch_faders(
+    mover: &mut MoveRecorder,
+    faders: &mut Vec<Fader>,
+    deck: Option<&lsr_stage::Deck>,
+    engine: &Engine,
+) {
+    faders.clear();
+    faders.extend(
+        deck.into_iter()
+            .flat_map(lsr_stage::Deck::faders)
+            .map(|(node, param)| Fader { node, param })
+            .filter(|f| !fader_driven(engine, *f)),
+    );
+    mover.touch(faders.iter().copied(), |f| read_fader(engine, f));
+}
+
+/// The take's second part, when every value of the frame is set: what the
+/// faders in a hand are now.
+pub(crate) fn record_faders(
+    mover: &mut MoveRecorder,
+    motion: lsr_timeline::Motion,
+    engine: &Engine,
+) {
+    mover.frame(motion, |f| read_fader(engine, f));
+}
+
+/// A fader's stored value and what it is with live values, for a take
+/// (`lsr_timeline::moves`).
+fn read_fader(engine: &Engine, fader: Fader) -> Option<(f64, f64)> {
+    Some((
+        engine.param_number(fader.node, fader.param, false)?,
+        engine.param_number(fader.node, fader.param, true)?,
+    ))
+}
+
+/// The fader follows a channel or an expression: no hand moves it.
+fn fader_driven(engine: &Engine, fader: Fader) -> bool {
+    engine
+        .network()
+        .node(fader.node)
+        .and_then(|n| n.params.get(fader.param))
+        .is_some_and(|p| p.bind.is_some() || p.expr.is_some())
+}
+
 impl Show {
     pub fn new(engine: Engine) -> Self {
         let mut report = ShowReport::default();
@@ -311,6 +371,8 @@ impl Show {
             bound: (0, 0),
             stage: StageRun::default(),
             recorder: Recorder::default(),
+            mover: MoveRecorder::default(),
+            faders: Vec::new(),
             panel: PanelRun::default(),
             control: ControlRun::default(),
             pictures: Pictures::default(),
@@ -384,6 +446,7 @@ impl Show {
                     // A take of the project before is no use to this one
                     // (the app ends a take before it leaves a project).
                     self.recorder.finish();
+                    self.mover.finish();
                 }
                 match &mut self.player {
                     Some(p) => p.rebind(*doc, &mut self.engine),
@@ -412,6 +475,7 @@ impl Show {
                     TransportCommand::Looping(on) => p.transport.looping = on,
                     TransportCommand::RecordStage(true) => {
                         self.recorder.arm();
+                        self.mover.arm();
                         p.transport.play();
                     }
                     TransportCommand::RecordStage(false) => {}
@@ -439,13 +503,18 @@ impl Show {
             return;
         }
         let take = self.recorder.finish();
+        let moves = self.mover.finish();
         if let Some(p) = &mut self.player {
-            p.transport.length = p.timeline().doc().length.max(take.end().ceil());
+            let end = take.end().max(moves.end()).ceil();
+            p.transport.length = p.timeline().doc().length.max(end);
+            // The faders a hand had are the timeline's again.
+            p.release();
         }
-        if !take.is_empty() {
+        if !take.is_empty() || !moves.is_empty() {
             self.events.push(Event::Take {
                 commands: self.commands,
                 take,
+                moves,
             });
         }
     }
@@ -488,6 +557,21 @@ impl Show {
             if self.recorder.armed() && p.transport.time() + 1.0 >= p.transport.length {
                 p.transport.length = p.transport.time() + 60.0;
             }
+            // A take: a fader a hand moved since the last frame is the
+            // hand's from here to the end of the pass, and the timeline
+            // keeps off it (PRD A100).
+            if self.mover.armed() {
+                touch_faders(
+                    &mut self.mover,
+                    &mut self.faders,
+                    self.stage.deck(),
+                    &self.engine,
+                );
+                p.release();
+                for f in self.mover.held() {
+                    p.hold(&mut self.engine, f.node, f.param);
+                }
+            }
             p.tick(&mut self.engine, time);
             let commands = self.commands;
             self.events
@@ -510,6 +594,7 @@ impl Show {
                 self.stage.deck(),
                 &self.engine,
             );
+            record_faders(&mut self.mover, p.motion(), &self.engine);
         }
         // A clip that has not played cooks once in a while for its still.
         self.extra.extend(
@@ -545,6 +630,7 @@ impl Show {
         report.timeline.recording = self.recorder.armed().then(|| Recording {
             span: self.recorder.span(),
             launches: self.recorder.changed(),
+            faders: self.mover.runs(),
         });
         self.stage.report(&mut report.stage);
         self.panel.report(&self.engine, &mut report.panel);

@@ -79,6 +79,8 @@ pub struct Player {
     timeline: Timeline,
     /// Per slot: the live value last given to the engine.
     applied: Vec<Option<Value>>,
+    /// Per slot: a hand has its parameter ([`Self::hold`]).
+    held: Vec<bool>,
     /// Offline: the time of the last frame rendered.
     rendered: Option<f64>,
     offline: bool,
@@ -110,6 +112,7 @@ impl Player {
         Self {
             transport,
             applied: vec![None; timeline.slots().len()],
+            held: vec![false; timeline.slots().len()],
             timeline,
             rendered: None,
             offline: false,
@@ -226,6 +229,7 @@ impl Player {
             next.chase(self.transport.time());
         }
         self.timeline = next;
+        self.held = vec![false; applied.len()];
         self.applied = applied;
         self.configure();
         if self.offline {
@@ -312,6 +316,28 @@ impl Player {
         self.apply(engine);
     }
 
+    /// Keeps the timeline off `param` of `node` until [`Self::release`]: a
+    /// take records what a hand does with it (`moves`). What the timeline
+    /// set on it is cleared, unless another writer has set it since, so
+    /// the hand's value shows: the stored one, or a controller's. Call it
+    /// before [`Self::tick`]; allocates nothing.
+    pub fn hold(&mut self, engine: &mut Engine, node: NodeId, param: &str) {
+        for (s, slot) in self.timeline.slots().iter().enumerate() {
+            if slot.node != node || slot.param != param {
+                continue;
+            }
+            self.held[s] = true;
+            if let Some(v) = self.applied[s].take() {
+                engine.clear_live_if(slot.node, &slot.param, &v);
+            }
+        }
+    }
+
+    /// Every parameter held is the timeline's again from the next tick.
+    pub fn release(&mut self) {
+        self.held.fill(false);
+    }
+
     /// Stops: clears every live value the timeline set and forgets fired
     /// cues. A value another writer (a mapping) set since stays.
     pub fn stop(&mut self, engine: &mut Engine) {
@@ -386,6 +412,9 @@ impl Player {
     /// number or colour changing every frame allocates nothing.
     fn apply(&mut self, engine: &mut Engine) {
         for (s, slot) in self.timeline.slots().iter().enumerate() {
+            if self.held[s] {
+                continue;
+            }
             let want = self.timeline.value(s);
             if want == self.applied[s].as_ref() {
                 continue;

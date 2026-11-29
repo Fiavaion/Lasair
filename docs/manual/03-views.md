@@ -78,6 +78,7 @@ turn on its **Stage Deck**.
 | **Stop** (per layer), **Stop all** | Stop a layer, or the whole deck |
 | **Crossfader A/B** | Fades between the layers in crossfader group A and group B. Set a layer's group on the Mixer (`group0`, `group1`, ...) |
 | **Master** | Fades the whole composite to black |
+| **level** (per layer, per group) | The layer's opacity in its Mixer; a group's is its Mixer's Master. Drag it, or double-click to type |
 | Autopilot | Shows the Mixer's autopilot mode. Set it on the Mixer: it can launch the next or a random column by itself every N beats or when the longest clip ends |
 | Beat | The deck's clock position |
 | **Edit clips** | Turns each clip into its fields: label, launch mode, length and its own transition. Clips, columns and Stop do not launch while it is on |
@@ -221,10 +222,12 @@ clears every live value the timeline set.
 writes what you play on the Stage into the timeline. Click it, play, and click it again (or
 press Stop). The take is one undo step: a track on each layer's Target with a key each time
 the layer changed what it plays. Press Play and the timeline plays the set, in the app and in
-`lasair render`. Recording again over the same stretch replaces what was there. The crossfader
-and the levels are not recorded. The details are in
+`lasair render`. Recording again over the same stretch replaces what was there. The crossfader,
+the master and the levels are recorded too, each from the moment you move it in the take: the
+timeline leaves a fader you moved alone until the take ends, and a fader you did not move
+keeps its track. The details are in
 [`docs/timeline.md`](../timeline.md#recording-the-stage);
-[`movie-deck`](../../examples/movie-deck.lasair/) has a recorded set.
+[`movie-deck`](../../examples/movie-deck.lasair/) has a recorded set with a fade.
 
 ### Clock and timecode
 

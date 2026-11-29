@@ -35,6 +35,27 @@ use serde_json::{Value, json};
 /// Clip slots per layer and layers per deck.
 pub const SLOTS: usize = 16;
 
+/// A mixer's opacity parameter for each of its layer inputs: a layer's
+/// level.
+pub const LEVELS: [&str; SLOTS] = [
+    "opacity0",
+    "opacity1",
+    "opacity2",
+    "opacity3",
+    "opacity4",
+    "opacity5",
+    "opacity6",
+    "opacity7",
+    "opacity8",
+    "opacity9",
+    "opacity10",
+    "opacity11",
+    "opacity12",
+    "opacity13",
+    "opacity14",
+    "opacity15",
+];
+
 /// Operator types the Stage reads.
 pub const LAYER: &str = "img.layer";
 pub const MIXER: &str = "img.mixer";
@@ -295,6 +316,12 @@ pub struct Layer {
     pub input: usize,
     /// The group it is in ([`Deck::groups`]), if any.
     pub group: Option<usize>,
+    /// The mixer it is wired into, the deck's or its group's, and the
+    /// input there.
+    pub mixer: NodeId,
+    pub mixer_input: usize,
+    /// Its level: that mixer's opacity for the input ([`LEVELS`]).
+    pub level: f64,
     /// What plays: the live `target` once [`Stage::follow_live`] has put
     /// it on, else [`Self::stored`].
     pub target: Option<usize>,
@@ -382,6 +409,15 @@ pub struct Deck {
 }
 
 impl Deck {
+    /// The deck's faders, as (node, parameter): its crossfader and master,
+    /// each group's level and each layer's level. Allocates nothing.
+    pub fn faders(&self) -> impl Iterator<Item = (NodeId, &'static str)> + '_ {
+        [(self.mixer, "crossfader"), (self.mixer, "master")]
+            .into_iter()
+            .chain(self.groups.iter().map(|g| (g.mixer, "master")))
+            .chain(self.layers.iter().map(|l| (l.mixer, LEVELS[l.mixer_input])))
+    }
+
     /// Columns the grid shows: one past the highest slot with a clip.
     pub fn columns(&self) -> usize {
         self.layers
@@ -601,7 +637,7 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             continue;
         };
         if found.type_id == LAYER {
-            layers.push(read_layer(net, reg, found, input, None));
+            layers.push(read_layer(net, reg, found, (id, input), input, None));
             continue;
         }
         // A mixer: a group, unless it is this deck (through a feedback).
@@ -622,7 +658,8 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             // A mixer further up is an effect of that layer: groups do
             // not nest.
             if let Some(layer) = find_layer(net, src, own, false, &mut seen, &mut todo) {
-                layers.push(read_layer(net, reg, layer, input, Some(group)));
+                let at = (found.id, inner);
+                layers.push(read_layer(net, reg, layer, at, input, Some(group)));
             }
         }
     }
@@ -660,6 +697,7 @@ fn read_layer(
     net: &Network,
     reg: &Registry,
     layer: &Node,
+    (mixer, mixer_input): (NodeId, usize),
     input: usize,
     group: Option<usize>,
 ) -> Layer {
@@ -697,6 +735,9 @@ fn read_layer(
         name: layer.name.clone(),
         input,
         group,
+        mixer,
+        mixer_input,
+        level: float(net, reg, mixer, LEVELS[mixer_input]),
         target,
         stored: target,
         target_driven: driven,

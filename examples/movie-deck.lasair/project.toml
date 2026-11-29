@@ -19,7 +19,8 @@ Try: launch Plain and Hue in turn on each layer and watch the pattern jump back 
 "restarts" and run on through the change on "legato".
 
 The timeline holds a 16-second set as Record Stage writes one: a track on each layer's
-Target with a key for every launch. Press Play in the Timeline tab to see it; click the disc
-beside Play, launch clips, and click it again to record over it.
+Target with a key for every launch, a move of the upper layer's level and a fade of the
+Master at the end. Press Play in the Timeline tab to see it; click the disc beside Play,
+launch clips and move the faders in the Stage tab, and click it again to record over it.
 '''
 resolution = [640, 320]

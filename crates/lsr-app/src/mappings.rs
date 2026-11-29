@@ -748,6 +748,17 @@ pub(crate) mod tests {
         e.cook_frame_with(None, &[], 0.0).unwrap();
     }
 
+    /// Gives the show `maps`; its next frame has them.
+    pub(crate) fn sync(c: &mut Control, e: &mut Session, maps: &Mappings) {
+        c.sync(e, maps, "", false, true);
+    }
+
+    /// `x` arrives on `address`: the show's next frame has it, if a frame
+    /// since [`sync`] has taken the mappings in.
+    pub(crate) fn push(c: &Control, address: &str, x: f64) {
+        c.hub.push_osc(address, &[x]);
+    }
+
     /// Show frames around `x` arriving on `address`.
     pub(crate) fn osc(c: &mut Control, e: &mut Session, maps: &Mappings, address: &str, x: f64) {
         // The hub matches against the mappings the last update synced.

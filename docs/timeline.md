@@ -21,7 +21,7 @@ same graph as the Patch: it owns no media and no second model. Try it with
 | Area | What it does |
 |---|---|
 | Transport | Buttons drawn as shapes, each named when you point at it and to screen readers: **Stop** (square: back to the start, or the loop start; clears values), **Play/Pause** (triangle while stopped or paused, two bars while playing; also Space over the tracks), **Go** (triangle against a bar: fires the next manual cue), timecode `hh:mm:ss:ff` at the timeline's frame rate, then seconds |
-| Record Stage | The disc: records what the Stage's layers play as keys, from the playhead on, until you click it again or press Stop. See [Recording the Stage](#recording-the-stage). The same button is in the Stage tab |
+| Record Stage | The disc: records what the Stage's layers play as keys, from the playhead on, and each fader of the deck from the moment you move it, until you click it again or press Stop. See [Recording the Stage](#recording-the-stage). The same button is in the Stage tab |
 | Loop, Length | **Loop** (two arrows in a circle; a bar under it while it is on) turns the loop region on and sets its start and end; the timeline's length (playback pauses there) |
 | Drive / Follow Stage | *Drive*: cues launch clips and columns. *Follow*: launches on the Stage move the cue list. The next cue that launches what the Stage just launched fires (its other actions run, its launch is not repeated), and the playhead jumps to it |
 | Clock | *Internal clock*, or *Chase* a Timecode In node (`sig.timecode_in`, MTC or LTC). Shows the chase state (no code, locking, locked, freewheel) and an offset: timeline time = timecode + offset |
@@ -79,9 +79,9 @@ change through cues only.
 you play on the Stage into the timeline.
 
 1. Put the playhead where the take should begin and click the disc. The timeline starts
-   playing if it was not. "recording" and a count of launches show beside the button, and a
-   red line on the ruler marks the stretch recorded so far.
-2. Play the Stage as usual.
+   playing if it was not. "recording" and a count of launches (and of faders moved) show
+   beside the button, and a red line on the ruler marks the stretch recorded so far.
+2. Play the Stage as usual: launch clips, move the faders.
 3. Click the disc again, or press Stop. The take is written into the timeline as one undo step.
 
 What a take writes is a track on each layer's **Target**, with step keys: the clip each layer
@@ -121,8 +121,43 @@ scrub shows the clips of that time.
 - **New, Open and Quit** end a take that runs before they do anything, so the take is among the
   unsaved changes you are asked about.
 
-Not recorded: a layer whose Target follows a channel or an expression (nothing launches it),
-decks other than the one the Stage shows, and the crossfader, levels and other parameters.
+### Faders in a take
+
+A take also records the faders of the deck the Stage shows: the **Crossfader**, the **Master**,
+each group's **level** and each layer's **level** (the layer's opacity in the Mixer it is wired
+into). They are recorded differently from launches, because a fader may already have a track
+you want to keep.
+
+- **A fader is recorded from the moment you move it**, and not before. Moving it means: you
+  drag it in the Stage tab, you edit the value anywhere else (the Parameters panel, Undo), or a
+  mapped controller sends a new value. A fader nobody moves is not recorded: if it has a track,
+  the track plays on during the take and stays as it is.
+- **From that moment to the end of the pass the fader is yours.** The timeline stops setting
+  it, so it stays where you put it, also when you let go. A pass ends when the take ends, when
+  the loop wraps or when the playhead jumps; after a wrap you have to move the fader again to
+  record it again.
+- **What is written** is a track on the fader's parameter with linear keys: one at the frame
+  before your move with the value the fader had there, so the track up to your move plays as
+  it did; then your moves; then, one frame after the stretch, the value the track has there, so
+  the rest of the track plays as it did. A fader with no track before keeps the take's last
+  value. The old keys inside the stretch go.
+- **As few keys as it takes.** Keys are left out where a straight line between their neighbours
+  is within half a percent of the fader's travel of what you played: a steady fade is two
+  keys. A controller sends a fade in steps; steps of up to 1/64 of the travel that follow each
+  other within a quarter of a second are written as one ramp, so a recorded MIDI fade is smooth
+  and may be up to one step off what the controller sent.
+- **Outside a take the track has the fader.** A fader the timeline plays goes back to its
+  track when you move it; record a take, or stop the timeline, to change it. The Stage tab's
+  faders show what plays.
+- **A Bezier key** next to a recorded stretch keeps its handles, but the curve from it to the
+  take's first key, or from the take's last key to it, is not the curve it was.
+- A drag in the Stage tab is also an undo step of its own, as always: it changes the stored
+  value, which is what the fader shows when the timeline is stopped. Undoing the take leaves
+  it.
+
+Not recorded: a layer whose Target follows a channel or an expression (nothing launches it), a
+fader that follows a channel or an expression, decks other than the one the Stage shows, and
+parameters that are not faders of the deck.
 
 Try it with [`movie-deck`](../examples/movie-deck.lasair/), which has a recorded set: press
 Play.

@@ -127,10 +127,11 @@ impl TimelinePanel {
         }
         // A take is an undo step of its own: an edit made in the tab
         // meanwhile is written first.
-        for take in engine.take_stage_takes() {
+        for (take, moves) in engine.take_stage_takes() {
             sent |= self.write_change(engine, project, history);
             let before = self.doc.clone();
             lsr_timeline::record::write(&take, "target", &mut self.doc);
+            lsr_timeline::moves::write(&moves, &mut self.doc);
             if self.doc != before {
                 // Keys came and went: a selection would name another.
                 self.selected = None;
@@ -1209,8 +1210,9 @@ pub fn record_button(ui: &mut Ui, engine: &mut Session) {
         &mut on,
         "Record Stage",
         "Record Stage: starts the timeline and keeps what each layer plays as keys on its \
-         Target, from the playhead on. Click again, or Stop, to end the take (one undo \
-         step). Keys already in the stretch are replaced",
+         Target, from the playhead on, and every move of a fader of the deck (crossfader, \
+         master, levels) from the moment you move it. Click again, or Stop, to end the \
+         take (one undo step). Keys already in a recorded stretch are replaced",
     )
     .changed()
     {
@@ -1221,9 +1223,14 @@ pub fn record_button(ui: &mut Ui, engine: &mut Session) {
             1 => "1 launch".to_owned(),
             n => format!("{n} launches"),
         };
+        let faders = match r.faders {
+            0 => String::new(),
+            1 => ", 1 fader".to_owned(),
+            n => format!(", {n} faders"),
+        };
         ui.colored_label(
             crate::theme::Theme::of(ui).error_text,
-            format!("recording · {launches}"),
+            format!("recording · {launches}{faders}"),
         );
     }
 }
@@ -1382,6 +1389,184 @@ mod tests {
         assert_eq!(panel.doc.length, 2.0);
         assert!(h.redo(&mut e, &mut state));
         frame(&mut panel, &mut e, &mut state, &mut h, 601);
+        assert_eq!(Some(&panel.doc), Some(&doc));
+    }
+
+    /// PRD A100: in a take, a fader is recorded from the moment a hand
+    /// moves it (an edit of its value, as the Stage tab makes one, or a
+    /// mapped controller), and from then on the timeline keeps off it. A
+    /// fader nobody moves plays its track on and keeps it. The timeline
+    /// then plays the faders as they were moved.
+    #[test]
+    fn a_recorded_fade_plays_back_as_it_was_played() {
+        use crate::stage::tests::deck;
+        use lsr_core::graph::{Edit, Param};
+        use lsr_format::mappings::{Source, Target};
+        use lsr_format::timeline::Key;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, _) = deck(&mut e);
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        // The timeline fades the master out over 4 s and crosses the
+        // crossfader over in 2 s. 64 frames a second, so times add up.
+        let mut doc = TimelineDoc {
+            length: 4.0,
+            fps: 64.0,
+            ..TimelineDoc::default()
+        };
+        let master = doc.track_mut(mixer, "master", None);
+        master.keys.extend([Key::new(0.0, 1.0), Key::new(4.0, 0.0)]);
+        let crossfader = doc.track_mut(mixer, "crossfader", None);
+        crossfader
+            .keys
+            .extend([Key::new(0.0, 0.0), Key::new(2.0, 1.0)]);
+        state.meta.timeline = Some(doc.clone());
+        // A controller on the layer's level.
+        state.meta.mappings.add(
+            Source::Osc {
+                address: "/level".into(),
+                arg: 0,
+            },
+            Target {
+                node: mixer,
+                param: "opacity0".into(),
+                component: None,
+            },
+            [0.0, 1.0],
+        );
+        // And one on the crossfader, moved before the take and not in it.
+        state.meta.mappings.add(
+            Source::Osc {
+                address: "/x".into(),
+                arg: 0,
+            },
+            Target {
+                node: mixer,
+                param: "crossfader".into(),
+                component: None,
+            },
+            [0.0, 1.0],
+        );
+        let maps = state.meta.mappings.clone();
+        let mut control = crate::mappings::Control::new(false);
+        crate::mappings::tests::sync(&mut control, &mut e, &maps);
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        // One app frame; gives the playhead and what the master, the
+        // crossfader and the layer's level are.
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     f: u32| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], f64::from(f) / 64.0).unwrap();
+            let is = |p: &str| e.engine().param_number(mixer, p, true).unwrap();
+            (
+                e.timeline_report().transport.time(),
+                [is("master"), is("crossfader"), is("opacity0")],
+            )
+        };
+        let set_master = |e: &mut Session, v: f64| {
+            let edit = Edit::SetParam {
+                node: mixer,
+                param: "master".into(),
+                value: Some(Param::constant(serde_json::json!(v))),
+            };
+            e.edit("master", [edit]).unwrap();
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0);
+        crate::mappings::tests::push(&control, "/x", 0.25);
+        let before = frame(&mut panel, &mut e, &mut state, &mut h, 1);
+        assert_eq!(before.1[1], 0.25, "the controller has the crossfader");
+
+        // The take: the controller halves the level at 0.5 s; the master
+        // is set to 0.2 at 1 s and to 0.6 at 1.5 s; it ends at 2 s.
+        e.transport(TransportCommand::RecordStage(true));
+        let mut performed = Vec::new();
+        for f in 0..=128 {
+            match f {
+                32 => crate::mappings::tests::push(&control, "/level", 0.5),
+                64 => set_master(&mut e, 0.2),
+                96 => set_master(&mut e, 0.6),
+                _ => {}
+            }
+            performed.push(frame(&mut panel, &mut e, &mut state, &mut h, 64 + f));
+        }
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let at = |f: usize| performed[f].1;
+        assert_eq!(performed[128].0, 2.0);
+        assert!(
+            close(at(63)[0], 1.0 - 63.0 / 256.0),
+            "its track, until the hand comes"
+        );
+        assert_eq!(at(64)[0], 0.2, "the hand's value shows at once");
+        assert_eq!(at(95)[0], 0.2, "and the track does not take it back");
+        assert_eq!(at(128)[0], 0.6);
+        // A controller that stands still is no hand, although its value
+        // is under the track's.
+        assert!(
+            close(at(100)[1], 100.0 / 128.0),
+            "nobody's: its track plays on"
+        );
+        assert_eq!((at(31)[2], at(32)[2], at(128)[2]), (1.0, 0.5, 0.5));
+        let recording = e.timeline_report().recording.expect("a take runs");
+        assert_eq!((recording.launches, recording.faders), (0, 2));
+
+        e.transport(TransportCommand::RecordStage(false));
+        frame(&mut panel, &mut e, &mut state, &mut h, 193);
+        frame(&mut panel, &mut e, &mut state, &mut h, 194);
+        let new = state.meta.timeline.clone().expect("the take was written");
+        assert_eq!(h.labels(Some(&e)).0, Some("Record Stage"));
+        let keys = |param: &str| -> Vec<(f64, f64)> {
+            let track = new.track(mixer, param, None).expect("a track");
+            track.keys.iter().map(|k| (k.t, k.v)).collect()
+        };
+        assert_eq!(keys("crossfader"), [(0.0, 0.0), (2.0, 1.0)], "as it was");
+        let back = 2.0 + 1.0 / 64.0;
+        let want = [
+            (0.0, 1.0),
+            // The fade as it was up to the frame before the hand.
+            (63.0 / 64.0, 1.0 - 63.0 / 256.0),
+            (1.0, 0.2),
+            (95.0 / 64.0, 0.2),
+            (1.5, 0.6),
+            (2.0, 0.6),
+            // And again from one frame after the take.
+            (back, 1.0 - back / 4.0),
+            (4.0, 0.0),
+        ];
+        let got = keys("master");
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(&want) {
+            assert!(close(g.0, w.0) && close(g.1, w.1), "{g:?} for {w:?}");
+        }
+        assert_eq!(
+            keys("opacity0"),
+            [(31.0 / 64.0, 1.0), (0.5, 0.5), (2.0, 0.5)],
+            "the controller's move; a track with no keys keeps the last value"
+        );
+
+        // The timeline plays the faders as they were moved.
+        e.transport(TransportCommand::Stop);
+        frame(&mut panel, &mut e, &mut state, &mut h, 195);
+        e.transport(TransportCommand::Toggle);
+        for (f, was) in performed.iter().enumerate() {
+            let now = frame(&mut panel, &mut e, &mut state, &mut h, 256 + f as u32);
+            assert_eq!(now.0, was.0, "frame {f} of the playback");
+            for i in 0..3 {
+                assert!(close(now.1[i], was.1[i]), "frame {f}: {now:?} for {was:?}");
+            }
+        }
+        // After the take's stretch the master is its old fade again.
+        let after = frame(&mut panel, &mut e, &mut state, &mut h, 256 + 129 + 63);
+        assert!(close(after.1[0], 1.0 - after.0 / 4.0), "{after:?}");
+
+        // One undo step.
+        assert!(h.undo(&mut e, &mut state));
+        frame(&mut panel, &mut e, &mut state, &mut h, 600);
         assert_eq!(Some(&panel.doc), Some(&doc));
     }
 

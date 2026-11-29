@@ -27,3 +27,21 @@ keys = [
     { t = 10.9, v = 1.0, interp = "step" },
     { t = 12.9, v = 2.0, interp = "step" },
 ]
+
+[[track]]
+node = 12
+param = "master"
+keys = [
+    { t = 13.9, v = 1.0 },
+    { t = 15.9, v = 0.0 },
+]
+
+[[track]]
+node = 12
+param = "opacity1"
+keys = [
+    { t = 4.9, v = 0.6 },
+    { t = 5.9, v = 1.0 },
+    { t = 8.9, v = 1.0 },
+    { t = 9.4, v = 0.6 },
+]

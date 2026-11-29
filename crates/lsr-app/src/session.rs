@@ -1296,7 +1296,7 @@ impl Session {
     /// The takes of the Stage that ended, oldest first, for the caller to
     /// put into the timeline ([`TransportCommand::RecordStage`]). A take of
     /// the project before is left out, as a cue's edits are.
-    pub fn take_stage_takes(&mut self) -> Vec<lsr_timeline::Take> {
+    pub fn take_stage_takes(&mut self) -> Vec<(lsr_timeline::Take, lsr_timeline::Moves)> {
         self.pull_events();
         let loaded = self.load_sent;
         let (takes, rest) = std::mem::take(&mut self.events)
@@ -1305,7 +1305,11 @@ impl Session {
         self.events = rest;
         Vec::into_iter(takes)
             .filter_map(|e| match e {
-                Event::Take { commands, take } => (commands >= loaded).then_some(take),
+                Event::Take {
+                    commands,
+                    take,
+                    moves,
+                } => (commands >= loaded).then_some((take, moves)),
                 Event::CueEdit { .. } => None,
             })
             .collect()

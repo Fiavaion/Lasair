@@ -146,6 +146,22 @@ fn with_value(base: Option<&Param>, value: &Value) -> Param {
     p
 }
 
+const FADER_HELP: &str = "While a take is recorded (the disc), a move of this fader is kept in \
+     the timeline from the moment you move it. A fader the timeline plays goes back to its \
+     track when you move it outside a take";
+
+const LEVEL_HELP: &str = "The layer's level: its opacity in the Mixer it is wired into. Recorded \
+     in a take like the deck's faders";
+
+/// What a fader is now: the live value on it (a timeline track, a mapped
+/// controller), else its stored value.
+fn fader_now(engine: &Session, node: NodeId, param: &str, stored: f64) -> f64 {
+    engine
+        .live_value(node, param)
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(stored)
+}
+
 impl StagePanel {
     /// The Stage model, taken out of the cache (put it back after use),
     /// with what plays now; read again only if the network changed since,
@@ -466,8 +482,10 @@ impl StagePanel {
                 ("crossfader", "Crossfader A/B", deck.crossfader),
                 ("master", "Master", deck.master),
             ] {
-                let mut v = value;
-                let r = ui.add(egui::Slider::new(&mut v, 0.0..=1.0).text(label));
+                let mut v = fader_now(engine, deck.mixer, param, value);
+                let r = ui
+                    .add(egui::Slider::new(&mut v, 0.0..=1.0).text(label))
+                    .on_hover_text(FADER_HELP);
                 if r.changed() {
                     let edit = Edit::SetParam {
                         node: deck.mixer,
@@ -506,8 +524,9 @@ impl StagePanel {
         let columns = deck.columns().max(1);
         // What the grid asks of the show (a group's Stop is several).
         let mut launches: Vec<StageCommand> = Vec::new();
-        // A group's level, changed: its mixer, name and the new value.
-        let mut level: Option<(NodeId, &str, f64)> = None;
+        // A level, changed: the mixer, its parameter, the undo step's name
+        // and the new value.
+        let mut level: Option<(NodeId, &'static str, String, f64)> = None;
         let mut edits: Option<(&str, Vec<Edit>)> = None;
         let mut clip_change: Option<ClipChange> = None;
         let mut seal = false;
@@ -574,7 +593,7 @@ impl StagePanel {
                                     }
                                 });
                             });
-                            let mut v = group.level;
+                            let mut v = fader_now(engine, group.mixer, "master", group.level);
                             let r = ui
                                 .add(
                                     egui::DragValue::new(&mut v)
@@ -588,7 +607,8 @@ impl StagePanel {
                                      between that Mixer and the deck are the group's chain",
                                 );
                             if r.changed() {
-                                level = Some((group.mixer, &group.name, v));
+                                let name = format!("{}.master", group.name);
+                                level = Some((group.mixer, "master", name, v));
                             }
                             // A drag, or typing a value, is one undo step.
                             seal |= r.drag_stopped() || r.lost_focus();
@@ -630,6 +650,23 @@ impl StagePanel {
                                     }],
                                 ));
                             }
+                            let param = lsr_stage::LEVELS[layer.mixer_input];
+                            let mut v = fader_now(engine, layer.mixer, param, layer.level);
+                            let r = ui
+                                .add(
+                                    egui::DragValue::new(&mut v)
+                                        .range(0.0..=1.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(2)
+                                        .prefix("level "),
+                                )
+                                .on_hover_text(LEVEL_HELP);
+                            if r.changed() {
+                                let name = format!("{} level", layer.name);
+                                level = Some((layer.mixer, param, name, v));
+                            }
+                            // A drag, or typing a value, is one undo step.
+                            seal |= r.drag_stopped() || r.lost_focus();
                         });
                         for w in &layer.warnings {
                             ui.colored_label(ui.visuals().warn_fg_color, w);
@@ -744,15 +781,15 @@ impl StagePanel {
         for command in launches {
             engine.stage(command);
         }
-        if let Some((mixer, name, v)) = level {
+        if let Some((mixer, param, name, v)) = level {
             self.message = None;
             let edit = Edit::SetParam {
                 node: mixer,
-                param: "master".into(),
+                param: param.into(),
                 value: Some(Param::constant(json!(v))),
             };
-            let key = format!("{mixer}:master");
-            if let Err(e) = engine.edit_coalesced(&format!("{name}.master"), &key, [edit]) {
+            let key = format!("{mixer}:{param}");
+            if let Err(e) = engine.edit_coalesced(&name, &key, [edit]) {
                 self.message = Some(e.to_string());
             }
         }
@@ -2178,6 +2215,50 @@ pub(crate) mod tests {
         assert_eq!(n, 0, "allocations in 120 frames of a take");
         assert_eq!(recorder.changed(), 2, "the launches at frames 30 and 100");
         assert_eq!(recorder.span(), Some((1.0 / 60.0, 179.0 / 60.0)));
+    }
+
+    /// The same for the faders of a take (PRD A100), with one moving in
+    /// every frame.
+    #[test]
+    fn recording_faders_allocates_nothing() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, _) = deck(&mut e);
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        let mut run = StageRun::default();
+        let mut mover = lsr_timeline::MoveRecorder::default();
+        mover.arm();
+        let mut faders = Vec::with_capacity(64);
+        let mut frames = |e: &mut Session,
+                          mover: &mut lsr_timeline::MoveRecorder,
+                          frames: std::ops::Range<u32>| {
+            for f in frames {
+                // A controller on the master (a parameter's first live
+                // value allocates: in the warm-up).
+                let v = json!(f64::from(f % 50) / 50.0);
+                e.engine_mut().set_live(mixer, "master", Some(&v));
+                let time = f64::from(f) / 60.0;
+                assert_eq!(run.frame(e.engine_mut(), time), Some(mixer));
+                crate::show::touch_faders(mover, &mut faders, run.deck(), e.engine());
+                assert_eq!(mover.held().count(), usize::from(f > 1), "frame {f}");
+                let motion = lsr_timeline::Motion::Forward {
+                    from: time,
+                    to: time + 1.0 / 60.0,
+                    include_from: false,
+                };
+                crate::show::record_faders(mover, motion, e.engine());
+            }
+        };
+        frames(&mut e, &mut mover, 1..60);
+        let n = count(|| frames(&mut e, &mut mover, 60..180));
+        assert_eq!(n, 0, "allocations in 120 frames of a take");
+        assert_eq!(mover.runs(), 1, "the master, and no other fader");
+        let moves = mover.finish();
+        // The crossfader, the master and the layer's level were read.
+        assert_eq!(moves.runs()[0].fader.param, "master");
+        assert_eq!(moves.points(0).count(), 179);
     }
 
     /// FR-S1: Add group makes a group of the deck, and a launch on a layer

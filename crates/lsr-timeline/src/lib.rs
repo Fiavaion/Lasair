@@ -15,18 +15,23 @@
 //! - [`Recorder`] keeps what parameters were while the playhead moved, and
 //!   [`record::write`] puts the take into the document as step keys (the
 //!   app records the Stage's launches with it, PRD A98).
+//! - [`MoveRecorder`] keeps what a hand does to faders while the playhead
+//!   moves, and [`moves::write`] puts those moves into the document as
+//!   linear keys (the Stage's crossfader, master and levels, PRD A100).
 //!
 //! User reference: `docs/timeline.md`.
 
 pub mod chase;
 pub mod curve;
 mod eval;
+pub mod moves;
 mod player;
 pub mod record;
 pub mod transport;
 
 pub use chase::{Chase, ChaseConfig, ChaseState, LtcInput, MtcInput};
 pub use eval::{NoSignals, Op, OpKind, Signals, Slot, Timeline};
+pub use moves::{Fader, MoveRecorder, Moves};
 pub use player::{EngineSignals, Player};
 pub use record::{Recorder, Take};
 pub use transport::{ClockSource, Motion, PlayState, Transport};

@@ -2102,7 +2102,8 @@ pub(crate) mod tests {
     /// PRD A97: the show tells a pressed clip's movie to wait, then the
     /// time at which its layer switched to it; with Legato on the layer,
     /// the time the clip before was launched, and already at the press.
-    /// Steady frames of the running Stage still allocate nothing.
+    /// Steady frames of the Stage's runner (not the cook) still allocate
+    /// nothing with movie clips on the deck.
     #[test]
     fn a_launched_clips_movie_is_told_when() {
         let Some(mut e) = crate::project::tests::engine() else {
@@ -2150,7 +2151,11 @@ pub(crate) mod tests {
         assert_eq!(launched(&e, b), Some(json!(at(2))), "legato: at the press");
         step(&mut panel, &mut e, at(61));
         assert_eq!(launched(&e, b), Some(json!(at(2))));
-        assert_eq!(launched(&e, a), Some(json!(at(2))), "left as it was");
+        assert_eq!(launched(&e, a), None, "off the screen: taken away");
+        // The first clip comes back and is told the same origin again.
+        press(&mut e, layer, 0);
+        step(&mut panel, &mut e, at(62));
+        assert_eq!(launched(&e, a), Some(json!(at(2))));
 
         let mut run = StageRun::default();
         let mut frames = |e: &mut Session, frames: std::ops::Range<u32>| {
@@ -2158,9 +2163,90 @@ pub(crate) mod tests {
                 assert_eq!(run.frame(e.engine_mut(), at(f)), Some(mixer));
             }
         };
-        frames(&mut e, 62..92);
-        let n = count(|| frames(&mut e, 92..212));
+        frames(&mut e, 63..93);
+        let n = count(|| frames(&mut e, 93..213));
         assert_eq!(n, 0, "allocations in 120 frames with movie clips");
+    }
+
+    /// `movie`'s picture at `time`, once decoding has caught up: the show
+    /// is stepped at that time until the picture stays the same.
+    fn settled(panel: &mut StagePanel, e: &mut Session, movie: NodeId, time: f64) -> Vec<u8> {
+        let start = std::time::Instant::now();
+        let (mut last, mut same) = (Vec::new(), 0);
+        loop {
+            step(panel, e, time);
+            let engine = e.engine();
+            let px = lsr_interop::readback::read_rgba8(
+                engine.device(),
+                engine.queue(),
+                engine.result(movie).expect("the movie cooks"),
+            )
+            .unwrap();
+            same = if px == last { same + 1 } else { 0 };
+            if same >= 4 && px.iter().any(|v| *v != 0) {
+                return px;
+            }
+            last = px;
+            assert!(start.elapsed().as_secs() < 10, "no picture at {time} s");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The largest difference between two pictures of one size.
+    fn worst(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+    }
+
+    /// The folder of the test movies (64 x 32, 8 frames a second, 1 s).
+    fn movie_data() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lsr-io/tests/data")
+    }
+
+    /// PRD A97, with real movies: on a Legato layer a clip launched over
+    /// a playing clip is where that clip is, and so is the first clip
+    /// when it comes back, though it was hidden meanwhile.
+    #[test]
+    fn legato_clips_take_over_the_place_in_time() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let file = movie_data().join("hap1.mov").to_string_lossy().into_owned();
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[("legato", json!(true))]);
+        let a = node(&mut e, "img.movie_in", "a", &[("file", json!(file))]);
+        let b = node(&mut e, "img.movie_in", "b", &[("file", json!(file))]);
+        wire(&mut e, a, layer, "clip0");
+        wire(&mut e, b, layer, "clip1");
+        wire(&mut e, layer, mixer, "layer0");
+        let at = |f: u32| f64::from(f) / 60.0;
+        let want = std::fs::read(movie_data().join("hap1.f2.rgba")).unwrap();
+
+        let mut panel = StagePanel::default();
+        let mut frame = 0;
+        let mut run = |panel: &mut StagePanel, e: &mut Session, to: u32| {
+            while frame < to {
+                step(panel, e, at(frame));
+                frame += 1;
+            }
+        };
+        // Clip 0 is launched from a stopped layer at 1 s: the origin.
+        run(&mut panel, &mut e, 60);
+        press(&mut e, layer, 0);
+        // Clip 1 is pressed 2.15 s later. At 2.3 s after the origin a
+        // one-second loop is on frame 2 (0.25 to 0.375 s); a movie that
+        // had started at its own press would be on frame 1.
+        run(&mut panel, &mut e, 60 + 129);
+        press(&mut e, layer, 1);
+        run(&mut panel, &mut e, 60 + 138);
+        let over = settled(&mut panel, &mut e, b, at(60 + 138));
+        assert!(worst(&over, &want) <= 2, "the clip launched over another");
+        // Clip 0 again, 4.15 s after the origin, seen at 4.3 s.
+        run(&mut panel, &mut e, 60 + 249);
+        press(&mut e, layer, 0);
+        run(&mut panel, &mut e, 60 + 258);
+        let back = settled(&mut panel, &mut e, a, at(60 + 258));
+        assert!(worst(&back, &want) <= 2, "the clip that comes back");
     }
 
     /// PRD A97, with a real movie: a clip launched on a beat starts at Cue
@@ -2171,7 +2257,7 @@ pub(crate) mod tests {
         let Some(mut e) = crate::project::tests::engine() else {
             return;
         };
-        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lsr-io/tests/data");
+        let data = movie_data();
         let file = data.join("hap1.mov").to_string_lossy().into_owned();
         let clock = node(&mut e, "sig.beat", "clock", &[]);
         let mixer = node(&mut e, "img.mixer", "deck", &[]);
@@ -2194,33 +2280,6 @@ pub(crate) mod tests {
                 .and_then(|s| s.playing)
         };
 
-        // The movie's picture once decoding has caught up with frame `f`.
-        let settled = |panel: &mut StagePanel, e: &mut Session, f: u32| {
-            let start = std::time::Instant::now();
-            let (mut last, mut same) = (Vec::new(), 0);
-            loop {
-                step(panel, e, at(f));
-                let engine = e.engine();
-                let px = lsr_interop::readback::read_rgba8(
-                    engine.device(),
-                    engine.queue(),
-                    engine.result(movie).expect("the movie cooks"),
-                )
-                .unwrap();
-                same = if px == last { same + 1 } else { 0 };
-                if same >= 4 && px.iter().any(|v| *v != 0) {
-                    return px;
-                }
-                last = px;
-                assert!(start.elapsed().as_secs() < 10, "no picture at frame {f}");
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-        };
-        let worst = |a: &[u8], b: &[u8]| {
-            assert_eq!(a.len(), b.len());
-            a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
-        };
-
         let mut panel = StagePanel::default();
         for f in 0..78 {
             step(&mut panel, &mut e, at(f));
@@ -2230,13 +2289,13 @@ pub(crate) mod tests {
         for f in 78..80 {
             step(&mut panel, &mut e, at(f));
         }
-        let first = settled(&mut panel, &mut e, 80);
+        let first = settled(&mut panel, &mut e, movie, at(80));
         for f in 81..89 {
             step(&mut panel, &mut e, at(f));
         }
         // Just before the beat. A movie that had started at the press
         // would be 0.18 s in by now, on its second frame.
-        let waiting = settled(&mut panel, &mut e, 89);
+        let waiting = settled(&mut panel, &mut e, movie, at(89));
         assert_eq!(playing(&e), Some(0), "still queued");
         assert!(worst(&waiting, &first) <= 2, "it waits at Cue");
         let mut switched = None;
@@ -2253,7 +2312,7 @@ pub(crate) mod tests {
         for f in switched + 1..switched + 18 {
             step(&mut panel, &mut e, at(f));
         }
-        let later = settled(&mut panel, &mut e, switched + 18);
+        let later = settled(&mut panel, &mut e, movie, at(switched + 18));
         let want = std::fs::read(data.join("hap1.f2.rgba")).unwrap();
         assert!(worst(&later, &want) <= 2, "it counts from the launch");
         assert!(worst(&later, &first) > 20, "and the frames differ");

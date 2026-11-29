@@ -39,7 +39,7 @@ pub fn schema() -> OperatorSchema {
             ParamSchema::menu("size", "Size", &["native", "project"], "native")
                 .help("`native` outputs at the file's resolution; `project` at the project resolution."),
             ParamSchema::menu("on_launch", "On Launch", ON_LAUNCH, "restart")
-                .help("What playback does when the movie is shown again after a time in which nothing read it (its clip is launched on a Stage layer, a Switch turns to it, it is viewed again): `restart` starts at Cue, `continue` goes on where it stopped, `run_on` plays as if it had never been hidden. Not in `lasair render`, where the position follows the render's time."),
+                .help("What playback does when the movie is shown again after a time in which nothing read it (its clip is launched on a Stage layer, or it is viewed again): `restart` starts at Cue, `continue` goes on where it stopped, `run_on` plays as if it had never been hidden. Not in `lasair render`, where the position follows the render's time."),
             ParamSchema::float("launched", "Launched At", -1.0, None, None)
                 .help("The Stage's, while the movie is a clip on a layer; leave it at −1. The show's time in seconds at which the clip was launched: a movie that restarts On Launch plays from Cue as of that time (with Legato on the layer, the time of the clip it took over from). A time still to come makes the movie wait: the clip is queued for its beat or bar."),
         ],
@@ -124,7 +124,12 @@ impl Transport {
         // Queued on a Stage layer: the launch is still to come.
         let waiting = s.launched.is_some_and(|l| s.time < l);
         // A launch not acted on yet. The Stage tells it a frame late, and
-        // with legato it lies further back.
+        // with legato it lies further back: a clip that comes back on a
+        // legato layer is told the same time again, so a movie that was
+        // hidden takes whatever it is told for a launch.
+        if hidden {
+            self.launched = None;
+        }
         let launch = s.launched.filter(|l| !waiting && self.launched != Some(*l));
         self.launched = if waiting { None } else { s.launched };
         let start = !self.playing;
@@ -509,6 +514,27 @@ mod tests {
         };
         assert_eq!(t.step(&wait), 1.0);
         assert_eq!(t.step(&legato(21.0, 901)), 8.0, "1 + 17 s, in a 10 s loop");
+    }
+
+    #[test]
+    fn a_clip_that_comes_back_on_a_legato_layer_keeps_the_origin() {
+        // Launched at 4 s, played, then hidden for five seconds behind
+        // another clip of the layer. It comes back with the same time,
+        // whether the Stage took the value away meanwhile or not.
+        let legato = |time, frame| Step {
+            launched: Some(4.0),
+            ..at(time, frame, 0)
+        };
+        let mut t = Transport::default();
+        assert_eq!(t.step(&legato(7.0, 300)), 4.0);
+        assert_eq!(t.step(&legato(7.5, 301)), 4.5);
+        assert_eq!(t.step(&legato(12.5, 600)), 9.5, "1 + 8.5 s, not Cue");
+        assert_eq!(t.step(&legato(13.0, 601)), 0.0, "and loops on");
+        // A movie that is only looked at again has no launch: Cue.
+        let mut t = Transport::default();
+        t.step(&legato(7.0, 300));
+        t.step(&legato(7.5, 301));
+        assert_eq!(t.step(&at(12.5, 600, 0)), 1.0);
     }
 
     #[test]

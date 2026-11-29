@@ -320,21 +320,30 @@ pub(crate) fn create_layer(device: &wgpu::Device, format: wgpu::TextureFormat) -
     })
 }
 
+/// What a status line says: the clip playing, the one fading out and a
+/// queued launch.
+type Shown = (Option<u8>, Option<u8>, Option<Option<u8>>);
+
 struct Layer {
     pass: FullscreenPass,
     state: Switcher,
     status: String,
-    /// (playing, queued) the status line was written for.
-    shown: Option<(Option<u8>, Option<Option<u8>>)>,
+    /// What the status line was written for.
+    shown: Option<Shown>,
     /// The `slots` text [`Self::clips`] was read from: read again only
     /// when it changes, so a cook allocates nothing.
     slots: String,
     clips: [Option<ClipTransition>; SLOTS],
 }
 
-/// `playing 2`, `playing none · queued 3`: the Stage reads this format
-/// (`lsr_stage::LayerStatus::parse`).
-fn write_status(out: &mut String, playing: Option<u8>, queued: Option<Option<u8>>) {
+/// `playing 2`, `playing 2 · from 0` during a transition, `playing none ·
+/// queued 3`: the Stage reads this format (`lsr_stage::LayerStatus::parse`).
+fn write_status(
+    out: &mut String,
+    playing: Option<u8>,
+    from: Option<u8>,
+    queued: Option<Option<u8>>,
+) {
     out.clear();
     let slot = |out: &mut String, s: Option<u8>| match s {
         Some(i) => {
@@ -344,6 +353,10 @@ fn write_status(out: &mut String, playing: Option<u8>, queued: Option<Option<u8>
     };
     out.push_str("playing ");
     slot(out, playing);
+    if from.is_some() {
+        out.push_str(" · from ");
+        slot(out, from);
+    }
     if let Some(q) = queued {
         out.push_str(" · queued ");
         slot(out, q);
@@ -407,9 +420,9 @@ impl GpuOp for Layer {
         let clock = read_clock(ctx);
         ctx.cook_again |= self.state.step(&settings, clock, ctx.time);
         let s = &self.state;
-        let shown = (s.playing, s.queued.map(|q| q.0));
+        let shown = (s.playing, s.from, s.queued.map(|q| q.0));
         if self.shown != Some(shown) {
-            write_status(&mut self.status, shown.0, shown.1);
+            write_status(&mut self.status, shown.0, shown.1, shown.2);
             self.shown = Some(shown);
         }
         // Copies of the shared references, so the encoder can be borrowed.
@@ -690,11 +703,13 @@ mod tests {
     #[test]
     fn status_lines() {
         let mut s = String::new();
-        write_status(&mut s, Some(2), None);
+        write_status(&mut s, Some(2), None, None);
         assert_eq!(s, "playing 2");
-        write_status(&mut s, None, Some(Some(3)));
+        write_status(&mut s, None, None, Some(Some(3)));
         assert_eq!(s, "playing none · queued 3");
-        write_status(&mut s, Some(1), Some(None));
+        write_status(&mut s, Some(1), None, Some(None));
         assert_eq!(s, "playing 1 · queued none");
+        write_status(&mut s, Some(2), Some(0), Some(Some(0)));
+        assert_eq!(s, "playing 2 · from 0 · queued 0");
     }
 }

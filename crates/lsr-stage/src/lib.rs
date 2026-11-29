@@ -713,12 +713,14 @@ fn read_layer(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerStatus {
     pub playing: Option<usize>,
+    /// The clip fading out while a transition runs.
+    pub from: Option<usize>,
     /// A launch waiting for its beat or bar: `Some(None)` is a queued stop.
     pub queued: Option<Option<usize>>,
 }
 
 impl LayerStatus {
-    /// Reads `playing 2` or `playing none · queued 3`.
+    /// Reads `playing 2`, `playing 2 · from 0` or `playing none · queued 3`.
     pub fn parse(status: &str) -> Option<Self> {
         let slot = |s: &str| match s.trim() {
             "none" => Some(None),
@@ -726,11 +728,19 @@ impl LayerStatus {
         };
         let mut parts = status.split(" · ");
         let playing = slot(parts.next()?.strip_prefix("playing ")?)?;
-        let queued = match parts.next() {
-            Some(q) => Some(slot(q.strip_prefix("queued ")?)?),
-            None => None,
-        };
-        Some(Self { playing, queued })
+        let (mut from, mut queued) = (None, None);
+        for part in parts {
+            if let Some(f) = part.strip_prefix("from ") {
+                from = slot(f)?;
+            } else {
+                queued = Some(slot(part.strip_prefix("queued ")?)?);
+            }
+        }
+        Some(Self {
+            playing,
+            from,
+            queued,
+        })
     }
 }
 
@@ -1536,6 +1546,7 @@ mod tests {
             LayerStatus::parse("playing 2"),
             Some(LayerStatus {
                 playing: Some(2),
+                from: None,
                 queued: None
             })
         );
@@ -1543,7 +1554,16 @@ mod tests {
             LayerStatus::parse("playing none · queued 3"),
             Some(LayerStatus {
                 playing: None,
+                from: None,
                 queued: Some(Some(3))
+            })
+        );
+        assert_eq!(
+            LayerStatus::parse("playing 2 · from 0 · queued 0"),
+            Some(LayerStatus {
+                playing: Some(2),
+                from: Some(0),
+                queued: Some(Some(0))
             })
         );
         assert_eq!(

@@ -116,11 +116,7 @@ fn tell(engine: &mut Engine, told: &[(NodeId, Tell)]) {
         match tell {
             Tell::At(time) => engine.set_live(*movie, LAUNCHED, Some(&json!(time))),
             Tell::Wait => engine.set_live(*movie, LAUNCHED, Some(&json!(WAIT))),
-            Tell::NoWait => {
-                if engine.network().node(*movie).is_some() {
-                    engine.clear_live_if(*movie, LAUNCHED, &json!(WAIT));
-                }
-            }
+            Tell::Forget => engine.set_live(*movie, LAUNCHED, None),
         }
     }
 }

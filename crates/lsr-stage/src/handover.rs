@@ -13,13 +13,17 @@
 //! - [`Tell::At`] when the layer has switched to it: the time the movie's
 //!   position counts from. That is the launch, or with legato the layer's
 //!   origin, the launch of the first clip in an unbroken run of clips;
-//! - [`Tell::NoWait`] when a queued clip was not launched after all.
+//! - [`Tell::Forget`] when the layer no longer shows the clip nor heads for
+//!   it: the value is taken away, so a time told once is no launch later.
 //!
 //! The layer's switch is seen a frame late, in its status line, so a launch
 //! is told with the time of the frame before; the movie counts from that
 //! time and is in step from its second frame, having shown Cue in its
 //! first. A legato launch is told at the press instead: the origin is
 //! known then, and the movie prerolls in step.
+//!
+//! A movie that a layer shows (in the clip that plays or in the one fading
+//! out) is never made to wait, whatever other clip it is also part of.
 
 use lsr_core::graph::{Network, NodeId};
 
@@ -42,8 +46,8 @@ pub enum Tell {
     At(f64),
     /// Its clip is queued.
     Wait,
-    /// The clip is no longer queued: stop waiting, if it still waits.
-    NoWait,
+    /// Its clip is neither shown nor queued any more: nothing is told.
+    Forget,
 }
 
 /// The Movie In nodes upstream of the clip `source`, not looking above
@@ -74,6 +78,8 @@ struct Track {
     layer: NodeId,
     /// What plays, by the layer's status line as last read.
     playing: Option<usize>,
+    /// What fades out, by the same.
+    from: Option<usize>,
     /// The time the layer's position counts from: its last launch that
     /// was not legato.
     origin: f64,
@@ -86,6 +92,8 @@ struct Track {
 pub struct Handover {
     /// (layer, slot, movie) for every Movie In upstream of a clip, sorted.
     movies: Vec<(NodeId, usize, NodeId)>,
+    /// The list before the last [`Self::read`] (keeps its capacity).
+    old: Vec<(NodeId, usize, NodeId)>,
     tracks: Vec<Track>,
     /// The time of the frame before: a switch seen now happened then.
     before: Option<f64>,
@@ -104,21 +112,34 @@ fn movies_of(
         .map(|m| m.2)
 }
 
+/// Whether `movie` is part of a clip some layer shows (plays or fades
+/// out), or with `pending` of one a layer heads for.
+fn held(
+    movies: &[(NodeId, usize, NodeId)],
+    tracks: &[Track],
+    movie: NodeId,
+    pending: bool,
+) -> bool {
+    tracks.iter().any(|t| {
+        [t.playing, t.from, t.pending.filter(|_| pending)]
+            .into_iter()
+            .flatten()
+            .any(|slot| movies_of(movies, t.layer, slot).any(|m| m == movie))
+    })
+}
+
 impl Handover {
     /// Reads the clips' movies again: call when the network changed, with
-    /// the deck the Stage shows. Movies that wait stop waiting first (the
-    /// next [`Self::frame`] tells those still queued again), since a clip
-    /// may have lost its movie or the deck its layer.
+    /// the deck the Stage shows. Every movie no layer shows is forgotten,
+    /// those of queued clips too (the next [`Self::frame`] tells them
+    /// again): a clip may have lost its movie, or the deck its layer.
     pub fn read(&mut self, net: &Network, deck: Option<&Deck>, mut tell: impl FnMut(NodeId, Tell)) {
-        for t in &mut self.tracks {
-            if let Some(slot) = t.pending.take() {
-                for m in movies_of(&self.movies, t.layer, slot) {
-                    tell(m, Tell::NoWait);
-                }
-            }
-        }
         self.tracks
             .retain(|t| deck.is_some_and(|d| d.layer(t.layer).is_some()));
+        for t in &mut self.tracks {
+            t.pending = None;
+        }
+        std::mem::swap(&mut self.movies, &mut self.old);
         self.movies.clear();
         for layer in deck.iter().flat_map(|d| &d.layers) {
             for clip in &layer.clips {
@@ -128,6 +149,11 @@ impl Handover {
             }
         }
         self.movies.sort_unstable();
+        for (_, _, movie) in self.old.iter().chain(&self.movies) {
+            if !held(&self.movies, &self.tracks, *movie, false) {
+                tell(*movie, Tell::Forget);
+            }
+        }
     }
 
     /// One frame at show time `time`, after the frame's launches are on
@@ -147,6 +173,7 @@ impl Handover {
             let Some(status) = status(layer.node) else {
                 continue;
             };
+            let shown = |slot: usize| Some(slot) == status.playing || Some(slot) == status.from;
             let i = tracks
                 .iter()
                 .position(|t| t.layer == layer.node)
@@ -155,50 +182,63 @@ impl Handover {
                     tracks.push(Track {
                         layer: layer.node,
                         playing: status.playing,
+                        from: status.from,
                         origin: before,
                         pending: None,
                     });
                     tracks.len() - 1
                 });
             let t = &mut tracks[i];
-            if status.playing != t.playing {
-                // The layer switched in the frame before. Legato keeps the
-                // origin when a clip takes over from a clip.
-                if !(layer.legato && t.playing.is_some()) {
-                    t.origin = before;
-                }
-                t.playing = status.playing;
-                if let Some(slot) = status.playing {
-                    for m in movies_of(movies, layer.node, slot) {
-                        tell(m, Tell::At(t.origin));
-                    }
-                    if t.pending == Some(slot) {
-                        t.pending = None;
-                    }
+            let was = [t.playing, t.from];
+            let switched = status.playing != t.playing;
+            // The layer switched in the frame before. Legato keeps the
+            // origin when a clip takes over from a clip.
+            if switched && !(layer.legato && t.playing.is_some()) {
+                t.origin = before;
+            }
+            t.playing = status.playing;
+            t.from = status.from;
+            let origin = t.origin;
+            if switched && let Some(slot) = status.playing {
+                for m in movies_of(movies, layer.node, slot) {
+                    tell(m, Tell::At(origin));
                 }
             }
-            // A driven target is not known here; its launches are told as
-            // they are seen.
+            // The clip the layer heads for, unless it is still on screen
+            // (fading out). A driven target is not known here; its
+            // launches are told as they are seen.
             let pending = layer
                 .target
-                .filter(|slot| !layer.target_driven && Some(*slot) != t.playing);
-            if pending != t.pending {
-                if let Some(old) = t.pending {
+                .filter(|slot| !layer.target_driven && !shown(*slot));
+            let old = std::mem::replace(&mut tracks[i].pending, pending);
+            if pending != old {
+                if let Some(old) = old.filter(|old| !shown(*old)) {
                     for m in movies_of(movies, layer.node, old) {
-                        tell(m, Tell::NoWait);
+                        if !held(movies, tracks, m, true) {
+                            tell(m, Tell::Forget);
+                        }
                     }
                 }
                 if let Some(new) = pending {
-                    let say = if layer.legato && t.playing.is_some() {
-                        Tell::At(t.origin)
-                    } else {
-                        Tell::Wait
-                    };
+                    let legato = layer.legato && status.playing.is_some();
                     for m in movies_of(movies, layer.node, new) {
-                        tell(m, say);
+                        if legato {
+                            tell(m, Tell::At(origin));
+                        } else if !held(movies, tracks, m, false) {
+                            tell(m, Tell::Wait);
+                        }
                     }
                 }
-                t.pending = pending;
+            }
+            // Clips that left the screen and are not headed for.
+            for slot in was.into_iter().flatten() {
+                if !shown(slot) && pending != Some(slot) {
+                    for m in movies_of(movies, layer.node, slot) {
+                        if !held(movies, tracks, m, true) {
+                            tell(m, Tell::Forget);
+                        }
+                    }
+                }
             }
         }
     }
@@ -212,9 +252,10 @@ mod tests {
     use lsr_core::registry::Registry;
     use serde_json::{Value, json};
 
-    /// A deck with one layer "l" of three clips: a movie, a movie behind a
-    /// Level, and a noise. Its target and status are set by the test, as
-    /// the show's launches and the layer's cook would.
+    /// A deck with one layer "l" of four clips: a movie, a movie behind a
+    /// Level, a noise, and the first movie again behind another Level.
+    /// Its target and status are set by the test, as the show's launches
+    /// and the layer's cook would.
     struct Fixture {
         reg: Registry,
         net: Network,
@@ -247,12 +288,15 @@ mod tests {
         let b = node(&mut net, MOVIE, "b");
         let fx = node(&mut net, "img.level", "fx");
         let n = node(&mut net, "img.noise", "n");
+        let again = node(&mut net, "img.level", "again");
         for (from, to, input) in [
             (layer, mixer, "layer0"),
             (a, layer, "clip0"),
             (b, fx, "in"),
             (fx, layer, "clip1"),
             (n, layer, "clip2"),
+            (a, again, "in"),
+            (again, layer, "clip3"),
         ] {
             net.apply(
                 &reg,
@@ -310,9 +354,22 @@ mod tests {
             self.told.clone()
         }
 
-        /// The layer's cook left this status.
+        /// The layer's cook left this status, with no transition running.
         fn cooked(&mut self, playing: Option<usize>, queued: Option<Option<usize>>) {
-            self.status = Some(LayerStatus { playing, queued });
+            self.status = Some(LayerStatus {
+                playing,
+                from: None,
+                queued,
+            });
+        }
+
+        /// The same with `from` fading out.
+        fn fading(&mut self, playing: usize, from: usize, queued: Option<Option<usize>>) {
+            self.status = Some(LayerStatus {
+                playing: Some(playing),
+                from: Some(from),
+                queued,
+            });
         }
     }
 
@@ -329,6 +386,7 @@ mod tests {
         assert_eq!(found(0), [f.movies[0]]);
         assert_eq!(found(1), [f.movies[1]], "behind the Level");
         assert_eq!(found(2), [], "a noise is no movie");
+        assert_eq!(found(3), [f.movies[0]], "one movie in two clips");
     }
 
     #[test]
@@ -346,19 +404,20 @@ mod tests {
         assert_eq!(f.frame(2.04), [], "told once");
 
         // A quantised launch: queued for a second, then switched at 4 s.
+        // The clip before is off the screen and is told nothing any more.
         f.target = Some(1);
         assert_eq!(f.frame(3.0), [(b, Tell::Wait)]);
         f.cooked(Some(0), Some(Some(1)));
         assert_eq!(f.frame(3.5), []);
         assert_eq!(f.frame(4.0), []);
         f.cooked(Some(1), None);
-        assert_eq!(f.frame(4.02), [(b, Tell::At(4.0))]);
+        assert_eq!(f.frame(4.02), [(b, Tell::At(4.0)), (a, Tell::Forget)]);
 
-        // A clip without a movie, then a stop: nothing to tell.
+        // A clip without a movie, then a stop.
         f.target = Some(2);
         assert_eq!(f.frame(5.0), []);
         f.cooked(Some(2), None);
-        assert_eq!(f.frame(5.02), []);
+        assert_eq!(f.frame(5.02), [(b, Tell::Forget)]);
         f.target = None;
         f.cooked(None, None);
         assert_eq!(f.frame(6.0), []);
@@ -375,18 +434,20 @@ mod tests {
         assert_eq!(f.frame(2.0), [(a, Tell::Wait)]);
         // Another clip is pressed while the first is queued.
         f.target = Some(1);
-        assert_eq!(f.frame(2.5), [(a, Tell::NoWait), (b, Tell::Wait)]);
+        assert_eq!(f.frame(2.5), [(a, Tell::Forget), (b, Tell::Wait)]);
         // Back to what plays: nothing is queued any more.
         f.target = Some(2);
-        assert_eq!(f.frame(3.0), [(b, Tell::NoWait)]);
-        // An edit of the network ends every wait before it reads again.
+        assert_eq!(f.frame(3.0), [(b, Tell::Forget)]);
+        // An edit of the network forgets every movie off the screen
+        // before it reads again; one still queued is told again.
         f.target = Some(0);
         f.frame(4.0);
         let deck = f.deck();
         let mut told = Vec::new();
         f.handover
             .read(&f.net, Some(&deck), |m, t| told.push((m, t)));
-        assert_eq!(told, [(a, Tell::NoWait)]);
+        assert!(told.contains(&(a, Tell::Forget)), "{told:?}");
+        assert!(told.iter().all(|t| t.1 == Tell::Forget), "{told:?}");
         assert_eq!(f.frame(4.02), [(a, Tell::Wait)], "still queued: told again");
     }
 
@@ -408,22 +469,94 @@ mod tests {
         f.cooked(Some(0), Some(Some(1)));
         assert_eq!(f.frame(9.5), []);
         f.cooked(Some(1), None);
-        assert_eq!(f.frame(10.0), [(b, Tell::At(2.0))], "the same time again");
+        assert_eq!(f.frame(10.0), [(b, Tell::At(2.0)), (a, Tell::Forget)]);
+        // Back to the first clip: the same origin, told again.
+        f.target = Some(0);
+        assert_eq!(f.frame(11.0), [(a, Tell::At(2.0))]);
+        f.cooked(Some(0), None);
+        assert_eq!(f.frame(11.02), [(a, Tell::At(2.0)), (b, Tell::Forget)]);
         // Through a clip without a movie the origin holds.
         f.target = Some(2);
-        f.frame(11.0);
+        f.frame(12.0);
         f.cooked(Some(2), None);
-        f.frame(11.02);
+        assert_eq!(f.frame(12.02), [(a, Tell::Forget)]);
         f.target = Some(0);
-        assert_eq!(f.frame(12.0), [(a, Tell::At(2.0))]);
+        assert_eq!(f.frame(13.0), [(a, Tell::At(2.0))]);
+        f.cooked(Some(0), None);
+        f.frame(13.02);
         // A stop breaks the run.
         f.target = None;
         f.cooked(None, None);
-        f.frame(13.0);
+        assert_eq!(f.frame(14.0), [(a, Tell::Forget)]);
         f.target = Some(0);
-        assert_eq!(f.frame(14.0), [(a, Tell::Wait)]);
+        assert_eq!(f.frame(15.0), [(a, Tell::Wait)]);
         f.cooked(Some(0), None);
-        assert_eq!(f.frame(14.02), [(a, Tell::At(14.0))]);
+        assert_eq!(f.frame(15.02), [(a, Tell::At(15.0))]);
+    }
+
+    /// A flash or a one-shot is a launch and a launch back: without legato
+    /// the clip below starts again, with it the clip below is where it
+    /// would have been.
+    #[test]
+    fn a_return_is_a_launch_of_the_clip_below() {
+        for legato in [false, true] {
+            let mut f = fixture(&[("legato", json!(legato))]);
+            let [a, b] = f.movies;
+            f.target = Some(0);
+            f.cooked(Some(0), None);
+            f.frame(1.0);
+            // The flash is pressed and plays.
+            f.target = Some(1);
+            f.frame(2.0);
+            f.cooked(Some(1), None);
+            f.frame(2.02);
+            // Let go: back to clip 0.
+            f.target = Some(0);
+            let told = f.frame(3.0);
+            f.cooked(Some(0), None);
+            let after = f.frame(3.02);
+            if legato {
+                assert_eq!(told, [(a, Tell::At(1.0))], "the origin of first sight");
+                assert_eq!(after, [(a, Tell::At(1.0)), (b, Tell::Forget)]);
+            } else {
+                assert_eq!(told, [(a, Tell::Wait)]);
+                assert_eq!(after, [(a, Tell::At(3.0)), (b, Tell::Forget)]);
+            }
+        }
+    }
+
+    /// A movie on the screen is not made to wait: not the clip fading
+    /// out when it is pressed again, nor a movie the playing clip shares
+    /// with the queued one.
+    #[test]
+    fn a_movie_on_screen_does_not_wait() {
+        let mut f = fixture(&[]);
+        let [a, b] = f.movies;
+        f.target = Some(0);
+        f.cooked(Some(0), None);
+        f.frame(1.0);
+        // Clip 1 fades in over clip 0, which keeps what it was told.
+        f.target = Some(1);
+        assert_eq!(f.frame(2.0), [(b, Tell::Wait)]);
+        f.fading(1, 0, None);
+        assert_eq!(f.frame(2.02), [(b, Tell::At(2.0))]);
+        // Clip 0 is pressed again while it fades out, on a quantised layer.
+        f.target = Some(0);
+        f.fading(1, 0, Some(Some(0)));
+        assert_eq!(f.frame(2.5), [], "still on screen");
+        // The fade is over and the launch still queued: now it waits.
+        f.cooked(Some(1), Some(Some(0)));
+        assert_eq!(f.frame(3.0), [(a, Tell::Wait)]);
+        f.cooked(Some(0), None);
+        assert_eq!(f.frame(4.0), [(a, Tell::At(3.0)), (b, Tell::Forget)]);
+
+        // Clip 3 is the same movie behind an effect: queued, it must not
+        // stop the movie that plays; launched, the movie is its own.
+        f.target = Some(3);
+        f.cooked(Some(0), Some(Some(3)));
+        assert_eq!(f.frame(5.0), []);
+        f.cooked(Some(3), None);
+        assert_eq!(f.frame(6.0), [(a, Tell::At(5.0))], "and not forgotten");
     }
 
     #[test]
@@ -453,7 +586,6 @@ mod tests {
         f.handover.read(&f.net, Some(&deck), |_, _| {});
         assert_eq!(f.frame(2.0), []);
         f.cooked(Some(1), None);
-        assert_eq!(f.frame(2.02), [(b, Tell::At(2.0))]);
-        let _ = a;
+        assert_eq!(f.frame(2.02), [(b, Tell::At(2.0)), (a, Tell::Forget)]);
     }
 }

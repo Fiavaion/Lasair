@@ -156,14 +156,16 @@ of an unbroken run of clips on that layer, so it holds through a clip that is no
 stop the next clip starts afresh. [`examples/movie-deck.lasair`](../../examples/movie-deck.lasair/)
 has a layer of each kind.
 
-On Launch also works outside the Stage: a movie behind a Switch, or one you view again after
-a while, restarts, continues or runs on in the same way, once nothing has read it for more
-than a tenth of a second.
+On Launch also works outside the Stage: a movie you view again restarts, continues or runs
+on in the same way, once nothing has read it for more than a tenth of a second. A movie
+behind a Switch is read all the time, so it runs on whatever its setting.
 
 What to know:
 
 - Legato moves movies only. A generator or a simulation keeps the show's time.
-- A movie wired into two clips follows the clip launched last.
+- A movie wired into two clips follows the clip launched last. While one of them is on
+  screen the movie never waits for the other.
+- A clip pressed again while it fades out restarts one frame after its launch.
 - Pressing the clip that already plays does not restart it.
 - On a layer whose Target follows a channel or an expression every clip is read all the
   time, so its movies do not notice being hidden; a movie that restarts does so one frame

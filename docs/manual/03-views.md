@@ -2,7 +2,8 @@
 
 Lasair has three ways to work on one project: **Patch**, **Stage** and **Timeline**. They are
 views of the same graph. There is no second copy of your work. Change a parameter in one view
-and the others see it. A fourth tab, **Outputs**, sets up projectors and screens.
+and the others see it. A fourth tab, **Outputs**, sets up projectors and screens, and **perform
+mode** shows an interface of your own in place of the editor.
 
 Open any view from the **View** menu.
 
@@ -237,6 +238,22 @@ The timeline is saved as `timeline.toml` in the project folder when you save.
 
 The **Outputs** tab edits the slices, warps, masks and soft edges of **Window** nodes. It is
 covered in [chapter 7](07-live-io.md#outputs-projectors-and-mapping).
+
+## Perform mode: your own interface
+
+You can build an interface for a patch out of nodes and show it alone on the screen.
+
+1. Add a **Panel** (CMP) and some widgets: **Button**, **Slider**, **XY Pad**, **Field**,
+   **List**. Wire each widget into the Panel.
+2. Make parameters follow the widgets' channels, as they follow any channel
+   ([chapter 5](05-expressions-bindings.md)).
+3. Select the Panel: the Viewer shows the interface, and you can use it there.
+4. Choose **View > Perform Mode** (Ctrl/Cmd+Shift+P). The window goes full screen and shows
+   only the Panel. **Esc** comes back.
+
+Moving a widget is not an edit: there is no undo step, and **Save** stores where the widgets
+are. A MIDI or OSC mapping to a widget's Value moves it on screen. Full reference:
+[`docs/perform.md`](../perform.md). Try it with `examples/perform-panel.lasair`.
 
 ## Kiosk mode
 

@@ -41,6 +41,7 @@ All platforms.
 - [Pack: Kaleidoscope Tunnel](../../../examples/pack-kaleido-tunnel.lasair/) — `together`
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `stack`
 - [Pack: RGB Delay](../../../examples/pack-rgb-delay.lasair/) — `shapes`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `over`
 - [PNT Capture](../../../examples/pnt-capture.lasair/) — `stage`
 - [PNT Constellation](../../../examples/pnt-constellation.lasair/) — `sky`
 - [PNT Fields](../../../examples/pnt-fields.lasair/) — `stage`

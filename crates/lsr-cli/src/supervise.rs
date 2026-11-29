@@ -252,6 +252,8 @@ pub fn find_app() -> Result<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub kiosk: bool,
+    /// Pass `--perform` to the app: it starts in perform mode.
+    pub perform: bool,
     pub max_restarts: u32,
     pub restart_delay: f64,
     /// Seconds; 0 turns the heartbeat watch off.
@@ -303,6 +305,9 @@ pub fn run(project: &Path, opts: &RunOptions) -> Result<()> {
         cmd.arg(project).arg("--heartbeat").arg(&heartbeat);
         if opts.kiosk {
             cmd.arg("--kiosk");
+        }
+        if opts.perform {
+            cmd.arg("--perform");
         }
         if opts.allow_python_ops {
             cmd.arg("--allow-python-ops");

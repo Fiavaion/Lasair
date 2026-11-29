@@ -37,6 +37,7 @@ All platforms.
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `level1`
 - [Live control](../../../examples/live-control.lasair/) — `level1`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `dim`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `out`
 - [Python operators](../../../examples/python-ops.lasair/) — `level1`
 - [Signal scope](../../../examples/signal-scope.lasair/) — `meter`
 - [Soak show](../../../examples/soak-show.lasair/) — `trail`

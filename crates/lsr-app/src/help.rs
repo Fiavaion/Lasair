@@ -25,6 +25,8 @@ pub const UNDO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key
 pub const REDO: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z);
 pub const REDO_Y: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+pub const PERFORM: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P);
 
 /// The manual's home on the project's website.
 pub const MANUAL_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/tree/main/docs/manual");
@@ -61,6 +63,16 @@ pub const SHORTCUTS: &[Row] = &[
     ),
     ("Edit", Keys::Shortcut(REDO), "Redo"),
     ("Edit", Keys::Shortcut(REDO_Y), "Redo"),
+    (
+        "View",
+        Keys::Shortcut(PERFORM),
+        "Perform mode: the project's Panel alone, full screen",
+    ),
+    (
+        "Perform mode",
+        Keys::Text("Esc"),
+        "Back to the editor (first leaves a field being typed into)",
+    ),
     (
         "Canvas",
         Keys::Text("Tab or double-click"),

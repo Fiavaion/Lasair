@@ -29,6 +29,8 @@ mod models_panel;
 mod output_windows;
 mod outputs;
 mod palette;
+mod panel;
+mod panel_run;
 mod params;
 mod patch;
 mod pictures;
@@ -73,6 +75,12 @@ fn main() -> ExitCode {
         .position(|a| a == "--kiosk")
         .map(|i| args.remove(i))
         .is_some();
+    // Start in perform mode: the project's Panel alone (FR-P6).
+    let perform = args
+        .iter()
+        .position(|a| a == "--perform")
+        .map(|i| args.remove(i))
+        .is_some();
     // Run the opened project's Python without asking (unattended shows,
     // `lasair run --allow-python-ops`; docs/python-ops.md).
     let allow_python = args
@@ -101,7 +109,7 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
+    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--perform] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
     // A show test (docs/show-test.md) takes its options out first.
     let show_test = match show_test::ShowTestArgs::take(&mut args) {
         Ok(test) if test.is_some() && open.is_none() => {
@@ -155,7 +163,7 @@ fn main() -> ExitCode {
                 .with_title("Lasair")
                 .with_inner_size(layout::DEFAULT_SIZE)
                 .with_min_inner_size([800.0, 500.0])
-                .with_fullscreen(kiosk)
+                .with_fullscreen(kiosk || (perform && smoke.is_none()))
                 .with_decorations(!kiosk)
                 .with_icon(window_icon()),
             settings
@@ -172,6 +180,7 @@ fn main() -> ExitCode {
     let outputs = output_windows::OutputHub::default();
     let shell = app::Shell {
         kiosk,
+        perform,
         heartbeat,
         allow_python,
         settings,

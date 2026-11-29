@@ -1,0 +1,17 @@
+# Lasair project. The patch is in networks/main.toml.
+format = 1
+name = "Perform panel"
+description = '''
+An interface for a patch. `controls` is a Panel: an XY Pad, two Sliders, a Field, a second
+Panel with two Buttons and a List, and the LFO as a readout are wired into it. Each widget puts
+its value out as a channel, and the patch's parameters follow those channels: the pad places
+the polygon, the Sliders size and turn it, the Field sets its number of sides, the List picks
+what is behind it, Invert inverts the picture while it is on and Flash brightens it while it is
+held.
+
+Try: select `controls` to see and use the Panel in the Viewer, then View > Perform Mode
+(Ctrl/Cmd+Shift+P) to have it alone on the screen; Esc comes back. Moving a widget is no undo
+step and Save stores where the widgets are. `lasair run examples/perform-panel.lasair
+--perform` starts in perform mode.
+'''
+resolution = [1280, 720]

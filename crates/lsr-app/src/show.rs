@@ -23,6 +23,7 @@ use lsr_timeline::{PlayState, Player, Recorder, Take, Transport};
 use crate::clip_pictures::ClipPictures;
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
 use crate::output_windows::OutputHub;
+use crate::panel_run::{PanelCommand, PanelReport, PanelRun};
 use crate::pictures::{Pictures, PicturesReport};
 use crate::present::{OutputsReport, Presenter};
 use crate::record::{RecordCommand, RecordReport, RecordRun, RecordStatus};
@@ -61,6 +62,8 @@ pub enum Command {
     Transport(TransportCommand),
     /// Carried out at the frame's beat.
     Stage(StageCommand),
+    /// A widget of a Panel was moved (`panel_run.rs`).
+    Panel(PanelCommand),
     Control(ControlCommand),
     /// How the viewer shows the viewed node's image: its mode and its
     /// exposure in stops.
@@ -210,6 +213,7 @@ pub struct ShowReport {
     pub lost_step: bool,
     pub timeline: TimelineReport,
     pub stage: StageReport,
+    pub panel: PanelReport,
     pub control: ControlReport,
     pub pictures: PicturesReport,
     pub record: RecordReport,
@@ -238,6 +242,7 @@ pub struct Show {
     stage: StageRun,
     /// The take of the Stage under way ([`TransportCommand::RecordStage`]).
     recorder: Recorder,
+    panel: PanelRun,
     control: ControlRun,
     pictures: Pictures,
     clip_pictures: ClipPictures,
@@ -306,6 +311,7 @@ impl Show {
             bound: (0, 0),
             stage: StageRun::default(),
             recorder: Recorder::default(),
+            panel: PanelRun::default(),
             control: ControlRun::default(),
             pictures: Pictures::default(),
             clip_pictures: ClipPictures::default(),
@@ -359,6 +365,7 @@ impl Show {
                 // Node IDs start again: what played on the old network's
                 // nodes must not play on the new ones.
                 self.stage.forget_network();
+                self.panel.forget_network();
                 self.clip_pictures.forget_network();
             }
             Command::Operators(operators) => {
@@ -411,6 +418,7 @@ impl Show {
                 }
             }
             Command::Stage(command) => self.stage.send(command),
+            Command::Panel(command) => self.panel.run(&mut self.engine, command),
             Command::Control(command) => self.control.run(&mut self.engine, command),
             Command::Viewer(mode, ev) => self.pictures.set_viewer(mode, ev),
             Command::Record(command) => self.record.run(command),
@@ -461,6 +469,7 @@ impl Show {
         let _working = lsr_gpu::gate::working(TURN);
         let waited = (lsr_gpu::gate::waited() - waited).as_secs_f32() * 1e3;
         self.run_pending();
+        self.panel.frame(&self.engine);
         self.presenter.intake(self.engine.device());
         self.extra.clear();
         self.extra.extend_from_slice(&self.outputs);
@@ -538,6 +547,7 @@ impl Show {
             launches: self.recorder.changed(),
         });
         self.stage.report(&mut report.stage);
+        self.panel.report(&self.engine, &mut report.panel);
         self.control.report(&mut report.control);
         self.pictures.frame(
             &self.engine,

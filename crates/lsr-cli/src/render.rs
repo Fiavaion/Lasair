@@ -840,6 +840,9 @@ pub fn classify(type_id: &str) -> Option<Class> {
         // Maps its input into the output image; the native window is the
         // app's, so a render (and `check`) produces the mapped image.
         "cmp.window" => Pure,
+        // A Panel and its widgets put out their stored values (and what a
+        // timeline track sets): nobody moves a widget in a render.
+        "cmp.panel" | "cmp.button" | "cmp.slider" | "cmp.xy" | "cmp.field" | "cmp.list" => Pure,
         "mat.line" | "mat.matcap" | "mat.pbr" | "mat.point_sprite" | "mat.splat" | "mat.toon"
         | "mat.unlit" => {
             Pure

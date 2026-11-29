@@ -45,6 +45,7 @@ All platforms.
 - [Pack: Feedback Trails](../../../examples/pack-feedback-trails.lasair/) — `swing`
 - [Pack: Neon Edges](../../../examples/pack-neon-edges.lasair/) — `colours`
 - [Pack: Spark Fountain](../../../examples/pack-spark-fountain.lasair/) — `breath`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `drift`
 - [Simulations](../../../examples/simulations.lasair/) — `orbit`
 - [Soak show](../../../examples/soak-show.lasair/) — `drift`, `pick`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `drift`, `pick`

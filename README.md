@@ -5,7 +5,7 @@ A free, open-source real-time visual instrument for **Windows and macOS** (Linux
 > **Status: M0–M6 built; v1.0 hardening and hand checks open.** In place:
 >
 > - the node engine (undo, pull cook, zero allocations per frame), Patch, Stage and Timeline over one graph;
-> - **211 operators** across IMG, SIG, PNT, MSH, MAT, DAT, CMP and AI (Kernel DSL, WGSL, ISF, Python operators, Packs);
+> - **217 operators** across IMG, SIG, PNT, MSH, MAT, DAT, CMP and AI (Kernel DSL, WGSL, ISF, Python operators, Packs);
 > - native AI through AI Hosts (local, LAN, cloud) behind the Output Governor; Sovereign mode;
 > - Gaussian splats, VAT, point caches; Syphon/Spout, DMX, MIDI/OSC;
 > - the agent layer (typed MCP tools, Show Lock, the in-app Assistant, in-show cues), Batch Graph, diff and merge, Learn mode;

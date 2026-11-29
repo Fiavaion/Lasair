@@ -44,6 +44,7 @@ All platforms.
 - [Pack: Duotone](../../../examples/pack-duotone.lasair/) — `clouds`
 - [Pack: Spinning Solid](../../../examples/pack-spinning-solid.lasair/) — `skin`
 - [Pack: Vignette](../../../examples/pack-vignette.lasair/) — `clouds`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `noise`
 - [Pixel map](../../../examples/pixel-map.lasair/) — `noise1`
 - [PNT Capture](../../../examples/pnt-capture.lasair/) — `picture`
 - [Render Textures](../../../examples/render-textures.lasair/) — `noise`

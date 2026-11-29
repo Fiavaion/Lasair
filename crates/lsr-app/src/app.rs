@@ -63,6 +63,8 @@ pub enum Tab {
 pub struct Shell {
     /// Show mode: only the viewer, full screen, no cursor.
     pub kiosk: bool,
+    /// Start in perform mode (`--perform`): the project's Panel alone.
+    pub perform: bool,
     /// Beats for the supervisor while the UI draws frames.
     pub heartbeat: Option<crate::heartbeat::Heartbeat>,
     /// `--allow-python-ops` (`lasair run --allow-python-ops`): the opened
@@ -93,6 +95,8 @@ pub struct LasairApp {
     title: String,
     /// The user confirmed quitting with unsaved changes.
     quitting: bool,
+    /// Perform mode (FR-P6): the project's Panel alone on the screen.
+    perform: Option<Perform>,
     /// What was asked for while a take of the Stage ran, and whether the
     /// take was seen to have ended (`take_frame`).
     held: Option<(Action, bool)>,
@@ -120,6 +124,17 @@ pub struct LasairApp {
     layout: crate::layout::LayoutKeeper,
 }
 
+/// Perform mode while it is on.
+#[derive(Debug, Clone, Copy)]
+struct Perform {
+    since: Instant,
+    /// The window was full screen before, so it stays so afterwards.
+    was_fullscreen: bool,
+}
+
+/// How long perform mode says how to leave it.
+const PERFORM_HINT: std::time::Duration = std::time::Duration::from_secs(4);
+
 /// Everything the tabs render, split from the dock so both can be borrowed.
 struct Panels {
     platform: PlatformInfo,
@@ -139,6 +154,8 @@ struct Panels {
     time: f64,
     textport: crate::textport::TextportPanel,
     stage: crate::stage::StagePanel,
+    /// The Panel drawn in the Viewer and in perform mode (`panel.rs`).
+    panel: crate::panel::PanelView,
     /// MIDI/OSC mappings, learn and OSCQuery.
     control: crate::mappings::Control,
     timeline: crate::timeline::TimelinePanel,
@@ -339,6 +356,13 @@ impl LasairApp {
             e
         });
         let outputs = crate::outputs::OutputsPanel::new(shell.outputs.clone());
+        // `--perform`: in perform mode from the first frame. The window
+        // opened full screen for it (`main.rs`), and leaves that with it
+        // unless it is a kiosk's.
+        let perform = shell.perform.then(|| Perform {
+            since: Instant::now(),
+            was_fullscreen: shell.kiosk,
+        });
         Self {
             shell,
             dock,
@@ -357,6 +381,7 @@ impl LasairApp {
                 time: 0.0,
                 textport: Default::default(),
                 stage: Default::default(),
+                panel: Default::default(),
                 control: crate::mappings::Control::new(oscquery),
                 timeline: Default::default(),
                 meta_undo: Default::default(),
@@ -378,6 +403,7 @@ impl LasairApp {
             project,
             title: String::new(),
             quitting: false,
+            perform,
             held: None,
             deferred: None,
             settings,
@@ -509,7 +535,7 @@ impl eframe::App for LasairApp {
             ui.ctx()
                 .request_repaint_after(crate::heartbeat::Heartbeat::IDLE_WAKE);
         }
-        if self.shell.kiosk {
+        if self.shell.kiosk && self.perform.is_none() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         }
         self.shortcuts(ui);
@@ -525,7 +551,7 @@ impl eframe::App for LasairApp {
         self.writes_frame(ui.ctx());
         self.autosave_frame(ui.ctx());
         self.kernels_frame();
-        if !self.shell.kiosk {
+        if !self.shell.kiosk && self.perform.is_none() {
             egui::Panel::top("menu_bar").show(ui, |ui| {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| self.file_menu(ui));
@@ -577,6 +603,19 @@ impl eframe::App for LasairApp {
                             if ui.button(tab_title(tab)).clicked() {
                                 self.dock.focus(|t| *t == tab);
                             }
+                        }
+                        ui.separator();
+                        if ui
+                            .add(
+                                egui::Button::new("Perform Mode")
+                                    .shortcut_text(ui.ctx().format_shortcut(&crate::help::PERFORM)),
+                            )
+                            .on_hover_text(
+                                "The project's Panel alone, full screen. Esc comes back.",
+                            )
+                            .clicked()
+                        {
+                            self.set_perform(ui.ctx(), true);
                         }
                         ui.separator();
                         if ui
@@ -705,7 +744,9 @@ impl eframe::App for LasairApp {
         self.panels.image_rect = None;
         self.panels.patch.wire_labels = self.settings.wire_labels;
         crate::canvas::set_wheel_pans(ui.ctx(), self.settings.wheel_pans);
-        if self.shell.kiosk {
+        if self.perform.is_some() {
+            self.perform_ui(ui);
+        } else if self.shell.kiosk {
             egui::CentralPanel::default().show(ui, |ui| self.panels.viewer_ui(ui));
         } else {
             self.dock.show(ui, &mut self.panels);
@@ -730,26 +771,39 @@ impl eframe::App for LasairApp {
                 self.settings.osc_local,
             );
         }
-        p.control.window(
-            ui.ctx(),
-            p.engine.as_ref(),
-            &mut self.project.meta.mappings,
-            &mut p.meta_undo,
-            &mut self.settings,
-        );
+        // Perform mode shows the Panel only: the tool windows wait, open
+        // or not, until it is left. Dialogs that need an answer still come.
+        let tools = self.perform.is_none();
+        if tools {
+            p.control.window(
+                ui.ctx(),
+                p.engine.as_ref(),
+                &mut self.project.meta.mappings,
+                &mut p.meta_undo,
+                &mut self.settings,
+            );
+        }
         let meta = &mut self.project.meta;
-        p.models.window(ui.ctx(), &mut meta.ai, &meta.models);
-        p.ai_hosts
-            .window(ui.ctx(), &mut meta.ai, &mut self.settings);
+        if tools {
+            p.models.window(ui.ctx(), &mut meta.ai, &meta.models);
+            p.ai_hosts
+                .window(ui.ctx(), &mut meta.ai, &mut self.settings);
+        }
         // A show has nobody to answer: safe AI settings stay on (A76).
         if !self.shell.kiosk && self.smoke.is_none() && self.show_test.is_none() {
             p.ai_hosts.confirm(ui.ctx(), &mut meta.ai);
         }
-        p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
-        p.make_pack
-            .window(ui.ctx(), p.engine.as_mut(), &mut p.patch);
-        p.palette.window(ui.ctx(), p.engine.as_mut());
-        let merged = p.merge.window(ui.ctx(), p.engine.as_ref(), &self.project);
+        if tools {
+            p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
+            p.make_pack
+                .window(ui.ctx(), p.engine.as_mut(), &mut p.patch);
+            p.palette.window(ui.ctx(), p.engine.as_mut());
+        }
+        let merged = if tools {
+            p.merge.window(ui.ctx(), p.engine.as_ref(), &self.project)
+        } else {
+            None
+        };
         if let (Some(merged), Some(engine)) = (merged, p.engine.as_mut()) {
             p.merge.status = Some(
                 match crate::merge::apply_to_open(
@@ -769,13 +823,15 @@ impl eframe::App for LasairApp {
             );
         }
         self.learn_frame(ui.ctx());
-        crate::accessibility::window(ui.ctx(), &mut self.accessibility, &mut self.settings);
-        self.help.windows(ui.ctx(), self.panels.adapter.as_ref());
-        match self.settings_window.show(ui.ctx(), &mut self.settings) {
-            crate::settings_window::Event::None => {}
-            crate::settings_window::Event::OpenAiHosts => self.panels.ai_hosts.open = true,
-            crate::settings_window::Event::ResetLayout => {
-                crate::layout::reset(ui.ctx(), &mut self.dock, &mut self.settings);
+        if tools {
+            crate::accessibility::window(ui.ctx(), &mut self.accessibility, &mut self.settings);
+            self.help.windows(ui.ctx(), self.panels.adapter.as_ref());
+            match self.settings_window.show(ui.ctx(), &mut self.settings) {
+                crate::settings_window::Event::None => {}
+                crate::settings_window::Event::OpenAiHosts => self.panels.ai_hosts.open = true,
+                crate::settings_window::Event::ResetLayout => {
+                    crate::layout::reset(ui.ctx(), &mut self.dock, &mut self.settings);
+                }
             }
         }
         // Ctrl/Cmd +, - and 0 change the zoom at the end of a frame; keep it.
@@ -953,10 +1009,11 @@ impl LasairApp {
 
     fn save(&mut self) {
         if let Some(engine) = &mut self.panels.engine {
-            let stage = &self.panels.stage;
+            let (stage, panel) = (&self.panels.stage, &self.panels.panel);
             self.project
-                .save(engine, |e| crate::stage::stored_values(stage, e));
+                .save(engine, |e| crate::panel::stored_values(stage, panel, e));
             self.panels.stage.saved_in(self.project.store_step());
+            self.panels.panel.saved_in(self.project.store_step());
         }
     }
 
@@ -1018,12 +1075,13 @@ impl LasairApp {
         let Some(engine) = &mut self.panels.engine else {
             return;
         };
-        let stage = &self.panels.stage;
+        let (stage, panel) = (&self.panels.stage, &self.panels.panel);
         let view = self
             .project
-            .poll(engine, |e| crate::stage::stored_values(stage, e));
+            .poll(engine, |e| crate::panel::stored_values(stage, panel, e));
         // A Save As may just have stored what plays.
         self.panels.stage.saved_in(self.project.store_step());
+        self.panels.panel.saved_in(self.project.store_step());
         if let Some(view) = view {
             self.show_loaded(Some(view));
         }
@@ -1395,9 +1453,9 @@ impl LasairApp {
             return;
         };
         self.autosave.poll(&mut self.project);
-        let stage = &self.panels.stage;
+        let (stage, panel) = (&self.panels.stage, &self.panels.panel);
         self.autosave.tick(now, engine, &mut self.project, |e| {
-            crate::stage::stored_values(stage, e)
+            crate::panel::stored_values(stage, panel, e)
         });
         if let Some(wake) = self.autosave.wake(now) {
             ctx.request_repaint_after(wake);
@@ -1477,6 +1535,62 @@ impl LasairApp {
         }
     }
 
+    /// Enters or leaves perform mode (FR-P6): the window goes full screen
+    /// for it and back to what it was after. A smoke run keeps its window.
+    fn set_perform(&mut self, ctx: &egui::Context, on: bool) {
+        if on == self.perform.is_some() {
+            return;
+        }
+        let resize = self.smoke.is_none();
+        if on {
+            let was_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            self.perform = Some(Perform {
+                since: Instant::now(),
+                was_fullscreen,
+            });
+            if resize && !was_fullscreen {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            }
+        } else if let Some(perform) = self.perform.take()
+            && resize
+            && !perform.was_fullscreen
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+    }
+
+    /// Perform mode's frame: the project's Panel and nothing else.
+    fn perform_ui(&mut self, ui: &mut Ui) {
+        let p = &mut self.panels;
+        let panel = p
+            .engine
+            .as_ref()
+            .and_then(|e| lsr_ops_cmp::panel::perform(e.network(), e.registry()));
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(24.0);
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| match (&mut p.engine, panel) {
+                (Some(engine), Some(panel)) => p.panel.ui(ui, engine, panel, true),
+                _ => placeholder(
+                    ui,
+                    "This project has no Panel. Add a Panel (CMP) to the patch and wire \
+                     widgets into it.",
+                ),
+            });
+        let left = self
+            .perform
+            .and_then(|p| PERFORM_HINT.checked_sub(p.since.elapsed()));
+        if let Some(left) = left.filter(|_| !self.shell.kiosk) {
+            egui::Area::new(egui::Id::unique("perform_hint"))
+                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -16.0])
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.weak("Esc leaves perform mode");
+                });
+            ui.ctx().request_repaint_after(left);
+        }
+    }
+
     fn shortcuts(&mut self, ui: &Ui) {
         // F6 / Shift+F6: keyboard focus to the next / previous panel.
         let f6 = ui.input_mut(|i| {
@@ -1493,6 +1607,18 @@ impl LasairApp {
         }
         if ui.input_mut(|i| i.consume_shortcut(&SETTINGS)) {
             self.settings_window.open = true;
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&crate::help::PERFORM)) && !self.shell.kiosk {
+            self.set_perform(ui.ctx(), self.perform.is_none());
+        }
+        // Esc leaves perform mode, unless it is leaving a field first. A
+        // kiosk has no editor to go back to.
+        if self.perform.is_some()
+            && !self.shell.kiosk
+            && ui.ctx().memory(|m| m.focused().is_none())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.set_perform(ui.ctx(), false);
         }
         if self.panels.engine.is_none() {
             return;
@@ -1638,8 +1764,16 @@ impl LasairApp {
         p.timeline.frame(engine, tl, opened, &mut p.meta_undo);
         p.meta_undo.end_frame(ctx, engine);
         p.stage.frame(engine);
+        p.panel.frame(engine);
         p.extra.clear();
         p.extra.extend_from_slice(p.outputs.prepare(engine));
+        // In perform mode the Panel cooks, so its readouts are live.
+        if self.perform.is_some() {
+            p.extra.extend(lsr_ops_cmp::panel::perform(
+                engine.network(),
+                engine.registry(),
+            ));
+        }
         let cooked = engine.run_frame(viewed, &p.extra, p.time);
         if let Some(e) = engine.cook_error() {
             p.patch.status(e.to_owned());
@@ -1808,6 +1942,19 @@ impl Panels {
     }
 
     fn viewer_ui(&mut self, ui: &mut Ui) {
+        // A Panel is viewed as its interface, live (FR-P6).
+        if let (Some(engine), Some(viewed)) = (&mut self.engine, self.viewed)
+            && crate::panel::is_panel(engine, viewed)
+        {
+            let name = engine.display(viewed).unwrap_or_else(|| "?".to_owned());
+            ui.horizontal(|ui| {
+                ui.strong(name);
+                ui.weak("Panel · View > Perform Mode shows it alone");
+            });
+            ui.separator();
+            self.panel.ui(ui, engine, viewed, false);
+            return;
+        }
         if let (Some(engine), Some(viewed)) = (&self.engine, self.viewed)
             && let Some(ch) = engine.channels(viewed)
         {

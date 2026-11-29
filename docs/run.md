@@ -12,6 +12,7 @@ lasair run examples/audio-reactive-feedback.lasair --kiosk
 |---|---|
 | `<project>` | Project folder (`*.lasair`). |
 | `--kiosk` | Show mode: the app opens full screen with no window frame, shows only the viewer (no menu, no editor panels) and hides the cursor. Output windows of the project (`cmp.window`, `docs/outputs.md`) open as usual. |
+| `--perform` | Start in perform mode: the project's Panel alone, full screen, with the cursor; Esc goes to the editor ([`docs/perform.md`](perform.md)). With `--kiosk` the Panel is shown in place of the viewer and Esc does not leave it. |
 | `--allow-python-ops` | Run the project's Python (operators in `ops/`, Script nodes, Python expressions) without the Allow dialog, which an unattended show cannot answer; passed to the app on every launch. Only for projects you trust (`docs/python-ops.md`). |
 | `--allow-file-writes` | Let File Out and Mesh File Out write files outside the project folder without the Allow File Writes dialog; passed to the app on every launch. Without it such a node shows an error and writes nothing, and in `--kiosk` mode the dialog is never shown. Files inside the project folder never need it. |
 | `--max-restarts N` | Restarts in a row before giving up (default 10; 0 never restarts). A run that lasts a minute counts as healthy and resets the count. |

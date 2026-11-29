@@ -44,6 +44,7 @@ All platforms.
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `pentagon`
 - [Pack: Neon Edges](../../../examples/pack-neon-edges.lasair/) — `pentagon`
 - [Pack: RGB Delay](../../../examples/pack-rgb-delay.lasair/) — `bar`, `triangle`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `polygon`
 - [Simulations](../../../examples/simulations.lasair/) — `dot`, `seed`
 - [Soak show](../../../examples/soak-show.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`, `spot`, `stripe`

@@ -165,6 +165,10 @@ lasair run examples/audio-reactive-feedback.lasair --kiosk
 **Kiosk mode** opens the app full screen, with no window frame and no cursor. It shows only the
 Viewer, with no menu and no editor panels. Output windows from Window nodes open as usual.
 
+If the installation has a screen people use, add `--perform`: the app shows the project's
+Panel in place of the Viewer, with the cursor
+([chapter 3](03-views.md#perform-mode-your-own-interface)).
+
 `lasair run` is the **supervisor**. It starts the app and watches it. It restarts the app if:
 
 - the app **crashes** (exits with an error or is killed), or

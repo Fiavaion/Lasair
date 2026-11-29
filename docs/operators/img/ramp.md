@@ -36,6 +36,7 @@ All platforms.
 - [Pack: Beat Flash](../../../examples/pack-beat-flash.lasair/) — `wheel`
 - [Pack: Film Grain](../../../examples/pack-film-grain.lasair/) — `sky`
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `backdrop`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `ramp`
 - [PNT Capture](../../../examples/pnt-capture.lasair/) — `depth_map`
 - [Render Textures](../../../examples/render-textures.lasair/) — `sphere_look`
 - [Soak show](../../../examples/soak-show.lasair/) — `sunset`, `glow_ramp`

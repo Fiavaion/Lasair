@@ -82,12 +82,13 @@ The supervisor for shows (chapter 10). Starts `lasair-app`, restarts it after a 
 freeze, and stops it on Ctrl-C.
 
 ```sh
-lasair run <PROJECT> [--kiosk] [options]
+lasair run <PROJECT> [--kiosk] [--perform] [options]
 ```
 
 | Option | Meaning |
 |---|---|
 | `--kiosk` | Full screen, only the Viewer, no cursor |
+| `--perform` | Start in perform mode: the project's Panel alone, full screen ([`docs/perform.md`](../perform.md)) |
 | `--max-restarts <N>` | Restarts in a row before giving up. Default 10 (0 never restarts) |
 | `--restart-delay <S>` | Seconds before the first restart, doubling to a limit of 60. Default 1 |
 | `--heartbeat-timeout <S>` | Seconds without a heartbeat before a restart. Default 15 (0 turns it off) |

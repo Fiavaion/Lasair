@@ -48,12 +48,12 @@ use lsr_gpu::engine::{Channels, Dat, Engine, EngineConfig, EngineError, LiveValu
 use lsr_gpu::report::Report;
 
 use crate::control_run::{ControlCommand, ControlReport};
+use crate::panel_run::{PanelCommand, PanelReport};
 use crate::record::{RecordCommand, RecordReport};
 use crate::show::{Command, Event, Show, ShowReport, TimelineReport, TransportCommand};
 use crate::show_thread::Remote;
 use crate::stage_run::{StageCommand, StageReport};
 use crate::viewer::{Mode, Picture};
-#[cfg(test)]
 use serde_json::Value;
 
 /// The network and its undo history: what a save writes.
@@ -268,6 +268,11 @@ pub struct Session {
     take_sent: u64,
     /// The last Stage command sent ([`Self::stage_settled`]).
     stage_sent: u64,
+    /// The last Panel command sent ([`Self::panel_settled`]).
+    panel_sent: u64,
+    /// What each widget was last set to and by which command
+    /// ([`Self::panel_pending`]).
+    panel_set: Vec<(NodeId, Value, u64)>,
     /// The last Record command sent ([`Self::record_settled`]).
     record_sent: u64,
     /// The viewer settings the show has.
@@ -327,6 +332,8 @@ impl Session {
             events: Vec::new(),
             take_sent: 0,
             stage_sent: 0,
+            panel_sent: 0,
+            panel_set: Vec::new(),
             record_sent: 0,
             viewer: None,
             clip_pictures: false,
@@ -1323,6 +1330,43 @@ impl Session {
     /// knowledge of what it sent.
     pub fn stage_settled(&self) -> bool {
         self.done(self.stage_sent)
+    }
+
+    /// Tells the running Panel something (`panel_run.rs`).
+    pub fn panel(&mut self, command: PanelCommand) {
+        let set = match &command {
+            PanelCommand::Set { widget, value } => Some((*widget, value.clone())),
+            PanelCommand::LetGo { .. } => None,
+        };
+        let at = self.send(Command::Panel(command));
+        self.panel_sent = at;
+        let done = self.raw_report().commands;
+        self.panel_set.retain(|s| s.2 > done);
+        if let Some((widget, value)) = set {
+            self.panel_set.retain(|s| s.0 != widget);
+            self.panel_set.push((widget, value, at));
+        }
+    }
+
+    /// The running Panel as of the last frame.
+    pub fn panel_report(&self) -> &PanelReport {
+        &self.show_report().panel
+    }
+
+    /// Whether [`Self::panel_report`] has everything asked for with
+    /// [`Self::panel`].
+    pub fn panel_settled(&self) -> bool {
+        self.done(self.panel_sent)
+    }
+
+    /// What `widget` was set to with [`Self::panel`], while the show's
+    /// report does not have it yet: a Panel draws that, so a widget does
+    /// not jump back for the frames a move takes to come round.
+    pub fn panel_pending(&self, widget: NodeId) -> Option<&Value> {
+        self.panel_set
+            .iter()
+            .find(|s| s.0 == widget && !self.done(s.2))
+            .map(|s| &s.1)
     }
 
     /// Where the show gets the output windows' surfaces (once, at start).

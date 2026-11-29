@@ -158,6 +158,10 @@ enum Command {
         /// Full-screen show mode: only the viewer, no editor, no cursor.
         #[arg(long)]
         kiosk: bool,
+        /// Start in perform mode: the project's Panel alone, full screen. With
+        /// --kiosk the Panel is shown in place of the viewer and Esc does not leave it.
+        #[arg(long)]
+        perform: bool,
         /// Restarts in a row before giving up (a run of a minute resets the count).
         #[arg(long, default_value_t = 10)]
         max_restarts: u32,
@@ -529,6 +533,7 @@ fn main() -> ExitCode {
         Command::Run {
             project,
             kiosk,
+            perform,
             max_restarts,
             restart_delay,
             heartbeat_timeout,
@@ -538,6 +543,7 @@ fn main() -> ExitCode {
             &project,
             &supervise::RunOptions {
                 kiosk,
+                perform,
                 max_restarts,
                 restart_delay,
                 heartbeat_timeout,

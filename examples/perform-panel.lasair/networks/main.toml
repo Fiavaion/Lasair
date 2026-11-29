@@ -1,0 +1,166 @@
+# Lasair network. Node IDs are stable: inputs and bindings refer to them.
+format = 1
+next_id = 17
+
+[[node]]
+id = 0
+name = "controls"
+type = "cmp.panel"
+pos = [520.0, 0.0]
+inputs.in1 = { node = 1, output = "out" }
+inputs.in2 = { node = 2, output = "out" }
+inputs.in3 = { node = 3, output = "out" }
+inputs.in4 = { node = 4, output = "out" }
+inputs.in5 = { node = 5, output = "out" }
+inputs.in6 = { node = 9, output = "out" }
+params.perform = true
+params.title = "Shape"
+
+[[node]]
+id = 1
+name = "pad"
+type = "cmp.xy"
+pos = [0.0, 0.0]
+params.label = "Position"
+
+[[node]]
+id = 2
+name = "size"
+type = "cmp.slider"
+pos = [0.0, 120.0]
+params.label = "Size"
+params.max = 1.0
+params.min = 0.05
+params.name = "size"
+params.value = 0.4
+
+[[node]]
+id = 3
+name = "spin"
+type = "cmp.slider"
+pos = [0.0, 240.0]
+params.label = "Spin"
+params.max = 180.0
+params.min = -180.0
+params.name = "spin"
+params.step = 15.0
+
+[[node]]
+id = 4
+name = "sides"
+type = "cmp.field"
+pos = [0.0, 360.0]
+params.label = "Sides (3 to 64)"
+params.name = "sides"
+params.value = "6"
+
+[[node]]
+id = 5
+name = "look"
+type = "cmp.panel"
+pos = [260.0, 520.0]
+inputs.in1 = { node = 6, output = "out" }
+inputs.in2 = { node = 7, output = "out" }
+inputs.in3 = { node = 8, output = "out" }
+params.layout = "row"
+params.title = "Look"
+
+[[node]]
+id = 6
+name = "invert"
+type = "cmp.button"
+pos = [0.0, 480.0]
+params.label = "Invert"
+params.mode = "toggle"
+params.name = "invert"
+
+[[node]]
+id = 7
+name = "flash"
+type = "cmp.button"
+pos = [0.0, 600.0]
+params.label = "Flash"
+params.name = "flash"
+
+[[node]]
+id = 8
+name = "behind"
+type = "cmp.list"
+pos = [0.0, 720.0]
+params.items = '''
+Plain
+Noise
+Ramp
+'''
+params.label = "Behind"
+params.name = "behind"
+params.value = 1
+
+[[node]]
+id = 9
+name = "drift"
+type = "sig.lfo"
+pos = [260.0, 860.0]
+params.frequency = 0.1
+
+[[node]]
+id = 10
+name = "polygon"
+type = "img.shape"
+pos = [520.0, 240.0]
+params.centre = { value = [0.5, 0.5], bind = { node = 1 } }
+params.fill = [1.0, 0.75, 0.2, 1.0]
+params.rotate = { value = 0.0, bind = { node = 3, channel = "spin" } }
+params.shape = "polygon"
+params.sides = { value = 6, bind = { node = 4, channel = "sides" } }
+params.size = { value = [0.4, 0.4], bind = { node = 2, channel = "size" } }
+
+[[node]]
+id = 11
+name = "plain"
+type = "img.constant"
+pos = [520.0, 620.0]
+params.colour = [0.05, 0.08, 0.2, 1.0]
+
+[[node]]
+id = 12
+name = "noise"
+type = "img.noise"
+pos = [520.0, 740.0]
+params.z = { value = 0.0, bind = { node = 9, channel = "lfo" } }
+
+[[node]]
+id = 13
+name = "ramp"
+type = "img.ramp"
+pos = [520.0, 860.0]
+params.colour_a = [0.1, 0.0, 0.3, 1.0]
+params.colour_b = [0.0, 0.5, 0.6, 1.0]
+params.type = "radial"
+
+[[node]]
+id = 14
+name = "background"
+type = "img.switch"
+pos = [780.0, 740.0]
+inputs.in0 = { node = 11, output = "out" }
+inputs.in1 = { node = 12, output = "out" }
+inputs.in2 = { node = 13, output = "out" }
+params.index = { value = 1.0, bind = { node = 8, channel = "behind" } }
+
+[[node]]
+id = 15
+name = "over"
+type = "img.composite"
+pos = [1040.0, 480.0]
+inputs.a = { node = 10, output = "out" }
+inputs.b = { node = 14, output = "out" }
+
+[[node]]
+id = 16
+name = "out"
+type = "img.level"
+pos = [1300.0, 480.0]
+inputs.in = { node = 15, output = "out" }
+params.brightness = { value = 1.0, expr = "1 + 2 * op('flash')['flash']" }
+params.invert = { value = false, bind = { node = 6, channel = "invert" } }

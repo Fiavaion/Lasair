@@ -1596,6 +1596,7 @@ impl LasairApp {
         }
         if let Some(rs) = frame.wgpu_render_state() {
             p.outputs.present(engine, rs);
+            p.stage.present(engine, rs);
         }
         p.outputs.windows(engine);
         // Something changed or is animating (a playing timeline, a Stage

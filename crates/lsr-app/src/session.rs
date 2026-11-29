@@ -267,6 +267,8 @@ pub struct Session {
     record_sent: u64,
     /// The viewer settings the show has.
     viewer: Option<(Mode, f32)>,
+    /// Whether the show was told to make clip pictures.
+    clip_pictures: bool,
     /// What the show was last told to cook every frame ([`Command::View`]).
     view: (Option<NodeId>, Vec<NodeId>),
     /// [`ShowReport::cooked`] when [`Self::run_frame`] last looked.
@@ -320,6 +322,7 @@ impl Session {
             stage_sent: 0,
             record_sent: 0,
             viewer: None,
+            clip_pictures: false,
             view: (None, Vec::new()),
             cooked_seen: 0,
             blank: ShowReport::default(),
@@ -1295,6 +1298,21 @@ impl Session {
             self.viewer = Some((mode, ev));
             self.send(Command::Viewer(mode, ev));
         }
+    }
+
+    /// Whether the show makes pictures of the Stage's clips (sent when it
+    /// changes): the Stage tab is shown.
+    pub fn want_clip_pictures(&mut self, wanted: bool) {
+        if self.clip_pictures != wanted {
+            self.clip_pictures = wanted;
+            self.send(Command::ClipPictures(wanted));
+        }
+    }
+
+    /// The Stage's clip pictures as of the last frame, by the clip's
+    /// source in the cooked network ([`Self::shown`]).
+    pub fn clip_pictures(&self) -> &[(NodeId, Picture)] {
+        &self.show_report().pictures.clips
     }
 
     /// The viewed node's picture as of the last frame, with the node it

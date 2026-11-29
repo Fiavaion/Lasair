@@ -20,13 +20,15 @@
 
 use crate::session::Session;
 use crate::stage_run::StageCommand;
-use egui::{RichText, Ui};
+use egui::Ui;
 use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
 use lsr_stage::{Deck, Launch, LaunchMode, Layer, LayerStatus, SlotSettings, Stage};
 use serde_json::{Value, json};
 
-/// Grid cell size.
-const CELL: egui::Vec2 = egui::vec2(96.0, 40.0);
+/// Grid cell size: a clip's picture over its label.
+const CELL: egui::Vec2 = egui::vec2(96.0, 74.0);
+/// The height of the label's strip at the bottom of a cell.
+const LABEL: f32 = 18.0;
 
 /// A layer the show's Stage launched on, as the tab follows it: the
 /// layer's stored `target` parameter as last seen (to tell a real edit of
@@ -63,6 +65,11 @@ pub struct StagePanel {
     editing: bool,
     /// Batch results to use as clips (FR-B3).
     bin: crate::media_bin::MediaBinPanel,
+    /// The clips' pictures, as the show draws them (FR-S2).
+    thumbs: crate::clip_pictures::ClipThumbs,
+    /// The tab was drawn since [`Self::frame`] last ran: the show makes
+    /// clip pictures only while it is.
+    shown: bool,
 }
 
 /// The first empty clip slot of the deck's top layer.
@@ -282,9 +289,16 @@ impl StagePanel {
     /// Allocates nothing while the network does not change and nothing is
     /// launched.
     pub fn frame(&mut self, engine: &mut Session) {
+        engine.want_clip_pictures(std::mem::take(&mut self.shown));
         let model = self.take_model(engine);
         self.model = Some(model);
         self.follow_show(engine);
+    }
+
+    /// Gives egui the clips' pictures, as the show drew them.
+    pub fn present(&mut self, engine: &Session, rs: &eframe::egui_wgpu::RenderState) {
+        self.thumbs
+            .follow(&rs.device, &mut rs.renderer.write(), engine.clip_pictures());
     }
 
     /// Whether the Stage needs frames although nothing changes on screen:
@@ -305,6 +319,7 @@ impl StagePanel {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, engine: &mut Session, time: f64) {
+        self.shown = true;
         let model = self.take_model(engine);
         let free = model.1.deck().and_then(free_slot);
         let bin = &mut self.bin;
@@ -547,24 +562,17 @@ impl StagePanel {
                         } else {
                             None
                         };
-                        let mut label = RichText::new(format!("{mark}{}", clip.label));
-                        if fill.is_some() {
-                            // The label keeps its contrast on the fill.
-                            label = label.color(colours.on_clip);
-                        }
-                        let mut button = egui::Button::new(label)
-                            .min_size(CELL)
-                            .sense(egui::Sense::click_and_drag());
-                        if let Some(fill) = fill {
-                            button = button.fill(fill);
-                        }
+                        // The label keeps its contrast on the fill.
+                        let fill = fill.map(|f| (f, colours.on_clip));
+                        let picture = self.thumbs.get(engine.shown(clip.source));
+                        let label = format!("{mark}{}", clip.label);
                         let mode = match clip.mode {
                             LaunchMode::Trigger => "trigger",
                             LaunchMode::Toggle => "toggle: again stops",
                             LaunchMode::Flash => "flash: plays while held",
                             LaunchMode::OneShot => "one-shot: returns after its length",
                         };
-                        let r = ui.add(button).on_hover_text(format!(
+                        let r = clip_cell(ui, &label, picture, fill).on_hover_text(format!(
                             "{} · slot {col} · {mode}{}",
                             clip.label,
                             if layer.target_driven {
@@ -613,6 +621,58 @@ impl StagePanel {
             engine.seal_history();
         }
     }
+}
+
+/// A clip's cell: its picture, if the show has made one, over its label;
+/// the label alone in the middle without one. `fill`: the cell's colour
+/// and the label's on it, for a clip that plays or is queued. A button to
+/// egui: Tab reaches it, Space or Enter presses it.
+fn clip_cell(
+    ui: &mut Ui,
+    label: &str,
+    picture: Option<(egui::TextureId, egui::Vec2)>,
+    fill: Option<(egui::Color32, egui::Color32)>,
+) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(CELL, egui::Sense::click_and_drag());
+    let enabled = ui.is_enabled();
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if !ui.is_rect_visible(rect) {
+        return r;
+    }
+    let visuals = ui.style().interact(&r);
+    let (bg, colour) = fill.unwrap_or((visuals.weak_bg_fill, visuals.text_color()));
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        visuals.corner_radius,
+        bg,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(12.0), colour);
+    let mut strip = rect.shrink2(egui::vec2(4.0, 0.0));
+    if let Some((id, size)) = picture {
+        strip.min.y = rect.bottom() - LABEL;
+        let room =
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), strip.top())).shrink(3.0);
+        let scale = (room.width() / size.x).min(room.height() / size.y);
+        painter.image(
+            id,
+            egui::Rect::from_center_size(room.center(), size * scale),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+    // A label wider than the cell is cut at its edge; without a picture
+    // it sits in the middle.
+    let left = if picture.is_some() {
+        strip.left()
+    } else {
+        strip.left().max(strip.center().x - galley.size().x / 2.0)
+    };
+    let at = egui::pos2(left, strip.center().y - galley.size().y / 2.0);
+    painter.with_clip_rect(strip).galley(at, galley, colour);
+    r
 }
 
 /// A layer's `slots` text.
@@ -1583,5 +1643,182 @@ pub(crate) mod tests {
             timeline.transport.time() >= 8.0,
             "the playhead jumped to it"
         );
+    }
+
+    /// One app frame at `time` with the Stage tab on screen.
+    fn shown_step(panel: &mut StagePanel, e: &mut Session, time: f64) {
+        panel.shown = true;
+        step(panel, e, time);
+    }
+
+    /// FR-S2: while the tab is shown every clip gets a picture. The clip
+    /// that plays is drawn as it cooks; a clip that does not play cooks a
+    /// few times for a still and then no more, until an edit; nothing is
+    /// made or cooked for the tab while it is hidden.
+    #[test]
+    fn clips_get_pictures_while_the_tab_is_shown() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[("target", json!(0))]);
+        // Clips that cook whenever they are asked to.
+        let mut colours = Vec::new();
+        let clips: Vec<NodeId> = (0..3)
+            .map(|s| {
+                let colour = node(&mut e, "img.constant", &format!("colour{s}"), &[]);
+                let clip = node(
+                    &mut e,
+                    "img.cache",
+                    &format!("clip{s}"),
+                    &[("delay", json!(0))],
+                );
+                wire(&mut e, colour, clip, "in");
+                wire(&mut e, clip, layer, &format!("clip{s}"));
+                colours.push(colour);
+                clip
+            })
+            .collect();
+        wire(&mut e, layer, mixer, "layer0");
+        let cooks = |e: &Session, n: NodeId| e.stat(n).map_or(0, |s| s.cooks);
+        let mut frame = 0u32;
+        let mut run = |panel: &mut StagePanel, e: &mut Session, frames: u32, shown: bool| {
+            for _ in 0..frames {
+                let time = f64::from(frame) / 60.0;
+                if shown {
+                    shown_step(panel, e, time);
+                } else {
+                    step(panel, e, time);
+                }
+                frame += 1;
+            }
+        };
+
+        // Hidden: no pictures, and a clip that does not play does not cook
+        // (but once, before the layer is there to say what it reads).
+        let mut panel = StagePanel::default();
+        run(&mut panel, &mut e, 10, false);
+        assert!(e.clip_pictures().is_empty());
+        assert!(cooks(&e, clips[0]) >= 9, "the playing clip cooks");
+        let first = cooks(&e, clips[1]);
+        assert!(first <= 1, "{first}");
+
+        // Shown: a picture each; the others cooked for their stills only.
+        run(&mut panel, &mut e, 240, true);
+        let pictures: Vec<(NodeId, u64)> = e
+            .clip_pictures()
+            .iter()
+            .map(|(n, p)| (*n, p.generation))
+            .collect();
+        assert_eq!(pictures.len(), 3, "{pictures:?}");
+        for clip in &clips {
+            assert!(pictures.iter().any(|p| p.0 == *clip), "{clip:?}");
+        }
+        let (_, picture) = &e.clip_pictures()[0];
+        assert_eq!(picture.texture.width(), 192);
+        assert_eq!(picture.source.0, e.config().width);
+        assert_eq!(cooks(&e, clips[1]), first + 3, "three cooks for a still");
+        assert_eq!(cooks(&e, clips[2]), first + 3);
+        run(&mut panel, &mut e, 120, true);
+        assert_eq!(cooks(&e, clips[1]), first + 3, "and no more");
+        let again: Vec<(NodeId, u64)> = e
+            .clip_pictures()
+            .iter()
+            .map(|(n, p)| (*n, p.generation))
+            .collect();
+        assert_eq!(again, pictures, "the same textures, drawn again");
+
+        // Another clip plays: the one that played gets no still for it.
+        press(&mut e, layer, 1);
+        run(&mut panel, &mut e, 120, true);
+        let stopped = cooks(&e, clips[0]);
+        assert!(cooks(&e, clips[1]) > 100, "it plays");
+        run(&mut panel, &mut e, 120, true);
+        assert_eq!(cooks(&e, clips[0]), stopped, "paused while hidden");
+
+        // An edit may have changed a clip: one more still each.
+        let edit = Edit::SetParam {
+            node: colours[2],
+            param: "colour".into(),
+            value: Some(Param::constant(json!([1.0, 0.0, 0.0, 1.0]))),
+        };
+        e.edit("colour", [edit]).unwrap();
+        run(&mut panel, &mut e, 120, true);
+        assert_eq!(cooks(&e, clips[2]), first + 4);
+        assert_eq!(cooks(&e, clips[0]), stopped + 1);
+        assert_eq!(e.clip_pictures().len(), 3);
+
+        // Hidden again: the pictures go, and nothing cooks for them.
+        run(&mut panel, &mut e, 2, false);
+        assert!(e.clip_pictures().is_empty());
+        e.edit(
+            "colour",
+            [Edit::SetParam {
+                node: colours[2],
+                param: "colour".into(),
+                value: Some(Param::constant(json!([0.0, 1.0, 0.0, 1.0]))),
+            }],
+        )
+        .unwrap();
+        run(&mut panel, &mut e, 120, false);
+        assert_eq!(cooks(&e, clips[2]), first + 4);
+    }
+
+    /// A clip that passes through an AI node is never cooked for a still:
+    /// a request there costs time or money.
+    #[test]
+    fn an_ai_clip_gets_no_still() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        e.extend(|registry, _| lsr_ops_ai::register(registry));
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[("target", json!(0))]);
+        let playing = node(&mut e, "img.constant", "playing", &[]);
+        let plain = node(&mut e, "img.cache", "plain", &[("delay", json!(0))]);
+        let prompt = node(&mut e, "ai.prompt", "prompt", &[]);
+        let after = node(&mut e, "img.cache", "after", &[("delay", json!(0))]);
+        wire(&mut e, prompt, after, "in");
+        wire(&mut e, playing, layer, "clip0");
+        wire(&mut e, plain, layer, "clip1");
+        wire(&mut e, after, layer, "clip2");
+        wire(&mut e, layer, mixer, "layer0");
+        let cooks = |e: &Session, n: NodeId| e.stat(n).map_or(0, |s| s.cooks);
+        let mut panel = StagePanel::default();
+        for f in 0..240 {
+            shown_step(&mut panel, &mut e, f64::from(f) / 60.0);
+        }
+        assert!(cooks(&e, plain) >= 3, "the plain clip got its stills");
+        assert!(cooks(&e, after) <= 1, "{}", cooks(&e, after));
+        assert!(cooks(&e, prompt) <= 1, "{}", cooks(&e, prompt));
+    }
+
+    /// Rule 2: once every clip has its picture and nothing new is to be
+    /// drawn, a frame of the clip pictures allocates nothing.
+    #[test]
+    fn steady_clip_pictures_allocate_nothing() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, _) = deck(&mut e);
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        let mut run = StageRun::default();
+        let mut pictures = crate::clip_pictures::ClipPictures::default();
+        pictures.want(true);
+        let mut out = Vec::new();
+        let mut frames = |e: &mut Session, frames: std::ops::Range<u32>| {
+            for f in frames {
+                let time = f64::from(f) / 60.0;
+                assert_eq!(run.frame(e.engine_mut(), time), Some(mixer));
+                let _ = pictures.still(e.engine(), run.deck(), time);
+                pictures.frame(e.engine(), time, &mut out);
+            }
+        };
+        // The stills are asked for and the pictures drawn.
+        frames(&mut e, 1..240);
+        let n = count(|| frames(&mut e, 240..360));
+        assert_eq!(n, 0, "allocations in 120 frames of the clip pictures");
+        assert_eq!(out.len(), 4, "a picture for each clip");
     }
 }

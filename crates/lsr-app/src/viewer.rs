@@ -64,6 +64,11 @@ const BODY: &str = r#"
 /// Numbers the display textures: each one made gets its own.
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// The number of a display texture just made ([`Picture::generation`]).
+pub fn next_generation() -> u64 {
+    GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 /// A node's image as the editor shows it: the show draws it into a
 /// display texture and reports that (PRD A78), and the editor gives the
 /// texture to egui.
@@ -124,7 +129,7 @@ impl Display {
             });
             self.picture = Some(Picture {
                 texture,
-                generation: GENERATION.fetch_add(1, Ordering::Relaxed),
+                generation: next_generation(),
                 source: from,
             });
         }

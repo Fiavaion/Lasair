@@ -20,6 +20,7 @@ use lsr_gpu::engine::{Engine, OpLibrary};
 use lsr_gpu::report::Report;
 use lsr_timeline::{PlayState, Player, Transport};
 
+use crate::clip_pictures::ClipPictures;
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
 use crate::output_windows::OutputHub;
 use crate::pictures::{Pictures, PicturesReport};
@@ -71,6 +72,9 @@ pub enum Command {
         viewed: Option<NodeId>,
         outputs: Vec<NodeId>,
     },
+    /// Whether the Stage's clips get pictures: the Stage tab is shown
+    /// (`clip_pictures.rs`).
+    ClipPictures(bool),
     /// Where the output windows' surfaces come from (once).
     Outputs(OutputHub),
     /// Time every frame into this log, or stop (a show test,
@@ -214,6 +218,7 @@ pub struct Show {
     stage: StageRun,
     control: ControlRun,
     pictures: Pictures,
+    clip_pictures: ClipPictures,
     record: RecordRun,
     /// The output windows' surfaces.
     presenter: Presenter,
@@ -260,6 +265,7 @@ impl Show {
             stage: StageRun::default(),
             control: ControlRun::default(),
             pictures: Pictures::default(),
+            clip_pictures: ClipPictures::default(),
             record: RecordRun::default(),
             presenter: Presenter::default(),
             paced: false,
@@ -354,6 +360,7 @@ impl Show {
                 self.viewed = viewed;
                 self.outputs = outputs;
             }
+            Command::ClipPictures(wanted) => self.clip_pictures.want(wanted),
             Command::Outputs(hub) => self.presenter.set_hub(hub),
             Command::FrameLog(log) => self.log = log,
         }
@@ -405,6 +412,11 @@ impl Show {
         }
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
+        // A clip that has not played cooks once in a while for its still.
+        self.extra.extend(
+            self.clip_pictures
+                .still(&self.engine, self.stage.deck(), time),
+        );
         let viewed = self.viewed;
         let cook_began = std::time::Instant::now();
         let before_ms = (((cook_began - began).as_secs_f64() * 1e3) as f32 - waited).max(0.0);
@@ -440,6 +452,8 @@ impl Show {
             any,
             &mut report.pictures,
         );
+        self.clip_pictures
+            .frame(&self.engine, time, &mut report.pictures.clips);
         // Every show frame is a frame of the movie.
         let image = viewed.and_then(|v| self.engine.result(v));
         self.record
@@ -449,6 +463,7 @@ impl Show {
         self.paced = self.presenter.frame(&self.engine, any, &mut report.outputs);
         self.animating = any
             || report.stage.busy
+            || self.clip_pictures.waiting()
             || report.control.waiting
             || report.record.status != RecordStatus::Idle
             || report.timeline.transport.state() == PlayState::Playing;

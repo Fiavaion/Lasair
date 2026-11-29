@@ -16,6 +16,9 @@ pub struct PicturesReport {
     pub viewed: Option<(NodeId, Picture)>,
     /// One per node cooked for an output that has an image.
     pub outputs: Vec<(NodeId, Picture)>,
+    /// The Stage's clips, by their source node, while the Stage tab asks
+    /// for them (`clip_pictures.rs`).
+    pub clips: Vec<(NodeId, Picture)>,
 }
 
 impl PicturesReport {

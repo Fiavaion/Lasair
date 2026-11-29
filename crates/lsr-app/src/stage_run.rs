@@ -274,6 +274,11 @@ impl StageRun {
         self.feeds = Some(feeds);
     }
 
+    /// The deck the Stage shows, as read at the last frame.
+    pub fn deck(&self) -> Option<&Deck> {
+        self.model.as_ref().and_then(|m| m.1.deck())
+    }
+
     /// Refills `out` in place: a launch's value is a number, so nothing is
     /// allocated once the list has its capacity.
     pub fn report(&self, out: &mut StageReport) {

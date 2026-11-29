@@ -1053,7 +1053,6 @@ fn add_layer(engine: &mut Session, mixer: NodeId, input: usize) -> Vec<Edit> {
     ]
 }
 
-/// Edits adding a deck: a Mixer with one Layer wired into its first input.
 /// The edits adding a group to `mixer`'s input `input` (FR-S1): a Mixer
 /// wired into it, with one Layer wired into that.
 fn add_group(engine: &mut Session, mixer: NodeId, input: usize) -> Vec<Edit> {
@@ -1082,6 +1081,7 @@ fn add_group(engine: &mut Session, mixer: NodeId, input: usize) -> Vec<Edit> {
     ]
 }
 
+/// Edits adding a deck: a Mixer with one Layer wired into its first input.
 fn create_deck(engine: &mut Session) -> Vec<Edit> {
     let [x, y] = free_position(engine);
     let mixer = engine.alloc_id();
@@ -2076,5 +2076,82 @@ pub(crate) mod tests {
             Some(Some(2)),
             "the group cooks with the deck"
         );
+    }
+
+    /// Another project opened in the same session: its nodes have the old
+    /// ones' IDs, and none of the old pictures is theirs.
+    #[test]
+    fn another_network_gets_pictures_of_its_own() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        deck(&mut e);
+        let mut panel = StagePanel::default();
+        let mut frame = 0u32;
+        let mut run = |panel: &mut StagePanel, e: &mut Session| {
+            for _ in 0..120 {
+                shown_step(panel, e, f64::from(frame) / 60.0);
+                frame += 1;
+            }
+        };
+        run(&mut panel, &mut e);
+        let before: Vec<(NodeId, u64)> = e
+            .clip_pictures()
+            .iter()
+            .map(|(n, p)| (*n, p.generation))
+            .collect();
+        assert_eq!(before.len(), 4, "{before:?}");
+
+        let net = e.network().clone();
+        e.load(net).unwrap();
+        run(&mut panel, &mut e);
+        let after: Vec<(NodeId, u64)> = e
+            .clip_pictures()
+            .iter()
+            .map(|(n, p)| (*n, p.generation))
+            .collect();
+        assert_eq!(after.len(), 4, "{after:?}");
+        for (node, generation) in &after {
+            assert!(
+                before.iter().all(|b| b.1 != *generation),
+                "{node:?} kept a picture of the network before"
+            );
+        }
+    }
+
+    /// A clip that plays is drawn again at every frame it cooks.
+    #[test]
+    fn a_playing_clips_picture_follows_its_cooks() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[("target", json!(0))]);
+        let colour = node(&mut e, "img.constant", "colour", &[]);
+        let clip = node(&mut e, "img.cache", "clip", &[("delay", json!(0))]);
+        wire(&mut e, colour, clip, "in");
+        wire(&mut e, clip, layer, "clip0");
+        wire(&mut e, layer, mixer, "layer0");
+        let mut run = StageRun::default();
+        let mut pictures = crate::clip_pictures::ClipPictures::default();
+        pictures.want(true);
+        let mut out = Vec::new();
+        let mut last = 0;
+        for f in 0..20u32 {
+            let time = f64::from(f) / 60.0;
+            run.frame(e.engine_mut(), time);
+            let still = pictures.still(e.engine(), run.deck(), time);
+            // It is seen to play from its second cook on.
+            if f >= 2 {
+                assert_eq!(still, None, "a clip that plays needs no still");
+            }
+            e.cook_frame_with(None, &[], time).unwrap();
+            pictures.frame(e.engine(), time, &mut out);
+            let cooks = e.engine().stat(clip).map(|s| s.cooks).expect("it cooks");
+            assert_eq!(pictures.drawn(clip), Some(cooks), "frame {f}");
+            assert!(cooks > last, "frame {f}");
+            last = cooks;
+        }
+        assert_eq!(out.len(), 1);
     }
 }

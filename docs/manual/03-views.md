@@ -62,9 +62,11 @@ grid shows a group as a heading row above its layers, which are marked with a do
   has.
 
 Column buttons, **Stop all** and the autopilot reach the layers of a group as they reach any
-other. A group inside a group is not shown as one: a Mixer wired into a group's input is taken
-for an effect of the layer above it. A Mixer that is a group is not offered as a deck of its
-own unless you turn on its **Stage Deck**.
+other. A group inside a group is not shown as one: a Mixer wired into a group's input is looked
+through as an effect is, so one layer above it shows as a layer of the group, and two layers
+above it are not shown at all. An input fed by a layer and a Mixer together (a blend of the
+two) shows the layer. A Mixer that is a group is not offered as a deck of its own unless you
+turn on its **Stage Deck**.
 
 ### Playing the Stage
 
@@ -94,10 +96,12 @@ The crossfader and master sliders are ordinary edits of the Mixer: one undo step
 ### Clip pictures
 
 Every clip's cell shows a small picture of the clip. A clip that plays is drawn as it plays.
-A clip that does not play shows a still: what it last put out. When a project opens, and after
-an edit, clips that do not play are cooked a few times for a fresh still, one clip in a frame,
-so a movie's first frame or a shader that was still compiling gets in. After that they do not
-cook again until they are launched or the patch is edited. A clip that passes through an AI node
+A clip that does not play shows a still: what it last put out. When the Stage tab first shows
+a deck, clips that do not play are cooked three times, half a second apart, for a still, one
+clip in a frame, so a movie's first frame or a shader that was still compiling gets in. After
+every edit of the patch they are cooked once more. Apart from that they do not cook until they
+are launched. A clip with memory (a feedback loop, a simulation) moves on by one step at each
+of these cooks. A clip that passes through an AI node
 is never cooked for a still, because a request there costs time or money: its picture is what
 it last showed. The pictures are made only while the Stage tab is on screen.
 
@@ -121,14 +125,16 @@ Set these on the Layer node:
 You can also set a clip's label, mode, length and transition in the Stage itself: turn on
 **Edit clips** and each clip shows a label field (empty: the source node's name), a mode menu,
 a length in beats and a transition menu (the layer's, or a cut, fade or wipe of its own, with
-its length; 0 means the layer's Transition Length).
+its length; 0 means the layer's Transition Length, in the field and in a line written by
+hand).
 Tab moves between the fields, so the keyboard reaches all of them. A label is stored when you
 press Enter or leave the field (Escape cancels); each change is one undo step and edits the same
 `slots` text, keeping its other lines and comments. A one-shot with length 0 plays 4 beats; the
 autopilot's "after clip end" also reads the length.
 
-Clips that are not showing do not cook, so a clip with memory (a feedback loop, a simulation, a
-movie) pauses while hidden.
+Clips that are not showing do not cook, so a clip with memory (a feedback loop, a simulation)
+pauses while hidden, but for the few cooks for its picture while the Stage tab is on screen
+(see Clip pictures above).
 
 Autopilot, one-shot returns and flash releases are app behaviour. They do not run in an offline
 render ([chapter 13](13-command-line.md)).

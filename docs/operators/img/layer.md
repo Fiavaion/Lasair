@@ -2,7 +2,7 @@
 
 IMG · version 1 · cook budget 80 µs
 
-A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation, a movie) pauses while hidden.
+A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation) pauses while hidden.
 
 ## Inputs
 
@@ -44,7 +44,7 @@ A Stage layer: plays the clip wired into slot `target` and switches to a new tar
 | `opacity` | Opacity | float | `1.0` | 0 – 1 | Multiplies the layer's alpha. |
 | `blend` | Transition Blend | menu | `"over"` | `over`, `add`, `multiply`, `screen`, `subtract`, `difference`, `maximum`, `minimum`, `average` | How the incoming clip combines with the outgoing one half-way through a fade (`over` is a plain crossfade for opaque clips). Blending onto the layers below is set on the Mixer. |
 | `bypass` | Bypass | toggle | `false` |  | Outputs nothing (transparent) while on; launches still queue and switch. |
-| `slots` | Slots | string | `""` |  | Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node. |
+| `slots` | Slots | string | `""` |  | Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, or with 0, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node. |
 
 ## Platforms
 

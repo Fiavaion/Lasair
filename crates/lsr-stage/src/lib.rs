@@ -86,8 +86,8 @@ pub const TRANSITIONS: &[&str] = &["cut", "fade", "wipe"];
 pub struct ClipTransition {
     /// Index into [`TRANSITIONS`].
     pub kind: usize,
-    /// In the layer's Transition Unit; `None`: the layer's Transition
-    /// Length.
+    /// In the layer's Transition Unit, above 0; `None`: the layer's
+    /// Transition Length (a line may say so with 0, or with no length).
     pub length: Option<f64>,
 }
 
@@ -131,12 +131,14 @@ fn read_slot_line(line: &str) -> Option<SlotLine<'_>> {
             let kind = TRANSITIONS.iter().position(|t| *t == name)?;
             let length = match field.next() {
                 None | Some("") => None,
+                // 0 is the layer's length too: a cut is written `cut`.
                 Some(length) => Some(
                     length
                         .parse::<f64>()
                         .ok()
                         .filter(|l| l.is_finite() && *l >= 0.0)?,
-                ),
+                )
+                .filter(|l| *l > 0.0),
             };
             Some(ClipTransition { kind, length })
         }
@@ -233,7 +235,7 @@ fn write_slot_line(slot: usize, s: &SlotSettings) -> String {
     if let Some(t) = s.transition {
         mode.push('/');
         mode.push_str(TRANSITIONS.get(t.kind).copied().unwrap_or(TRANSITIONS[0]));
-        if let Some(length) = t.length {
+        if let Some(length) = t.length.filter(|l| *l > 0.0) {
             mode.push('/');
             mode.push_str(&number(length.max(0.0)));
         }
@@ -456,8 +458,9 @@ fn source(net: &Network, node: NodeId, socket: &str) -> Option<NodeId> {
 /// blend of two) are no layer of this input. Nothing is looked for above a
 /// layer, nor further than [`MAX_UPSTREAM`] nodes.
 ///
-/// `groups`: a mixer upstream is found as a layer is (the input's group,
-/// [`Group`]); otherwise it is looked through as an effect.
+/// `groups`: a mixer upstream, with no layer beside it, is found as a
+/// layer is (the input's group, [`Group`]), and nothing is looked for above
+/// it; otherwise it is looked through as an effect.
 ///
 /// `own`: the mixer is a node of the project's own network. A layer inside
 /// a Pack (in a cooked network) is then part of an effect and is looked
@@ -472,18 +475,26 @@ fn find_layer<'a>(
     todo: &mut Vec<NodeId>,
 ) -> Option<&'a Node> {
     let mut found: Option<&Node> = None;
+    // The one mixer met, and whether a second was.
+    let mut mixer: Option<&Node> = None;
+    let mut mixers = false;
     seen.clear();
     seen.insert(source);
     todo.clear();
     todo.push(source);
     while let Some(id) = todo.pop() {
         let n = net.node(id)?;
-        let found_here = n.type_id == LAYER || (groups && n.type_id == MIXER);
-        if found_here && !(own && is_inner(id)) {
+        let part_of_an_effect = own && is_inner(id);
+        if n.type_id == LAYER && !part_of_an_effect {
             if found.is_some_and(|f| f.id != n.id) {
                 return None;
             }
             found = Some(n);
+            continue;
+        }
+        if groups && n.type_id == MIXER && !part_of_an_effect {
+            mixers |= mixer.is_some_and(|m| m.id != n.id);
+            mixer = Some(n);
             continue;
         }
         for (_, from) in net.inputs_of(id) {
@@ -495,7 +506,9 @@ fn find_layer<'a>(
             }
         }
     }
-    found
+    // A layer beside a mixer is the input's layer, as it was before there
+    // were groups; two mixers are no group.
+    found.or(if mixers { None } else { mixer })
 }
 
 impl Stage {
@@ -505,8 +518,11 @@ impl Stage {
             .filter(|n| n.type_id == MIXER)
             .map(|m| read_deck(net, reg, m))
             .collect();
+        // Of the project's own decks: a mixer inside a Pack is part of an
+        // effect, and the network as written does not have it.
         let groups: BTreeSet<NodeId> = decks
             .iter()
+            .filter(|d| !is_inner(d.mixer))
             .flat_map(|d| d.groups.iter().map(|g| g.mixer))
             .collect();
         for deck in &mut decks {
@@ -1353,6 +1369,29 @@ mod tests {
         f.apply(stops);
         assert!(f.deck().layers.iter().all(|l| l.target.is_none()));
 
+        // A layer blended with a mixer before the deck is that input's
+        // layer, as it was before there were groups; two mixers are none.
+        let mut f = Fixture::new();
+        let deck = f.node("img.mixer", "deck", &[]);
+        let [a, b] = ["a", "b"].map(|n| f.node("img.mixer", n, &[]));
+        let layer = f.node("img.layer", "layer", &[]);
+        let [over, both] = ["over", "both"].map(|n| f.node("img.composite", n, &[]));
+        f.wire(layer, over, "a");
+        f.wire(a, over, "b");
+        f.wire(over, deck, "layer0");
+        f.wire(a, both, "a");
+        f.wire(b, both, "b");
+        f.wire(both, deck, "layer1");
+        let stage = Stage::read(&f.net, &f.reg);
+        let d = stage.decks.iter().find(|d| d.mixer == deck).unwrap();
+        let layers: Vec<_> = d
+            .layers
+            .iter()
+            .map(|l| (l.node, l.input, l.group))
+            .collect();
+        assert_eq!(layers, [(layer, 0, None)]);
+        assert!(d.groups.is_empty(), "{:?}", d.groups);
+
         // A deck that reaches itself through a feedback is no group of
         // itself.
         let mut f = Fixture::new();
@@ -1393,6 +1432,11 @@ mod tests {
         assert_eq!(
             read("5,flash/fade/"),
             Some(Ok((5, LaunchMode::Flash, own(1, None))))
+        );
+        assert_eq!(
+            read("6,trigger/fade/0"),
+            Some(Ok((6, trigger, own(1, None)))),
+            "0 is the layer's length"
         );
         // The label is the rest of the line, slashes and commas included.
         let line = slot_line("1,toggle,8,A/B, mixed").unwrap().unwrap();

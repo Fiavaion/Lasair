@@ -244,6 +244,22 @@ impl ClipPictures {
         self.wanted = wanted;
     }
 
+    /// Another network was loaded: node IDs start again there, so no
+    /// picture, cook count or still belongs to its clips.
+    pub fn forget_network(&mut self) {
+        self.read = None;
+        self.entries.clear();
+        (self.next_draw, self.next_still, self.next_idle) = (0, 0, 0);
+        self.asked = None;
+    }
+
+    /// The cook count the picture of the clip whose source is `source` was
+    /// last drawn at.
+    #[cfg(test)]
+    pub fn drawn(&self, source: NodeId) -> Option<u64> {
+        self.entries.iter().find(|e| e.source == source)?.drawn
+    }
+
     /// A clip still waits for a still: the show must not sleep.
     pub fn waiting(&self) -> bool {
         self.wanted
@@ -334,6 +350,10 @@ impl ClipPictures {
             }
         }
         if !self.wanted {
+            // Nothing is drawn: no pooled texture is kept alive for it.
+            for e in &mut self.entries {
+                e.binds.clear();
+            }
             return;
         }
         let (device, queue) = (engine.device(), engine.queue());
@@ -390,6 +410,9 @@ impl ClipPictures {
                     e.binds.push(hit);
                 }
                 None => {
+                    // An image of another size: the old ones are gone
+                    // from the pool, and must not be kept alive here.
+                    e.binds.retain(|(t, _)| t.size() == image.size());
                     let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: None,
                         layout: &renderer.layout,
@@ -481,18 +504,24 @@ struct Thumb {
 #[derive(Debug, Default)]
 pub struct ClipThumbs {
     shown: Vec<Thumb>,
+    /// Pictures that went at the last call: the frame drawn since may
+    /// still have painted them, so egui gets them back one call later.
+    gone: Vec<egui::TextureId>,
 }
 
 impl ClipThumbs {
     /// Hands the show's pictures to egui: each once, as the show draws
     /// into the same texture from then on. Pictures of clips that are gone
-    /// are given back.
+    /// are given back at the next call.
     pub fn follow(
         &mut self,
         device: &wgpu::Device,
         renderer: &mut eframe::egui_wgpu::Renderer,
         pictures: &[(NodeId, Picture)],
     ) {
+        for id in self.gone.drain(..) {
+            renderer.free_texture(&id);
+        }
         // The steady case: the same pictures, nothing to do.
         if pictures.len() == self.shown.len()
             && pictures
@@ -523,9 +552,7 @@ impl ClipThumbs {
                 size: egui::vec2(texture.width() as f32, texture.height() as f32),
             });
         }
-        for thumb in old {
-            renderer.free_texture(&thumb.id);
-        }
+        self.gone.extend(old.into_iter().map(|thumb| thumb.id));
     }
 
     /// The picture of the clip whose source is `node` in the cooked

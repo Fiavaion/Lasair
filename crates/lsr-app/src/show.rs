@@ -316,6 +316,7 @@ impl Show {
                 // Node IDs start again: what played on the old network's
                 // nodes must not play on the new ones.
                 self.stage.forget_network();
+                self.clip_pictures.forget_network();
             }
             Command::Operators(operators) => {
                 let (registry, library) = *operators;

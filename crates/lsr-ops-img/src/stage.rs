@@ -51,7 +51,7 @@ pub fn layer_schema() -> OperatorSchema {
     let mut s = img(
         "layer",
         "Layer",
-        "A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation, a movie) pauses while hidden.",
+        "A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation) pauses while hidden.",
         &inputs,
         vec![
             ParamSchema::int("target", "Target", -1, Some(-1), Some(SLOTS as i64 - 1))
@@ -72,7 +72,7 @@ pub fn layer_schema() -> OperatorSchema {
                 .help("Outputs nothing (transparent) while on; launches still queue and switch."),
             ParamSchema::string("slots", "Slots", "")
                 .multiline()
-                .help("Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node."),
+                .help("Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, or with 0, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node."),
         ],
         80,
     );
@@ -90,7 +90,7 @@ pub fn mixer_schema() -> OperatorSchema {
     let inputs: Vec<(&str, bool)> = names.iter().map(|n| (n.as_str(), false)).collect();
     let mut params = vec![
         ParamSchema::toggle("stage", "Stage Deck", false)
-            .help("The deck the Stage tab shows (the first Mixer when none is marked)."),
+            .help("The deck the Stage tab shows (when none is marked: the first Mixer that is not a group of another)."),
         ParamSchema::float("crossfader", "Crossfader", 0.5, Some(0.0), Some(1.0))
             .help("0 shows group A, 1 group B; both at full in the middle. Layers in no group ignore it."),
         ParamSchema::float("master", "Master", 1.0, Some(0.0), Some(1.0))

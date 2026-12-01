@@ -894,7 +894,7 @@ impl StagePanel {
                             clip.label,
                             transition_note(clip.transition),
                             if layer.target_driven {
-                                " · target follows a channel; launching replaces it"
+                                " · target follows a channel; a launch or a track of the timeline replaces it"
                             } else {
                                 ""
                             }
@@ -2319,14 +2319,30 @@ pub(crate) mod tests {
         assert_eq!(out.len(), 4, "a picture for each clip");
     }
 
-    /// The show's part of a take of the Stage (PRD A98) allocates nothing
-    /// in a frame, with a launch or without (rule 2).
+    /// A second deck with a layer, and a group of one layer in `mixer`:
+    /// what a take reads beside the deck the Stage shows (PRD A103).
+    /// Gives the second deck, its layer, the group and its layer.
+    fn more_decks(e: &mut Session, mixer: NodeId) -> [NodeId; 4] {
+        let other = node(e, "img.mixer", "other", &[]);
+        let second = node(e, "img.layer", "second", &[("target", json!(0))]);
+        wire(e, second, other, "layer0");
+        let group = node(e, "img.mixer", "group", &[]);
+        let grouped = node(e, "img.layer", "grouped", &[("target", json!(0))]);
+        wire(e, grouped, group, "layer0");
+        wire(e, group, mixer, "layer1");
+        [other, second, group, grouped]
+    }
+
+    /// The show's part of a take of the Stage (PRD A98, A103) allocates
+    /// nothing in a frame, with a launch or without (rule 2). It reads
+    /// every deck's layers, a group's once.
     #[test]
     fn recording_the_stage_allocates_nothing() {
         let Some(mut e) = crate::project::tests::engine() else {
             return;
         };
         let (mixer, layer) = deck(&mut e);
+        let [_, second, _, grouped] = more_decks(&mut e, mixer);
         let mut panel = StagePanel::default();
         step(&mut panel, &mut e, 0.0);
         let mut run = StageRun::default();
@@ -2349,7 +2365,7 @@ pub(crate) mod tests {
                     to: time,
                     include_from: false,
                 };
-                crate::show::record_stage(recorder, motion, run.deck(), e.engine());
+                crate::show::record_stage(recorder, motion, run.model(), e.engine());
             }
         };
         frames(&mut e, &mut recorder, 1..60);
@@ -2357,6 +2373,14 @@ pub(crate) mod tests {
         assert_eq!(n, 0, "allocations in 120 frames of a take");
         assert_eq!(recorder.changed(), 2, "the launches at frames 30 and 100");
         assert_eq!(recorder.span(), Some((1.0 / 60.0, 179.0 / 60.0)));
+        let take = recorder.finish();
+        let pass = take.passes()[0];
+        let mut began: Vec<_> = take.changes(&pass)[..3].iter().map(|c| c.node).collect();
+        began.sort();
+        let mut layers = [layer, second, grouped];
+        layers.sort();
+        assert_eq!(began, layers, "every deck's layers, each once");
+        assert_eq!(take.changes(&pass).len(), 5, "and the two launches");
     }
 
     /// The same for the faders of a take (PRD A100), with one moving in
@@ -2367,6 +2391,7 @@ pub(crate) mod tests {
             return;
         };
         let (mixer, _) = deck(&mut e);
+        let [other, _, group, _] = more_decks(&mut e, mixer);
         let mut panel = StagePanel::default();
         step(&mut panel, &mut e, 0.0);
         let mut run = StageRun::default();
@@ -2396,7 +2421,7 @@ pub(crate) mod tests {
                 e.engine_mut().set_live(mixer, "master", Some(&v));
                 let time = f64::from(f) / 60.0;
                 assert_eq!(run.frame(e.engine_mut(), time), Some(mixer));
-                crate::show::touch_faders(mover, &mut faders, run.deck(), e.engine(), &player);
+                crate::show::touch_faders(mover, &mut faders, run.model(), e.engine(), &player);
                 assert_eq!(mover.held().count(), usize::from(f > 1), "frame {f}");
                 // The player's part of a take's frame: it lets go of
                 // every fader, keeps off those in a hand, and ticks.
@@ -2413,9 +2438,15 @@ pub(crate) mod tests {
         assert_eq!(n, 0, "allocations in 120 frames of a take");
         assert_eq!(mover.runs(), 1, "the master, and no other fader");
         let moves = mover.finish();
-        // The crossfader, the master and the layer's level were read.
         assert_eq!(moves.runs()[0].fader.param, "master");
         assert_eq!(moves.points(0).count(), 179);
+        // Every deck's faders were read, a group's once: the Stage's
+        // deck (crossfader, master, its layer's level), its group (level
+        // in the deck's list; crossfader in its own; its layer's level)
+        // and the other deck (crossfader, master, its layer's level).
+        let read = |node: NodeId| faders.iter().filter(|f| f.node == node).count();
+        assert_eq!((read(mixer), read(group), read(other)), (3, 3, 3));
+        assert_eq!(faders.len(), 9);
     }
 
     /// FR-S1: Add group makes a group of the deck, and a launch on a layer

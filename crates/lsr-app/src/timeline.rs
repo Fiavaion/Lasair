@@ -13,7 +13,7 @@
 //! redo and Merge replace the project's timeline, and the panel then takes
 //! it back in.
 //!
-//! Record Stage (PRD A98): the show keeps what the Stage's layers play
+//! Record Stage (PRD A98, A103): the show keeps what the decks' layers play
 //! while the playhead moves, and the take comes back here when it ends, to
 //! be written into the document as step keys on the layers' `target`: one
 //! undo step.
@@ -130,7 +130,14 @@ impl TimelinePanel {
         for (take, moves) in engine.take_stage_takes() {
             sent |= self.write_change(engine, project, history);
             let before = self.doc.clone();
-            lsr_timeline::record::write(&take, "target", &mut self.doc);
+            // Of a deck the Stage does not show, a layer that played one
+            // clip all through keeps what it has: a track would take it
+            // from its cues for no change (PRD A103).
+            let stage = lsr_stage::Stage::read(engine.network(), engine.registry());
+            let shown = stage.deck();
+            lsr_timeline::record::write_except(&take, "target", &mut self.doc, |layer| {
+                shown.is_none_or(|d| d.layer(layer).is_none()) && take.steady(layer)
+            });
             lsr_timeline::moves::write(&moves, &mut self.doc);
             if self.doc != before {
                 // Keys came and went: a selection would name another.
@@ -1209,10 +1216,11 @@ pub fn record_button(ui: &mut Ui, engine: &mut Session) {
         crate::icons::Icon::Record,
         &mut on,
         "Record Stage",
-        "Record Stage: starts the timeline and keeps what each layer plays as keys on its \
-         Target, from the playhead on, and every move of a fader of the deck (crossfader, \
-         master, levels) from the moment you move it. Click again, or Stop, to end the \
-         take (one undo step). Keys already in a recorded stretch are replaced",
+        "Record Stage: starts the timeline and keeps what each layer of every deck plays as \
+         keys on its Target, from the playhead on (also a layer whose Target follows a \
+         channel), and every move of a deck's fader (crossfader, master, levels) from the \
+         moment you move it. Click again, or Stop, to end the take (one undo step). Keys \
+         already in a recorded stretch are replaced",
     )
     .changed()
     {
@@ -1220,8 +1228,8 @@ pub fn record_button(ui: &mut Ui, engine: &mut Session) {
     }
     if let Some(r) = recording {
         let launches = match r.launches {
-            1 => "1 launch".to_owned(),
-            n => format!("{n} launches"),
+            1 => "1 clip change".to_owned(),
+            n => format!("{n} clip changes"),
         };
         let faders = match r.faders {
             0 => String::new(),
@@ -1284,28 +1292,17 @@ mod tests {
     /// PRD A98: a set played on the Stage while Record Stage is on becomes
     /// step keys on the layer's Target, as one undo step, and the timeline
     /// then plays the same clips in the same frames with nobody launching.
-    /// The take runs on past the timeline's end, and a layer whose Target
-    /// follows a channel is left alone.
+    /// The take runs on past the timeline's end.
     #[test]
     fn a_recorded_set_plays_back_as_it_was_played() {
-        use crate::stage::tests::{deck, node, press, wire};
+        use crate::stage::tests::{deck, press};
         use crate::stage_run::StageCommand;
-        use lsr_core::graph::{Edit, Param};
         let Some(mut e) = crate::project::tests::engine() else {
             return;
         };
         // One layer playing clip 0; clip 1 is a two-beat one-shot, and
         // without a clock a beat is half a second.
-        let (mixer, layer) = deck(&mut e);
-        let beat = node(&mut e, "sig.beat", "beat1", &[]);
-        let driven = node(&mut e, "img.layer", "driven", &[]);
-        let bound = Edit::SetParam {
-            node: driven,
-            param: "target".into(),
-            value: Some(Param::bound(serde_json::json!(0), beat, "beat")),
-        };
-        e.edit("bind", [bound]).unwrap();
-        wire(&mut e, driven, mixer, "layer1");
+        let (_, layer) = deck(&mut e);
         let mut state = crate::project::ProjectState::untitled(e.network());
         state.meta.timeline = Some(TimelineDoc {
             length: 2.0,
@@ -1368,7 +1365,7 @@ mod tests {
             keys,
             [(0.0, 0.0), (0.5, 3.0), (1.0, 1.0), (2.0, 3.0), (2.5, -1.0)]
         );
-        assert_eq!(doc.tracks.len(), 1, "the driven layer is not recorded");
+        assert_eq!(doc.tracks.len(), 1);
         assert_eq!(doc.length, 3.0, "the timeline grew to hold the take");
         assert_eq!(h.labels(Some(&e)).0, Some("Record Stage"));
         assert!(state.dirty(&e));
@@ -1390,6 +1387,220 @@ mod tests {
         assert!(h.redo(&mut e, &mut state));
         frame(&mut panel, &mut e, &mut state, &mut h, 601);
         assert_eq!(Some(&panel.doc), Some(&doc));
+    }
+
+    /// PRD A103: a layer whose Target follows a channel is recorded as the
+    /// slot it played, at the frame the channel chose it. Played back, the
+    /// track holds the layer whatever the channel says by then, and Stop
+    /// gives the layer back to its channel.
+    #[test]
+    fn a_channel_s_choice_is_recorded_and_played_back() {
+        use crate::stage::tests::{deck, node};
+        use lsr_core::graph::{Edit, Param};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        // A Slider from 0 to 3 picks the layer's clip.
+        let (_, layer) = deck(&mut e);
+        let pick = node(
+            &mut e,
+            "cmp.slider",
+            "pick",
+            &[("max", serde_json::json!(3.0))],
+        );
+        let bound = Edit::SetParam {
+            node: layer,
+            param: "target".into(),
+            value: Some(Param::bound(serde_json::json!(0), pick, "slider")),
+        };
+        e.edit("bind", [bound]).unwrap();
+        let set = |e: &mut Session, v: f64| {
+            let edit = Edit::SetParam {
+                node: pick,
+                param: "value".into(),
+                value: Some(Param::constant(serde_json::json!(v))),
+            };
+            e.edit("pick", [edit]).unwrap();
+        };
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.timeline = Some(TimelineDoc {
+            length: 2.0,
+            ..TimelineDoc::default()
+        });
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        // One app frame, 64 to the second: gives the playhead and the
+        // slot the layer plays.
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     f: u32| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], f64::from(f) / 64.0).unwrap();
+            let target = e.engine().param_number(layer, "target", true).unwrap();
+            (
+                e.timeline_report().transport.time(),
+                lsr_stage::played(target),
+            )
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0);
+
+        // The take: the Slider goes to 2.4 at 0.5 s (clip 2), to 1.6 at
+        // 0.75 s (still clip 2) and to 0.6 at 1.5 s (clip 1); 2 s long.
+        e.transport(TransportCommand::RecordStage(true));
+        let mut performed = Vec::new();
+        for f in 0..=128 {
+            match f {
+                32 => set(&mut e, 2.4),
+                48 => set(&mut e, 1.6),
+                96 => set(&mut e, 0.6),
+                _ => {}
+            }
+            performed.push(frame(&mut panel, &mut e, &mut state, &mut h, 64 + f));
+        }
+        assert_eq!(performed[31], (31.0 / 64.0, 0.0));
+        assert_eq!(performed[32], (0.5, 2.0), "the layer follows in the frame");
+        assert_eq!(performed[128], (2.0, 1.0));
+        let recording = e.timeline_report().recording.expect("a take runs");
+        assert_eq!(recording.launches, 2, "a move within a slot is none");
+        e.transport(TransportCommand::RecordStage(false));
+        frame(&mut panel, &mut e, &mut state, &mut h, 193);
+        frame(&mut panel, &mut e, &mut state, &mut h, 194);
+        let doc = state.meta.timeline.clone().expect("the take was written");
+        let keys: Vec<(f64, f64)> = doc
+            .track(layer, "target", None)
+            .expect("the layer's track")
+            .keys
+            .iter()
+            .map(|k| (k.t, k.v))
+            .collect();
+        assert_eq!(
+            keys,
+            [(0.0, 0.0), (0.5, 2.0), (1.5, 1.0)],
+            "slots, at the frames the channel chose them"
+        );
+
+        // Stopped, the layer is its channel's; playing, the track's.
+        e.transport(TransportCommand::Stop);
+        set(&mut e, 3.0);
+        let stopped = frame(&mut panel, &mut e, &mut state, &mut h, 195);
+        assert_eq!(stopped.1, 3.0, "the channel has the layer");
+        e.transport(TransportCommand::Toggle);
+        for (f, was) in performed.iter().enumerate() {
+            let now = frame(&mut panel, &mut e, &mut state, &mut h, 256 + f as u32);
+            assert_eq!(now, *was, "frame {f} of the playback");
+        }
+        e.transport(TransportCommand::Stop);
+        let stopped = frame(&mut panel, &mut e, &mut state, &mut h, 400);
+        assert_eq!(stopped.1, 3.0, "and has it back after Stop");
+    }
+
+    /// PRD A103: a take reads every deck of the project, not only the one
+    /// the Stage shows: what a layer of another deck plays, once it
+    /// changes, and a fader of that deck once it is moved.
+    #[test]
+    fn a_take_reads_every_deck() {
+        use crate::stage::tests::{deck, node, press, wire};
+        use lsr_core::graph::{Edit, Param};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (mixer, layer) = deck(&mut e);
+        let other = node(&mut e, "img.mixer", "other", &[]);
+        let second = node(
+            &mut e,
+            "img.layer",
+            "second",
+            &[("target", serde_json::json!(0))],
+        );
+        wire(&mut e, second, other, "layer0");
+        let idle = node(
+            &mut e,
+            "img.layer",
+            "idle",
+            &[("target", serde_json::json!(1))],
+        );
+        wire(&mut e, idle, other, "layer1");
+        let shown = lsr_stage::Stage::read(e.network(), e.registry())
+            .deck()
+            .map(|d| d.mixer);
+        assert_eq!(shown, Some(mixer), "the Stage shows the first deck");
+        let set = |e: &mut Session, node: NodeId, param: &str, v: serde_json::Value| {
+            let edit = Edit::SetParam {
+                node,
+                param: param.into(),
+                value: Some(Param::constant(v)),
+            };
+            e.edit("set", [edit]).unwrap();
+        };
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.timeline = Some(TimelineDoc {
+            length: 2.0,
+            fps: 64.0,
+            ..TimelineDoc::default()
+        });
+        let mut h = MetaHistory::default();
+        h.follow(state.opened, &state.meta.mappings);
+        let mut panel = TimelinePanel::default();
+        let frame = |panel: &mut TimelinePanel,
+                     e: &mut Session,
+                     state: &mut crate::project::ProjectState,
+                     h: &mut MetaHistory,
+                     f: u32| {
+            panel.frame(e, &mut state.meta.timeline, state.opened, h);
+            e.cook_frame_with(None, &[], f64::from(f) / 64.0).unwrap();
+        };
+        frame(&mut panel, &mut e, &mut state, &mut h, 0);
+
+        // At 0.5 s a clip is launched on the Stage's deck and the other
+        // deck's layer is set to clip 2 (as the agent or the Parameters
+        // panel sets it); at 1 s the other deck's crossfader is moved.
+        e.transport(TransportCommand::RecordStage(true));
+        for f in 0..=96 {
+            match f {
+                32 => {
+                    press(&mut e, layer, 3);
+                    set(&mut e, second, "target", serde_json::json!(2));
+                }
+                64 => set(&mut e, other, "crossfader", serde_json::json!(0.75)),
+                _ => {}
+            }
+            frame(&mut panel, &mut e, &mut state, &mut h, 64 + f);
+        }
+        let recording = e.timeline_report().recording.expect("a take runs");
+        assert_eq!((recording.launches, recording.faders), (2, 1));
+        e.transport(TransportCommand::RecordStage(false));
+        frame(&mut panel, &mut e, &mut state, &mut h, 161);
+        frame(&mut panel, &mut e, &mut state, &mut h, 162);
+        let doc = state.meta.timeline.clone().expect("the take was written");
+        let keys = |node: NodeId, param: &str| -> Option<Vec<(f64, f64)>> {
+            let track = doc.track(node, param, None)?;
+            Some(track.keys.iter().map(|k| (k.t, k.v)).collect())
+        };
+        assert_eq!(
+            keys(layer, "target").unwrap(),
+            [(0.0, 0.0), (0.5, 3.0)],
+            "the Stage's deck"
+        );
+        assert_eq!(
+            keys(second, "target").unwrap(),
+            [(0.0, 0.0), (0.5, 2.0)],
+            "the other deck's layer"
+        );
+        assert_eq!(
+            keys(other, "crossfader").unwrap(),
+            [(63.0 / 64.0, 0.5), (1.0, 0.75), (1.5, 0.75)],
+            "the other deck's crossfader, from the frame before the move"
+        );
+        assert_eq!(
+            keys(idle, "target"),
+            None,
+            "a layer of another deck that played one clip all through"
+        );
+        assert_eq!(keys(mixer, "crossfader"), None, "a fader nobody moved");
+        assert_eq!(keys(other, "master"), None);
     }
 
     /// PRD A100: in a take, a fader is recorded from the moment a hand

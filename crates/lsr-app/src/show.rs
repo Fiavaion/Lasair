@@ -144,7 +144,8 @@ pub struct Recording {
     /// The stretch of the timeline recorded since the playhead last
     /// jumped or wrapped; `None` while it waits for the playhead to move.
     pub span: Option<(f64, f64)>,
-    /// How often a layer changed what it plays.
+    /// How often a layer changed what it plays: by a launch, the
+    /// timeline, or the channel its Target follows.
     pub launches: usize,
     /// How often a fader was taken in hand.
     pub faders: usize,
@@ -286,45 +287,54 @@ fn shape(net: &Network) -> (usize, u64) {
     (net.nodes().count(), sum)
 }
 
-/// One frame of a take of the Stage: what each layer of `deck` plays
-/// (its `target`, live values included). A layer whose Target follows a
-/// channel is not launched, so it is left out. Allocates nothing
+/// One frame of a take of the Stage: the slot each layer of every deck
+/// of `stage` plays (its `target`, live values included), whoever chose
+/// it: a launch, the timeline, or the channel or expression the Target
+/// follows (PRD A103). Call it after the frame's cook: a channel's value
+/// is then this frame's, as the layer read it. Allocates nothing
 /// ([`Recorder`]).
 pub(crate) fn record_stage(
     recorder: &mut Recorder,
     motion: lsr_timeline::Motion,
-    deck: Option<&lsr_stage::Deck>,
+    stage: Option<&lsr_stage::Stage>,
     engine: &Engine,
 ) {
-    let layers = deck
+    let layers = stage
         .into_iter()
+        .flat_map(lsr_stage::Stage::own_decks)
         .flat_map(|d| &d.layers)
-        .filter(|l| !l.target_driven)
         .map(|l| l.node);
     recorder.frame(motion, layers, |layer| {
-        engine.param_number(layer, "target", true)
+        engine
+            .param_number(layer, "target", true)
+            .map(lsr_stage::played)
     });
 }
 
-/// A take's first part of a frame for the faders of `deck` (PRD A100),
-/// before the timeline sets its values: which of them a hand has moved
-/// since the last frame ended. A fader that follows a channel or an
-/// expression is left out. `faders` is scratch space; allocates nothing
-/// ([`MoveRecorder`]).
+/// A take's first part of a frame for the faders of every deck of `stage`
+/// (PRD A100, A103), before the timeline sets its values: which of them a
+/// hand has moved since the last frame ended. A fader that follows a
+/// channel or an expression is left out. `faders` is scratch space;
+/// allocates nothing once it has its capacity ([`MoveRecorder`]).
 pub(crate) fn touch_faders(
     mover: &mut MoveRecorder,
     faders: &mut Vec<Fader>,
-    deck: Option<&lsr_stage::Deck>,
+    stage: Option<&lsr_stage::Stage>,
     engine: &Engine,
     player: &Player,
 ) {
     faders.clear();
-    faders.extend(
-        deck.into_iter()
-            .flat_map(lsr_stage::Deck::faders)
-            .map(|(node, param)| Fader { node, param })
-            .filter(|f| !fader_driven(engine, *f)),
-    );
+    let all = stage
+        .into_iter()
+        .flat_map(lsr_stage::Stage::own_decks)
+        .flat_map(lsr_stage::Deck::faders);
+    for (node, param) in all {
+        let fader = Fader { node, param };
+        // A group's faders are in its deck and in the deck it is in.
+        if !faders.contains(&fader) && !fader_driven(engine, fader) {
+            faders.push(fader);
+        }
+    }
     mover.touch(faders.iter().copied(), |f| read_fader(engine, player, f));
 }
 
@@ -376,7 +386,7 @@ impl Show {
             stage: StageRun::default(),
             recorder: Recorder::default(),
             mover: MoveRecorder::default(),
-            faders: Vec::new(),
+            faders: Vec::with_capacity(256),
             panel: PanelRun::default(),
             control: ControlRun::default(),
             pictures: Pictures::default(),
@@ -478,7 +488,12 @@ impl Show {
                     TransportCommand::Seek(t) => p.transport.seek(t, false),
                     TransportCommand::Looping(on) => p.transport.looping = on,
                     TransportCommand::RecordStage(true) => {
-                        self.recorder.arm();
+                        // Sized for the layers of every deck.
+                        let layers = self
+                            .stage
+                            .model()
+                            .map_or(0, |s| s.own_decks().map(|d| d.layers.len()).sum::<usize>());
+                        self.recorder.arm_for(layers.max(8));
                         self.mover.arm();
                         p.transport.play();
                     }
@@ -568,7 +583,7 @@ impl Show {
                 touch_faders(
                     &mut self.mover,
                     &mut self.faders,
-                    self.stage.deck(),
+                    self.stage.model(),
                     &self.engine,
                     p,
                 );
@@ -609,15 +624,8 @@ impl Show {
         }
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
-        // A take reads what the layers play now, launches of this frame
-        // included.
+        // A take reads what the faders in a hand are now.
         if let Some(p) = &self.player {
-            record_stage(
-                &mut self.recorder,
-                p.motion(),
-                self.stage.deck(),
-                &self.engine,
-            );
             record_faders(&mut self.mover, &self.engine, p);
         }
         // A clip that has not played cooks once in a while for its still.
@@ -630,6 +638,16 @@ impl Show {
         let before_ms = (((cook_began - began).as_secs_f64() * 1e3) as f32 - waited).max(0.0);
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
         let cook_ms = (cook_began.elapsed().as_secs_f64() * 1e3) as f32;
+        // A take reads what the layers play now: launches of this frame,
+        // and what the channels a Target follows chose in this cook.
+        if let Some(p) = &self.player {
+            record_stage(
+                &mut self.recorder,
+                p.motion(),
+                self.stage.model(),
+                &self.engine,
+            );
+        }
         let report = &mut self.report;
         report.error.clear();
         let any = match &cooked {

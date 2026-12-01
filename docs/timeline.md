@@ -21,7 +21,7 @@ same graph as the Patch: it owns no media and no second model. Try it with
 | Area | What it does |
 |---|---|
 | Transport | Buttons drawn as shapes, each named when you point at it and to screen readers: **Stop** (square: back to the start, or the loop start; clears values), **Play/Pause** (triangle while stopped or paused, two bars while playing; also Space over the tracks), **Go** (triangle against a bar: fires the next manual cue), timecode `hh:mm:ss:ff` at the timeline's frame rate, then seconds |
-| Record Stage | The disc: records what the Stage's layers play as keys, from the playhead on, and each fader of the deck from the moment you move it, until you click it again or press Stop. See [Recording the Stage](#recording-the-stage). The same button is in the Stage tab |
+| Record Stage | The disc: records what the layers of every deck play as keys, from the playhead on, and each fader of a deck from the moment you move it, until you click it again or press Stop. See [Recording the Stage](#recording-the-stage). The same button is in the Stage tab |
 | Loop, Length | **Loop** (two arrows in a circle; a bar under it while it is on) turns the loop region on and sets its start and end; the timeline's length (playback pauses there) |
 | Drive / Follow Stage | *Drive*: cues launch clips and columns. *Follow*: launches on the Stage move the cue list. The next cue that launches what the Stage just launched fires (its other actions run, its launch is not repeated), and the playhead jumps to it |
 | Clock | *Internal clock*, or *Chase* a Timecode In node (`sig.timecode_in`, MTC or LTC). Shows the chase state (no code, locking, locked, freewheel) and an offset: timeline time = timecode + offset |
@@ -79,7 +79,7 @@ change through cues only.
 you play on the Stage into the timeline.
 
 1. Put the playhead where the take should begin and click the disc. The timeline starts
-   playing if it was not. "recording" and a count of launches (and of faders moved) show
+   playing if it was not. "recording" and a count of clip changes (and of faders moved) show
    beside the button, and a red line on the ruler marks the stretch recorded so far.
 2. Play the Stage as usual: launch clips, move the faders.
 3. Click the disc again, or press Stop. The take is written into the timeline as one undo step.
@@ -88,6 +88,7 @@ What a take writes is a track on each layer's **Target**, with step keys: the cl
 played when the take began, at its start, then a key each time a layer changed what it plays.
 The value is the clip's slot, and -1 for a stopped layer. A press, a flash let go, a one-shot's
 return, Stop, a column and the autopilot all change what a layer plays, so all are recorded.
+The take reads every layer of every deck in the project, whoever chose its clip.
 
 Playing the timeline then plays the set. A track sets the layer's Target as a live value, which
 is what a launch is: no undo step and nothing to save into the layer. `lasair render` plays the
@@ -108,6 +109,26 @@ scrub shows the clips of that time.
   clip.
 - **Before the first key** a track holds that key's value. A first take that begins later than
   the start of the timeline has the layers on its first clips from the start on.
+- **Every deck is in the take**, not only the one the Stage shows. A layer of another deck
+  changes when the timeline, the agent, a mapped controller or the Parameters panel sets its
+  Target, or when the channel its Target follows moves on, and the take keeps that as a track
+  on that layer. A layer of another deck that played the same clip all through the take gets
+  no track and keeps the one it has, so the cues and tracks of a deck you did not play go on
+  working. The layers of the deck the Stage shows always get their tracks. A deck inside a
+  Pack is not recorded.
+- **A track has its layer for the whole timeline.** Tracks win over cues: a cue that launches
+  on a recorded layer, or sets its Target, does nothing while the layer has a track. Delete the
+  track (right-click its name) to give the layer back to its cues.
+- **A layer whose Target follows a channel or an expression** is recorded as the clip it
+  played: a key each time the value reaches another slot (it is rounded, as the layer rounds
+  it), at the frame the layer followed. So a set where a beat counter, a Panel's Slider or a
+  controller's channel picks the clips renders as it was played. The track then has the layer
+  while the timeline plays or is paused, whatever the channel says by then, and after the
+  take's stretch it holds the take's last clip: a track cannot hand a parameter back to its
+  channel part of the way. Press Stop and the layer follows its channel again; delete the
+  track (right-click its name) and it does so while the timeline plays too. A second take
+  over the stretch records the track that plays, not the channel: delete the track first to
+  record the channel anew.
 - **Paused**, a launch is recorded at the time the playhead stands at.
 - **With Loop on**, each pass replaces the pass before over the stretch it covers. An earlier
   pass of the same take is not played back while you record.
@@ -123,10 +144,10 @@ scrub shows the clips of that time.
 
 ### Faders in a take
 
-A take also records the faders of the deck the Stage shows: the **Crossfader**, the **Master**,
-each group's **level** and each layer's **level** (the layer's opacity in the Mixer it is wired
-into). They are recorded differently from launches, because a fader may already have a track
-you want to keep.
+A take also records the faders of every deck, the one the Stage shows and the others: the
+**Crossfader**, the **Master**, each group's **level** and crossfader, and each layer's
+**level** (the layer's opacity in the Mixer it is wired into). They are recorded differently
+from launches, because a fader may already have a track you want to keep.
 
 - **A fader is recorded from the moment you move it**, and not before. Moving it means: you
   drag it in the Stage tab, you edit the value anywhere else (the Parameters panel, Undo), or a
@@ -160,9 +181,8 @@ you want to keep.
   value, which is what the fader shows when the timeline is stopped. Undoing the take leaves
   it.
 
-Not recorded: a layer whose Target follows a channel or an expression (nothing launches it), a
-fader that follows a channel or an expression, decks other than the one the Stage shows, and
-parameters that are not faders of the deck.
+Not recorded: a fader that follows a channel or an expression, decks inside a Pack, and
+parameters that are neither a layer's Target nor a fader of a deck.
 
 Try it with [`movie-deck`](../examples/movie-deck.lasair/), which has a recorded set: press
 Play.

@@ -312,6 +312,11 @@ impl StageRun {
         self.feeds = Some(feeds);
     }
 
+    /// Every deck, as read at the last frame.
+    pub fn model(&self) -> Option<&Stage> {
+        self.model.as_ref().map(|m| &m.1)
+    }
+
     /// The deck the Stage shows, as read at the last frame.
     pub fn deck(&self) -> Option<&Deck> {
         self.model.as_ref().and_then(|m| m.1.deck())

@@ -232,7 +232,10 @@ the layer changed what it plays. Press Play and the timeline plays the set, in t
 `lasair render`. Recording again over the same stretch replaces what was there. The crossfader,
 the master and the levels are recorded too, each from the moment you move it in the take: the
 timeline leaves a fader you moved alone until the take ends (or the loop wraps, or the
-playhead jumps), and a fader you did not move keeps its track. The details are in
+playhead jumps), and a fader you did not move keeps its track. A take reads every deck in the
+project, not only the one the Stage shows, and a layer whose Target follows a channel is
+recorded as the clips it played: its track then has the layer while the timeline plays, and
+Stop gives it back to its channel. The details are in
 [`docs/timeline.md`](../timeline.md#recording-the-stage);
 [`movie-deck`](../../examples/movie-deck.lasair/) has a recorded set with a fade.
 

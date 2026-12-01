@@ -5,7 +5,9 @@
 //!
 //! The app records the Stage with it: the parameter is each layer's
 //! `target`, so a recorded launch plays back as what a launch is, a live
-//! value (A80), and a scrub shows the clips that played at that time.
+//! value (A80), and a scrub shows the clips that played at that time. A
+//! layer whose `target` follows a channel is read as the slot it played
+//! (A103).
 //!
 //! What is recorded is what the parameters were, whoever set them: keys
 //! already on the timeline play while a take runs and are part of it.
@@ -57,21 +59,34 @@ impl Take {
         &self.changes[pass.first..pass.end]
     }
 
+    /// Whether `node`'s parameter was one value all through the take:
+    /// nothing changed it, in a pass or between two.
+    pub fn steady(&self, node: NodeId) -> bool {
+        let mut values = self.changes.iter().filter(|c| c.node == node);
+        let Some(first) = values.next() else {
+            return true;
+        };
+        values.all(|c| c.v == first.v)
+    }
+
     /// The latest time recorded.
     pub fn end(&self) -> f64 {
         self.passes.iter().map(|p| p.to).fold(0.0, f64::max)
     }
 }
 
-/// What a take holds before its buffers grow: changes (a pass's start
-/// counts one for each parameter) and passes. Eight layers in a two-second
-/// loop fill them in an hour.
+/// What a take holds before its buffers grow: [`PASSES`] passes (a
+/// two-second loop makes them in 68 minutes), for each of them what every
+/// parameter was at its start, and [`CHANGES`] changes beside.
 const CHANGES: usize = 16384;
 const PASSES: usize = 2048;
+/// Parameters the buffers are sized for at most; a take over more of them
+/// grows its buffers sooner.
+const PARAMS: usize = 256;
 
 /// See the module docs. A frame allocates nothing until a take holds more
-/// than [`CHANGES`] changes or [`PASSES`] passes; from there its buffers
-/// double.
+/// than [`PASSES`] passes or, beside their starts, [`CHANGES`] changes;
+/// from there its buffers double.
 #[derive(Debug, Default)]
 pub struct Recorder {
     armed: bool,
@@ -90,6 +105,13 @@ pub struct Recorder {
 impl Recorder {
     /// Starts a take: it records from the next frame the playhead moves.
     pub fn arm(&mut self) {
+        self.arm_for(8);
+    }
+
+    /// [`Self::arm`] for a take that reads `params` parameters a frame:
+    /// every pass begins with a change for each of them, and the buffers
+    /// are sized for that.
+    pub fn arm_for(&mut self, params: usize) {
         if self.armed {
             return;
         }
@@ -98,9 +120,11 @@ impl Recorder {
             ..Self::default()
         };
         self.take.passes.reserve(PASSES);
-        self.take.changes.reserve(CHANGES);
-        self.last.reserve(64);
-        self.now.reserve(64);
+        self.take
+            .changes
+            .reserve(CHANGES + PASSES * params.min(PARAMS));
+        self.last.reserve(PARAMS);
+        self.now.reserve(PARAMS);
     }
 
     pub fn armed(&self) -> bool {
@@ -120,7 +144,8 @@ impl Recorder {
     }
 
     /// One frame: `motion` is how the playhead moved to where it is, and
-    /// `read` gives each of `nodes`' parameter as it is now. Call it every
+    /// `read` gives each of `nodes`' parameter as it is now (a node named
+    /// more than once is read once). Call it every
     /// frame while armed, also while the playhead stands still: what the
     /// parameters were at the frame before is where a pass begins, so a
     /// change made in a pass's first frame is at that frame's time.
@@ -135,13 +160,16 @@ impl Recorder {
         }
         self.now.clear();
         for node in nodes {
+            if self.now.iter().any(|n| n.0 == node) {
+                continue;
+            }
             if let Some(v) = read(node) {
                 self.now.push((node, v));
             }
         }
-        // A pass is over one set of parameters: with another set (another
-        // deck shown, a Target bound) it ends where it was, and the next
-        // begins there, so that keys of a parameter no longer read stay.
+        // A pass is over one set of parameters: with another set (a layer
+        // came or went) it ends where it was, and the next begins there,
+        // so that keys of a parameter no longer read stay.
         let same = self.now.len() == self.last.len()
             && self
                 .now
@@ -236,9 +264,15 @@ impl Recorder {
     }
 }
 
+/// [`write_except`] with no node left out.
+pub fn write(take: &Take, param: &str, doc: &mut TimelineDoc) -> usize {
+    write_except(take, param, doc, |_| false)
+}
+
 /// Puts `take` into `doc` as step keys on each node's `param`, pass by
 /// pass in the order recorded, so a later pass over the same stretch
-/// replaces the earlier one.
+/// replaces the earlier one. A node `leave` names is left out: its track,
+/// if it has one, stays as it is.
 ///
 /// In a pass's stretch the track's old keys go and the recorded values
 /// come, the first of them at the start of the stretch (a value the track
@@ -248,7 +282,12 @@ impl Recorder {
 /// A track that had no keys before the take keeps the take's last value.
 /// The document grows to hold the take. Returns how many keys were
 /// written.
-pub fn write(take: &Take, param: &str, doc: &mut TimelineDoc) -> usize {
+pub fn write_except(
+    take: &Take,
+    param: &str,
+    doc: &mut TimelineDoc,
+    leave: impl Fn(NodeId) -> bool,
+) -> usize {
     let frame = 1.0 / doc.fps.max(1.0);
     let length = doc.length.max(take.end().ceil());
     let before = doc.clone();
@@ -263,7 +302,7 @@ pub fn write(take: &Take, param: &str, doc: &mut TimelineDoc) -> usize {
             .any(|p| p.from <= pass.to && pass.to <= p.to);
         nodes.clear();
         for c in changes {
-            if !nodes.contains(&c.node) {
+            if !nodes.contains(&c.node) && !leave(c.node) {
                 nodes.push(c.node);
             }
         }
@@ -479,6 +518,61 @@ mod tests {
         assert_eq!(take.changes(&take.passes()[1])[0].t, 10.0);
     }
 
+    /// A layer of a deck the Stage does not show that played one clip all
+    /// through the take gets no track and keeps the one it has (A103).
+    #[test]
+    fn a_parameter_left_out_keeps_its_track() {
+        let mut doc = TimelineDoc::default();
+        let track = doc.track_mut(B, "target", None);
+        for (t, v) in [(0.0, 5.0), (3.0, 9.0)] {
+            track.keys.push(Key::new(t, v).with_interp(Interp::Step));
+        }
+        let before = doc.clone();
+        let take = record(&[
+            (forward(2.0, 2.0), 0.0, 6.0),
+            (forward(2.0, 3.0), 1.0, 6.0),
+            (forward(3.0, 4.0), 2.0, 6.0),
+        ]);
+        assert!(!take.steady(A) && take.steady(B));
+        assert!(take.steady(NodeId(9)), "not in the take");
+        let written = write_except(&take, "target", &mut doc, |n| take.steady(n));
+        assert_eq!(keys(&doc, B), keys(&before, B), "also inside the stretch");
+        assert_eq!(keys(&doc, A), [(2.0, 0.0), (3.0, 1.0), (4.0, 2.0)]);
+        assert_eq!(written, 3);
+        // A change between two passes is a change.
+        let jumped = Motion::Jumped {
+            to: 8.0,
+            chase: false,
+        };
+        let take = record(&[
+            (forward(0.0, 0.0), 0.0, 6.0),
+            (forward(0.0, 1.0), 0.0, 6.0),
+            (jumped, 0.0, 7.0),
+            (forward(8.0, 9.0), 0.0, 7.0),
+        ]);
+        assert!(take.steady(A) && !take.steady(B));
+    }
+
+    /// A group's layer is in two decks' lists: it is one parameter.
+    #[test]
+    fn a_parameter_named_twice_is_read_once() {
+        let mut r = Recorder::default();
+        r.arm();
+        r.frame(forward(0.0, 0.0), [A, B, A], |_| Some(0.0));
+        r.frame(forward(0.0, 1.0), [A, B, A], |n| {
+            Some(if n == A { 2.0 } else { 0.0 })
+        });
+        assert_eq!(r.changed(), 1);
+        let take = r.finish();
+        assert_eq!(take.passes().len(), 1);
+        let changes: Vec<_> = take
+            .changes(&take.passes()[0])
+            .iter()
+            .map(|c| (c.t, c.node, c.v))
+            .collect();
+        assert_eq!(changes, [(0.0, A, 0.0), (0.0, B, 0.0), (1.0, A, 2.0)]);
+    }
+
     #[test]
     fn a_parameter_no_longer_read_keeps_its_later_keys() {
         let mut doc = TimelineDoc::default();
@@ -486,7 +580,7 @@ mod tests {
         for (t, v) in [(0.0, 0.0), (8.0, 4.0)] {
             track.keys.push(Key::new(t, v).with_interp(Interp::Step));
         }
-        // B is read up to 5 s (then, say, its Target follows a channel).
+        // B is read up to 5 s (then, say, it is unwired from its deck).
         let mut r = Recorder::default();
         r.arm();
         let zero = |_| Some(0.0);

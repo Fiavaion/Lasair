@@ -591,11 +591,19 @@ impl Stage {
     /// is never it: the network as written, which the Stage tab reads,
     /// does not have it.
     pub fn deck(&self) -> Option<&Deck> {
-        let mut own = self.decks.iter().filter(|d| !is_inner(d.mixer));
+        let mut own = self.own_decks();
         own.clone()
             .find(|d| d.stage)
             .or_else(|| own.clone().find(|d| !d.grouped))
             .or_else(|| own.next())
+    }
+
+    /// The decks of the project's own network, the Stage's and the others
+    /// (a group is one too): a deck inside a Pack is part of an effect,
+    /// and the network as written does not have it. A group's layers and
+    /// faders are in its own deck and in the deck it is a group of.
+    pub fn own_decks(&self) -> impl Iterator<Item = &Deck> + Clone {
+        self.decks.iter().filter(|d| !is_inner(d.mixer))
     }
 
     /// Puts what plays on every layer: `live` gives a layer's live
@@ -617,6 +625,19 @@ pub fn target_of(value: &Value) -> Option<Option<usize>> {
         .as_i64()
         .or_else(|| value.as_f64().map(|f| f.round() as i64))?;
     Some(usize::try_from(t).ok().filter(|t| *t < SLOTS))
+}
+
+/// What a number on `target` plays, as a `target` value: the slot it
+/// rounds to, as the Layer reads a channel or an expression, or -1 when
+/// that is no slot. A take keeps this, so a channel that moves within a
+/// slot is no change.
+pub fn played(target: f64) -> f64 {
+    let slot = target.round() as i64;
+    if (0..SLOTS as i64).contains(&slot) {
+        slot as f64
+    } else {
+        -1.0
+    }
 }
 
 /// A launch: what plays on a layer from now (`None` stops it). Plain data
@@ -1065,6 +1086,28 @@ mod tests {
     use super::*;
     use lsr_core::graph::{Endpoint, Wire};
 
+    /// A number on `target` plays the slot the Layer rounds it to.
+    #[test]
+    fn a_number_on_target_plays_the_slot_it_rounds_to() {
+        for (v, slot) in [
+            (0.0, 0.0),
+            (0.4, 0.0),
+            (0.5, 1.0),
+            (2.6, 3.0),
+            (15.4, 15.0),
+            (15.5, -1.0),
+            (40.0, -1.0),
+            (-0.4, 0.0),
+            (-0.6, -1.0),
+            (-1.0, -1.0),
+        ] {
+            assert_eq!(played(v), slot, "{v}");
+            let value = json!(v);
+            let read = target_of(&value).unwrap().map_or(-1.0, |s| s as f64);
+            assert_eq!(read, slot, "as the Stage reads a live target: {v}");
+        }
+    }
+
     /// The names by input are the Mixer's own parameters.
     #[test]
     fn the_mixers_parameters_by_input_exist() {
@@ -1440,6 +1483,12 @@ mod tests {
             1,
             "shown as a deck, the mixer inside it is its group"
         );
+        // Every own deck, the groups among them: what a take reads.
+        let mut own: Vec<_> = stage.own_decks().map(|d| d.mixer).collect();
+        own.sort();
+        let mut all = [deck, group, inner];
+        all.sort();
+        assert_eq!(own, all);
 
         // Marked, it is shown as a deck of its own.
         f.set(group, "stage", json!(true));

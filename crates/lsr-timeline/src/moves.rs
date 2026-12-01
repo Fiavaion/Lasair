@@ -144,7 +144,7 @@ impl MoveRecorder {
         };
         self.moves.runs.reserve(RUNS);
         self.moves.samples.reserve(SAMPLES);
-        self.slots.reserve(128);
+        self.slots.reserve(256);
         self.expected.reserve(EXPECTED);
     }
 

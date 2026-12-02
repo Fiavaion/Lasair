@@ -1,7 +1,7 @@
 # Lasair mappings: MIDI and OSC controls to parameters (docs/mappings.md).
 # Targets refer to node IDs in networks/main.toml.
 format = 1
-next_id = 4
+next_id = 6
 
 [[mapping]]
 id = 0
@@ -41,4 +41,24 @@ input = [0.0, 1.0]
 output = [0.0, 1.0]
 curve = "linear"
 mode = "absolute"
+pickup = false
+
+[[mapping]]
+id = 4
+source = { midi = "cc", number = 7, channel = 1, device = "Lasair show test" }
+target = { node = 161, param = "opacity2" }
+input = [0.0, 127.0]
+output = [0.0, 1.0]
+curve = "linear"
+mode = "absolute"
+pickup = false
+
+[[mapping]]
+id = 5
+source = { midi = "note", number = 36, channel = 10, device = "Lasair show test" }
+target = { node = 153, param = "target" }
+input = [0.0, 127.0]
+output = [0.0, 7.0]
+curve = "linear"
+mode = "momentary"
 pickup = false

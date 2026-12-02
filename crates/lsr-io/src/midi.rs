@@ -503,6 +503,63 @@ impl MidiOut {
         }
     }
 
+    /// Makes a MIDI source named `name` on this computer (CoreMIDI, ALSA):
+    /// other programs, and this one's own inputs, see it as an input port
+    /// and receive what is sent here, as from a controller. Never blocks:
+    /// [`Self::port`] is the name once the source is there, and
+    /// [`Self::error`] why it is not. Windows has no virtual MIDI ports;
+    /// there the error says so and nothing is sent.
+    pub fn virtual_port(name: &str) -> Self {
+        let shared = Arc::new(OutShared::default());
+        let (tx, rx) = channel::<Raw>();
+        #[cfg(unix)]
+        {
+            use midir::os::unix::VirtualOutput;
+            let (sh, name) = (shared.clone(), name.to_owned());
+            let spawned = std::thread::Builder::new()
+                .name("lsr-midi-out".into())
+                .spawn(move || {
+                    serve_out(
+                        &rx,
+                        &sh.error,
+                        Backoff::default(),
+                        PORT_CHECK,
+                        || {
+                            let connection = midir::MidiOutput::new("Lasair")
+                                .map_err(|e| e.to_string())?
+                                .create_virtual(&name)
+                                .map_err(|e| e.to_string())?;
+                            sh.set_port(Some(name.clone()));
+                            Ok(connection)
+                        },
+                        |connection, bytes| {
+                            if let Err(e) = connection.send(bytes) {
+                                log::warn!("MIDI out: {e}");
+                            }
+                        },
+                        // The source is this thread's own: it cannot go away.
+                        |_| Ok(()),
+                    );
+                });
+            if let Err(e) = spawned {
+                shared.error.set(format!("cannot start MIDI thread: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            drop(rx);
+            shared.error.set(format!(
+                "this system has no virtual MIDI ports, so no port {name:?}"
+            ));
+        }
+        Self {
+            handle: OutHandle {
+                shared,
+                tx: Some(tx),
+            },
+        }
+    }
+
     /// An output with no device that records messages ([`Self::sent`]).
     pub fn detached() -> Self {
         let shared = Arc::new(OutShared::default());
@@ -856,6 +913,72 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         let me = std::thread::current().id();
         assert!(callers.lock().unwrap().iter().all(|id| *id != me));
+    }
+
+    /// A port of our own is a port like any other: an input opened by
+    /// its name receives what is sent on it. Where the system's MIDI
+    /// service does not run (a build machine without a session) there is
+    /// nothing to test.
+    #[cfg(unix)]
+    #[test]
+    fn a_virtual_port_is_heard_by_an_input_opened_by_its_name() {
+        let name = format!("Lasair test {}", std::process::id());
+        let wait = |what: &str, cond: &mut dyn FnMut() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !cond() {
+                if Instant::now() >= deadline {
+                    return Err(what.to_owned());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        let out = MidiOut::virtual_port(&name);
+        if wait("the port", &mut || out.port().is_some()).is_err() {
+            eprintln!("no MIDI service here ({:?}): not tested", out.error());
+            return;
+        }
+        assert_eq!(out.port().as_deref(), Some(name.as_str()));
+        assert_eq!(out.error(), None);
+        // The system may list it under a longer name (ALSA: the client's
+        // name before it, numbers after).
+        let listed = || ports().0.iter().any(|p| p.contains(&name));
+        assert!(listed(), "{:?}", ports().0);
+        let input = MidiIn::open(&name);
+        wait("the input", &mut || input.port().is_some()).unwrap();
+        assert!(input.port().is_some_and(|p| p.contains(&name)));
+        // The system connects the two a moment after the input opens:
+        // send until the first message is through.
+        let mut got = Vec::new();
+        let mut all = Vec::new();
+        wait("a message", &mut || {
+            out.send(control_change(1, 7, 64));
+            input.drain(&mut got);
+            all.extend(got.iter().copied());
+            !all.is_empty()
+        })
+        .unwrap();
+        assert_eq!(
+            all[0],
+            Message::Control {
+                channel: 1,
+                controller: 7,
+                value: 64
+            }
+        );
+        out.send_raw(&[0x91, 60, 100]);
+        wait("the note", &mut || {
+            input.drain(&mut got);
+            got.contains(&Message::NoteOn {
+                channel: 2,
+                note: 60,
+                velocity: 100,
+            })
+        })
+        .unwrap();
+        // The port goes with its handle.
+        drop(out);
+        wait("the port gone", &mut || !listed()).unwrap();
     }
 
     #[test]

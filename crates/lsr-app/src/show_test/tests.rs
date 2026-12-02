@@ -49,6 +49,20 @@ fn free_ports() -> (u16, u16) {
     (port(&a), port(&b))
 }
 
+/// Whether this computer can make a MIDI port (its MIDI service runs).
+fn midi_service() -> bool {
+    let probe =
+        lsr_io::midi::MidiOut::virtual_port(&format!("Lasair test {} probe", std::process::id()));
+    let asked = Instant::now();
+    while probe.port().is_none() && probe.error().is_none() {
+        if asked.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    probe.port().is_some()
+}
+
 /// Failures that are about speed, which a test machine does not promise.
 fn but_speed(outcome: &Outcome) -> Vec<String> {
     outcome
@@ -202,12 +216,218 @@ fn a_script_must_fit_the_project() {
         refused("osc = { address = \"/set/master\", value = 1 }")
             .contains("no mapping of the project listens to `/set/master`")
     );
+    assert_eq!(
+        refused("midi = { cc = 7, value = 1 }"),
+        "step at 1.5 s (midi): no mapping of the project listens to CC 7 ch1 of the test's MIDI \
+         port `Lasair show test` (a mapping's `device` must be part of that name, or left out)"
+    );
     // A launch is the layer's live target: a `set` there would count as
     // done and launch nothing.
     assert!(
         refused("set = { node = \"backs\", param = \"target\", value = 1 }")
             .contains("`backs.target` is what a launch sets")
     );
+}
+
+/// `midi` steps are real MIDI: the test makes a port, the show opens it as
+/// it opens a controller, and the project's mappings turn a fader's ramp
+/// into a crossfade and a note into a launch.
+#[test]
+fn midi_steps_reach_the_show_as_a_controller_s() {
+    use lsr_format::mappings::{MidiControl, Mode, Source, Target};
+    let Some(mut e) = crate::project::tests::engine() else {
+        return;
+    };
+    crate::session::tests::with_example(&mut e, "stage-deck.lasair");
+    let id = |e: &Session, name: &str| e.network().node_by_name(name).unwrap().id;
+    let (deck, sparks, accents) = (id(&e, "deck"), id(&e, "sparks"), id(&e, "accents"));
+    // A port of this test's own: two tests in one process must not hear
+    // each other.
+    let port = format!("Lasair test {} steps", std::process::id());
+    let mut maps = lsr_format::Mappings::default();
+    let midi = |control, channel, device: &str| Source::Midi {
+        control,
+        channel,
+        device: device.to_owned(),
+    };
+    let target = |node, param: &str| Target {
+        node,
+        param: param.to_owned(),
+        component: None,
+    };
+    // A fader on any channel; a pad of a device named in part and in
+    // other case, held for clip 1; a pad on channel 10 only. Each names
+    // this test's port: a mapping that names no device hears every port
+    // of the computer, another test's and a real controller's too.
+    maps.add(
+        midi(MidiControl::Cc(21), None, &port),
+        target(deck, "crossfader"),
+        [0.0, 1.0],
+    );
+    let pad = maps.add(
+        midi(
+            MidiControl::Note(60),
+            Some(1),
+            &format!("TEST {} STEPS", std::process::id()),
+        ),
+        target(sparks, "target"),
+        [-1.0, 1.0],
+    );
+    let other = maps.add(
+        midi(MidiControl::Note(61), Some(10), &port.to_lowercase()),
+        target(accents, "target"),
+        [-1.0, 2.0],
+    );
+    for m in &mut maps.mappings {
+        if m.id == pad || m.id == other {
+            m.mode = Mode::Momentary;
+        }
+    }
+    let doc = show_test_from_str(&format!(
+        r#"
+format = 1
+length = 2.0
+midi_port = "{port}"
+
+[[step]]
+at = 0.0
+midi = {{ cc = 21, value = 0 }}
+
+[[step]]
+at = 0.2
+midi = {{ cc = 21, value = 127, over = 0.4 }}
+
+[[step]]
+at = 0.8
+midi = {{ note = 60, velocity = 100 }}
+
+[[step]]
+at = 0.9
+midi = {{ note = 61, velocity = 100, channel = 10 }}
+
+[[step]]
+at = 1.2
+midi = {{ note = 60, velocity = 0 }}
+
+[[step]]
+at = 1.3
+midi = {{ note = 61, velocity = 0, channel = 10 }}
+
+[[step]]
+at = 1.5
+midi = {{ note = 60, velocity = 90 }}
+"#
+    ))
+    .unwrap();
+    let opts = Options {
+        seconds: 1.9,
+        warmup: 0.5,
+        windows: false,
+    };
+    // A mapping for another device, or another channel, does not listen.
+    let refused = |source: Source| {
+        let mut maps = lsr_format::Mappings::default();
+        maps.add(source, target(deck, "crossfader"), [0.0, 1.0]);
+        Run::new(&doc, opts, &e, &maps, None).unwrap_err()
+    };
+    assert!(
+        refused(midi(MidiControl::Cc(21), None, "nanoKONTROL"))
+            .contains("no mapping of the project listens to CC 21 ch1")
+    );
+    assert!(
+        refused(midi(MidiControl::Cc(21), Some(2), ""))
+            .contains("listens to CC 21 ch1 of the test")
+    );
+    // One that names no device, or no channel, does (looked up for a
+    // port of another name, so that no second port of this name is made).
+    {
+        let mut any = lsr_format::Mappings::default();
+        any.add(
+            midi(MidiControl::Cc(21), None, ""),
+            target(deck, "crossfader"),
+            [0.0, 1.0],
+        );
+        let mut doc = doc.clone();
+        doc.steps.truncate(1);
+        doc.midi_port = format!("Lasair test {} lookup", std::process::id());
+        assert!(Run::new(&doc, opts, &e, &any, None).is_ok());
+    }
+
+    let mut e = e.on_thread(Instant::now(), || {});
+    e.control(ControlCommand::Hub(lsr_io::mapping::ControlHub::default()));
+    e.control(ControlCommand::Settings(ControlSettings::default()));
+    e.control(ControlCommand::Mappings {
+        doc: Box::new(maps.clone()),
+        name: "Stage deck".into(),
+        fresh: true,
+    });
+    let mut run = Run::new(&doc, opts, &e, &maps, None).unwrap();
+    assert_eq!(run.performer.midi_port(), Some(port.as_str()));
+    // Where the system's MIDI service does not run there is no port to
+    // make, and the test says so instead of starting.
+    let asked = Instant::now();
+    loop {
+        match run.ready(&mut e) {
+            Ok(true) => break,
+            Ok(false) => assert!(asked.elapsed() < Duration::from_secs(20), "never ready"),
+            Err(why) => {
+                assert!(why.contains("could not be made"), "{why}");
+                eprintln!("no MIDI service here ({why}): not tested");
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        e.run_frame(None, &[], 0.0);
+    }
+    // The show has the port among its inputs, as it has a controller.
+    assert!(
+        e.control_report()
+            .midi
+            .iter()
+            .any(|(name, error)| name.contains(&port) && error.is_none())
+    );
+    // Had the mappings written nothing, every control would be named.
+    play(&mut run, &mut e);
+    assert_eq!(
+        run.performer.unheard_midi(&[]),
+        ["CC 21 ch1", "Note 60 ch1", "Note 61 ch10"]
+    );
+    let (outcome, _rows) = run.finish(&mut e, "stage-deck", "test", "test");
+    assert_eq!(outcome.steps, [("midi", 7)]);
+    if outcome.frames.measured < 30 {
+        eprintln!(
+            "only {} frames: not judged further",
+            outcome.frames.measured
+        );
+        return;
+    }
+    assert_eq!(outcome.problems, Vec::<String>::new());
+    assert_eq!(but_speed(&outcome), Vec::<String>::new());
+    // The fader ended at the top, the first pad is held on clip 1, and
+    // the second was let go: its layer is stopped.
+    assert_eq!(e.param_number(deck, "crossfader", true), Some(1.0));
+    assert_eq!(e.param_number(sparks, "target", true), Some(1.0));
+    assert_eq!(e.param_number(accents, "target", true), Some(-1.0));
+    // The layers follow on their beat (Quantise holds for a pad as for a
+    // press): the held pad's clip plays, the other layer plays nothing.
+    let asked = Instant::now();
+    loop {
+        let playing = (e.status(sparks), e.status(accents));
+        if playing == (Some("playing 1"), Some("playing none")) {
+            break;
+        }
+        assert!(asked.elapsed() < Duration::from_secs(10), "{playing:?}");
+        std::thread::sleep(Duration::from_millis(5));
+        e.run_frame(None, &[], 0.0);
+    }
+    // A launch by a pad is a launch: nothing was edited.
+    assert_eq!(e.history().undo_label(), None);
+    // The port went with the run.
+    let asked = Instant::now();
+    while lsr_io::midi::ports().0.iter().any(|p| p.contains(&port)) {
+        assert!(asked.elapsed() < Duration::from_secs(10), "the port stayed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The reference set (`examples/test-set.lasair`) with its own script: the
@@ -255,10 +475,29 @@ fn the_test_set_plays_its_script() {
     for s in &mut doc.steps {
         s.at *= squeeze;
         if let lsr_format::show_test::Action::Set { over, .. }
-        | lsr_format::show_test::Action::Osc { over, .. } = &mut s.action
+        | lsr_format::show_test::Action::Osc { over, .. }
+        | lsr_format::show_test::Action::Midi { over, .. } = &mut s.action
         {
             *over *= squeeze;
         }
+    }
+    // A MIDI port of this run's own, and the set's MIDI mappings (which
+    // name the device "Lasair show test") for that port only, so that
+    // two runs of this test, or a show test in the app, do not hear each
+    // other. Where the system's MIDI service does not run, the set plays
+    // without its controller.
+    doc.midi_port = format!("Lasair show test {}", std::process::id());
+    for m in &mut maps.mappings {
+        if let lsr_format::mappings::Source::Midi { device, .. } = &mut m.source {
+            assert_eq!(device, "Lasair show test");
+            device.clone_from(&doc.midi_port);
+        }
+    }
+    let midi = midi_service();
+    if !midi {
+        eprintln!("no MIDI service here: the set plays without its MIDI steps");
+        doc.steps
+            .retain(|s| !matches!(s.action, lsr_format::show_test::Action::Midi { .. }));
     }
 
     // A `set` on a parameter that a mapping or the timeline writes would
@@ -302,8 +541,10 @@ fn the_test_set_plays_its_script() {
 
     let opts = Options {
         // One pass and the start of the next, which ends before its
-        // first `/set/fx2`.
-        seconds: 4.4,
+        // first `/set/fx2` and before its first MIDI (at 4.22 s): the
+        // controller's last messages of the first pass (3.9 s) have long
+        // arrived when the outcome is read.
+        seconds: 4.2,
         warmup: 1.0,
         windows: false,
     };
@@ -331,6 +572,7 @@ fn the_test_set_plays_its_script() {
     assert!(done("column") >= 8, "{:?}", outcome.steps);
     assert!(done("press") >= 32 && done("release") >= 8);
     assert!(done("osc") >= 32 && done("set") >= 8);
+    assert!(!midi || done("midi") >= 32, "{:?}", outcome.steps);
     assert_eq!((done("stop"), done("stop_all")), (1, 1));
     assert!(outcome.frames.measured > 0);
     // A software GPU makes too few frames in three seconds for the rest
@@ -360,6 +602,14 @@ fn the_test_set_plays_its_script() {
         .find(|(t, _)| t.param == "amount")
         .expect("the mapping on the Pack's Amount wrote");
     assert!((fx2.1 - 0.8).abs() < 1e-6, "{written:?}");
+    if midi {
+        // MIDI arrived through the mappings: the fader came back up to
+        // 102 of 127, and the pad was let go, which plays clip 0.
+        let wrote = |param: &str| written.iter().find(|(t, _)| t.param == param).map(|w| w.1);
+        let level = wrote("opacity2").expect("the fader's mapping wrote");
+        assert!((level - 102.0 / 127.0).abs() < 1e-6, "{written:?}");
+        assert_eq!(wrote("target"), Some(0.0), "{written:?}");
+    }
     assert!(!e.show_stopped());
 }
 

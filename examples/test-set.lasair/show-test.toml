@@ -5,7 +5,11 @@
 # Every 16 s (8 bars) a column is launched, so a pass shows all 64 clips.
 # Between two columns a performer's hands are busy: a strobe flash, a
 # crossfade, a heavy clip from another column, a one-shot, a title, a dip of
-# the master, a toggle, a layer's opacity and two effect amounts.
+# the master, a toggle, a layer's opacity and two effect amounts. A MIDI
+# controller plays too (the test makes its port, "Lasair show test"): a
+# fader takes the shapes down and back, and a pad held for a beat plays the
+# last clip of the lines, which go to their first clip once it is let go
+# (the layer launches on the beat: a pad let go sooner launches nothing).
 format = 1
 length = 128.0
 timeline = true
@@ -438,3 +442,133 @@ osc = { address = "/set/fx2", value = 0.8 }
 [[step]]
 at = 127.5
 stop_all = true
+
+# The controller, in every column: the fader (CC 7) on the shapes' level,
+# the pad (note 36, channel 10) on the lines.
+[[step]]
+at = 7.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 11.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 13.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 13.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 23.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 27.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 29.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 29.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 39.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 43.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 45.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 45.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 55.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 59.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 61.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 61.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 71.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 75.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 77.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 77.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 87.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 91.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 93.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 93.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 103.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 107.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 109.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 109.75
+midi = { note = 36, velocity = 0, channel = 10 }
+
+[[step]]
+at = 119.0
+midi = { cc = 7, from = 102, value = 30, over = 1.0 }
+
+[[step]]
+at = 123.0
+midi = { cc = 7, from = 30, value = 102, over = 1.0 }
+
+[[step]]
+at = 125.25
+midi = { note = 36, velocity = 110, channel = 10 }
+
+[[step]]
+at = 125.75
+midi = { note = 36, velocity = 0, channel = 10 }

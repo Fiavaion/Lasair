@@ -27,6 +27,14 @@
 //! [[step]]
 //! at = 16.0
 //! osc = { address = "/set/master", from = 1.0, value = 0.3, over = 2.0 }
+//!
+//! [[step]]
+//! at = 20.0
+//! midi = { cc = 7, from = 0, value = 127, over = 2.0 }
+//!
+//! [[step]]
+//! at = 24.0
+//! midi = { note = 60, velocity = 100, channel = 10 }
 //! ```
 //!
 //! - `length` is one pass of the steps in seconds; the pass repeats until
@@ -34,25 +42,34 @@
 //! - A step does one thing: `column` (launch a column), `press` and
 //!   `release` (a clip, as its launch mode has it), `stop` (a layer),
 //!   `stop_all = true`, `set` (move a number parameter to `value`, at once
-//!   or over `over` seconds, as dragging its slider does) or `osc` (send
+//!   or over `over` seconds, as dragging its slider does), `osc` (send
 //!   one number to the show's own OSC input, at once or as a ramp from
-//!   `from`).
+//!   `from`) or `midi` (send a control change, at once or as a ramp, or a
+//!   note, on a MIDI port the test makes; `velocity = 0` lets the note
+//!   go; `channel` is 1 to 16, 1 when left out).
 //! - Layers and nodes go by name, clips and columns by index from 0, as in
 //!   a layer's `clip0` … `clip15` inputs.
 //! - `timeline = true` plays the project's timeline during the test.
 //!   `dmx_port` has the test listen for Art-Net on that UDP port of this
 //!   computer, as the fixture the show's DMX goes to.
 //!   `dmx_universes = [1, 2]` names the universes that must arrive there.
+//!   `midi_port = "nanoKONTROL2 test"` names the MIDI port the test makes
+//!   for its `midi` steps (without it, "Lasair show test"), so that a
+//!   project's mappings for a named device hear the test.
 //! - The file is written by hand and only read: the app never saves it.
 //!   Unknown keys are rejected.
 
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::FormatError;
+use crate::mappings::MidiControl;
 use crate::network::{check_format, invalid, only_keys, required_str, table_like, tables};
 
 /// File name inside the project folder.
 pub const FILE: &str = "show-test.toml";
+
+/// The name of the MIDI port a test makes when its script names none.
+pub const MIDI_PORT: &str = "Lasair show test";
 
 /// Clips per layer and layers per deck (`img.layer`, `img.mixer`).
 const SLOTS: u64 = 16;
@@ -68,6 +85,8 @@ pub struct ShowTestDoc {
     pub dmx_port: Option<u16>,
     /// The universes that must arrive on `dmx_port`.
     pub dmx_universes: Vec<u16>,
+    /// The name of the MIDI port the test makes for its `midi` steps.
+    pub midi_port: String,
     /// By time; steps at one time keep the file's order.
     pub steps: Vec<Step>,
 }
@@ -111,6 +130,18 @@ pub enum Action {
         from: Option<f64>,
         over: f64,
     },
+    /// Sends MIDI on the test's own port: a control change or a note
+    /// (never a pitch bend). `value` is the controller's value or the
+    /// note's velocity, 0 to 127; velocity 0 lets the note go. A control
+    /// change can be a ramp, as `Osc` is; a note has no `from` or `over`.
+    Midi {
+        control: MidiControl,
+        /// 1 to 16.
+        channel: u8,
+        value: u8,
+        from: Option<u8>,
+        over: f64,
+    },
 }
 
 impl Action {
@@ -124,20 +155,21 @@ impl Action {
             Self::StopAll => "stop_all",
             Self::Set { .. } => "set",
             Self::Osc { .. } => "osc",
+            Self::Midi { .. } => "midi",
         }
     }
 
     /// How long the action takes, in seconds.
     pub fn over(&self) -> f64 {
         match self {
-            Self::Set { over, .. } | Self::Osc { over, .. } => *over,
+            Self::Set { over, .. } | Self::Osc { over, .. } | Self::Midi { over, .. } => *over,
             _ => 0.0,
         }
     }
 }
 
-const ACTIONS: [&str; 7] = [
-    "column", "press", "release", "stop", "stop_all", "set", "osc",
+const ACTIONS: [&str; 8] = [
+    "column", "press", "release", "stop", "stop_all", "set", "osc", "midi",
 ];
 
 /// A finite number (TOML integer or float).
@@ -169,6 +201,61 @@ fn index(item: Option<&Item>, key: &str, at: &str) -> Result<usize, FormatError>
                 SLOTS - 1
             ))
         })
+}
+
+/// A whole number from `low` to `high`.
+fn whole(t: &dyn TableLike, key: &str, low: u8, high: u8, at: &str) -> Result<u8, FormatError> {
+    t.get(key)
+        .and_then(Item::as_integer)
+        .and_then(|v| u8::try_from(v).ok())
+        .filter(|v| (low..=high).contains(v))
+        .ok_or_else(|| {
+            invalid(format!(
+                "{at}: `{key}` must be a whole number from {low} to {high}"
+            ))
+        })
+}
+
+fn midi(item: &Item, at: &str) -> Result<Action, FormatError> {
+    let t = table_like(item, at)?;
+    let channel = if t.contains_key("channel") {
+        whole(t, "channel", 1, 16, at)?
+    } else {
+        1
+    };
+    match (t.contains_key("cc"), t.contains_key("note")) {
+        (true, false) => {
+            only_keys(t, &["cc", "value", "from", "over", "channel"], at)?;
+            Ok(Action::Midi {
+                control: MidiControl::Cc(whole(t, "cc", 0, 127, at)?),
+                channel,
+                value: whole(t, "value", 0, 127, at)?,
+                from: if t.contains_key("from") {
+                    Some(whole(t, "from", 0, 127, at)?)
+                } else {
+                    None
+                },
+                over: if t.contains_key("over") {
+                    seconds(t, "over", at)?
+                } else {
+                    0.0
+                },
+            })
+        }
+        (false, true) => {
+            only_keys(t, &["note", "velocity", "channel"], at)?;
+            Ok(Action::Midi {
+                control: MidiControl::Note(whole(t, "note", 0, 127, at)?),
+                channel,
+                value: whole(t, "velocity", 0, 127, at)?,
+                from: None,
+                over: 0.0,
+            })
+        }
+        _ => Err(invalid(format!(
+            "{at}: give `cc` (a controller's number, with `value`) or `note` (with `velocity`)"
+        ))),
+    }
 }
 
 fn clip(item: &Item, at: &str) -> Result<(String, usize), FormatError> {
@@ -218,6 +305,7 @@ fn action(key: &str, item: &Item, at: &str) -> Result<Action, FormatError> {
                 },
             }
         }
+        "midi" => midi(item, at)?,
         _ => {
             let t = table_like(item, at)?;
             only_keys(t, &["address", "value", "from", "over"], at)?;
@@ -259,6 +347,7 @@ pub fn show_test_from_str(source: &str) -> Result<ShowTestDoc, FormatError> {
             "timeline",
             "dmx_port",
             "dmx_universes",
+            "midi_port",
             "step",
         ],
         "the file",
@@ -312,6 +401,14 @@ pub fn show_test_from_str(source: &str) -> Result<ShowTestDoc, FormatError> {
             list
         }
     };
+    let midi_port = match root.get("midi_port") {
+        None => MIDI_PORT.to_owned(),
+        Some(v) => v
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| invalid("the file: `midi_port` must be a name".into()))?
+            .to_owned(),
+    };
     let mut steps = Vec::new();
     for (i, t) in tables(root.get("step"), "step")?.into_iter().enumerate() {
         let at_step = format!("step {}", i + 1);
@@ -341,6 +438,7 @@ pub fn show_test_from_str(source: &str) -> Result<ShowTestDoc, FormatError> {
         timeline,
         dmx_port,
         dmx_universes,
+        midi_port,
         steps,
     })
 }
@@ -399,6 +497,18 @@ osc = { address = "/set/master", from = 1.0, value = 0.3, over = 2.0 }
 [[step]]
 at = 20.0
 osc = { address = "/set/fx1", value = 1 }
+
+[[step]]
+at = 24.0
+midi = { cc = 7, from = 0, value = 127, over = 2.0 }
+
+[[step]]
+at = 28.0
+midi = { note = 60, velocity = 100, channel = 10 }
+
+[[step]]
+at = 28.5
+midi = { note = 60, velocity = 0, channel = 10 }
 "#;
 
     #[test]
@@ -421,6 +531,9 @@ osc = { address = "/set/fx1", value = 1 }
                 (8.0, "set"),
                 (16.0, "osc"),
                 (20.0, "osc"),
+                (24.0, "midi"),
+                (28.0, "midi"),
+                (28.5, "midi"),
             ]
         );
         assert_eq!(
@@ -457,6 +570,26 @@ osc = { address = "/set/fx1", value = 1 }
                 over: 0.0
             }
         );
+        assert_eq!(
+            doc.steps[8].action,
+            Action::Midi {
+                control: MidiControl::Cc(7),
+                channel: 1,
+                value: 127,
+                from: Some(0),
+                over: 2.0
+            }
+        );
+        assert_eq!(
+            doc.steps[9].action,
+            Action::Midi {
+                control: MidiControl::Note(60),
+                channel: 10,
+                value: 100,
+                from: None,
+                over: 0.0
+            }
+        );
     }
 
     #[test]
@@ -464,6 +597,9 @@ osc = { address = "/set/fx1", value = 1 }
         let doc = show_test_from_str("format = 1\nlength = 10.0\n").unwrap();
         assert!(!doc.timeline && doc.dmx_port.is_none() && doc.steps.is_empty());
         assert!(doc.dmx_universes.is_empty());
+        assert_eq!(doc.midi_port, MIDI_PORT);
+        let named = show_test_from_str("format = 1\nlength = 1\nmidi_port = \"pads test\"\n");
+        assert_eq!(named.unwrap().midi_port, "pads test");
     }
 
     #[test]
@@ -483,6 +619,7 @@ osc = { address = "/set/fx1", value = 1 }
                 .contains("from 0 to 32767")
         );
         assert!(bad("length = 8\ndmx_port = 16454\ndmx_universes = 1").contains("a list"));
+        assert!(bad("length = 8\nmidi_port = \" \"").contains("`midi_port` must be a name"));
         let step = |s: &str| bad(&format!("length = 8\n[[step]]\n{s}"));
         assert!(step("column = 0").contains("step 1: `at` must be a number"));
         assert!(step("at = -1\ncolumn = 0").contains("0 or more"));
@@ -497,6 +634,16 @@ osc = { address = "/set/fx1", value = 1 }
         assert!(
             step("at = 1\nosc = { address = \"master\", value = 1 }").contains("start with `/`")
         );
+        assert!(step("at = 1\nmidi = { value = 1 }").contains("give `cc`"));
+        assert!(step("at = 1\nmidi = { cc = 1, note = 2, value = 1 }").contains("give `cc`"));
+        assert!(step("at = 1\nmidi = { cc = 128, value = 1 }").contains("`cc` must be a whole"));
+        assert!(step("at = 1\nmidi = { cc = 7, value = 0.5 }").contains("from 0 to 127"));
+        assert!(step("at = 1\nmidi = { cc = 7 }").contains("`value`"));
+        assert!(step("at = 1\nmidi = { cc = 7, value = 1, channel = 0 }").contains("from 1 to 16"));
+        assert!(step("at = 1\nmidi = { note = 60 }").contains("`velocity`"));
+        // A note is pressed or let go: it has no ramp.
+        assert!(step("at = 1\nmidi = { note = 60, velocity = 9, over = 1 }").contains("`over`"));
+        assert!(step("at = 7\nmidi = { cc = 7, value = 1, over = 2 }").contains("within the pass"));
         // A step must be over within the pass.
         assert!(step("at = 8\ncolumn = 0").contains("within the pass"));
         assert!(

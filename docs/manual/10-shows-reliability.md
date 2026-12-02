@@ -217,7 +217,7 @@ lasair show-test my-show.lasair --minutes 10
 
 It opens your project with its output windows and plays a script you write
 (`show-test.toml` in the project folder): column and clip launches, parameter moves and OSC
-messages at set times, repeated until the time is up. It can also listen for the show's
+and MIDI messages at set times, repeated until the time is up. It can also listen for the show's
 Art-Net, as a stand-in for your lights. The run passes when no frame was dropped, no node had
 an error and the DMX kept arriving. The report names each dropped frame and the script step
 before it. The script format and the report are in [`docs/show-test.md`](../show-test.md);

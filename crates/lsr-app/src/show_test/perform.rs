@@ -1,27 +1,41 @@
 //! Plays a show test's script (`lsr_format::show_test`) against the
 //! running show, from the editor's side and by the editor's means: a
 //! launch is the command the Stage tab sends, a `set` is the edit a
-//! dragged slider commits, and an `osc` step is a real datagram to the
-//! show's own OSC input, which the project's mappings turn into live
-//! values. Nothing here reaches into the show.
+//! dragged slider commits, an `osc` step is a real datagram to the
+//! show's own OSC input, and a `midi` step is real MIDI on a port the
+//! test makes, which the show opens as it opens a controller. The
+//! project's mappings turn both into live values. Nothing here reaches
+//! into the show.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
 
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_core::registry::ParamKind;
 use lsr_format::Mappings;
-use lsr_format::mappings::{Source, Target};
+use lsr_format::mappings::{MidiControl, Source, Target};
 use lsr_format::show_test::{Action, ShowTestDoc};
 use lsr_format::timeline::TimelineDoc;
+use lsr_io::midi::MidiOut;
 use lsr_stage::Stage;
 use serde_json::json;
 
+use crate::control_run::ControlCommand;
 use crate::session::Session;
 use crate::stage_run::StageCommand;
 
 /// Problems kept for the report; a script that fails every frame of an
 /// hour must not fill memory with the same line.
 const MAX_PROBLEMS: usize = 20;
+
+/// How long the show has had the test's MIDI port open before the script
+/// starts: the show lists an input as soon as it asks for it, and the
+/// system connects the two a moment later.
+const MIDI_SETTLE: Duration = Duration::from_millis(250);
+
+/// How long the show gets to list the test's MIDI port before it is
+/// asked to look again.
+const RESCAN: Duration = Duration::from_secs(1);
 
 /// How a `set` step's number is written to its parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +63,13 @@ enum Act {
         from: Option<f64>,
         over: f64,
     },
+    Midi {
+        /// Index into [`Performer::controls`].
+        control: usize,
+        value: u8,
+        from: Option<u8>,
+        over: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +90,50 @@ struct Address {
     last: Option<f64>,
     /// The parameters the project's mappings move from it.
     targets: Vec<Target>,
+}
+
+/// A MIDI control the script sends.
+#[derive(Debug, Clone, PartialEq)]
+struct Control {
+    control: MidiControl,
+    channel: u8,
+    /// What was sent on it last.
+    last: Option<u8>,
+    /// The parameters the project's mappings move from it.
+    targets: Vec<Target>,
+}
+
+/// "CC 7 ch1", "Note 60 ch10".
+fn control_label(control: MidiControl, channel: u8) -> String {
+    match control {
+        MidiControl::Cc(n) => format!("CC {n} ch{channel}"),
+        MidiControl::Note(n) => format!("Note {n} ch{channel}"),
+        MidiControl::Bend => format!("Pitch bend ch{channel}"),
+    }
+}
+
+impl Control {
+    fn bytes(&self, value: u8) -> [u8; 3] {
+        let channel = self.channel.clamp(1, 16) - 1;
+        match self.control {
+            MidiControl::Cc(n) => [0xB0 | channel, n, value],
+            // Velocity 0 is the note let go.
+            MidiControl::Note(n) => [0x90 | channel, n, value],
+            // A script has no pitch bend; as 7 bits of one, were it there.
+            MidiControl::Bend => [0xE0 | channel, 0, value],
+        }
+    }
+}
+
+/// The MIDI port the test makes, and how far the show is with it.
+#[derive(Debug)]
+struct Port {
+    name: String,
+    out: MidiOut,
+    /// When the show was last asked to look for new inputs.
+    asked: Option<Instant>,
+    /// Since when the show has had the port open.
+    open: Option<Instant>,
 }
 
 /// A value on its way.
@@ -92,6 +157,9 @@ pub struct Performer {
     addresses: Vec<Address>,
     socket: Option<UdpSocket>,
     packet: Vec<u8>,
+    /// MIDI controls the script sends, and the port they go out on.
+    controls: Vec<Control>,
+    port: Option<Port>,
     /// Steps carried out, by kind.
     done: Vec<(&'static str, u64)>,
     /// When each step was carried out (seconds) and which.
@@ -145,6 +213,8 @@ impl Performer {
             Ok(l.node)
         };
         let mut addresses: Vec<Address> = Vec::new();
+        let mut controls: Vec<Control> = Vec::new();
+        let port_lower = doc.midi_port.to_lowercase();
         let mut done: Vec<(&'static str, u64)> = Vec::new();
         let mut steps = Vec::with_capacity(doc.steps.len());
         for (i, s) in doc.steps.iter().enumerate() {
@@ -292,6 +362,56 @@ impl Performer {
                         format!("osc {address}"),
                     )
                 }
+                Action::Midi {
+                    control,
+                    channel,
+                    value,
+                    from,
+                    over,
+                } => {
+                    // As the show's hub matches a message to a mapping.
+                    let targets: Vec<Target> = maps
+                        .mappings
+                        .iter()
+                        .filter(|m| {
+                            matches!(&m.source, Source::Midi { control: c, channel: ch, device }
+                                if c == control
+                                    && ch.is_none_or(|ch| ch == *channel)
+                                    && port_lower.contains(&device.to_lowercase()))
+                        })
+                        .map(|m| m.target.clone())
+                        .collect();
+                    let label = control_label(*control, *channel);
+                    if targets.is_empty() {
+                        return Err(format!(
+                            "{at}: no mapping of the project listens to {label} of the test's \
+                             MIDI port `{}` (a mapping's `device` must be part of that name, \
+                             or left out)",
+                            doc.midi_port
+                        ));
+                    }
+                    let index = controls
+                        .iter()
+                        .position(|c| c.control == *control && c.channel == *channel)
+                        .unwrap_or_else(|| {
+                            controls.push(Control {
+                                control: *control,
+                                channel: *channel,
+                                last: None,
+                                targets,
+                            });
+                            controls.len() - 1
+                        });
+                    (
+                        Act::Midi {
+                            control: index,
+                            value: *value,
+                            from: *from,
+                            over: *over,
+                        },
+                        format!("midi {label}"),
+                    )
+                }
             };
             let name = s.action.kind();
             let kind = done
@@ -317,6 +437,12 @@ impl Performer {
                     .map_err(|e| format!("no socket to send OSC from: {e}"))?,
             )
         };
+        let port = (!controls.is_empty()).then(|| Port {
+            name: doc.midi_port.clone(),
+            out: MidiOut::virtual_port(&doc.midi_port),
+            asked: None,
+            open: None,
+        });
         Ok(Self {
             length: doc.length,
             steps,
@@ -326,6 +452,8 @@ impl Performer {
             addresses,
             socket,
             packet: Vec::with_capacity(64),
+            controls,
+            port,
             done,
             fired: Vec::new(),
             late_ms: 0.0,
@@ -334,15 +462,77 @@ impl Performer {
     }
 
     /// Whether the show is ready for the script: with `osc` steps, its
-    /// OSC input is open. `Err` when it cannot open.
-    pub fn ready(&self, e: &Session) -> Result<bool, String> {
+    /// OSC input is open; with `midi` steps, the test's MIDI port is
+    /// there and the show has opened it. `Err` when one cannot open.
+    pub fn ready(&mut self, e: &mut Session) -> Result<bool, String> {
+        let midi = self.midi_ready(e)?;
         if self.socket.is_none() {
-            return Ok(true);
+            return Ok(midi);
         }
         match &e.control_report().osc {
-            Some(Some(Ok(_))) => Ok(true),
+            Some(Some(Ok(_))) => Ok(midi),
             Some(Some(Err(why))) => Err(format!("the show's OSC input did not open: {why}")),
             _ => Ok(false),
+        }
+    }
+
+    /// The test's MIDI port: made (on its own thread), then opened by the
+    /// show, which is asked to look for new inputs as the Mappings
+    /// window's Rescan does (again every second until it has the port),
+    /// and open for [`MIDI_SETTLE`]. The system may list the port under a
+    /// longer name (ALSA puts the client's name before it and numbers
+    /// after), so the show's input is found by the name it contains.
+    fn midi_ready(&mut self, e: &mut Session) -> Result<bool, String> {
+        let Some(port) = &mut self.port else {
+            return Ok(true);
+        };
+        if let Some(why) = port.out.error() {
+            return Err(format!(
+                "the test's MIDI port `{}` could not be made: {why}",
+                port.name
+            ));
+        }
+        if port.out.port().is_none() {
+            return Ok(false);
+        }
+        let inputs = &e.control_report().midi;
+        let listed = inputs
+            .iter()
+            .find(|(name, _)| *name == port.name)
+            .or_else(|| inputs.iter().find(|(name, _)| name.contains(&port.name)));
+        match listed {
+            Some((_, Some(why))) => Err(format!(
+                "the show could not open the test's MIDI port `{}`: {why}",
+                port.name
+            )),
+            Some((_, None)) => {
+                let since = *port.open.get_or_insert_with(Instant::now);
+                Ok(since.elapsed() >= MIDI_SETTLE)
+            }
+            None => {
+                // Not listed, or no longer (the show got a new hub).
+                port.open = None;
+                if port.asked.is_none_or(|at| at.elapsed() >= RESCAN) {
+                    port.asked = Some(Instant::now());
+                    e.control(ControlCommand::Rescan);
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// What the app waits for, for the message when it never comes.
+    pub fn waiting_for(&self, e: &Session) -> &'static str {
+        if self
+            .port
+            .as_ref()
+            .is_some_and(|p| p.open.is_none_or(|since| since.elapsed() < MIDI_SETTLE))
+        {
+            "the test's MIDI port"
+        } else if self.socket.is_some() && !matches!(e.control_report().osc, Some(Some(Ok(_)))) {
+            "the show's OSC input"
+        } else {
+            "nothing"
         }
     }
 
@@ -405,6 +595,20 @@ impl Performer {
         }
     }
 
+    /// Sends `v` on a MIDI control, as a controller does: a value it
+    /// already has is not sent again.
+    fn send_midi(&mut self, control: usize, v: u8) {
+        let c = &mut self.controls[control];
+        // A note is sent every time: two presses in a row are two notes.
+        if c.last == Some(v) && matches!(c.control, MidiControl::Cc(_)) {
+            return;
+        }
+        c.last = Some(v);
+        if let Some(port) = &self.port {
+            port.out.send(c.bytes(v));
+        }
+    }
+
     /// Carries out the step that was due at `due`; it is `t` now.
     fn fire(&mut self, step: usize, due: f64, t: f64, e: &mut Session) {
         self.late_ms = self.late_ms.max((t - due) * 1e3);
@@ -459,6 +663,27 @@ impl Performer {
                     self.send(e, address, value);
                 }
             }
+            Act::Midi {
+                control,
+                value,
+                from,
+                over,
+            } => {
+                let steps = &self.steps;
+                self.ramps.retain(
+                    |r| !matches!(steps[r.step].act, Act::Midi { control: c, .. } if c == control),
+                );
+                if over > 0.0 {
+                    let from = from.or(self.controls[control].last).unwrap_or(value);
+                    self.ramps.push(Ramp {
+                        step,
+                        start: due,
+                        from: f64::from(from),
+                    });
+                } else {
+                    self.send_midi(control, value);
+                }
+            }
         }
     }
 
@@ -480,12 +705,9 @@ impl Performer {
         let mut i = 0;
         while i < self.ramps.len() {
             let Ramp { step, start, from } = self.ramps[i];
-            let address = match self.steps[step].act {
-                Act::Osc { address, .. } => Some(address),
-                _ => None,
-            };
             let (to, over) = match self.steps[step].act {
                 Act::Set { value, over, .. } | Act::Osc { value, over, .. } => (value, over),
+                Act::Midi { value, over, .. } => (f64::from(value), over),
                 Act::Stage(_) => (from, 0.0),
             };
             let u = if over > 0.0 {
@@ -496,9 +718,12 @@ impl Performer {
             let last = u >= 1.0;
             // The end is the step's value itself, not a sum that is near it.
             let v = if last { to } else { from + (to - from) * u };
-            match address {
-                Some(address) => self.send(e, address, v),
-                None => self.write(e, step, v, last),
+            match self.steps[step].act {
+                Act::Osc { address, .. } => self.send(e, address, v),
+                Act::Midi { control, .. } => {
+                    self.send_midi(control, v.round().clamp(0.0, 127.0) as u8);
+                }
+                _ => self.write(e, step, v, last),
             }
             if last {
                 self.ramps.remove(i);
@@ -549,6 +774,26 @@ impl Performer {
             })
             .map(|a| a.address.as_str())
             .collect()
+    }
+
+    /// The MIDI controls the script sent whose mappings wrote nothing, as
+    /// [`Self::unheard`] has it for OSC, and the port they went out on.
+    pub fn unheard_midi(&self, written: &[(Target, f64)]) -> Vec<String> {
+        self.controls
+            .iter()
+            .filter(|c| c.last.is_some())
+            .filter(|c| {
+                !c.targets
+                    .iter()
+                    .any(|t| written.iter().any(|(w, _)| w == t))
+            })
+            .map(|c| control_label(c.control, c.channel))
+            .collect()
+    }
+
+    /// The name of the MIDI port the test made.
+    pub fn midi_port(&self) -> Option<&str> {
+        self.port.as_ref().map(|p| p.name.as_str())
     }
 
     /// The step carried out last before `t`, and how long before.

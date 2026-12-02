@@ -214,7 +214,7 @@ impl Run {
     }
 
     /// Whether the show is ready for the script.
-    pub fn ready(&self, e: &Session) -> Result<bool, String> {
+    pub fn ready(&mut self, e: &mut Session) -> Result<bool, String> {
         self.performer.ready(e)
     }
 
@@ -301,6 +301,13 @@ impl Run {
         for address in performer.unheard(&written) {
             problems.push(format!(
                 "OSC sent to `{address}` moved no parameter (is the mapping's node still there?)"
+            ));
+        }
+        for control in performer.unheard_midi(&written) {
+            problems.push(format!(
+                "MIDI sent as {control} on `{}` moved no parameter (did the show open the \
+                 port? is the mapping's node still there?)",
+                performer.midi_port().unwrap_or_default()
             ));
         }
         if performer.used_the_stage() && e.stage_report().launched.is_empty() {
@@ -482,10 +489,10 @@ impl ShowTest {
                     self.state = State::Running(run);
                 } else if waited > READY {
                     stop(&format!(
-                        "the show was not ready after {READY:?} (frames {}, OSC input {}, \
+                        "the show was not ready after {READY:?} (frames {}, waiting for {}, \
                          commands {})",
                         e.frame(),
-                        if ready { "open" } else { "not open" },
+                        run.performer.waiting_for(e),
                         if e.waiting() { "waiting" } else { "done" }
                     ));
                 } else {

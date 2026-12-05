@@ -79,6 +79,7 @@ fn widget(
         cook_budget_us: 20,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

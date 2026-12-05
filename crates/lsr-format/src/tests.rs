@@ -263,6 +263,7 @@ fn dat_text_and_wires_round_trip() {
         cook_budget_us: 1,
         time_dependent: false,
         sink: false,
+        grows: false,
     };
     let mut reg = Registry::default();
     reg.register(schema(

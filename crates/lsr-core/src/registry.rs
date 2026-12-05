@@ -329,6 +329,21 @@ impl ParamSchema {
     }
 }
 
+/// A growing list of inputs (`OperatorSchema::grows`) as text for a model:
+/// `in1..in64:Sig?`, not each input.
+pub fn grown(inputs: &[SocketSchema]) -> String {
+    match (inputs.first(), inputs.last()) {
+        (Some(first), Some(last)) => format!(
+            "{}..{}:{:?}{}",
+            first.name,
+            last.name,
+            first.wire,
+            if first.optional { "?" } else { "" }
+        ),
+        _ => String::new(),
+    }
+}
+
 /// Complete schema of one operator type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OperatorSchema {
@@ -357,6 +372,10 @@ pub struct OperatorSchema {
     /// cooks it every frame even when nothing downstream is viewed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sink: bool,
+    /// Its inputs are a list that grows as it is wired (PRD A108): the
+    /// patch shows the wired ones and the first free one, not every input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grows: bool,
 }
 
 impl OperatorSchema {
@@ -658,6 +677,7 @@ mod tests {
             cook_budget_us: 500,
             time_dependent: false,
             sink: false,
+            grows: false,
         }
     }
 

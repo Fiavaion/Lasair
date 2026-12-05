@@ -36,6 +36,7 @@ pub(crate) fn mat(
         cook_budget_us: 20,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

@@ -245,6 +245,7 @@ fn decl(stem: &str, op: RawOp) -> Result<OpDecl, (u32, String)> {
         // asynchronously).
         time_dependent: true,
         sink: false,
+        grows: false,
     };
     let size = op.size.map_or((0, 0), |[w, h]| (w, h));
     Ok(OpDecl {

@@ -24,6 +24,7 @@ fn registry() -> Registry {
         cook_budget_us: 10,
         time_dependent: false,
         sink: false,
+        grows: false,
     })
     .unwrap();
     reg

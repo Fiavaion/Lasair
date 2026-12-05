@@ -252,6 +252,7 @@ pub fn schema(def: &Definition) -> OperatorSchema {
         cook_budget_us: 250,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

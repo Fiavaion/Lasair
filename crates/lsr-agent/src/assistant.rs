@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use lsr_ai::models::DownloadOptions;
-use lsr_core::registry::ParamKind;
+use lsr_core::registry::{ParamKind, grown};
 
 use crate::assist::{
     Assist, Assistance, BARE_RULES, FULL_ROUNDS, Hits, REVIEW_ROUNDS, REVIEW_RULES,
@@ -722,7 +722,11 @@ pub(crate) fn ops_block(ops: &[&lsr_core::registry::OperatorSchema], cap: bool) 
             out,
             "{}: {} -> {}; {} — {}",
             op.type_id,
-            sockets(&op.inputs),
+            if op.grows {
+                grown(&op.inputs)
+            } else {
+                sockets(&op.inputs)
+            },
             sockets(&op.outputs),
             params.join(", "),
             op.summary.trim()
@@ -2388,5 +2392,17 @@ mod tests {
             run.tool_calls, 3,
             "two validations and one staging: {run:?}"
         );
+    }
+
+    #[test]
+    fn a_growing_input_list_is_one_range_in_the_prompt() {
+        let mut reg = lsr_core::registry::Registry::default();
+        lsr_ops_cmp::register(&mut reg);
+        let panel = reg.get(crate::tools::PANEL).unwrap();
+        let block = ops_block(&[panel], true);
+        assert!(block.contains("in1..in64:Sig?"), "{block}");
+        assert!(!block.contains("in2:"), "{block}");
+        let chunk = crate::assist::op_chunk(panel);
+        assert!(chunk.contains("Inputs: in1..in64:Sig?"), "{chunk}");
     }
 }

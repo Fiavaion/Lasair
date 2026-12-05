@@ -1137,6 +1137,7 @@ pub(crate) mod tests {
             cook_budget_us: 100,
             time_dependent: false,
             sink: false,
+            grows: false,
         }
     }
 

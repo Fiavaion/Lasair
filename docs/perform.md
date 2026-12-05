@@ -14,7 +14,8 @@ Try it with `examples/perform-panel.lasair`.
    order: `in1` first.
 4. Select the Panel. The Viewer shows the interface, and it works there.
 
-A Panel has twelve inputs. Wire a Panel into a Panel to have more, or to group widgets: the
+A Panel takes up to 64 things. In the patch it shows the inputs you have wired and one free
+one; wire into the free one and the next appears. Wire a Panel into a Panel to group widgets: the
 inner Panel is drawn as a framed group with its own Title and Layout. Any other channel source
 wired into a Panel (an LFO, a Beat) is drawn as a readout of its channels, which you cannot
 move.

@@ -68,9 +68,36 @@ const LOD_ZOOM: f32 = 0.35;
 /// Minimap size in screen points.
 const MINIMAP: Vec2 = Vec2::new(180.0, 120.0);
 
-/// Node size in canvas units.
-pub fn node_size(schema: &OperatorSchema) -> Vec2 {
-    let rows = schema.inputs.len().max(schema.outputs.len()).max(1) as f32;
+/// The inputs node `id` shows, as indices into `schema.inputs`, in order
+/// (PRD A108): every input, or for an operator whose inputs grow (a Panel),
+/// the wired ones and the first free one.
+pub fn shown_inputs(net: &Network, schema: &OperatorSchema, id: NodeId) -> Vec<usize> {
+    let all = 0..schema.inputs.len();
+    if !schema.grows {
+        return all.collect();
+    }
+    let wired: BTreeSet<&str> = net.inputs_of(id).map(|(name, _)| name).collect();
+    let mut free = true;
+    all.filter(|&i| wired.contains(schema.inputs[i].name.as_str()) || std::mem::take(&mut free))
+        .collect()
+}
+
+/// The row input `i` of node `id` is drawn in; `None`: it is not shown.
+pub fn input_row(net: &Network, schema: &OperatorSchema, id: NodeId, i: usize) -> Option<usize> {
+    if !schema.grows {
+        return (i < schema.inputs.len()).then_some(i);
+    }
+    shown_inputs(net, schema, id).iter().position(|&s| s == i)
+}
+
+/// Size of node `id` in canvas units.
+pub fn node_size(net: &Network, schema: &OperatorSchema, id: NodeId) -> Vec2 {
+    let inputs = if schema.grows {
+        shown_inputs(net, schema, id).len()
+    } else {
+        schema.inputs.len()
+    };
+    let rows = inputs.max(schema.outputs.len()).max(1) as f32;
     Vec2::new(NODE_W, HEADER + rows * ROW + 6.0)
 }
 
@@ -92,7 +119,9 @@ const KEY_STEP_BIG: f32 = 100.0;
 /// Centre of a node in canvas units.
 fn node_centre(net: &Network, reg: &Registry, id: NodeId) -> Option<Pos2> {
     let n = net.node(id)?;
-    let size = reg.get(&n.type_id).map_or(Vec2::ZERO, node_size);
+    let size = reg
+        .get(&n.type_id)
+        .map_or(Vec2::ZERO, |s| node_size(net, s, id));
     Some(Pos2::new(n.pos[0], n.pos[1]) + size * 0.5)
 }
 
@@ -201,7 +230,7 @@ fn contained(net: &Network, reg: &Registry, area: Rect) -> BTreeSet<NodeId> {
             reg.get(&n.type_id).is_some_and(|s| {
                 area.contains_rect(Rect::from_min_size(
                     Pos2::new(n.pos[0], n.pos[1]),
-                    node_size(s),
+                    node_size(net, s, n.id),
                 ))
             })
         })
@@ -278,11 +307,14 @@ fn wire_inputs(
         return Vec::new();
     };
     let connected: BTreeSet<&str> = net.inputs_of(to).map(|(n, _)| n).collect();
-    let mut fit: Vec<usize> = (0..ts.inputs.len())
+    let shown = shown_inputs(net, ts, to);
+    let mut fit: Vec<usize> = shown
+        .iter()
+        .copied()
         .filter(|i| ts.inputs[*i].wire == out.wire)
         .collect();
     if fit.is_empty() {
-        fit = (0..ts.inputs.len()).collect();
+        fit = shown;
     }
     fit.sort_by_key(|i| connected.contains(ts.inputs[*i].name.as_str()));
     fit
@@ -501,7 +533,7 @@ impl PatchEditor {
             let schema = engine.registry().get(&n.type_id)?;
             Some(Rect::from_min_size(
                 Pos2::new(n.pos[0], n.pos[1]),
-                node_size(schema),
+                node_size(net, schema, n.id),
             ))
         });
         let comments = net.comments().map(|c| {
@@ -953,7 +985,8 @@ impl PatchEditor {
                 .position(|s| s.name == wire.to.socket)
                 .unwrap_or(0);
             let a = to_screen(output_pos(node_pos(from.id).unwrap_or_default(), oi));
-            let b = to_screen(input_pos(node_pos(to.id).unwrap_or_default(), ii));
+            let row = input_row(net, ts, to.id, ii).unwrap_or(0);
+            let b = to_screen(input_pos(node_pos(to.id).unwrap_or_default(), row));
             let feedback = ts.inputs.get(ii).is_some_and(|s| s.feedback);
             let kind = fs.outputs.get(oi).map_or(WireType::Img, |s| s.wire);
             draw_wire(&painter, a, b, theme.wire(kind), theme, zoom, feedback);
@@ -984,7 +1017,7 @@ impl PatchEditor {
                 continue;
             };
             let pos = node_pos(node.id).unwrap_or_default();
-            let size = node_size(schema) * zoom;
+            let size = node_size(net, schema, node.id) * zoom;
             let screen = Rect::from_min_size(to_screen(pos), size);
             // Culling: off-screen nodes are neither drawn nor hit-tested
             // (sockets reach SNAP beyond the node's edge). The node being
@@ -1106,9 +1139,10 @@ impl PatchEditor {
                         resp.clone().on_hover_text(format!("Error: {e}"));
                     }
                 }
-                for (i, s) in schema.inputs.iter().enumerate() {
+                for (row, &i) in shown_inputs(net, schema, node.id).iter().enumerate() {
+                    let s = &schema.inputs[i];
                     input_targets.push((
-                        to_screen(input_pos(pos, i)),
+                        to_screen(input_pos(pos, row)),
                         node.id,
                         s.name.as_str(),
                         s.wire,
@@ -1202,8 +1236,9 @@ impl PatchEditor {
                 );
             }
 
-            for (i, s) in schema.inputs.iter().enumerate() {
-                let c = to_screen(input_pos(pos, i));
+            for (row, &i) in shown_inputs(net, schema, node.id).iter().enumerate() {
+                let s = &schema.inputs[i];
+                let c = to_screen(input_pos(pos, row));
                 input_targets.push((c, node.id, s.name.as_str(), s.wire));
                 let hit = Rect::from_center_size(c, Vec2::splat(SNAP));
                 let sr = items_ui.interact(hit, Id::unique(("lsr-in", node.id.0, i)), Sense::CLICK);
@@ -1360,7 +1395,10 @@ impl PatchEditor {
                             continue;
                         };
                         let pos = Pos2::new(node.pos[0], node.pos[1]);
-                        let screen = Rect::from_min_size(to_screen(pos), node_size(schema) * zoom);
+                        let screen = Rect::from_min_size(
+                            to_screen(pos),
+                            node_size(net, schema, node.id) * zoom,
+                        );
                         if r.intersects(screen) {
                             self.selection.insert(node.id);
                             self.selected = Some(node.id);
@@ -1893,16 +1931,17 @@ impl PatchEditor {
                     .and_then(|s| s.inputs.get(k.input));
                 if let (Some(f), Some(o)) = (from, out) {
                     let a = view.to_screen(origin, output_pos(Pos2::new(f.pos[0], f.pos[1]), k.output));
-                    if let (Some(t), Some(_)) = (to, inp) {
-                        let b = view.to_screen(origin, input_pos(Pos2::new(t.pos[0], t.pos[1]), k.input));
+                    if let (Some(t), Some(_)) = (to, inp)
+                        && let Some(s) = reg.get(&t.type_id)
+                    {
+                        let row = input_row(net, s, t.id, k.input).unwrap_or(0);
+                        let b = view.to_screen(origin, input_pos(Pos2::new(t.pos[0], t.pos[1]), row));
                         draw_wire(painter, a, b, accent, theme, view.zoom, true);
-                        if let Some(s) = reg.get(&t.type_id) {
-                            let r = Rect::from_min_size(
-                                view.to_screen(origin, Pos2::new(t.pos[0], t.pos[1])),
-                                node_size(s) * view.zoom,
-                            );
-                            painter.rect_stroke(r.expand(3.0), 4.0, Stroke::new(2.0, accent), StrokeKind::Outside);
-                        }
+                        let r = Rect::from_min_size(
+                            view.to_screen(origin, Pos2::new(t.pos[0], t.pos[1])),
+                            node_size(net, s, t.id) * view.zoom,
+                        );
+                        painter.rect_stroke(r.expand(3.0), 4.0, Stroke::new(2.0, accent), StrokeKind::Outside);
                     } else {
                         painter.circle_stroke(a, 8.0, Stroke::new(2.0, accent));
                     }
@@ -1929,7 +1968,11 @@ impl PatchEditor {
                             let list = if input { &s.inputs } else { &s.outputs };
                             let i = list.iter().position(|x| x.name == name)?;
                             let p = Pos2::new(n.pos[0], n.pos[1]);
-                            Some(if input { input_pos(p, i) } else { output_pos(p, i) })
+                            Some(if input {
+                                input_pos(p, input_row(net, s, n.id, i)?)
+                            } else {
+                                output_pos(p, i)
+                            })
                         };
                         if let (Some(a), Some(b)) = (
                             socket(f, false, &u.wire.from.socket),
@@ -1980,7 +2023,7 @@ impl PatchEditor {
                 let s = reg.get(&n.type_id)?;
                 Some(Rect::from_min_size(
                     Pos2::new(n.pos[0], n.pos[1]),
-                    node_size(s),
+                    node_size(net, s, n.id),
                 ))
             })
             .reduce(|a, b| a.union(b));
@@ -2077,7 +2120,9 @@ impl PatchEditor {
         );
         let mut bounds = visible;
         for node in net.nodes() {
-            let size = reg.get(&node.type_id).map_or(Vec2::splat(40.0), node_size);
+            let size = reg
+                .get(&node.type_id)
+                .map_or(Vec2::splat(40.0), |s| node_size(net, s, node.id));
             let p = Pos2::new(node.pos[0], node.pos[1]);
             bounds = bounds.union(Rect::from_min_size(p, size));
         }
@@ -2122,7 +2167,10 @@ impl PatchEditor {
                 continue;
             };
             let p = to_map(Pos2::new(node.pos[0], node.pos[1]));
-            let r = Rect::from_min_size(p, (node_size(schema) * scale).max(Vec2::splat(2.0)));
+            let r = Rect::from_min_size(
+                p,
+                (node_size(net, schema, node.id) * scale).max(Vec2::splat(2.0)),
+            );
             let colour = if self.selection.contains(&node.id) {
                 theme.selection
             } else {
@@ -2328,6 +2376,59 @@ fn draw_wire(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_growing_node_shows_its_wired_inputs_and_one_free() {
+        let mut reg = Registry::default();
+        lsr_ops_cmp::register(&mut reg);
+        lsr_ops_sig::register(&mut reg);
+        let panel = reg.get(lsr_ops_cmp::panel::TYPE_ID).unwrap().clone();
+        assert!(panel.grows);
+        let mut net = Network::default();
+        let add = |net: &mut Network, type_id: &str, name: &str| {
+            let id = net.alloc_id();
+            net.apply(
+                &reg,
+                Edit::AddNode {
+                    node: Node::new(id, type_id, name),
+                },
+            )
+            .unwrap();
+            id
+        };
+        let p = add(&mut net, lsr_ops_cmp::panel::TYPE_ID, "panel1");
+        // Nothing wired: one free input, one row.
+        assert_eq!(shown_inputs(&net, &panel, p), [0]);
+        let one_row = node_size(&net, &panel, p);
+        assert_eq!(one_row.y, HEADER + ROW + 6.0);
+        // Wired into the 1st, 2nd and 40th: those, and the 3rd as the free one.
+        for (k, input) in [0, 1, 39].into_iter().enumerate() {
+            let lfo = add(&mut net, "sig.lfo", &format!("lfo{k}"));
+            net.apply(
+                &reg,
+                Edit::Connect {
+                    wire: Wire::new(
+                        Endpoint::new(lfo, "out"),
+                        Endpoint::new(p, lsr_ops_cmp::panel::input_name(input)),
+                    ),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(shown_inputs(&net, &panel, p), [0, 1, 2, 39]);
+        assert_eq!(input_row(&net, &panel, p, 39), Some(3));
+        assert_eq!(input_row(&net, &panel, p, 10), None, "not shown");
+        assert_eq!(node_size(&net, &panel, p).y, HEADER + 4.0 * ROW + 6.0);
+        // A wire dropped on it goes to the free input first, and only shown
+        // inputs are offered.
+        let lfo = add(&mut net, "sig.lfo", "lfo9");
+        assert_eq!(wire_inputs(&net, &reg, lfo, 0, p), [2, 0, 1, 39]);
+        // Any other operator shows every input.
+        let other = reg.get("sig.merge").unwrap();
+        let m = add(&mut net, "sig.merge", "merge1");
+        assert_eq!(shown_inputs(&net, other, m).len(), other.inputs.len());
+        assert_eq!(input_row(&net, other, m, 1), Some(1));
+    }
 
     #[test]
     fn socket_layout() {

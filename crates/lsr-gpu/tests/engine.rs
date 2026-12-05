@@ -47,6 +47,7 @@ fn schema(
         cook_budget_us: 1000,
         time_dependent,
         sink: false,
+        grows: false,
     }
 }
 

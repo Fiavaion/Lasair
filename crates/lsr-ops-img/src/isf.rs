@@ -152,6 +152,7 @@ impl IsfDef {
             cook_budget_us: 150 * passes.max(1),
             time_dependent,
             sink: false,
+            grows: false,
         };
         Ok(Self {
             schema,

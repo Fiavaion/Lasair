@@ -563,6 +563,7 @@ impl PackDef {
             cook_budget_us: budget,
             time_dependent,
             sink,
+            grows: false,
         })
     }
 }

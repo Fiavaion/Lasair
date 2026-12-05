@@ -1918,7 +1918,7 @@ fn stage_json(ws: &dyn Workspace) -> Value {
 /// The Panel and its widgets (`lsr-ops-cmp`, which this crate does not
 /// build on: `tests/stage_tools.rs` holds these names against it).
 pub const PANEL: &str = "cmp.panel";
-pub const PANEL_INPUTS: usize = 12;
+pub const PANEL_INPUTS: usize = 64;
 pub const WIDGET_BUTTON: &str = "cmp.button";
 pub const WIDGET_SLIDER: &str = "cmp.slider";
 pub const WIDGET_XY: &str = "cmp.xy";

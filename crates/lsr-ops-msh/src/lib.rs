@@ -438,6 +438,7 @@ fn schema(d: &Def) -> OperatorSchema {
         cook_budget_us: COOK_BUDGET_US,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

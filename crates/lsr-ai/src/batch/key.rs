@@ -156,6 +156,7 @@ mod tests {
             cook_budget_us: 1,
             time_dependent: false,
             sink: false,
+            grows: false,
         };
         r.register(img(
             "img.src",

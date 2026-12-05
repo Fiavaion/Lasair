@@ -17,9 +17,10 @@ use crate::widgets::{self, VALUE};
 
 pub const TYPE_ID: &str = "cmp.panel";
 
-/// How many things a Panel takes. A Panel takes Panels, so an interface is
-/// not limited to these.
-pub const INPUTS: usize = 12;
+/// How many things a Panel takes (PRD A108; twelve before). The patch shows
+/// only the wired inputs and the first free one, so the node grows as it is
+/// wired. A Panel also takes Panels, as groups.
+pub const INPUTS: usize = 64;
 
 /// A Panel's layouts.
 pub const LAYOUTS: [&str; 3] = ["column", "row", "grid"];
@@ -43,7 +44,7 @@ pub fn schema() -> OperatorSchema {
         type_id: TYPE_ID.into(),
         family: OpFamily::Cmp,
         label: "Panel".into(),
-        summary: "An interface made of widgets. Wire Buttons, Sliders, XY Pads, Fields, Lists and other Panels into it: they are drawn in input order, in the Viewer and, with nothing else on the screen, in perform mode (View > Perform Mode). Another Panel is drawn as a group, and any other channel source as a readout of its channels. Its output has the channels of everything wired in.".into(),
+        summary: "An interface made of widgets. Wire Buttons, Sliders, XY Pads, Fields, Lists and other Panels into it, up to 64 (a free input appears as one is wired): they are drawn in input order, in the Viewer and, with nothing else on the screen, in perform mode (View > Perform Mode). Another Panel is drawn as a group, and any other channel source as a readout of its channels. Its output has the channels of everything wired in.".into(),
         version: 1,
         params: vec![
             ParamSchema::string("title", "Title", "")
@@ -61,6 +62,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 20,
         time_dependent: false,
         sink: false,
+        grows: true,
     }
 }
 

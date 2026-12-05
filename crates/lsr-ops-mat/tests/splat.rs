@@ -80,6 +80,7 @@ fn engine(size: u32, shapes: &Shapes) -> Option<Engine> {
         cook_budget_us: 10,
         time_dependent: false,
         sink: false,
+        grows: false,
     })
     .unwrap();
     let mut lib = OpLibrary::default();

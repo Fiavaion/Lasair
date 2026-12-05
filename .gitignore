@@ -27,3 +27,12 @@ __pycache__/
 _archive/
 # Local secrets (API keys); see .env.example
 .env
+
+# Environment files, OS files, logs and build output (repository audit, 5 December 2026)
+.env.local
+.env.*.local
+Thumbs.db
+desktop.ini
+*.log
+.venv/
+.claude/settings.local.json

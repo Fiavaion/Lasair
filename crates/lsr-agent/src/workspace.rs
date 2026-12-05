@@ -7,6 +7,10 @@ use std::path::Path;
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Network, NodeId};
 use lsr_core::pack::{PackDef, PackSet};
+use serde_json::Value;
+
+/// Live values, copied from a show: node, parameter, value.
+pub type LiveCopy = Vec<(NodeId, String, Value)>;
 
 pub trait Workspace {
     fn network(&self) -> &Network;
@@ -31,6 +35,13 @@ pub trait Workspace {
     }
     /// Cooks the network once and returns every node error.
     fn cook_errors(&mut self) -> Vec<(NodeId, String)>;
+    /// The value held on `node.param` over the stored one right now: by a
+    /// mapped controller, the timeline, a Stage launch or a hand in a
+    /// Panel. `None` where nothing holds one, and in a workspace whose
+    /// show has no such values.
+    fn live(&self, _node: NodeId, _param: &str) -> Option<Value> {
+        None
+    }
     /// The node's status line, if it has one.
     fn status(&self, _node: NodeId) -> Option<String> {
         None
@@ -74,6 +85,9 @@ pub struct NetworkWorkspace {
     pub packs: PackSet,
     /// Applied batches, by label (one entry per undo step).
     pub history: Vec<String>,
+    /// The live values of the show the network was copied from, as of
+    /// the copy.
+    pub live: LiveCopy,
 }
 
 impl NetworkWorkspace {
@@ -83,6 +97,7 @@ impl NetworkWorkspace {
             registry,
             packs: PackSet::default(),
             history: Vec::new(),
+            live: Vec::new(),
         }
     }
 }
@@ -97,6 +112,13 @@ impl Workspace for NetworkWorkspace {
 
     fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    fn live(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.live
+            .iter()
+            .find(|(n, p, _)| *n == node && p == param)
+            .map(|(_, _, v)| v.clone())
     }
 
     fn apply(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {

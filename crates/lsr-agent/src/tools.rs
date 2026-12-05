@@ -233,7 +233,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_network",
-            description: "The current network as the agent sees it (including staged, not yet accepted changes): each node's name, id, type, parameters that differ from their defaults (with expressions and channel bindings), and what is wired into each input; plus node errors from the last cook.",
+            description: "The current network as the agent sees it (including staged, not yet accepted changes): each node's name, id, type, parameters that differ from their defaults (with expressions and channel bindings), and what is wired into each input; plus node errors from the last cook. A node's `live` gives the parameters on which a controller, the timeline, a Stage launch or a hand holds another value over the stored one right now: the show uses that value until it is let go.",
             schema: obj(json!({}), &[]),
             scope: None,
         },
@@ -402,7 +402,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "stage_list",
-            description: "The Stage decks: layers, their clips by slot, what each layer plays, the crossfader, the master and the levels (as stored in the project).",
+            description: "The Stage decks: layers, their clips by slot, what each layer plays, the crossfader, the master and the levels as stored in the project. Where a controller, the timeline or a hand holds another value over a stored one right now, `live` gives it by name: that is what the show uses.",
             schema: obj(json!({}), &[]),
             scope: None,
         },
@@ -450,7 +450,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "panel_list",
-            description: "The project's Panels (`cmp.panel`) and what is wired into each, in the order drawn: widgets with their kind, label, value and range or items, Panels inside as groups, other channel sources as read-only readouts.",
+            description: "The project's Panels (`cmp.panel`) and what is wired into each, in the order drawn: widgets with their kind, label, value and range or items, Panels inside as groups, other channel sources as read-only readouts. `value` is the stored one; `live` gives the value a hand, a controller or the timeline holds over it right now.",
             schema: obj(json!({}), &[]),
             scope: None,
         },
@@ -972,7 +972,7 @@ impl Agent {
                 ws.apply("Agent: level", vec![edit])?;
                 Ok(Output::Json(json!({"level": v, "of": of})))
             }
-            "panel_list" => Ok(Output::Json(panels_json(ws.network(), ws.registry()))),
+            "panel_list" => Ok(Output::Json(panels_json(ws))),
             "panel_set" => {
                 let r = need("widget")?;
                 let id = find(ws.network(), r)?;
@@ -1814,10 +1814,31 @@ fn network_json(net: &Network, ws: &dyn Workspace, errors: &[(NodeId, String)]) 
             if let Some(s) = ws.status(n.id) {
                 v["status"] = json!(s);
             }
+            if let Some(op) = ws.registry().get(&n.type_id) {
+                let held: Vec<(&str, NodeId, &str)> = op
+                    .params
+                    .iter()
+                    .map(|p| (p.name.as_str(), n.id, p.name.as_str()))
+                    .collect();
+                put_live(&mut v, ws, &held);
+            }
             v
         })
         .collect();
     json!({"nodes": nodes})
+}
+
+/// Gives `item` a `live` object with the values held over stored ones
+/// right now ([`Workspace::live`]): `fields` are the name in the list,
+/// the node and the parameter. Nothing is added where nothing is held.
+fn put_live(item: &mut Value, ws: &dyn Workspace, fields: &[(&str, NodeId, &str)]) {
+    let live: Map<String, Value> = fields
+        .iter()
+        .filter_map(|(name, node, param)| Some(((*name).to_owned(), ws.live(*node, param)?)))
+        .collect();
+    if !live.is_empty() {
+        item["live"] = Value::Object(live);
+    }
 }
 
 fn errors_json(ws: &dyn Workspace, errors: &[(NodeId, String)]) -> Value {
@@ -1831,7 +1852,13 @@ fn errors_json(ws: &dyn Workspace, errors: &[(NodeId, String)]) -> Value {
 }
 
 fn stage_json(ws: &dyn Workspace) -> Value {
-    let stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+    let mut stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+    // A launch is a live value of the layer's target (A80).
+    stage.follow_live(|layer| {
+        ws.live(layer, "target")
+            .as_ref()
+            .and_then(lsr_stage::target_of)
+    });
     let decks: Vec<Value> = stage
         .decks
         .iter()
@@ -1845,8 +1872,8 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                         .iter()
                         .map(|c| json!({"slot": c.slot, "clip": c.label, "mode": c.mode.name()}))
                         .collect();
-                    // What plays, as the layer's cook reports it: a Stage
-                    // launch is a live value, not the stored target (A80).
+                    // What plays, as the layer's cook reports it; where no
+                    // cook does, the live target, else the stored one.
                     let playing = ws
                         .status(l.node)
                         .as_deref()
@@ -1858,13 +1885,19 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                     if let Some(g) = l.group.and_then(|g| d.groups.get(g)) {
                         layer["group"] = json!(g.name);
                     }
+                    let level = lsr_stage::LEVELS[l.mixer_input];
+                    put_live(&mut layer, ws, &[("level", l.mixer, level)]);
                     layer
                 })
                 .collect();
             let groups: Vec<Value> = d
                 .groups
                 .iter()
-                .map(|g| json!({"mixer": g.name, "level": g.level}))
+                .map(|g| {
+                    let mut group = json!({"mixer": g.name, "level": g.level});
+                    put_live(&mut group, ws, &[("level", g.mixer, "master")]);
+                    group
+                })
                 .collect();
             let mut deck = json!({
                 "mixer": d.name, "crossfader": d.crossfader, "master": d.master, "layers": layers,
@@ -1872,6 +1905,11 @@ fn stage_json(ws: &dyn Workspace) -> Value {
             if !groups.is_empty() {
                 deck["groups"] = json!(groups);
             }
+            let faders = [
+                ("crossfader", d.mixer, "crossfader"),
+                ("master", d.mixer, "master"),
+            ];
+            put_live(&mut deck, ws, &faders);
             deck
         })
         .collect();
@@ -2004,7 +2042,8 @@ fn widget_value(
 }
 
 /// One thing wired into a Panel. `depth` ends a loop of Panels.
-fn panel_item(net: &Network, reg: &Registry, node: &Node, depth: usize) -> Value {
+fn panel_item(ws: &dyn Workspace, node: &Node, depth: usize) -> Value {
+    let (net, reg) = (ws.network(), ws.registry());
     let text = |name: &str| {
         net.param_value(reg, node.id, name)
             .and_then(Value::as_str)
@@ -2019,7 +2058,7 @@ fn panel_item(net: &Network, reg: &Registry, node: &Node, depth: usize) -> Value
         PANEL => {
             let mut group = json!({"panel": node.name, "kind": "group", "title": text("title")});
             if depth > 0 {
-                group["items"] = json!(panel_items(net, reg, node, depth - 1));
+                group["items"] = json!(panel_items(ws, node, depth - 1));
             }
             return group;
         }
@@ -2041,22 +2080,25 @@ fn panel_item(net: &Network, reg: &Registry, node: &Node, depth: usize) -> Value
         // Its stored value is not what it shows, and it cannot be set.
         item["driven"] = json!(true);
     }
+    put_live(&mut item, ws, &[("value", node.id, WIDGET_VALUE)]);
     item
 }
 
 /// What is wired into `panel`, in input order.
-fn panel_items(net: &Network, reg: &Registry, panel: &Node, depth: usize) -> Vec<Value> {
+fn panel_items(ws: &dyn Workspace, panel: &Node, depth: usize) -> Vec<Value> {
+    let net = ws.network();
     (1..=PANEL_INPUTS)
         .filter_map(|i| {
             let input = format!("in{i}");
             let (_, from) = net.inputs_of(panel.id).find(|(name, _)| *name == input)?;
-            Some(panel_item(net, reg, net.node(from.node)?, depth))
+            Some(panel_item(ws, net.node(from.node)?, depth))
         })
         .collect()
 }
 
 /// Every Panel of the project, by node ID.
-fn panels_json(net: &Network, reg: &Registry) -> Value {
+fn panels_json(ws: &dyn Workspace) -> Value {
+    let (net, reg) = (ws.network(), ws.registry());
     let panels: Vec<Value> = net
         .nodes()
         .filter(|n| n.type_id == PANEL)
@@ -2067,7 +2109,7 @@ fn panels_json(net: &Network, reg: &Registry) -> Value {
                 "title": get("title"),
                 "layout": get("layout"),
                 "perform": get("perform"),
-                "items": panel_items(net, reg, n, 4),
+                "items": panel_items(ws, n, 4),
             })
         })
         .collect();

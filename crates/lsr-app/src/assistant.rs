@@ -26,7 +26,7 @@ use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_agent::assistant::{self, Anthropic, Llm, Ollama};
 use lsr_agent::cues::{CueContext, CueQueue, apply_move};
-use lsr_agent::{Agent, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
+use lsr_agent::{Agent, LiveCopy, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Network, NodeId};
 use serde_json::{Value, json};
@@ -158,6 +158,25 @@ impl Workspace for LiveShow<'_> {
     fn cook_errors(&mut self) -> Vec<(NodeId, String)> {
         Vec::new()
     }
+    fn live(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.0.live_value(node, param).cloned()
+    }
+}
+
+/// The live values of the show as of now, for a job that works on a copy
+/// of the patch: what a mapped controller, the timeline, a Stage launch
+/// or a hand in a Panel holds over the stored values.
+pub fn live_copy(e: &Session) -> LiveCopy {
+    let registry = e.registry();
+    e.network()
+        .nodes()
+        .filter_map(|n| Some((n.id, registry.get(&n.type_id)?)))
+        .flat_map(|(id, op)| {
+            op.params
+                .iter()
+                .filter_map(move |p| Some((id, p.name.clone(), e.live_value(id, &p.name)?.clone())))
+        })
+        .collect()
 }
 
 pub trait Live {
@@ -270,11 +289,13 @@ impl Llm for Reporting {
     }
 }
 
-/// Runs `request` against a copy of `base` and stages the result.
+/// Runs `request` against a copy of `base` and stages the result. `live`
+/// are the show's live values as of the request.
 fn build_job(
     make: MakeLlm,
     base: Network,
     registry: Registry,
+    live: LiveCopy,
     request: String,
     tx: Sender<Progress>,
     stop: Arc<AtomicBool>,
@@ -295,6 +316,7 @@ fn build_job(
     };
     let mut ws = NetworkWorkspace::new(registry);
     ws.network = base.clone();
+    ws.live = live;
     // Staging only: a person accepts in the app, so no Accept scope; no
     // files or Stage either (the copy has neither).
     let mut agent = Agent::new([Scope::Edit].into_iter().collect(), ShowLock::default());
@@ -342,7 +364,12 @@ fn build_job(
 /// The messages that ask for an explanation of `net` (or one node of it),
 /// grounded in the operator catalogue and the schemas of the operators it
 /// uses: the corpus the operator docs are generated from.
-pub fn explain_messages(net: &Network, registry: &Registry, node: Option<NodeId>) -> Vec<Value> {
+pub fn explain_messages(
+    net: &Network,
+    registry: &Registry,
+    node: Option<NodeId>,
+    live: &LiveCopy,
+) -> Vec<Value> {
     let mut system = String::from(
         "You explain node networks (patches) in Lasair, a real-time visual instrument, to \
          the person who built them. Be concrete and brief: what the network makes, how signal \
@@ -370,13 +397,28 @@ pub fn explain_messages(net: &Network, registry: &Registry, node: Option<NodeId>
         }
     }
     let text = lsr_format::network_to_string(net).unwrap_or_else(|e| format!("({e})"));
-    let ask = match node.and_then(|id| net.node(id)) {
+    let mut ask = match node.and_then(|id| net.node(id)) {
         Some(n) => format!(
             "Explain the node `{}` ({}) and its part in this network:\n\n{text}",
             n.name, n.type_id
         ),
         None => format!("Explain this network:\n\n{text}"),
     };
+    let held: Vec<String> = live
+        .iter()
+        .filter_map(|(id, param, value)| {
+            Some(format!("- {}.{param} = {value}", net.node(*id)?.name))
+        })
+        .collect();
+    if !held.is_empty() {
+        let _ = write!(
+            ask,
+            "\n\nRight now the show holds these values over the stored ones above (a mapped \
+             controller, the timeline, a Stage launch or a hand in a Panel set them; they are \
+             what plays, and they are not saved in the network):\n{}",
+            held.join("\n")
+        );
+    }
     vec![
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": ask}),
@@ -507,7 +549,13 @@ impl AssistantPanel {
 
     /// Starts a build of `request` on a worker, against a copy of `base`.
     /// A pending review is dropped (rejected).
-    pub fn start_build(&mut self, make: MakeLlm, base: &Network, registry: &Registry) {
+    pub fn start_build(
+        &mut self,
+        make: MakeLlm,
+        base: &Network,
+        registry: &Registry,
+        live: LiveCopy,
+    ) {
         let request = self.prompt.trim().to_owned();
         if request.is_empty() || self.busy() {
             return;
@@ -519,7 +567,7 @@ impl AssistantPanel {
         let (base, registry) = (base.clone(), registry.clone());
         self.stop = Arc::default();
         let stop = self.stop.clone();
-        self.spawn(move |tx| build_job(make, base, registry, request, tx, stop));
+        self.spawn(move |tx| build_job(make, base, registry, live, request, tx, stop));
     }
 
     /// Starts an explanation of `net` (or `node`) on a worker.
@@ -529,6 +577,7 @@ impl AssistantPanel {
         net: &Network,
         registry: &Registry,
         node: Option<NodeId>,
+        live: &LiveCopy,
     ) {
         if self.busy() {
             return;
@@ -538,7 +587,7 @@ impl AssistantPanel {
             .map_or("the network".to_owned(), |n| format!("`{}`", n.name));
         self.note(Line::Note, format!("Explain {what}"));
         self.explanation = None;
-        let messages = explain_messages(net, registry, node);
+        let messages = explain_messages(net, registry, node, live);
         self.spawn(move |tx| explain_job(make, messages, tx));
     }
 
@@ -702,13 +751,15 @@ impl AssistantPanel {
         match self.intent.take() {
             Some(Intent::Build) => {
                 let make = make_llm(self.provider, self.model.clone());
-                self.start_build(make, engine.network(), engine.registry());
+                let live = live_copy(engine);
+                self.start_build(make, engine.network(), engine.registry(), live);
                 // Show the lock state alongside the run.
                 self.refresh_lock(dir);
             }
             Some(Intent::Explain(node)) => {
                 let make = make_llm(self.provider, self.model.clone());
-                self.start_explain(make, engine.network(), engine.registry(), node);
+                let live = live_copy(engine);
+                self.start_explain(make, engine.network(), engine.registry(), node, &live);
             }
             Some(Intent::Accept) => self.request_accept(dir),
             Some(Intent::Cue) => {
@@ -1086,6 +1137,7 @@ inputs.in = { node = 0, output = "out" }
             ]),
             &live.net,
             &live.registry,
+            Vec::new(),
         );
         wait(&mut panel);
         panel
@@ -1237,6 +1289,80 @@ inputs.in = { node = 0, output = "out" }
         assert_eq!(live.history.undo_label(), Some("user edit"));
     }
 
+    /// What the show holds over the stored values reaches a job that works
+    /// on a copy of the patch: Build's lists give it as `live`, Explain
+    /// names it, and the show a cue sees answers from the engine.
+    #[test]
+    fn a_job_gets_the_live_values_of_the_show() {
+        use std::sync::Mutex;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "stage-deck.lasair");
+        let id = |e: &Session, name: &str| e.network().node_by_name(name).unwrap().id;
+        let (deck, backs) = (id(&e, "deck"), id(&e, "backs"));
+        e.run_frame(None, &[], 0.0);
+        assert_eq!(live_copy(&e), Vec::new());
+        // A mapped fader and a launch, as the show applies them.
+        e.set_live(deck, "master", Some(&json!(0.2)));
+        e.set_live(backs, "target", Some(&json!(2)));
+        e.run_frame(None, &[], 0.0);
+        let mut live = live_copy(&e);
+        live.sort_by_key(|(node, ..)| *node);
+        let mut held = vec![
+            (deck, "master".to_owned(), json!(0.2)),
+            (backs, "target".to_owned(), json!(2)),
+        ];
+        held.sort_by_key(|(node, ..)| *node);
+        assert_eq!(live, held);
+        assert_eq!(LiveShow(&mut e).live(deck, "master"), Some(json!(0.2)));
+        assert_eq!(LiveShow(&mut e).live(deck, "crossfader"), None);
+
+        let msgs = explain_messages(e.network(), e.registry(), None, &live);
+        let ask = msgs[1]["content"].as_str().unwrap();
+        assert!(ask.contains("- deck.master = 0.2"), "{ask}");
+        assert!(ask.contains("- backs.target = 2"), "{ask}");
+        let plain = explain_messages(e.network(), e.registry(), None, &Vec::new());
+        assert!(!plain[1]["content"].as_str().unwrap().contains("holds"));
+
+        // A model that asks for the Stage and keeps what it is told.
+        struct Asks(Arc<Mutex<String>>, bool);
+        impl Llm for Asks {
+            fn chat(&mut self, messages: &[Value], _: &[Value]) -> Result<Value, String> {
+                if std::mem::replace(&mut self.1, true) {
+                    let told = messages.last().and_then(|m| m["content"].as_str());
+                    *self.0.lock().unwrap() = told.unwrap_or_default().to_owned();
+                    return Ok(json!({"content": "done", "tool_calls": []}));
+                }
+                Ok(call("stage_list", json!({})))
+            }
+            fn name(&self) -> String {
+                "asks".into()
+            }
+        }
+        let told = Arc::new(Mutex::new(String::new()));
+        let kept = told.clone();
+        let mut panel = AssistantPanel {
+            prompt: "what plays?".into(),
+            ..Default::default()
+        };
+        panel.start_build(
+            Box::new(move || Ok(Box::new(Asks(kept, false)) as Box<dyn Llm + Send>)),
+            e.network(),
+            e.registry(),
+            live,
+        );
+        wait(&mut panel);
+        let told: Value = serde_json::from_str(&told.lock().unwrap()).expect("JSON");
+        let deck = &told["decks"][0];
+        assert_eq!(deck["mixer"], "deck");
+        assert_eq!(deck["live"], json!({"master": 0.2}));
+        assert_eq!(deck["master"], 1.0, "the stored value stays beside it");
+        // No cook reports to a copy: the launch is read from the live target.
+        assert_eq!(deck["layers"][0]["layer"], "backs");
+        assert_eq!(deck["layers"][0]["playing"], 2);
+    }
+
     #[test]
     fn a_model_that_cannot_be_reached_is_reported() {
         let live = fake();
@@ -1248,6 +1374,7 @@ inputs.in = { node = 0, output = "out" }
             Box::new(|| Err("Ollama is not running".into())),
             &live.net,
             &live.registry,
+            Vec::new(),
         );
         wait(&mut panel);
         let (msg, error) = panel.status.clone().unwrap();
@@ -1258,7 +1385,7 @@ inputs.in = { node = 0, output = "out" }
     #[test]
     fn explain_is_grounded_in_the_operator_docs_and_runs_off_thread() {
         let live = fake();
-        let msgs = explain_messages(&live.net, &live.registry, Some(NodeId(1)));
+        let msgs = explain_messages(&live.net, &live.registry, Some(NodeId(1)), &Vec::new());
         let system = msgs[0]["content"].as_str().unwrap();
         assert!(system.contains("img.noise — "), "the catalogue");
         assert!(system.contains("\"contrast\""), "level's schema");
@@ -1271,6 +1398,7 @@ inputs.in = { node = 0, output = "out" }
             &live.net,
             &live.registry,
             None,
+            &Vec::new(),
         );
         wait(&mut panel);
         assert_eq!(panel.explanation.as_deref(), Some("Noise, levelled."));

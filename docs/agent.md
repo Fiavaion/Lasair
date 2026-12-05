@@ -101,11 +101,28 @@ is started without `stage` (`--scopes edit,files`). None of these tools takes a 
 expression off a parameter: a fader, a Target or a widget that follows a channel or an
 expression is refused.
 
-**What the lists read.** `stage_list` and `panel_list` give the faders and the widgets' values
-as the project stores them. In `lasair serve` that is what plays. In the app a value moved by
-hand in a Panel, by a mapped controller or by the timeline is a live value over the stored one,
-which these lists do not show; `playing` in `stage_list` is the exception and is read from the
-layer's cook where there is one.
+**What the lists read.** `get_network`, `stage_list` and `panel_list` give parameters, faders
+and widgets' values as the project stores them. In the app a value moved by a mapped controller,
+by the timeline, by a launch on the Stage or by hand in a Panel is a live value over the stored
+one, and it is what the show uses. Where there is one, the lists give it beside the stored
+value, by name, as `live`:
+
+```json
+{"mixer": "deck", "crossfader": 0.5, "master": 1.0, "live": {"master": 0.2}, "layers": [...]}
+```
+
+A layer and a group have `live.level`, a widget `live.value`, a node in `get_network` its
+parameters. `playing` in `stage_list` is what plays: read from the layer's cook where there is
+one, else from the live Target, else the stored one.
+
+- **In the app's Assistant** a Build works on a copy of the patch, so its lists have the live
+  values as they were when the request was sent. **Explain** is told them under the network's
+  text.
+- **In `lasair serve`** nothing sets a live value: no list has `live`, and the stored value
+  plays.
+- **Setting is still the stored value.** `set_param`, the Stage tools, `panel_set` and a cue
+  change what the project stores. A live value over it is what the show uses for as long as
+  it is held, so `live` on a parameter tells a model that setting it may not show.
 
 ## Cues (FR-G5)
 

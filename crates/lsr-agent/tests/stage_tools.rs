@@ -502,3 +502,108 @@ fn show_lock_holds_for_the_stage_and_the_panel() {
         assert!(e.contains("`stage` scope"), "{tool}: {e}");
     }
 }
+
+/// Where the show holds a value over a stored one (a controller, the
+/// timeline, a launch, a hand in a Panel), the lists give it as `live`
+/// beside the stored value, which stays what it is.
+#[test]
+fn the_lists_give_live_values_beside_the_stored_ones() {
+    let mut ws = NetworkWorkspace::new(registry());
+    show(&mut ws);
+    let mut agent = agent(ShowLock::default());
+    let steps = ws.history.len();
+    // Nothing held: no list says `live`.
+    for tool in ["get_network", "stage_list", "panel_list"] {
+        let text = ok(agent.call(&mut ws, tool, &json!({}))).to_string();
+        assert!(!text.contains("\"live\""), "{tool}: {text}");
+    }
+    let id = |name: &str| ws.network().node_by_name(name).expect(name).id;
+    let (deck, group, a, b) = (id("deck"), id("group"), id("a"), id("b"));
+    ws.live = vec![
+        (deck, "crossfader".into(), json!(0.25)),
+        // Layer `b` is the deck's input 1, layer `c` the group's input 3.
+        (deck, "opacity1".into(), json!(0.5)),
+        (group, "opacity3".into(), json!(0.1)),
+        (group, "master".into(), json!(0.75)),
+        // A launch on `a`, a stop on `b` (stored: nothing, and clip 0).
+        (a, "target".into(), json!(1)),
+        (b, "target".into(), json!(-1)),
+        (id("slider1"), "value".into(), json!(7.5)),
+        (id("xy1"), "value".into(), json!([0.2, 0.8])),
+    ];
+
+    let list = ok(agent.call(&mut ws, "stage_list", &json!({})));
+    let find = |mixer: &str| {
+        list["decks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["mixer"] == mixer)
+            .unwrap_or_else(|| panic!("{mixer}"))
+            .clone()
+    };
+    let d = find("deck");
+    assert_eq!(d["live"], json!({"crossfader": 0.25}));
+    assert_eq!((&d["crossfader"], &d["master"]), (&json!(0.5), &json!(1.0)));
+    assert_eq!(
+        d["groups"],
+        json!([{"mixer": "group", "level": 1.0, "live": {"level": 0.75}}])
+    );
+    let layers = d["layers"].as_array().unwrap();
+    // No cook reports what plays here: the live target does.
+    assert_eq!(layers[0]["playing"], 1);
+    assert_eq!(layers[1]["playing"], Value::Null);
+    assert_eq!(layers[0].get("live"), None);
+    assert_eq!(layers[1]["live"], json!({"level": 0.5}));
+    assert_eq!(layers[1]["level"], 1.0);
+    assert_eq!(layers[2]["live"], json!({"level": 0.1}));
+    // The group is a deck of its own too: its level is that deck's master.
+    assert_eq!(find("group")["live"], json!({"master": 0.75}));
+
+    let panels = ok(agent.call(&mut ws, "panel_list", &json!({})));
+    let items = panels["panels"][0]["items"].as_array().unwrap();
+    let slider = items.iter().find(|i| i["widget"] == "slider1").unwrap();
+    assert_eq!(slider["live"], json!({"value": 7.5}));
+    assert_eq!(slider["value"], param(&ws, "slider1", "value"));
+    let button = items.iter().find(|i| i["widget"] == "button1").unwrap();
+    assert_eq!(button.get("live"), None);
+    let inner = items.iter().find(|i| i["panel"] == "inner").unwrap();
+    let xy = &inner["items"][0];
+    assert_eq!(
+        (&xy["widget"], &xy["live"]),
+        (&json!("xy1"), &json!({"value": [0.2, 0.8]}))
+    );
+
+    let net = ok(agent.call(&mut ws, "get_network", &json!({})));
+    let node = |name: &str| {
+        net["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .clone()
+    };
+    assert_eq!(
+        node("deck")["live"],
+        json!({"crossfader": 0.25, "opacity1": 0.5})
+    );
+    assert_eq!(node("a")["live"], json!({"target": 1}));
+    assert_eq!(node("red").get("live"), None);
+    // A node staged since has no live value, and the others keep theirs.
+    ok(agent.call(
+        &mut ws,
+        "create_node",
+        &json!({"type": "img.blur", "name": "soft"}),
+    ));
+    let net = ok(agent.call(&mut ws, "get_network", &json!({})));
+    let nodes = net["nodes"].as_array().unwrap();
+    let of = |name: &str| nodes.iter().find(|n| n["name"] == name).unwrap();
+    assert_eq!(of("soft").get("live"), None);
+    assert_eq!(of("a")["live"], json!({"target": 1}));
+    ok(agent.call(&mut ws, "discard_changes", &json!({})));
+
+    // Reading changed nothing.
+    assert_eq!(ws.history.len(), steps);
+    assert_eq!(param(&ws, "deck", "crossfader"), json!(0.5));
+}

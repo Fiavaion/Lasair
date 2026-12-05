@@ -187,8 +187,11 @@ pub fn live_copy(e: &Session) -> LiveCopy {
 
 pub trait Live {
     fn network(&self) -> &Network;
+    fn registry(&self) -> &Registry;
     /// Applies `edits` as one undo step.
     fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String>;
+    /// Takes `node.param` from a controller holding it ([`Session::take`]).
+    fn take(&mut self, node: NodeId, param: &str);
 }
 
 impl Live for Session {
@@ -196,8 +199,16 @@ impl Live for Session {
         Session::network(self)
     }
 
+    fn registry(&self) -> &Registry {
+        Session::registry(self)
+    }
+
     fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {
         Session::edit(self, label, edits).map_err(|e| e.to_string())
+    }
+
+    fn take(&mut self, node: NodeId, param: &str) {
+        Session::take(self, node, param);
     }
 }
 
@@ -221,7 +232,18 @@ pub fn accept(review: &Review, lock: &ShowLock, live: &mut dyn Live) -> Result<(
         return Ok(());
     }
     let label: String = review.request.chars().take(40).collect();
-    live.edit(&format!("Assistant: {label}"), review.edits.clone())
+    live.edit(&format!("Assistant: {label}"), review.edits.clone())?;
+    // What the change sets wins over a controller (PRD A109).
+    let taken = lsr_agent::tools::changed_params(
+        live.registry(),
+        &review.base,
+        live.network(),
+        &review.edits,
+    );
+    for (node, param) in taken {
+        live.take(node, &param);
+    }
+    Ok(())
 }
 
 /// A model that reports each turn, tool call and refusal, and stops when
@@ -1057,17 +1079,25 @@ mod tests {
         net: Network,
         registry: Registry,
         history: History,
+        /// What an Accept took from controllers.
+        taken: Vec<(NodeId, String)>,
     }
 
     impl Live for Fake {
         fn network(&self) -> &Network {
             &self.net
         }
+        fn registry(&self) -> &Registry {
+            &self.registry
+        }
         fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {
             self.history
                 .commit(&mut self.net, &self.registry, label, edits)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
+        }
+        fn take(&mut self, node: NodeId, param: &str) {
+            self.taken.push((node, param.to_owned()));
         }
     }
 
@@ -1102,6 +1132,7 @@ inputs.in = { node = 0, output = "out" }
             net,
             registry: registry(),
             history: History::default(),
+            taken: Vec::new(),
         }
     }
 
@@ -1144,7 +1175,7 @@ inputs.in = { node = 0, output = "out" }
                 ),
                 call(
                     "set_param",
-                    json!({"node": "noise1", "param": "scale", "value": 4.0}),
+                    json!({"node": "noise1", "param": "scale", "value": 6.0}),
                 ),
                 call("create_node", json!({"type": "img.nope"})),
             ]),
@@ -1190,6 +1221,21 @@ inputs.in = { node = 0, output = "out" }
             live.history.undo_label(),
             Some("Assistant: blur it"),
             "one labelled step"
+        );
+        // The parameter it changed is taken from a controller (PRD A109);
+        // the nodes it left alone are not touched.
+        assert!(
+            live.taken.contains(&(NodeId(0), "scale".to_owned())),
+            "{:?}",
+            live.taken
+        );
+        let blur = live.net.node_by_name("blur1").unwrap().id;
+        assert!(
+            live.taken
+                .iter()
+                .all(|(n, _)| *n == NodeId(0) || *n == blur),
+            "{:?}",
+            live.taken
         );
         live.history.undo(&mut live.net, &live.registry).unwrap();
         // Nodes, wires and parameters are the original's (the ID counter
@@ -1436,6 +1482,64 @@ inputs.in = { node = 0, output = "out" }
         assert_eq!(live(&e), None);
         assert_eq!(plays(&e), Some(0.6));
         assert_eq!(e.track(level, "brightness"), None);
+    }
+
+    /// PRD A109: a hand in the Parameters panel on a parameter a mapped
+    /// fader holds takes it, so the hand's value plays; the fader has it
+    /// again with its next move. Without the take the fader's value went on
+    /// playing over the edit.
+    #[test]
+    fn a_hand_in_the_parameters_panel_takes_a_mapped_parameter() {
+        use crate::mappings::tests::osc;
+        use lsr_format::mappings::{Mappings, Source, Target};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let level = e.alloc_id();
+        e.edit(
+            "add",
+            [Edit::AddNode {
+                node: lsr_core::graph::Node::new(level, "img.level", "level1"),
+            }],
+        )
+        .unwrap();
+        let mut maps = Mappings::default();
+        maps.add(
+            Source::Osc {
+                address: "/fader".into(),
+                arg: 0,
+            },
+            Target {
+                node: level,
+                param: "brightness".into(),
+                component: None,
+            },
+            [0.0, 1.0],
+        );
+        maps.mappings[0].pickup = false;
+        let mut c = crate::mappings::Control::new(false);
+        let live = |e: &Session| e.live_value(level, "brightness").cloned();
+        let plays = |e: &Session| e.param_number(level, "brightness", true);
+        let hand = |e: &mut Session, v: f64| {
+            let edit = Edit::SetParam {
+                node: level,
+                param: "brightness".into(),
+                value: Some(lsr_core::graph::Param::constant(json!(v))),
+            };
+            e.edit_here_coalesced("level1.brightness", "k", [edit])
+                .unwrap();
+            e.take_here(level, "brightness");
+            e.cook_frame_with(None, &[], 0.0).unwrap();
+        };
+
+        osc(&mut c, &mut e, &maps, "/fader", 0.5);
+        assert_eq!(live(&e), Some(json!(0.5)), "the fader holds it");
+        hand(&mut e, 0.25);
+        assert_eq!(live(&e), None, "taken from the fader");
+        assert_eq!(plays(&e), Some(0.25), "the hand's value plays");
+        assert!(e.control_written().is_empty(), "nothing for a save");
+        osc(&mut c, &mut e, &maps, "/fader", 0.8);
+        assert_eq!(live(&e), Some(json!(0.8)), "the fader has it again");
     }
 
     #[test]

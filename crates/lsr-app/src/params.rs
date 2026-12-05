@@ -261,6 +261,10 @@ pub fn ui(
                             .all(lsr_py::allow::allows);
                     let result = engine.edit_here_coalesced(&label, &key, [edit]);
                     open |= result.is_ok();
+                    if result.is_ok() {
+                        // A hand here wins over a controller (PRD A109).
+                        engine.take_here(node, &p.name);
+                    }
                     match (result, before) {
                         (Ok(()), Some(before)) => {
                             lsr_py::allow::allow(typed_since(

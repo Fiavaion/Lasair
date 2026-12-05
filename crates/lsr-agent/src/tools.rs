@@ -1116,6 +1116,9 @@ impl Agent {
                 .check_param(&node.name, pack, param, p.value.as_f64())
                 .map_err(|e| e.to_string())?;
             ws.apply(&format!("Agent: {note}"), vec![edit])?;
+            // An explicit move wins over a controller, as a cue's does
+            // (PRD A109).
+            ws.take(id, param);
             return Ok(Output::Json(json!({"applied": true})));
         }
         if !self.scopes.contains(&Scope::Edit) {
@@ -1425,13 +1428,61 @@ impl Agent {
             return Ok(ws.cook_errors());
         }
         let (packs, edits, _) = self.take_staged_with_packs();
+        let before = ws.network().clone();
+        let set = edits.clone();
         if packs.is_empty() {
             ws.apply(label, edits)?;
         } else {
             ws.apply_with_packs(label, packs, edits)?;
         }
+        for (node, param) in changed_params(ws.registry(), &before, ws.network(), &set) {
+            ws.take(node, &param);
+        }
         Ok(ws.cook_errors())
     }
+}
+
+/// The parameters `edits` set whose value differs between `before` and
+/// `after` (the network before and after they were applied), in order,
+/// each once: what an accepted change takes from a controller holding it
+/// (PRD A109). The value is the stored one or, with none stored, the
+/// default, and numbers compare as numbers, so a parameter set again to
+/// the value it had (`1` for a default of `1.0` included) or set and set
+/// back is not taken: a whole network stated again leaves the controllers
+/// be.
+pub fn changed_params(
+    reg: &Registry,
+    before: &Network,
+    after: &Network,
+    edits: &[Edit],
+) -> Vec<(NodeId, String)> {
+    let same = |node: NodeId, param: &str| {
+        let how = |net: &Network| {
+            net.node(node)
+                .and_then(|n| n.params.get(param))
+                .map(|p| (p.expr.clone(), p.bind.clone()))
+                .unwrap_or_default()
+        };
+        let (x, y) = (
+            before.param_value(reg, node, param),
+            after.param_value(reg, node, param),
+        );
+        let values = match (x.and_then(Value::as_f64), y.and_then(Value::as_f64)) {
+            (Some(x), Some(y)) => x == y,
+            _ => x == y,
+        };
+        values && how(before) == how(after)
+    };
+    let mut out: Vec<(NodeId, String)> = Vec::new();
+    for e in edits {
+        let Edit::SetParam { node, param, .. } = e else {
+            continue;
+        };
+        if !out.iter().any(|(n, p)| n == node && p == param) && !same(*node, param) {
+            out.push((*node, param.clone()));
+        }
+    }
+    out
 }
 
 impl Agent {

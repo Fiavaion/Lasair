@@ -54,7 +54,9 @@ pub trait Workspace {
     /// stored value plays; the controller has it again with its next
     /// move. A parameter the timeline has a value on stays the
     /// timeline's, and that value plays ([`Self::track`]). Does nothing in a workspace whose show has no such
-    /// values. A cue calls it after setting the stored value (PRD A107).
+    /// values. A cue calls it after setting the stored value (PRD A107);
+    /// so do `set_param` under Show Lock and an accepted change, for each
+    /// parameter whose stored value it changed (PRD A109).
     fn take(&mut self, _node: NodeId, _param: &str) {}
     /// The node's status line, if it has one.
     fn status(&self, _node: NodeId) -> Option<String> {

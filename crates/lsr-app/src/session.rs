@@ -1155,6 +1155,16 @@ impl Session {
         }
     }
 
+    /// [`Self::take`] for an edit made on the canvas (a hand in the
+    /// Parameters panel, PRD A109): at the project's own level only.
+    /// Inside a Pack an edit changes the Pack's definition, which every
+    /// instance plays, so no one parameter of the show is taken.
+    pub fn take_here(&mut self, node: NodeId, param: &str) {
+        if self.scope.is_empty() {
+            self.take(node, param);
+        }
+    }
+
     /// The value the timeline had on `param` of `node` at the last frame,
     /// if it had one: a cue does not take the parameter from it.
     pub fn track(&self, node: NodeId, param: &str) -> Option<&serde_json::Value> {

@@ -52,7 +52,8 @@ cues**, type for example `darker, slower on the next drop`, and press **Cue**.
 - Parameters driven by an expression or a binding are left alone.
 - A cue starts **from what plays**. If a controller, the timeline, a launch or a hand in a Panel
   holds a parameter (a live value), `a bit darker` is a bit darker than that.
-- A cue **takes the parameter**. Its value shows at once, also where a controller, a launch or a
+- A cue **takes the parameter** (so does an accepted change of the assistant, for each
+  parameter it changes, and your own change in the Parameters panel). Its value shows at once, also where a controller, a launch or a
   hand in a Panel held the parameter, and saving keeps it. A mapped fader then sits somewhere
   else than the picture: it has the parameter again as soon as you move it (with pick-up, once
   it reaches the cue's value). The panel says under the cue when this will happen

@@ -121,10 +121,14 @@ one, else from the live Target, else the stored one.
 - **In `lasair serve`** nothing sets a live value: no list has `live`, and the stored value
   plays.
 - **Setting is still the stored value.** `set_param`, the Stage tools and `panel_set` change
-  what the project stores. A live value over it is what the show uses for as long as it is
-  held, so `live` on a parameter tells a model that setting it may not show. A cue is the
-  exception: it reads what plays, sets the stored value and takes the parameter from its
-  holder, unless that is the timeline (see Cues).
+  what the project stores. The Stage tools and `panel_set` leave a live value over it, which
+  the show uses for as long as it is held, so `live` on a parameter tells a model that setting
+  it may not show.
+- **`set_param` takes the parameter (PRD A109)**, as a cue does (see Cues): under Show Lock
+  when the move is applied, otherwise when the change is accepted. An accepted change takes
+  each parameter whose stored value it changes, not one it sets again to the value it had, so
+  a network stated again leaves the controllers be. The timeline keeps what it plays. A hand
+  in the app's Parameters panel takes the parameter too.
 
 ## Cues (FR-G5)
 

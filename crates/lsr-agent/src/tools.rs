@@ -465,7 +465,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "cue",
-            description: "An in-show cue: words such as `darker, slower on the next drop` or `set brightness to 0.4 now` become moves of whitelisted parameters (Show Lock `allow` entries), within their ranges, fired on the clock: `now` on the next beat, by default on the next bar, `next drop` on the next 16-beat boundary, `next phrase` on the next 32. A relative word starts from what plays (a live value where one is held). Returns the planned moves and queues them, with `notes` on what did nothing and on a move that will not show yet because the parameter is held; never edits the graph.",
+            description: "An in-show cue: words such as `darker, slower on the next drop` or `set brightness to 0.4 now` become moves of whitelisted parameters (Show Lock `allow` entries), within their ranges, fired on the clock: `now` on the next beat, by default on the next bar, `next drop` on the next 16-beat boundary, `next phrase` on the next 32. A relative word starts from what plays (a live value where one is held). A move sets the stored value and takes the parameter from a controller, a launch or a hand in a Panel that holds it, so it shows; the timeline keeps a parameter it plays. Returns the planned moves and queues them, with `notes` on what did nothing, on a parameter the cue takes and on a move that will not show yet because the timeline holds the parameter; never edits the graph.",
             schema: obj(
                 json!({
                     "text": {"type": "string", "description": "The cue, as the performer said it."},

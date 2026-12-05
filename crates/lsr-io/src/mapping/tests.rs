@@ -545,6 +545,75 @@ fn written_and_released_follow_the_mappings() {
     assert_eq!(rt.released().count(), 0, "released once");
 }
 
+/// A cue takes a mapped parameter (PRD A107): the mapping has nothing for
+/// a save to store and refreshes nothing, and its control has the
+/// parameter again with its next move (a pick-up one once it gets there).
+#[test]
+fn a_parameter_let_go_is_the_controls_again_with_its_next_move() {
+    let mut maps = Mappings::default();
+    maps.add(midi_cc(7), target("x", None), [0.0, 1.0]);
+    maps.add(midi_cc(1), target("scale", Some(0)), [0.0, 1.0]);
+    maps.mappings[0].pickup = true;
+    maps.mappings[1].pickup = false;
+    let mut rt = MappingRuntime::new();
+    let mut fake = Fake::new(&[
+        ("x", float(), json!(0.5)),
+        ("scale", ParamKind::Vec { n: 2 }, json!([1.0, 1.0])),
+    ]);
+    fake.driven.insert(("scale".into(), 1), 0.25);
+    fake.frame(&mut rt, &maps);
+    rt.hub().push_midi("f", cc(1, 7, 64));
+    rt.hub().push_midi("f", cc(1, 1, 127));
+    assert_eq!(fake.frame(&mut rt, &maps), 2, "both controls hold");
+    assert_eq!(rt.written().count(), 2);
+
+    // The cue: stored values of its own, and the live ones cleared.
+    rt.let_go(N, "x");
+    rt.let_go(N, "scale");
+    fake.params.get_mut("x").unwrap().1 = json!(0.9);
+    fake.params.get_mut("scale").unwrap().1 = json!([0.3, 0.3]);
+    assert_eq!(rt.written().count(), 0, "nothing for a save to store");
+    fake.driven.insert(("scale".into(), 1), 0.75);
+    assert_eq!(
+        fake.frame(&mut rt, &maps),
+        0,
+        "nothing refreshed: [1] is the cooked value's"
+    );
+    assert_eq!(fake.get("scale"), &json!([0.3, 0.3]));
+
+    // The fader moves a little where it was: the cue's value stays.
+    rt.hub().push_midi("f", cc(1, 7, 60));
+    assert_eq!(fake.frame(&mut rt, &maps), 0, "pick-up waits");
+    assert_eq!(rt.written().count(), 0);
+    rt.hub().push_midi("f", cc(1, 7, 120));
+    assert_eq!(
+        fake.frame(&mut rt, &maps),
+        1,
+        "passed 0.9: the fader's again"
+    );
+    // Without pick-up the next move has it at once.
+    rt.hub().push_midi("f", cc(1, 1, 0));
+    assert_eq!(fake.frame(&mut rt, &maps), 1);
+    assert_eq!(fake.get("scale"), &json!([0.0, 0.75]));
+    assert_eq!(rt.written().count(), 2, "and a save stores them again");
+
+    // Pick-up starts again: the fader engaged at 0.5 and went up to 0.94.
+    // A cue sets 0.78 below it; a nudge up has not passed 0.78.
+    fake.params.get_mut("x").unwrap().1 = json!(0.5);
+    rt.let_go(N, "x");
+    rt.hub().push_midi("f", cc(1, 7, 64));
+    assert_eq!(fake.frame(&mut rt, &maps), 1, "engaged at 0.5");
+    rt.hub().push_midi("f", cc(1, 7, 119));
+    assert_eq!(fake.frame(&mut rt, &maps), 1);
+    rt.let_go(N, "x");
+    fake.params.get_mut("x").unwrap().1 = json!(0.78);
+    rt.hub().push_midi("f", cc(1, 7, 121));
+    assert_eq!(fake.frame(&mut rt, &maps), 0, "a nudge away from 0.78");
+    assert_eq!(fake.get("x"), &json!(0.78));
+    rt.hub().push_midi("f", cc(1, 7, 90));
+    assert_eq!(fake.frame(&mut rt, &maps), 1, "came down past 0.78");
+}
+
 #[test]
 fn a_mapped_component_leaves_the_others_following_their_binding() {
     let mut maps = Mappings::default();

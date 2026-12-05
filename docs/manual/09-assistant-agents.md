@@ -51,10 +51,16 @@ cues**, type for example `darker, slower on the next drop`, and press **Cue**.
   beat. `next drop` means the next 16 beats and `next phrase` the next 32.
 - Parameters driven by an expression or a binding are left alone.
 - A cue starts **from what plays**. If a controller, the timeline, a launch or a hand in a Panel
-  holds a parameter (a live value), `a bit darker` is a bit darker than that. The cue still sets
-  the stored value, so its move shows only when the holder lets go: the panel says so under the
-  cue (`level1.brightness is held at 0.5 …`) and again when the move fires. Move the fader
-  yourself if the change has to show now.
+  holds a parameter (a live value), `a bit darker` is a bit darker than that.
+- A cue **takes the parameter**. Its value shows at once, also where a controller, a launch or a
+  hand in a Panel held the parameter, and saving keeps it. A mapped fader then sits somewhere
+  else than the picture: it has the parameter again as soon as you move it (with pick-up, once
+  it reaches the cue's value). The panel says under the cue when this will happen
+  (`level1.brightness is held at 0.5 … the cue takes it …`).
+- **The timeline keeps what it plays.** Where a track of the timeline plays the parameter, the
+  cue sets the stored value and the track goes on showing: the panel says so under the cue and
+  again when the move fires. The cue's value shows when the timeline stops, or when you remove
+  the track.
 - **Cancel queued** drops cues that have not fired.
 
 ## Show Lock

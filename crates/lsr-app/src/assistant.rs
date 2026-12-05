@@ -161,6 +161,12 @@ impl Workspace for LiveShow<'_> {
     fn live(&self, node: NodeId, param: &str) -> Option<Value> {
         self.0.live_value(node, param).cloned()
     }
+    fn track(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.0.track(node, param).cloned()
+    }
+    fn take(&mut self, node: NodeId, param: &str) {
+        self.0.take(node, param);
+    }
 }
 
 /// The live values of the show as of now, for a job that works on a copy
@@ -815,7 +821,7 @@ impl AssistantPanel {
             match apply_move(show, &lock, m) {
                 Ok(v) => {
                     let held = held_at(&*show, &m.node, &m.param).map_or_else(String::new, |l| {
-                        format!(" stored; {l} goes on playing while it is held")
+                        format!(" stored; the timeline goes on playing {l}")
                     });
                     self.note(
                         Line::Note,
@@ -1279,22 +1285,157 @@ inputs.in = { node = 0, output = "out" }
         assert!(!said(&panel).contains("held"), "{}", said(&panel));
 
         // A fader holds the brightness at 0.5: the cue starts from there,
-        // says so when planned and again when it fires.
+        // says when planned that it takes the parameter, and does.
         let level = ws.network.node_by_name("level1").unwrap().id;
         ws.live.push((level, "brightness".into(), json!(0.5)));
         panel.cue_waiting = Some("a bit darker".into());
         panel.cue_frame(&mut ws, 8.5);
         assert!(
-            panel.cue_notes.iter().any(|n| n.contains("held at 0.5")),
+            panel
+                .cue_notes
+                .iter()
+                .any(|n| n.contains("held at 0.5") && n.contains("the cue takes it")),
             "{:?}",
             panel.cue_notes
         );
         panel.cue_frame(&mut ws, 12.0);
+        assert_eq!(said(&panel), "Cue: level1.brightness = 0.420");
+        assert_eq!(ws.live(level, "brightness"), None, "taken from the fader");
+
+        // The timeline holds it at 0.5: the cue leaves it there, and says
+        // so when planned and again when it fires.
+        ws.live.push((level, "brightness".into(), json!(0.5)));
+        ws.tracks.push((level, "brightness".into(), json!(0.5)));
+        panel.cue_waiting = Some("a bit darker".into());
+        panel.cue_frame(&mut ws, 12.5);
+        assert!(
+            panel
+                .cue_notes
+                .iter()
+                .any(|n| n.contains("held at 0.5 by the timeline")),
+            "{:?}",
+            panel.cue_notes
+        );
+        panel.cue_frame(&mut ws, 16.0);
         assert_eq!(
             said(&panel),
-            "Cue: level1.brightness = 0.420 stored; 0.5 goes on playing while it is held"
+            "Cue: level1.brightness = 0.420 stored; the timeline goes on playing 0.5"
         );
+        assert_eq!(ws.live(level, "brightness"), Some(json!(0.5)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way in the app (PRD A107): a cue on a parameter a mapped
+    /// fader holds sets the stored value and takes the parameter in the
+    /// show, so the cue's value plays and a save has nothing of the
+    /// mapping's to store; the fader has it again with its next move. A
+    /// parameter the timeline plays stays the timeline's, whatever a
+    /// controller set over it, and the cue's value shows when it stops.
+    #[test]
+    fn a_cue_takes_a_mapped_parameter_in_the_show_and_leaves_a_track() {
+        use crate::mappings::tests::osc;
+        use crate::show::TransportCommand;
+        use lsr_agent::cues::Move;
+        use lsr_agent::lock::Allow;
+        use lsr_format::mappings::{Mappings, Source, Target};
+        use lsr_format::timeline::{Key, TimelineDoc, Track};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let level = e.alloc_id();
+        e.edit(
+            "add",
+            [Edit::AddNode {
+                node: lsr_core::graph::Node::new(level, "img.level", "level1"),
+            }],
+        )
+        .unwrap();
+        let mut maps = Mappings::default();
+        maps.add(
+            Source::Osc {
+                address: "/fader".into(),
+                arg: 0,
+            },
+            Target {
+                node: level,
+                param: "brightness".into(),
+                component: None,
+            },
+            [0.0, 1.0],
+        );
+        maps.mappings[0].pickup = false;
+        let mut c = crate::mappings::Control::new(false);
+        let lock = ShowLock {
+            engaged: true,
+            stage: false,
+            allow: vec![Allow {
+                node: Some("level1".into()),
+                param: Some("brightness".into()),
+                pack: None,
+                min: Some(0.0),
+                max: Some(1.0),
+            }],
+        };
+        let cue = |e: &mut Session, target: f64| {
+            let m = Move {
+                node: "level1".into(),
+                param: "brightness".into(),
+                target,
+                fire_at_beat: 0.0,
+            };
+            apply_move(&mut LiveShow(e), &lock, &m).unwrap();
+        };
+        let live = |e: &Session| e.live_value(level, "brightness").cloned();
+        let plays = |e: &Session| e.param_number(level, "brightness", true);
+
+        osc(&mut c, &mut e, &maps, "/fader", 0.5);
+        assert_eq!(live(&e), Some(json!(0.5)), "the fader holds it");
+        assert_eq!(e.control_written().len(), 1);
+        cue(&mut e, 0.42);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), None, "taken from the fader");
+        assert_eq!(plays(&e), Some(0.42), "the cue's value plays");
+        assert!(e.control_written().is_empty(), "nothing for a save");
+        assert!(crate::mappings::stored_values(&e).is_empty());
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(plays(&e), Some(0.42), "and stays");
+        // The fader moves: it has the parameter again.
+        osc(&mut c, &mut e, &maps, "/fader", 0.8);
+        assert_eq!(live(&e), Some(json!(0.8)));
+        assert_eq!(e.control_written().len(), 1);
+
+        // A track plays 0.3 on it; the fader then sets 0.9 over the track.
+        let mut doc = TimelineDoc::default();
+        doc.tracks.push(Track {
+            node: level,
+            param: "brightness".into(),
+            component: None,
+            keys: vec![Key::new(0.0, 0.3)],
+        });
+        e.set_timeline(doc, true);
+        e.transport(TransportCommand::Toggle);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), Some(json!(0.3)), "the timeline has it");
+        assert_eq!(e.track(level, "brightness"), Some(&json!(0.3)));
+        assert_eq!(e.track(level, "contrast"), None);
+        osc(&mut c, &mut e, &maps, "/fader", 0.9);
+        assert_eq!(live(&e), Some(json!(0.9)));
+        cue(&mut e, 0.6);
+        assert_eq!(
+            held_at(&LiveShow(&mut e), "level1", "brightness"),
+            Some(json!(0.3)),
+            "what the note says goes on playing: the track's, not the fader's"
+        );
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), Some(json!(0.3)), "the timeline's again");
+        assert_eq!(e.param_number(level, "brightness", false), Some(0.6));
+        assert!(e.control_written().is_empty(), "the fader's 0.9 is gone");
+        // The timeline stops: the cue's value plays.
+        e.transport(TransportCommand::Stop);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), None);
+        assert_eq!(plays(&e), Some(0.6));
+        assert_eq!(e.track(level, "brightness"), None);
     }
 
     #[test]

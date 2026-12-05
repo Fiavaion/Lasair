@@ -1182,6 +1182,28 @@ impl MappingRuntime {
         self.route_refreshed.clear();
     }
 
+    /// A cue took `param` of `node` (PRD A107): its stored value is the
+    /// cue's and its live value is gone. The mappings and routes on it
+    /// forget what they set, so nothing refreshes it and a save stores
+    /// nothing for it ([`Self::written`]), until a control moves again: the
+    /// next message writes as before, a pick-up mapping once its control
+    /// reaches the new value. Pick-up starts again from nothing: where the
+    /// control was when it last engaged says nothing about having passed
+    /// the cue's value.
+    pub fn let_go(&mut self, node: NodeId, param: &str) {
+        for (m, st) in self.synced.iter().zip(&mut self.state) {
+            if m.target.node == node && m.target.param == param {
+                *st = MapState {
+                    on: st.on,
+                    ..MapState::default()
+                };
+            }
+        }
+        self.held.retain(|(n, p, _)| !(*n == node && p == param));
+        self.route_held
+            .retain(|h| !(h.node == node && h.param == param));
+    }
+
     fn param(&self, from: Origin) -> &str {
         match from {
             Origin::Mapping(i) => &self.synced[i].target.param,

@@ -67,6 +67,14 @@ pub enum Command {
     /// A widget of a Panel was moved (`panel_run.rs`).
     Panel(PanelCommand),
     Control(ControlCommand),
+    /// A cue set the stored value of this parameter and takes it from
+    /// what holds a live value on it (a mapped controller, a Stage launch,
+    /// a hand in a Panel), so the stored value plays (PRD A107). A
+    /// parameter the timeline has a value on stays the timeline's.
+    Take {
+        node: NodeId,
+        param: String,
+    },
     /// How the viewer shows the viewed node's image: its mode and its
     /// exposure in stops.
     Viewer(Mode, f32),
@@ -164,6 +172,9 @@ pub struct TimelineReport {
     pub current: Option<usize>,
     /// The Stage is being recorded.
     pub recording: Option<Recording>,
+    /// The parameters the player has a value on, and the value
+    /// (`Player::holds`): a cue does not take these ([`Command::Take`]).
+    pub holds: Vec<(NodeId, String, serde_json::Value)>,
 }
 
 impl Default for TimelineReport {
@@ -174,15 +185,31 @@ impl Default for TimelineReport {
             cues: Vec::new(),
             current: None,
             recording: None,
+            holds: Vec::new(),
         }
     }
 }
 
 impl TimelineReport {
-    /// Refilled in place: allocates only when the problems or a cue's
-    /// error change.
+    /// Refilled in place: allocates only when the problems, a cue's error
+    /// or the parameters held change.
     fn fill(&mut self, player: &Player) {
         self.transport.clone_from(&player.transport);
+        let mut n = 0;
+        for (node, param, value) in player.holds() {
+            match self.holds.get_mut(n) {
+                Some(h) => {
+                    h.0 = node;
+                    if h.1 != param {
+                        param.clone_into(&mut h.1);
+                    }
+                    lsr_core::graph::assign_value(&mut h.2, value);
+                }
+                None => self.holds.push((node, param.to_owned(), value.clone())),
+            }
+            n += 1;
+        }
+        self.holds.truncate(n);
         let tl = player.timeline();
         self.current = tl.current();
         if self.problems != tl.problems() {
@@ -503,6 +530,7 @@ impl Show {
             Command::Stage(command) => self.stage.send(command),
             Command::Panel(command) => self.panel.run(&mut self.engine, command),
             Command::Control(command) => self.control.run(&mut self.engine, command),
+            Command::Take { node, param } => self.take(node, &param),
             Command::Viewer(mode, ev) => self.pictures.set_viewer(mode, ev),
             Command::Record(command) => self.record.run(command),
             Command::View { viewed, outputs } => {
@@ -513,6 +541,27 @@ impl Show {
             Command::Outputs(hub) => self.presenter.set_hub(hub),
             Command::FrameLog(log) => self.log = log,
         }
+    }
+
+    /// See [`Command::Take`]. The writers of live values are told, so
+    /// none refreshes what it set or reports it for a save to store; the
+    /// next move of a control writes again. Where the timeline has a value
+    /// on the parameter that value is the live one from here (also where a
+    /// controller had set another over it): the cue's shows once the
+    /// timeline lets go.
+    fn take(&mut self, node: NodeId, param: &str) {
+        self.control.let_go(node, param);
+        if param == lsr_ops_cmp::widgets::VALUE {
+            self.panel
+                .run(&mut self.engine, PanelCommand::LetGo { widget: node });
+        }
+        let track = self.player.as_ref().and_then(|p| p.applied(node, param));
+        // A launch is let go by the Stage's own frame; over a track the
+        // editor's Stage does it when it sees the edit (A80).
+        if track.is_none() && param == "target" {
+            self.stage.send(StageCommand::LetGo { layer: node });
+        }
+        self.engine.set_live(node, param, track);
     }
 
     /// Ends the take under way, if any, and hands it to the editor. The

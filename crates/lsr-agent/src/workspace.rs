@@ -42,6 +42,20 @@ pub trait Workspace {
     fn live(&self, _node: NodeId, _param: &str) -> Option<Value> {
         None
     }
+    /// The value the timeline has on `node.param` now (a track, a live
+    /// cue action), if it has one: the one holder a cue does not take a
+    /// parameter from ([`Self::take`]). It may differ from [`Self::live`]
+    /// where a controller has set a value over the timeline's.
+    fn track(&self, _node: NodeId, _param: &str) -> Option<Value> {
+        None
+    }
+    /// Takes `node.param` from what holds a value over its stored one (a
+    /// mapped controller, a Stage launch, a hand in a Panel), so the
+    /// stored value plays; the controller has it again with its next
+    /// move. A parameter the timeline has a value on stays the
+    /// timeline's, and that value plays ([`Self::track`]). Does nothing in a workspace whose show has no such
+    /// values. A cue calls it after setting the stored value (PRD A107).
+    fn take(&mut self, _node: NodeId, _param: &str) {}
     /// The node's status line, if it has one.
     fn status(&self, _node: NodeId) -> Option<String> {
         None
@@ -88,6 +102,8 @@ pub struct NetworkWorkspace {
     /// The live values of the show the network was copied from, as of
     /// the copy.
     pub live: LiveCopy,
+    /// The values the timeline has on parameters ([`Workspace::track`]).
+    pub tracks: LiveCopy,
 }
 
 impl NetworkWorkspace {
@@ -98,6 +114,7 @@ impl NetworkWorkspace {
             packs: PackSet::default(),
             history: Vec::new(),
             live: Vec::new(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -119,6 +136,20 @@ impl Workspace for NetworkWorkspace {
             .iter()
             .find(|(n, p, _)| *n == node && p == param)
             .map(|(_, _, v)| v.clone())
+    }
+
+    fn track(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.tracks
+            .iter()
+            .find(|(n, p, _)| *n == node && p == param)
+            .map(|(_, _, v)| v.clone())
+    }
+
+    fn take(&mut self, node: NodeId, param: &str) {
+        self.live.retain(|(n, p, _)| !(*n == node && p == param));
+        if let Some(v) = self.track(node, param) {
+            self.live.push((node, param.to_owned(), v));
+        }
     }
 
     fn apply(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {

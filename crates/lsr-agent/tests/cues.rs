@@ -386,17 +386,26 @@ fn the_cue_tool_needs_the_stage_scope_and_a_clock() {
     ));
 }
 
-/// A cue plans from what plays. With a live value held over the stored one
-/// (a controller on a fader) a relative move starts from the live value,
-/// the plan says the parameter is held, and firing sets the stored value.
+/// A cue plans from what plays, and takes the parameter (PRD A107). With a
+/// controller holding a fader a relative move starts from the live value,
+/// the plan says the cue takes the parameter, and firing leaves the cue's
+/// value playing. The timeline is the one holder a cue leaves alone: the
+/// plan and the model are told the parameter is held, and firing sets only
+/// the stored value.
 #[test]
-fn a_cue_plans_from_what_plays_and_says_when_it_is_held() {
+fn a_cue_plans_from_what_plays_and_takes_the_parameter() {
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
     let mut ws = show();
     let level = ws.network().node_by_name("level1").unwrap().id;
+    let stored = |ws: &NetworkWorkspace| {
+        ws.network().node(level).unwrap().params["brightness"]
+            .value
+            .as_f64()
+            .unwrap()
+    };
     // Nothing held: from the stored 1.0, a tenth of the range 0.2..1.0.
     let free = CueContext::capture(&ws, &lock(true));
-    assert!(free.controls.iter().all(|c| !c.held));
+    assert!(free.controls.iter().all(|c| !c.held && !c.taken));
     let plan = free.plan("a bit darker", 0.0, None);
     assert!(near(plan.moves[0].target, 0.92), "{plan:?}");
     assert!(plan.notes.is_empty(), "{:?}", plan.notes);
@@ -404,11 +413,11 @@ fn a_cue_plans_from_what_plays_and_says_when_it_is_held() {
     // A fader holds the brightness at 0.5.
     ws.live.push((level, "brightness".into(), json!(0.5)));
     let ctx = CueContext::capture(&ws, &lock(true));
-    let held: Vec<_> = ctx.controls.iter().filter(|c| c.held).collect();
-    assert_eq!(held.len(), 1, "{:?}", ctx.controls);
+    let taken: Vec<_> = ctx.controls.iter().filter(|c| c.taken).collect();
+    assert_eq!(taken.len(), 1, "{:?}", ctx.controls);
     assert_eq!(
-        (held[0].param.as_str(), held[0].current),
-        ("brightness", 0.5)
+        (taken[0].param.as_str(), taken[0].current, taken[0].held),
+        ("brightness", 0.5, false)
     );
     let plan = ctx.plan("a bit darker, slower", 0.0, None);
     let get = |p: &str| plan.moves.iter().find(|m| m.param == p).unwrap().target;
@@ -417,28 +426,23 @@ fn a_cue_plans_from_what_plays_and_says_when_it_is_held() {
     assert_eq!(plan.notes.len(), 1, "only the held one: {:?}", plan.notes);
     let note = &plan.notes[0];
     assert!(
-        note.contains("level1.brightness is held at 0.5") && note.contains("to 0.42"),
+        note.contains("level1.brightness is held at 0.5")
+            && note.contains("the cue takes it and sets 0.42"),
         "{note}"
     );
-
-    // A model that plans the cue is told, and its move gets the note too.
+    // A model that plans the cue gets what plays; nothing is in its way.
     let mut model = Told(String::new());
     let plan = ctx.plan_with("like dusk", 0.0, None, &mut model);
+    assert!(model.0.contains(r#""current":0.5,"#), "{}", model.0);
+    assert!(!model.0.contains(r#""held":true"#), "{}", model.0);
+    assert!(!model.0.contains("taken"), "{}", model.0);
     assert!(
-        model.0.contains(r#""current":0.5,"held":true"#),
-        "{}",
-        model.0
-    );
-    assert_eq!(model.0.matches(r#""held""#).count(), 1, "{}", model.0);
-    assert!(near(plan.moves[0].target, 0.3));
-    assert!(
-        plan.notes.iter().any(|n| n.contains("held at 0.5")),
+        plan.notes.iter().any(|n| n.contains("the cue takes it")),
         "{:?}",
         plan.notes
     );
-
-    // The tool answers with the note; the move sets the stored value, and
-    // the live one goes on playing.
+    // The tool answers with the note; the move sets the stored value and
+    // takes the parameter, so it plays.
     let mut agent = Agent::new(Scope::defaults(), lock(true));
     let out = ok(agent.call(
         &mut ws,
@@ -446,17 +450,57 @@ fn a_cue_plans_from_what_plays_and_says_when_it_is_held() {
         &json!({"text": "a bit darker", "beat": 0.0}),
     ));
     assert!(
-        out["notes"][0].as_str().unwrap().contains("held at 0.5"),
+        out["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("the cue takes it"),
         "{out}"
     );
     let fired = agent.fire_cues(&mut ws, 4.0);
     assert!(near(*fired[0].1.as_ref().unwrap(), 0.42), "{fired:?}");
-    let stored = ws.network().node(level).unwrap().params["brightness"]
-        .value
-        .as_f64()
-        .unwrap();
-    assert!(near(stored, 0.42));
+    assert!(near(stored(&ws), 0.42));
+    assert_eq!(ws.live(level, "brightness"), None, "taken from the fader");
+    assert_eq!(held_at(&ws, "level1", "brightness"), None);
+
+    // The timeline holds it at 0.5: a cue leaves it there.
+    // A controller has set 0.9 over the timeline's value: that goes when
+    // a cue fires, so the cue reads the timeline's.
+    ws.live.push((level, "brightness".into(), json!(0.9)));
+    ws.tracks.push((level, "brightness".into(), json!(0.5)));
+    let ctx = CueContext::capture(&ws, &lock(true));
+    let held: Vec<_> = ctx.controls.iter().filter(|c| c.held).collect();
+    assert_eq!(held.len(), 1, "{:?}", ctx.controls);
+    assert!(ctx.controls.iter().all(|c| !c.taken));
+    let plan = ctx.plan("a bit brighter", 0.0, None);
+    assert!(near(plan.moves[0].target, 0.58), "{plan:?}");
+    let note = &plan.notes[0];
+    assert!(
+        note.contains("level1.brightness is held at 0.5 by the timeline")
+            && note.contains("the stored value to 0.58"),
+        "{note}"
+    );
+    let mut model = Told(String::new());
+    ctx.plan_with("like dusk", 0.0, None, &mut model);
+    assert!(
+        model.0.contains(r#""current":0.5,"held":true"#),
+        "{}",
+        model.0
+    );
+    assert_eq!(model.0.matches(r#""held""#).count(), 1, "{}", model.0);
+    ok(agent.call(
+        &mut ws,
+        "cue",
+        &json!({"text": "a bit brighter", "beat": 4.0}),
+    ));
+    let fired = agent.fire_cues(&mut ws, 8.0);
+    assert!(near(*fired[0].1.as_ref().unwrap(), 0.58), "{fired:?}");
+    assert!(near(stored(&ws), 0.58));
     assert_eq!(held_at(&ws, "level1", "brightness"), Some(json!(0.5)));
+    assert_eq!(
+        ws.live(level, "brightness"),
+        Some(json!(0.5)),
+        "the controller's 0.9 went; the timeline's value plays"
+    );
     assert_eq!(held_at(&ws, "level1", "contrast"), None);
 }
 

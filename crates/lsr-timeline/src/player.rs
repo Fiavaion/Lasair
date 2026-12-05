@@ -344,6 +344,16 @@ impl Player {
             .and_then(|(_, value)| value.as_ref())
     }
 
+    /// The parameters the timeline has a value on now, and the value: a
+    /// track or a live cue action plays there. Allocates nothing.
+    pub fn holds(&self) -> impl Iterator<Item = (NodeId, &str, &Value)> {
+        self.timeline
+            .slots()
+            .iter()
+            .zip(&self.applied)
+            .filter_map(|(slot, value)| Some((slot.node, slot.param.as_str(), value.as_ref()?)))
+    }
+
     /// Every parameter held is the timeline's again from the next tick.
     pub fn release(&mut self) {
         self.held.fill(false);

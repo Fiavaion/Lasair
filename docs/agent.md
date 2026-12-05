@@ -120,10 +120,11 @@ one, else from the live Target, else the stored one.
   text.
 - **In `lasair serve`** nothing sets a live value: no list has `live`, and the stored value
   plays.
-- **Setting is still the stored value.** `set_param`, the Stage tools, `panel_set` and a cue
-  change what the project stores. A live value over it is what the show uses for as long as
-  it is held, so `live` on a parameter tells a model that setting it may not show. A cue reads
-  what plays and says when its move is held (see Cues).
+- **Setting is still the stored value.** `set_param`, the Stage tools and `panel_set` change
+  what the project stores. A live value over it is what the show uses for as long as it is
+  held, so `live` on a parameter tells a model that setting it may not show. A cue is the
+  exception: it reads what plays, sets the stored value and takes the parameter from its
+  holder, unless that is the timeline (see Cues).
 
 ## Cues (FR-G5)
 
@@ -137,13 +138,25 @@ bigger now`, `set brightness to 0.4`, `level1.opacity at 50%`. Code: `crates/lsr
   graph edit. With no allow-list, cues do nothing and say so.
 - **From what plays.** A control's `current` is the live value where one is held over the
   stored one (`Workspace::live`), else the stored one, so `a bit darker` under a fader at 0.5 is
-  a bit darker than 0.5. The control is then `held`. A cue sets the stored value all the same,
-  which the live value hides for as long as it is held: the plan has a note for each such move
-  (`level1.brightness is held at 0.5 (…): the cue sets the stored value to 0.42, which shows when
-  that lets go`), in the `cue` tool's answer and under the cue in the app, and the app's note
-  when the move fires says what goes on playing (`cues::held_at`). A step starts from inside the
-  range: where what plays is outside it (a controller's own range), `darker` below the floor is
-  "already at its limit" and never a move up to the floor. In `lasair serve` nothing is held.
+  a bit darker than 0.5. A step starts from inside the range: where what plays is outside it
+  (a controller's own range), `darker` below the floor is "already at its limit" and never a
+  move up to the floor.
+- **A cue takes the parameter (PRD A107).** A move sets the stored value as one undo step and
+  then takes the parameter from what holds a live value on it (`Workspace::take`): a mapped
+  controller, a Stage launch, a hand in a Panel. The live value goes, so the cue's value plays
+  at once and a save keeps it (the mapping has nothing left to store for that parameter). The
+  controller is not unmapped: its next move sets the parameter again, a pick-up mapping once
+  the control reaches the new value, so until then a fader sits elsewhere than the picture.
+  The plan has a note for each such move (`level1.brightness is held at 0.5 (by a controller, a
+  launch or a hand in a Panel): the cue takes it and sets 0.42; …`), in the `cue` tool's answer
+  and under the cue in the app.
+- **The timeline keeps what it plays.** A parameter the timeline has a value on (a track, a
+  live cue action; `Workspace::track`) is not taken: the control is `held`, the cue sets
+  the stored value, and that shows when the timeline stops or the track is removed. The plan's
+  note says so (`… is held at 0.5 by the timeline: the cue sets the stored value to 0.42, which
+  shows when the timeline lets go`), and the app's note when the move fires says what goes on
+  playing (`cues::held_at`). A value a controller had set over the track's goes with the cue,
+  and the track's value plays again, so a held control's `current` is the track's value. In `lasair serve` nothing is held.
 - **Lexicon first.** darker/brighter (brightness, exposure, gain, intensity, level, opacity),
   slower/faster (speed, rate, tempo, frequency), calmer/wilder (amount, strength, intensity,
   speed …), warmer/cooler (warmth, temperature), bigger/smaller (scale, size, radius, zoom),
@@ -152,7 +165,7 @@ bigger now`, `set brightness to 0.4`, `level1.opacity at 50%`. Code: `crates/lsr
   Anything else (`delete everything`, unknown parameters) plans nothing and returns a note.
 - **A model, optionally.** When the lexicon finds nothing, `CueContext::plan_with` asks an `Llm`
   for moves through one typed tool, `propose_moves`. The model is given each control's `current`
-  and whether it is `held`. Every proposal goes through the same check; the rest are dropped
+  and whether it is `held` (by the timeline, so a move will not show yet). Every proposal goes through the same check; the rest are dropped
   with a note. The `cue` tool itself uses the lexicon only, so it never waits
   on a model. A host that wants a model captures a `CueContext` (owned data), plans on a worker
   thread and pushes the moves onto `Agent::cues`.

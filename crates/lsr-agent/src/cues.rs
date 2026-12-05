@@ -19,9 +19,12 @@
 //!
 //! A cue plans from what plays: where the show holds a live value over a
 //! stored one (a controller, the timeline, a launch, a hand in a Panel;
-//! [`Workspace::live`]) that is the control's `current`, and the control is
-//! `held`. A move sets the stored value all the same, so on a held
-//! parameter it shows only when the holder lets go; the plan says so.
+//! [`Workspace::live`]) that is the control's `current`. A move sets the
+//! stored value and takes the parameter from its holder
+//! ([`Workspace::take`]), so it shows at once and a save keeps it; a
+//! controller has the parameter again with its next move. The one holder a
+//! cue leaves alone is the timeline: a control it has a value on is `held`,
+//! the move shows when the timeline lets go, and the plan says so.
 //!
 //! Timing: "now" fires on the next beat, the default on the next bar (4
 //! beats), "on the next drop" on the next 16-beat boundary and "next
@@ -121,13 +124,19 @@ pub struct Plan {
 pub struct Control {
     pub node: String,
     pub param: String,
-    /// What plays: the live value where one is held, else the stored one.
+    /// What plays: the live value where one is held, else the stored
+    /// one. Where the timeline holds the parameter, the timeline's value
+    /// (a controller's over it goes when a cue fires).
     pub current: f64,
-    /// A live value is held over the stored one (by a controller, the
-    /// timeline, a launch or a hand in a Panel). A cue sets the stored
-    /// value, so its move shows when the holder lets go.
+    /// The timeline holds it at `current` (a track, a live cue action).
+    /// A cue does not take it from there, so its move shows when the
+    /// timeline lets go.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// A controller, a launch or a hand in a Panel holds it at `current`:
+    /// a cue takes it from there, so its move shows.
+    #[serde(skip)]
+    pub taken: bool,
     /// The narrower of the declared and the whitelisted bounds.
     pub min: Option<f64>,
     pub max: Option<f64>,
@@ -142,6 +151,7 @@ impl Control {
         value: Option<&Param>,
         rule: &Allow,
         live: Option<&Value>,
+        track: Option<&Value>,
     ) -> Option<Self> {
         let (smin, smax, int) = match &schema.kind {
             ParamKind::Float { min, max } => (*min, *max, false),
@@ -155,7 +165,8 @@ impl Control {
             .map_or(&schema.default, |p| &p.value)
             .as_f64()
             .filter(|v| v.is_finite())?;
-        let current = live
+        let current = track
+            .or(live)
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())
             .unwrap_or(stored);
@@ -174,7 +185,8 @@ impl Control {
             node: node.to_owned(),
             param: schema.name.clone(),
             current,
-            held: live.is_some(),
+            held: track.is_some(),
+            taken: live.is_some() && track.is_none(),
             min,
             max,
             int,
@@ -221,7 +233,15 @@ pub fn control(ws: &dyn Workspace, lock: &ShowLock, node: &str, param: &str) -> 
     let schema = op.params.iter().find(|p| p.name == param)?;
     let rule = lock.rule(&n.name, pack, param)?;
     let live = ws.live(n.id, param);
-    Control::of(&n.name, schema, n.params.get(param), rule, live.as_ref())
+    let track = ws.track(n.id, param);
+    Control::of(
+        &n.name,
+        schema,
+        n.params.get(param),
+        rule,
+        live.as_ref(),
+        track.as_ref(),
+    )
 }
 
 /// A number as a note gives it: three decimals at most.
@@ -328,18 +348,27 @@ impl CueContext {
         Self { controls }
     }
 
-    /// A note for each of `moves` whose parameter is held: the move sets
-    /// the stored value, and the performer should know it will not show.
+    /// A note for each of `moves` whose parameter something holds: the
+    /// performer should know that the move will not show (the timeline),
+    /// or that a fader no longer says where the parameter is.
     fn held_notes(&self, moves: &[Move], notes: &mut Vec<String>) {
         for m in moves {
-            if let Some(c) = self.find(&m.node, &m.param).filter(|c| c.held) {
+            let Some(c) = self.find(&m.node, &m.param) else {
+                continue;
+            };
+            let (at, to) = (short(c.current), short(m.target));
+            if c.held {
                 notes.push(format!(
-                    "{}.{} is held at {} (by a controller, the timeline, a launch or a hand in a \
-                     Panel): the cue sets the stored value to {}, which shows when that lets go",
-                    c.node,
-                    c.param,
-                    short(c.current),
-                    short(m.target)
+                    "{}.{} is held at {at} by the timeline: the cue sets the stored value to \
+                     {to}, which shows when the timeline lets go (stop it, or remove the track)",
+                    c.node, c.param
+                ));
+            } else if c.taken {
+                notes.push(format!(
+                    "{}.{} is held at {at} (by a controller, a launch or a hand in a Panel): \
+                     the cue takes it and sets {to}; a mapped fader has it again when it moves \
+                     (with pick-up, once it reaches {to})",
+                    c.node, c.param
                 ));
             }
         }
@@ -610,7 +639,7 @@ impl CueContext {
         format!(
             "You turn a live visual performer's cue into parameter moves. You may only move \
              these parameters, within min and max (JSON: node, param, current, min, max; held: \
-             something else holds it at current, and a move shows only when that lets go): \
+             the timeline holds it at current, and a move shows only when that lets go): \
              {list}. Call propose_moves once with the moves (absolute targets). Never invent \
              nodes or parameters; if the cue asks for anything else, propose no moves."
         )
@@ -703,16 +732,17 @@ impl CueQueue {
     }
 }
 
-/// What `node.param` is held at, if a live value is over the stored one:
-/// what goes on playing after a cue has set the stored value.
+/// What the timeline holds `node.param` at, if it has a value on it: what
+/// goes on playing after a cue has set the stored value ([`apply_move`]).
 pub fn held_at(ws: &dyn Workspace, node: &str, param: &str) -> Option<Value> {
-    ws.live(ws.network().node_by_name(node)?.id, param)
+    ws.track(ws.network().node_by_name(node)?.id, param)
 }
 
 /// Applies one due move as one undo step, checked again against the show
 /// as it is now (the network or the lock may have changed since the cue was
-/// planned). Returns the value set: the stored one, which a live value over
-/// it hides for as long as it is held ([`held_at`]).
+/// planned), and takes the parameter from what holds a value over the
+/// stored one ([`Workspace::take`]). Returns the value set: it plays, unless
+/// the timeline has a value on the parameter ([`held_at`]).
 pub fn apply_move(ws: &mut dyn Workspace, lock: &ShowLock, m: &Move) -> Result<f64, String> {
     let c = control(&*ws, lock, &m.node, &m.param)
         .ok_or_else(|| format!("{}.{} is not a whitelisted parameter", m.node, m.param))?;
@@ -730,7 +760,9 @@ pub fn apply_move(ws: &mut dyn Workspace, lock: &ShowLock, m: &Move) -> Result<f
         param: m.param.clone(),
         value: Some(Param::constant(value)),
     };
+    let id = node.id;
     ws.apply(&format!("Cue: {}.{} = {v}", m.node, m.param), vec![edit])?;
+    ws.take(id, &m.param);
     Ok(v)
 }
 

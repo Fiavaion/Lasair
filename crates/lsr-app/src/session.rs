@@ -1139,6 +1139,33 @@ impl Session {
         self.engine_mut().clear_live();
     }
 
+    /// A cue set the stored value of `param` of `node`: the show takes
+    /// the parameter from what holds a live value on it
+    /// ([`Command::Take`]). Send it after the edit, so the stored value is
+    /// the cue's when the live one goes. For a promoted parameter of a
+    /// Pack instance, every parameter inside that takes its value.
+    pub fn take(&mut self, node: NodeId, param: &str) {
+        let inner = self.doc.flat.as_ref().map(|f| f.targets(node, param));
+        let at: Vec<(NodeId, String)> = match inner {
+            Some(inner) if !inner.is_empty() => inner.to_vec(),
+            _ => vec![(node, param.to_owned())],
+        };
+        for (node, param) in at {
+            self.send(Command::Take { node, param });
+        }
+    }
+
+    /// The value the timeline had on `param` of `node` at the last frame,
+    /// if it had one: a cue does not take the parameter from it.
+    pub fn track(&self, node: NodeId, param: &str) -> Option<&serde_json::Value> {
+        let (_, node, param) = self.read_at(node, param);
+        let holds = &self.show_report().timeline.holds;
+        holds
+            .iter()
+            .find(|(n, p, _)| *n == node && p == param)
+            .map(|(_, _, v)| v)
+    }
+
     pub fn set_project_dir(&mut self, dir: Option<PathBuf>) {
         self.project_dir.clone_from(&dir);
         self.send(Command::ProjectDir(dir));

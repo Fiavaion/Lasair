@@ -269,6 +269,11 @@ impl ControlRun {
         }
     }
 
+    /// A cue took `param` of `node`: see [`MappingRuntime::let_go`].
+    pub fn let_go(&mut self, node: lsr_core::graph::NodeId, param: &str) {
+        self.rt.let_go(node, param);
+    }
+
     /// Once per frame, before the cook: I/O to match the project,
     /// OSCQuery, and the latest mapped values as live values.
     pub fn frame(&mut self, engine: &mut Engine) {

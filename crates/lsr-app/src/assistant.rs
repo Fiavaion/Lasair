@@ -25,7 +25,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_agent::assistant::{self, Anthropic, Llm, Ollama};
-use lsr_agent::cues::{CueContext, CueQueue, apply_move};
+use lsr_agent::cues::{CueContext, CueQueue, apply_move, held_at};
 use lsr_agent::{Agent, LiveCopy, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Network, NodeId};
@@ -787,8 +787,7 @@ impl AssistantPanel {
             && let Some(text) = self.cue_waiting.take()
         {
             let lock = self.lock.clone().unwrap_or_default();
-            let plan =
-                CueContext::capture(show.network(), show.registry(), &lock).plan(&text, beat, None);
+            let plan = CueContext::capture(&*show, &lock).plan(&text, beat, None);
             self.cue_notes = plan.notes.clone();
             self.status = Some(if plan.moves.is_empty() {
                 (format!("Cue \"{text}\" moves nothing."), true)
@@ -814,7 +813,15 @@ impl AssistantPanel {
         let lock = self.lock.clone().unwrap_or_default();
         for m in &due {
             match apply_move(show, &lock, m) {
-                Ok(v) => self.note(Line::Note, format!("Cue: {}.{} = {v:.3}", m.node, m.param)),
+                Ok(v) => {
+                    let held = held_at(&*show, &m.node, &m.param).map_or_else(String::new, |l| {
+                        format!(" stored; {l} goes on playing while it is held")
+                    });
+                    self.note(
+                        Line::Note,
+                        format!("Cue: {}.{} = {v:.3}{held}", m.node, m.param),
+                    );
+                }
                 Err(e) => self.note(Line::Error, format!("Cue refused: {e}")),
             }
         }
@@ -1267,6 +1274,26 @@ inputs.in = { node = 0, output = "out" }
         assert!((0.2..1.0).contains(&v), "darker and within range: {v}");
         assert_eq!(ws.history.len(), 1, "one undo step");
         assert_eq!(ws.network.len(), before.len(), "no graph edit");
+        assert!(panel.cue_notes.is_empty(), "{:?}", panel.cue_notes);
+        let said = |p: &AssistantPanel| p.log.last().unwrap().1.clone();
+        assert!(!said(&panel).contains("held"), "{}", said(&panel));
+
+        // A fader holds the brightness at 0.5: the cue starts from there,
+        // says so when planned and again when it fires.
+        let level = ws.network.node_by_name("level1").unwrap().id;
+        ws.live.push((level, "brightness".into(), json!(0.5)));
+        panel.cue_waiting = Some("a bit darker".into());
+        panel.cue_frame(&mut ws, 8.5);
+        assert!(
+            panel.cue_notes.iter().any(|n| n.contains("held at 0.5")),
+            "{:?}",
+            panel.cue_notes
+        );
+        panel.cue_frame(&mut ws, 12.0);
+        assert_eq!(
+            said(&panel),
+            "Cue: level1.brightness = 0.420 stored; 0.5 goes on playing while it is held"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

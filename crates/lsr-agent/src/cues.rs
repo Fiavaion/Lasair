@@ -17,14 +17,19 @@
 //! is dropped. A [`CueContext`] owns its data, so planning (with a model,
 //! which can take seconds) runs on any thread, never the render thread.
 //!
+//! A cue plans from what plays: where the show holds a live value over a
+//! stored one (a controller, the timeline, a launch, a hand in a Panel;
+//! [`Workspace::live`]) that is the control's `current`, and the control is
+//! `held`. A move sets the stored value all the same, so on a held
+//! parameter it shows only when the holder lets go; the plan says so.
+//!
 //! Timing: "now" fires on the next beat, the default on the next bar (4
 //! beats), "on the next drop" on the next 16-beat boundary and "next
 //! phrase" on the next 32-beat one, in `lsr_stage::beat_position` beats.
 //! A host keeps a [`CueQueue`] and applies [`CueQueue::due`] moves as the
 //! clock passes them, each one undo step ([`apply_move`]).
 
-use lsr_core::Registry;
-use lsr_core::graph::{Edit, Network, Param};
+use lsr_core::graph::{Edit, Param};
 use lsr_core::registry::{ParamKind, ParamSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -116,7 +121,13 @@ pub struct Plan {
 pub struct Control {
     pub node: String,
     pub param: String,
+    /// What plays: the live value where one is held, else the stored one.
     pub current: f64,
+    /// A live value is held over the stored one (by a controller, the
+    /// timeline, a launch or a hand in a Panel). A cue sets the stored
+    /// value, so its move shows when the holder lets go.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     /// The narrower of the declared and the whitelisted bounds.
     pub min: Option<f64>,
     pub max: Option<f64>,
@@ -125,7 +136,13 @@ pub struct Control {
 }
 
 impl Control {
-    fn of(node: &str, schema: &ParamSchema, value: Option<&Param>, rule: &Allow) -> Option<Self> {
+    fn of(
+        node: &str,
+        schema: &ParamSchema,
+        value: Option<&Param>,
+        rule: &Allow,
+        live: Option<&Value>,
+    ) -> Option<Self> {
         let (smin, smax, int) = match &schema.kind {
             ParamKind::Float { min, max } => (*min, *max, false),
             ParamKind::Int { min, max } => (min.map(|v| v as f64), max.map(|v| v as f64), true),
@@ -134,10 +151,14 @@ impl Control {
         if value.is_some_and(|p| p.expr.is_some() || p.bind.is_some()) {
             return None;
         }
-        let current = value
+        let stored = value
             .map_or(&schema.default, |p| &p.value)
             .as_f64()
             .filter(|v| v.is_finite())?;
+        let current = live
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .unwrap_or(stored);
         let pick = |a: Option<f64>, b: Option<f64>, f: fn(f64, f64) -> f64| match (a, b) {
             (Some(a), Some(b)) => Some(f(a, b)),
             (a, b) => a.or(b),
@@ -153,6 +174,7 @@ impl Control {
             node: node.to_owned(),
             param: schema.name.clone(),
             current,
+            held: live.is_some(),
             min,
             max,
             int,
@@ -191,20 +213,21 @@ pub struct CueContext {
     pub controls: Vec<Control>,
 }
 
-/// The control `node.param` of `net`, if a cue may move it.
-pub fn control(
-    net: &Network,
-    registry: &Registry,
-    lock: &ShowLock,
-    node: &str,
-    param: &str,
-) -> Option<Control> {
-    let n = net.node_by_name(node)?;
-    let op = registry.get(&n.type_id)?;
+/// The control `node.param` of the show, if a cue may move it.
+pub fn control(ws: &dyn Workspace, lock: &ShowLock, node: &str, param: &str) -> Option<Control> {
+    let n = ws.network().node_by_name(node)?;
+    let op = ws.registry().get(&n.type_id)?;
     let pack = lsr_core::pack::pack_name(&n.type_id);
     let schema = op.params.iter().find(|p| p.name == param)?;
     let rule = lock.rule(&n.name, pack, param)?;
-    Control::of(&n.name, schema, n.params.get(param), rule)
+    let live = ws.live(n.id, param);
+    Control::of(&n.name, schema, n.params.get(param), rule, live.as_ref())
+}
+
+/// A number as a note gives it: three decimals at most.
+fn short(v: f64) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// Words that move parameters, and the parameter names they move.
@@ -289,19 +312,37 @@ enum Hit {
 }
 
 impl CueContext {
-    /// Every control in `net` a cue may move.
-    pub fn capture(net: &Network, registry: &Registry, lock: &ShowLock) -> Self {
-        let mut controls: Vec<Control> = net
+    /// Every control of the show a cue may move, each at what plays now.
+    pub fn capture(ws: &dyn Workspace, lock: &ShowLock) -> Self {
+        let mut controls: Vec<Control> = ws
+            .network()
             .nodes()
-            .filter_map(|n| registry.get(&n.type_id).map(|op| (n, op)))
+            .filter_map(|n| ws.registry().get(&n.type_id).map(|op| (n, op)))
             .flat_map(|(n, op)| {
                 op.params
                     .iter()
-                    .filter_map(|p| control(net, registry, lock, &n.name, &p.name))
+                    .filter_map(|p| control(ws, lock, &n.name, &p.name))
             })
             .collect();
         controls.sort_by(|a, b| (&a.node, &a.param).cmp(&(&b.node, &b.param)));
         Self { controls }
+    }
+
+    /// A note for each of `moves` whose parameter is held: the move sets
+    /// the stored value, and the performer should know it will not show.
+    fn held_notes(&self, moves: &[Move], notes: &mut Vec<String>) {
+        for m in moves {
+            if let Some(c) = self.find(&m.node, &m.param).filter(|c| c.held) {
+                notes.push(format!(
+                    "{}.{} is held at {} (by a controller, the timeline, a launch or a hand in a \
+                     Panel): the cue sets the stored value to {}, which shows when that lets go",
+                    c.node,
+                    c.param,
+                    short(c.current),
+                    short(m.target)
+                ));
+            }
+        }
     }
 
     fn find(&self, node: &str, param: &str) -> Option<&Control> {
@@ -344,7 +385,17 @@ impl CueContext {
             for &i in idx {
                 let c = &self.controls[i];
                 let v = match hit {
-                    Hit::Step(dir) => c.step(values[i], *dir, size),
+                    Hit::Step(dir) => {
+                        // From inside the bounds: what plays may be outside
+                        // them (a controller's range, a stored value), and a
+                        // step must not end on the other side of where it
+                        // started.
+                        let from = c.clamp(values[i]).unwrap_or(values[i]);
+                        match c.clamp(c.step(from, *dir, size)) {
+                            Some(v) if (v - from).abs() >= 1e-9 => v,
+                            _ => continue,
+                        }
+                    }
                     Hit::To(v, true) => match (c.min, c.max) {
                         (Some(lo), Some(hi)) => lo + v / 100.0 * (hi - lo),
                         _ => {
@@ -381,6 +432,7 @@ impl CueContext {
         if hits.is_empty() {
             notes.push("nothing in the cue matches a whitelisted parameter".to_owned());
         }
+        self.held_notes(&moves, &mut notes);
         Plan {
             moves,
             quantum,
@@ -548,6 +600,7 @@ impl CueContext {
             }
         }
         moves.sort_by(|a, b| (&a.node, &a.param).cmp(&(&b.node, &b.param)));
+        self.held_notes(&moves, &mut plan.notes);
         plan.moves = moves;
         plan
     }
@@ -556,7 +609,8 @@ impl CueContext {
         let list = serde_json::to_string(&self.controls).unwrap_or_default();
         format!(
             "You turn a live visual performer's cue into parameter moves. You may only move \
-             these parameters, within min and max (JSON: node, param, current, min, max): \
+             these parameters, within min and max (JSON: node, param, current, min, max; held: \
+             something else holds it at current, and a move shows only when that lets go): \
              {list}. Call propose_moves once with the moves (absolute targets). Never invent \
              nodes or parameters; if the cue asks for anything else, propose no moves."
         )
@@ -649,11 +703,18 @@ impl CueQueue {
     }
 }
 
+/// What `node.param` is held at, if a live value is over the stored one:
+/// what goes on playing after a cue has set the stored value.
+pub fn held_at(ws: &dyn Workspace, node: &str, param: &str) -> Option<Value> {
+    ws.live(ws.network().node_by_name(node)?.id, param)
+}
+
 /// Applies one due move as one undo step, checked again against the show
 /// as it is now (the network or the lock may have changed since the cue was
-/// planned). Returns the value set.
+/// planned). Returns the value set: the stored one, which a live value over
+/// it hides for as long as it is held ([`held_at`]).
 pub fn apply_move(ws: &mut dyn Workspace, lock: &ShowLock, m: &Move) -> Result<f64, String> {
-    let c = control(ws.network(), ws.registry(), lock, &m.node, &m.param)
+    let c = control(&*ws, lock, &m.node, &m.param)
         .ok_or_else(|| format!("{}.{} is not a whitelisted parameter", m.node, m.param))?;
     let v = c
         .clamp(m.target)

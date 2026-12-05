@@ -50,6 +50,11 @@ cues**, type for example `darker, slower on the next drop`, and press **Cue**.
 - The move is **on the clock**. By default it happens on the next bar. `now` means the next
   beat. `next drop` means the next 16 beats and `next phrase` the next 32.
 - Parameters driven by an expression or a binding are left alone.
+- A cue starts **from what plays**. If a controller, the timeline, a launch or a hand in a Panel
+  holds a parameter (a live value), `a bit darker` is a bit darker than that. The cue still sets
+  the stored value, so its move shows only when the holder lets go: the panel says so under the
+  cue (`level1.brightness is held at 0.5 …`) and again when the move fires. Move the fader
+  yourself if the change has to show now.
 - **Cancel queued** drops cues that have not fired.
 
 ## Show Lock

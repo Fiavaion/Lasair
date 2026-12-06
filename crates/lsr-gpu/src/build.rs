@@ -41,10 +41,12 @@ fn workers() -> Option<&'static Sender<Job>> {
         let (tx, rx) = channel::<Job>();
         let rx = Arc::new(Mutex::new(rx));
         // A project that opens asks for all its operators at once: a few
-        // threads take them, and the cook keeps a core.
+        // threads take them, and the cook keeps a core. At least two, so
+        // one slow compile (seconds on a software GPU) does not hold up
+        // every other operator on a machine with few cores.
         let count = std::thread::available_parallelism()
             .map_or(2, |n| n.get() / 2)
-            .clamp(1, 4);
+            .clamp(2, 4);
         let mut started = 0;
         for i in 0..count {
             let rx = Arc::clone(&rx);

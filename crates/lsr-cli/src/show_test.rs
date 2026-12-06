@@ -132,6 +132,8 @@ mod tests {
         args.minutes = Some(2.5);
         args.seconds = Some(30.0);
         args.allow_python_ops = true;
+        // `./-odd.toml`, with this system's separator (`.\-odd.toml` on Windows).
+        let odd = PathBuf::from(".").join("-odd.toml");
         assert_eq!(
             text(&args, true),
             [
@@ -139,7 +141,7 @@ mod tests {
                 "--allow-python-ops",
                 "--allow-file-writes",
                 "--show-test",
-                "./-odd.toml",
+                odd.to_str().unwrap(),
                 "--minutes",
                 "2.5",
                 "--seconds",

@@ -82,7 +82,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test --workspace
+        # Every test program runs, so one failure does not hide the next.
+        run: cargo test --workspace --no-fail-fast
       - name: Operator docs are current
         run: cargo run -p lsr-cli -- docs --check
       - name: Bench (start-up cases)
@@ -198,7 +199,7 @@ jobs:
       - name: Clippy
         run: cargo clippy -p lsr-io -p lsr-ops-img --all-targets --features lsr-io/ffmpeg -- -D warnings
       - name: Test
-        run: cargo test -p lsr-io -p lsr-ops-img --features lsr-io/ffmpeg
+        run: cargo test -p lsr-io -p lsr-ops-img --features lsr-io/ffmpeg --no-fail-fast
       - name: Decoder in use (software or hardware)
         run: cargo test -p lsr-io --features ffmpeg --test ffmpeg -- --nocapture
 

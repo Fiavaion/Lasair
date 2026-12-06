@@ -186,6 +186,16 @@ fn bad_settings_fail_with_messages() {
 #[test]
 fn a_recording_cut_short_still_plays() {
     const LONG: u32 = 120;
+    // The muxer's `hybrid_fragmented` came with FFmpeg 7.1 (libavcodec
+    // 61.19); an older FFmpeg (Ubuntu 24.04 has 6.1) writes as before, so
+    // a file cut short does not open. What Lasair ships is newer.
+    if lsr_io::video::ffmpeg::avcodec_version() < (61, 19, 0) {
+        eprintln!(
+            "skipping: FFmpeg before 7.1 ({:?}) cannot write a recoverable file",
+            lsr_io::video::ffmpeg::avcodec_version()
+        );
+        return;
+    }
     for (codec, file) in [(Codec::ProRes422, "cut.mov"), (Codec::H264, "cut.mp4")] {
         if let Err(e) = encoder_for(codec) {
             eprintln!("skipping {}: {e}", codec.name());

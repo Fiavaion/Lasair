@@ -562,6 +562,15 @@ mod background {
     #[derive(Clone, Default)]
     struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
+    /// A shut gate holds one of the process's build workers (at least two,
+    /// `lsr_gpu::build`) until its test opens it, and the test waits for
+    /// its other operators meanwhile: two such tests at once could hold
+    /// every worker and each wait for the other. They take turns.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: Mutex<()> = Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     impl Gate {
         fn open(&self) {
             *self.0.0.lock().unwrap() = true;
@@ -782,6 +791,7 @@ mod background {
 
     #[test]
     fn a_geometry_node_waits_for_its_operator_and_so_do_the_nodes_it_feeds() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let Some((mut e, log)) = engine(&gate) else {
             return;
@@ -831,6 +841,7 @@ mod background {
     /// the real one: geometry is not made from it.
     #[test]
     fn geometry_waits_for_the_images_it_reads() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let Some((mut e, _)) = engine(&gate) else {
             return;
@@ -858,6 +869,7 @@ mod background {
     /// how many, and its body would cook on nothing.
     #[test]
     fn a_loop_waits_for_its_head() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let Some((mut e, log)) = engine(&gate) else {
             return;
@@ -906,6 +918,7 @@ mod background {
     /// the first time) until its operator is made; a check can wait.
     #[test]
     fn a_node_that_reads_geometry_into_channels_waits_for_its_operator() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let Some((mut e, _)) = engine(&gate) else {
             return;
@@ -945,6 +958,7 @@ mod background {
     /// simulation then goes on from it.
     #[test]
     fn a_running_simulation_keeps_its_state_while_an_operator_is_made() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let Some((mut e, _)) = engine(&gate) else {
             return;
@@ -995,6 +1009,7 @@ mod background {
     /// build a pipeline used for a frame or two.
     #[test]
     fn a_run_is_not_fused_short_of_a_node_whose_operator_is_made() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let runs = Arc::default();
         let Some((mut e, _)) = engine_noting(&gate, &runs) else {
@@ -1032,6 +1047,7 @@ mod background {
     /// operator, and the node that returns with its ID gets its own.
     #[test]
     fn a_geometry_operator_that_panics_or_whose_node_goes_is_dealt_with() {
+        let _turn = one_at_a_time();
         let gate = Gate::default();
         let Some((mut e, _)) = engine(&gate) else {
             return;

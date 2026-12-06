@@ -1600,6 +1600,12 @@ mod tests {
                 )
                 .as_bytes(),
             );
+            // Read what is left of the request before closing: Windows
+            // resets a connection closed with unread data, and the client
+            // then gets the reset instead of the answer.
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            while matches!(std::io::Read::read(&mut s, &mut buf), Ok(n) if n > 0) {}
         });
         let err = post_json(
             &format!("http://127.0.0.1:{port}/v1/chat/completions"),

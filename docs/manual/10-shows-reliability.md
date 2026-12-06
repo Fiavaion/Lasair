@@ -72,6 +72,15 @@ half-made input. A 3D Render draws what is ready. Splats are the one thing compi
 the first time a Render draws them it shows the rest of the scene for a frame or two, then
 the splats.
 
+### A save is all or nothing
+
+A save first writes the files it changes into `.cache/saving/` inside the project folder, then
+puts them all in place. If Lasair or the computer stops in the middle, the project holds
+either what was there before the save or everything the save wrote, never a mix: a save cut
+short before its files were all written leaves the project as it was, and one cut short while
+putting them in place is finished the next time the project is opened. `.cache/` is left out of
+Git, so this folder never shows in a commit.
+
 ### Autosave and recovery
 
 While a project has unsaved changes, Lasair writes a copy of it every 30 seconds, in the

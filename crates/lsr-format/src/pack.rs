@@ -64,7 +64,7 @@ use crate::{FORMAT, FormatError, io, network_from_str, network_to_string, write_
 const HEADER: &str = "# Lasair Pack. Its network is network.toml; its help page is help.md.\n";
 
 /// The files of one Pack folder, by name.
-const FILES: [&str; 3] = ["pack.toml", "network.toml", "help.md"];
+pub(crate) const FILES: [&str; 3] = ["pack.toml", "network.toml", "help.md"];
 
 /// `pack.toml` as text. The same definition always gives the same text.
 pub fn pack_to_string(def: &PackDef) -> Result<String, FormatError> {
@@ -403,21 +403,6 @@ pub fn save_pack(dir: &Path, def: &PackDef) -> Result<(), FormatError> {
     let help = dir.join("help.md");
     if def.help.is_empty() && help.exists() {
         std::fs::remove_file(&help).map_err(io(&help))?;
-    }
-    Ok(())
-}
-
-/// Removes a Pack folder written by [`save_pack`]: its own files, then the
-/// folder if nothing else is in it.
-pub(crate) fn remove_pack(dir: &Path) -> Result<(), FormatError> {
-    for f in FILES {
-        let path = dir.join(f);
-        if path.exists() {
-            std::fs::remove_file(&path).map_err(io(&path))?;
-        }
-    }
-    if std::fs::read_dir(dir).map_err(io(dir))?.next().is_none() {
-        std::fs::remove_dir(dir).map_err(io(dir))?;
     }
     Ok(())
 }

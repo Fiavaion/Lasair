@@ -62,6 +62,10 @@ enum Command {
         /// Skip cases that need a GPU.
         #[arg(long)]
         no_gpu: bool,
+        /// Run only the cases whose ID starts with this (`pnt.normals`,
+        /// `pt12`); start-up cases always run.
+        #[arg(long)]
+        only: Option<String>,
     },
     /// Deterministic offline render of a project to a numbered PNG sequence
     /// (FR-H1).
@@ -425,7 +429,9 @@ fn main() -> ExitCode {
     lsr_core::writes::allow_all(allow_file_writes);
     project::allow_project_ai(cli.allow_project_ai);
     let result = match cli.command {
-        Command::Bench { out, no_gpu } => bench::run(out.as_deref(), !no_gpu),
+        Command::Bench { out, no_gpu, only } => {
+            bench::run(out.as_deref(), !no_gpu, only.as_deref())
+        }
         Command::Registry => {
             println!(
                 "{}",

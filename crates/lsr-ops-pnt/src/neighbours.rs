@@ -6,10 +6,13 @@
 //! each cell hashes into a table of the padded point count. A deterministic
 //! sort of (cell hash, point number) ([`crate::sort::Sorter`]) lists the
 //! points cell by cell, and a table kernel records where each hash's run
-//! starts and ends. A query visits the 27 cells around a point, skips
-//! points of other cells that share a hash, and keeps those within the
-//! radius, in sorted order, so every result is the same on every run.
-//! Max Neighbours bounds the work per point.
+//! starts and ends and copies each point's position and number into that
+//! order, so a search reads one cell's points side by side. A query visits
+//! the 27 cells around a point, skips points of other cells that share a
+//! hash, and keeps those within the radius, in sorted order, so every
+//! result is the same on every run. Max Neighbours bounds the work per
+//! point. Normals, Smooth and Connect take their points in grid order too
+//! (`GRID_ORDER_MAIN`).
 
 use std::sync::Arc;
 
@@ -22,9 +25,9 @@ use lsr_gpu::geo::{Attribute, Geometry, Topology};
 use crate::kit::{self, PointKernel, desc, menu_index, typed_access, unit, vec3};
 use crate::sort::{MAX_SORT, Sorter};
 
-/// The query: `fn search(i, p)` calls `visit(j, d, d2)` for each point `j`
-/// within the radius of `p` (including `i` itself), in a fixed order. Needs
-/// `P`, `vals`, `cstart`, `cend` and `params.grid` (inverse cell size,
+/// The query: `fn search(p)` calls `visit(j, d, d2)` for each point `j`
+/// within the radius of `p` (including the point at `p` itself), in a fixed
+/// order. Needs `G`, `cstart`, `cend` and `params.grid` (inverse cell size,
 /// radius², unused, unused) and `params.gi` (table mask, most neighbours,
 /// most candidates, unused).
 pub(crate) const QUERY: &str = "fn cell_of(p: vec3f) -> vec3i {
@@ -48,8 +51,9 @@ fn search(p: vec3f) {
                 for (var k = cstart[h]; k < e; k = k + 1u) {
                     seen = seen + 1u;
                     if (seen > params.gi.z) { return; }
-                    let j = vals[k];
-                    let q = P[j].xyz;
+                    let g = G[k];
+                    let j = g.j;
+                    let q = g.p;
                     if (any(cell_of(q) != cc)) { continue; }
                     let d = q - p;
                     let d2 = dot(d, d);
@@ -65,9 +69,19 @@ fn search(p: vec3f) {
 }
 ";
 
-/// Bindings 2-5 of every query kernel.
-pub(crate) const QUERY_BINDINGS: &str = "@group(0) @binding(2) var<storage, read> P: array<vec4f>;
-@group(0) @binding(3) var<storage, read> vals: array<u32>;
+/// The main of a query kernel over every point: thread `t` takes the
+/// `t`-th point in grid order, not point `t`. Neighbouring threads then
+/// search the same cells, so their loops run alike and their reads land
+/// together; with points in no spatial order (random, particles) that is
+/// most of the search's cost (audit R14). Each point's result is the same,
+/// whichever thread computes it.
+const GRID_ORDER_MAIN: &str = "if (i < hdr.count) { point(G[i].j); }";
+
+/// Bindings 2-5 of every query kernel: the kernel's own points `P`, the
+/// grid's points in grid order `G` ([`Built::points`]) and its table.
+pub(crate) const QUERY_BINDINGS: &str = "struct GridPoint { p: vec3f, j: u32 };
+@group(0) @binding(2) var<storage, read> P: array<vec4f>;
+@group(0) @binding(3) var<storage, read> G: array<GridPoint>;
 @group(0) @binding(4) var<storage, read> cstart: array<u32>;
 @group(0) @binding(5) var<storage, read> cend: array<u32>;
 ";
@@ -100,10 +114,16 @@ const CELLS_MAIN: &str = "if (i < params.n2) {
     }";
 
 const TABLE: &str = "struct Params { pad: vec4u };
+struct GridPoint { p: vec3f, j: u32 };
 @group(0) @binding(2) var<storage, read> keys: array<u32>;
 @group(0) @binding(3) var<storage, read_write> cstart: array<u32>;
 @group(0) @binding(4) var<storage, read_write> cend: array<u32>;
+@group(0) @binding(5) var<storage, read> P: array<vec4f>;
+@group(0) @binding(6) var<storage, read> vals: array<u32>;
+@group(0) @binding(7) var<storage, read_write> G: array<GridPoint>;
 fn point(j: u32) {
+    let i = vals[j];
+    G[j] = GridPoint(P[i].xyz, i);
     let k = keys[j];
     if (j == 0u || keys[j - 1u] != k) { cstart[k] = j; }
     if (j + 1u == hdr.count || keys[j + 1u] != k) { cend[k] = j + 1u; }
@@ -115,13 +135,15 @@ pub(crate) struct Grid {
     sorter: Sorter,
     cells: PointKernel,
     table: PointKernel,
-    /// Start and end per hash, sized to the padded count.
-    tables: Option<(u32, wgpu::Buffer, wgpu::Buffer)>,
+    /// Start and end per hash, and the points in grid order, sized to
+    /// the padded count.
+    tables: Option<(u32, wgpu::Buffer, wgpu::Buffer, wgpu::Buffer)>,
 }
 
 /// The buffers a query binds, and the uniform words it needs.
 pub(crate) struct Built {
-    pub vals: wgpu::Buffer,
+    /// Each point's position and number, in grid order (`GridPoint`).
+    pub points: wgpu::Buffer,
     pub start: wgpu::Buffer,
     pub end: wgpu::Buffer,
     pub grid: [f32; 4],
@@ -145,7 +167,7 @@ impl Grid {
                 device,
                 "pnt.grid.table",
                 TABLE,
-                &[Read, ReadWrite, ReadWrite],
+                &[Read, ReadWrite, ReadWrite, Read, Read, ReadWrite],
                 16,
             ),
             tables: None,
@@ -173,17 +195,22 @@ impl Grid {
         let (keys, vals) = self.sorter.size(ctx.device, ctx.queue, n);
         let n2 = self.sorter.n2();
         if self.tables.as_ref().is_none_or(|t| t.0 != n2) {
-            let table = |label: &str| {
+            let table = |label: &str, bytes: u64| {
                 ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
-                    size: u64::from(n2) * 4,
+                    size: u64::from(n2) * bytes,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
             };
-            self.tables = Some((n2, table("pnt.grid.start"), table("pnt.grid.end")));
+            self.tables = Some((
+                n2,
+                table("pnt.grid.start", 4),
+                table("pnt.grid.end", 4),
+                table("pnt.grid.points", 16),
+            ));
         }
-        let (_, start, end) = self.tables.as_ref().expect("made above");
+        let (_, start, end, points) = self.tables.as_ref().expect("made above");
         let radius = radius.max(1e-6);
         let grid = [1.0 / radius, radius * radius, 0.0, 0.0];
         let max_neighbours = max_neighbours.max(1);
@@ -212,11 +239,15 @@ impl Grid {
             Work::Elements(n2),
         );
         self.sorter.record(&mut ps);
-        self.table
-            .run_in(device, &mut ps, &hdr, &[&keys, start, end]);
+        self.table.run_in(
+            device,
+            &mut ps,
+            &hdr,
+            &[&keys, start, end, pos, &vals, points],
+        );
         drop(ps);
         Ok(Built {
-            vals,
+            points: points.clone(),
             start: start.clone(),
             end: end.clone(),
             grid,
@@ -352,12 +383,13 @@ pub fn create_normals(device: &wgpu::Device) -> Box<dyn GeoOp> {
     use Bind::*;
     Box::new(Normals {
         grid: Grid::new(device),
-        kernel: PointKernel::new(
+        kernel: PointKernel::with_main(
             device,
             "pnt.normals",
             &format!("{NORMALS}{QUERY_BINDINGS}{QUERY}"),
             &[Read, Read, Read, Read, ReadWrite],
             80,
+            GRID_ORDER_MAIN,
         ),
         name: Arc::from(names::N),
     })
@@ -388,7 +420,7 @@ impl GeoOp for Normals {
         self.kernel.run(
             ctx,
             &hdr,
-            &[&pos, &built.vals, &built.start, &built.end, &nb],
+            &[&pos, &built.points, &built.start, &built.end, &nb],
             u.bytes(),
         );
         *ctx.output = g;
@@ -457,7 +489,7 @@ pub fn create_smooth(device: &wgpu::Device) -> Box<dyn GeoOp> {
     use Bind::*;
     Box::new(Smooth {
         grid: Grid::new(device),
-        kernel: PointKernel::new(
+        kernel: PointKernel::with_main(
             device,
             "pnt.smooth",
             &format!(
@@ -467,6 +499,7 @@ pub fn create_smooth(device: &wgpu::Device) -> Box<dyn GeoOp> {
             ),
             &[Read, Read, Read, Read, Read, ReadWrite],
             64,
+            GRID_ORDER_MAIN,
         ),
     })
 }
@@ -514,7 +547,7 @@ impl GeoOp for Smooth {
                 device,
                 &mut ps,
                 &hdr,
-                &[&pos, &built.vals, &built.start, &built.end, s, d],
+                &[&pos, &built.points, &built.start, &built.end, s, d],
             );
         }
         drop(ps);
@@ -632,7 +665,9 @@ pub fn create_connect(device: &wgpu::Device) -> Box<dyn GeoOp> {
             &format!("{CONNECT}{QUERY_BINDINGS}{QUERY}"),
             &[Read, Read, Read, Read, ReadWrite, ReadWrite, ReadWrite],
             48,
-            "if (i < params.c.z) { point(i); }",
+            // In grid order, as GRID_ORDER_MAIN (every point is below
+            // the count here).
+            "if (i < params.c.z) { point(G[i].j); }",
         ),
         topology: PointKernel::with_main(
             device,
@@ -695,7 +730,7 @@ impl GeoOp for Connect {
             device,
             &mut ps,
             &hdr,
-            &[&pos, &built.vals, &built.start, &built.end, &cb, &nb, &db],
+            &[&pos, &built.points, &built.start, &built.end, &cb, &nb, &db],
             Work::Elements(cap),
         );
         self.topology.dispatch_in(

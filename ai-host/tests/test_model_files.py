@@ -2,6 +2,7 @@
 
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -132,7 +133,8 @@ def test_lora_loads_safetensors_only(monkeypatch, tmp_path):
     with pytest.raises(RpcError) as e:
         a._apply_lora((("someone/style-lora", 1.0),))
     assert e.value.code == MODEL_LOAD_FAILED
-    assert "someone/style-lora" in e.value.message and "not on this host's disk" in e.value.message
+    # The name as this system writes a path (`someone\style-lora` on Windows).
+    assert str(Path("someone/style-lora")) in e.value.message and "not on this host's disk" in e.value.message
     assert loaded == []
     good = touch(tmp_path / "style.safetensors")
     a._apply_lora(((str(good), 0.5),))
@@ -150,5 +152,5 @@ def test_a_hub_repository_name_is_refused_before_any_loader(loads, model, monkey
     with pytest.raises(RpcError) as e:
         DiffusionAdapter(model, model, {}, no_progress)
     assert e.value.code == MODEL_LOAD_FAILED
-    assert model in e.value.message and "only files already on its disk" in e.value.message
+    assert str(Path(model)) in e.value.message and "only files already on its disk" in e.value.message
     assert loads == []

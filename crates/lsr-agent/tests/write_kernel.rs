@@ -203,8 +203,10 @@ fn no_tool_is_offered_that_no_workspace_can_run() {
 }
 
 /// A folder outside the project with a file in it, removed when dropped.
+#[cfg(unix)]
 struct Outside(PathBuf);
 
+#[cfg(unix)]
 impl Outside {
     fn new(name: &str) -> Self {
         let dir =
@@ -220,6 +222,7 @@ impl Outside {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Outside {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();

@@ -2,6 +2,11 @@ name: CI
 
 # PRD §9 M0: Windows and macOS (Apple Silicon) are required jobs; Linux is a
 # non-blocking build (A18). cargo-deny enforces the licence policy (rule 3).
+#
+# Linux runs on ubuntu-24.04, not ubuntu-latest: on 26.04 (Mesa 26.2) the
+# GPU test programs crash at random (SIGSEGV) on lavapipe, a different test
+# each run, where 24.04 passed them all (December 2026). Try latest again
+# when its Mesa moves on.
 
 on:
   push:
@@ -47,7 +52,7 @@ jobs:
         include:
           - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1" }
           - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4" }
-          - { name: linux, os: ubuntu-latest, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
+          - { name: linux, os: ubuntu-24.04, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
     env:
       LSR_PYTHON: ${{ matrix.python }}
       # The Windows runner draws with WARP, which crashes (access violation) or
@@ -150,7 +155,7 @@ jobs:
         include:
           - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1" }
           - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4" }
-          - { name: linux, os: ubuntu-latest, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
+          - { name: linux, os: ubuntu-24.04, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
     env:
       LSR_PYTHON: ${{ matrix.python }}
       # The Windows runner draws with WARP, which crashes (access violation) or
@@ -177,12 +182,15 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ffmpeg pkgconf
       - name: FFmpeg (Windows, LGPL shared build)
-        # The stable 9.0 branch of BtbN's builds (include/, lib/, bin/ with the
-        # DLLs). The dated builds are pruned, so this one moves with 9.0.x.
+        # A stable branch of BtbN's builds (include/, lib/, bin/ with the
+        # DLLs). The dated builds are pruned, and so is a branch once the
+        # next one is out (9.0 went by December 2026): move to the newest
+        # branch with the same library majors as packaging/ffmpeg/ffmpeg.env
+        # (libavcodec 63 for FFmpeg 9.x).
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          curl -fsSL -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip
+          curl -fsSL -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
           unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
           dir=$(cygpath -w "$(ls -d "$RUNNER_TEMP"/ffmpeg/*/)")
           echo "FFMPEG_DIR=$dir" >> "$GITHUB_ENV"
@@ -206,7 +214,7 @@ jobs:
         include:
           - { name: windows, os: windows-latest, optional: false }
           - { name: macos-arm64, os: macos-latest, optional: false }
-          - { name: linux, os: ubuntu-latest, optional: true }
+          - { name: linux, os: ubuntu-24.04, optional: true }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # The app embeds Python for expressions (PRD A22): it links libpython.
@@ -260,5 +268,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+        with:
+          # The uv that wrote requirements/*.txt: another version formats
+          # their markers differently and fails test_requirements.py. Change
+          # it together with a regeneration of those files.
+          version: "0.12.9"
       - run: uv sync
       - run: uv run pytest -q

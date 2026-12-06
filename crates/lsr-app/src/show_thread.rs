@@ -362,14 +362,16 @@ mod tests {
         let frames = e.frame() - frame;
         let played = e.timeline_report().transport.time() - at;
         // Two seconds at 60 Hz are 120 frames; the bounds leave room for a
-        // busy test machine or a software GPU, none for a show that waited
-        // for the editor (which makes no frame at all).
-        assert!((60..=130).contains(&frames), "{frames} frames");
+        // busy test machine or a software GPU (CI's shared macOS runner made
+        // 44 and 57), none for a show that waited for the editor (which
+        // makes no frame at all). The gap below is the sharper check.
+        assert!((30..=130).contains(&frames), "{frames} frames");
         assert!(
             (1.8..=2.2).contains(&played),
             "the timeline played {played} s"
         );
-        assert!(messages >= 40, "{messages} messages in 1.5 s");
+        // About one a frame: at the floor above, 22 in 1.5 s.
+        assert!(messages >= 20, "{messages} messages in 1.5 s");
         assert!(gap < Duration::from_millis(500), "a gap of {gap:?}");
         assert_eq!(
             e.live_values().get(layer, "target"),

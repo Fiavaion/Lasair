@@ -372,3 +372,71 @@ fn latest_parameters_win_live() {
         .fold(0.0f32, f32::max);
     assert!((r - 0.49).abs() < 0.02, "the last radius (0.49) wins: {r}");
 }
+
+/// PRD A75: a project's Mesh File Out writes inside the project folder
+/// freely and anywhere else only once the user has approved that file.
+#[test]
+fn a_mesh_file_outside_the_project_waits_for_approval() {
+    use lsr_core::writes;
+    let _g = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut e) = engine() else { return };
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("approval");
+    let _ = std::fs::remove_dir_all(&base);
+    let (project, outside) = (base.join("show.lasair"), base.join("elsewhere"));
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    e.set_project_dir(Some(project.clone()));
+
+    let mut b = Build::new(&mut e);
+    let bx = b.node("msh.box", &[]);
+    // As a project from someone else could hold it: climbing out with `..`.
+    let out = b.node("msh.file_out", &[("file", json!("../elsewhere/box.obj"))]);
+    b.wire(bx, out, "in");
+    b.done();
+    let mut t = 0.0;
+    settle(&mut e, &[out], &mut t);
+    let target = outside.join("box.obj");
+    assert!(
+        e.error(out)
+            .is_some_and(|m| m.starts_with(writes::NEEDS_APPROVAL)),
+        "{:?}",
+        e.error(out)
+    );
+    assert!(!target.exists(), "nothing is written before approval");
+    let real_target = writes::resolve(&target).unwrap();
+    assert!(
+        writes::blocked().iter().any(|b| b.path == real_target),
+        "the app can list it"
+    );
+
+    // Approved: the same node writes on a later cook, with no edit.
+    writes::allow([real_target]);
+    settle(&mut e, &[out], &mut t);
+    assert_eq!(e.error(out), None);
+    assert!(target.exists(), "written once approved");
+
+    // Inside the project folder there is nothing to ask.
+    let mut b = Build::new(&mut e);
+    b.param(out, "file", json!("meshes/box.obj"));
+    b.done();
+    settle(&mut e, &[out], &mut t);
+    assert_eq!(e.error(out), None);
+    assert!(project.join("meshes/box.obj").exists());
+
+    // A link left at the partial file's name is replaced, not written
+    // through: the file it points at keeps its content.
+    #[cfg(unix)]
+    {
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "keep").unwrap();
+        std::os::unix::fs::symlink(&victim, project.join("meshes/again.lsr-partial")).unwrap();
+        let mut b = Build::new(&mut e);
+        b.param(out, "file", json!("meshes/again.obj"));
+        b.done();
+        settle(&mut e, &[out], &mut t);
+        assert_eq!(e.error(out), None);
+        assert!(project.join("meshes/again.obj").exists());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

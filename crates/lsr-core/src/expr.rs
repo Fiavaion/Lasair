@@ -209,6 +209,21 @@ impl Func {
     }
 }
 
+/// Longest native expression source, in bytes. Real expressions are a line
+/// or two; anything longer is not native (and goes to the Python tier,
+/// behind the allow-list).
+pub const MAX_EXPR_LEN: usize = 8192;
+
+/// Deepest nesting the parser follows: parentheses, call arguments, the
+/// `else` branch of `a if c else b`, and each prefix `-`, `+`, `not` or
+/// right-hand `**`. Bounds the parser's recursion.
+pub const MAX_EXPR_NESTING: usize = 96;
+
+/// Deepest parsed tree, counting left-associative chains (`1+1+…`) too.
+/// Bounds the evaluator's recursion: the deepest allowed tree evaluates on a
+/// 2 MiB stack in a debug build (`tests/expr_limits.rs`).
+pub const MAX_EXPR_DEPTH: usize = 256;
+
 /// Why an expression is not in the native subset (it then runs as Python).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotNative(pub String);
@@ -353,11 +368,17 @@ pub fn cell_number(
 
 impl Expr {
     /// Parses `source` as a native expression.
+    /// Longer than [`MAX_EXPR_LEN`], nested deeper than [`MAX_EXPR_NESTING`]
+    /// or with a tree deeper than [`MAX_EXPR_DEPTH`] is not native either.
     pub fn parse(source: &str) -> Result<Self, NotNative> {
+        if source.len() > MAX_EXPR_LEN {
+            return Err(NotNative("expression is too long".into()));
+        }
         let tokens = lex(source)?;
         let mut p = Parser {
             tokens,
             pos: 0,
+            depth: 0,
             refs: Vec::new(),
             cells: Vec::new(),
             uses_time: false,
@@ -366,6 +387,9 @@ impl Expr {
         let root = p.ternary()?;
         if p.pos != p.tokens.len() {
             return Err(NotNative(format!("unexpected {}", p.tokens[p.pos])));
+        }
+        if !depth_within(&root, MAX_EXPR_DEPTH) {
+            return Err(too_deep());
         }
         Ok(Self {
             root,
@@ -753,9 +777,55 @@ fn lex(src: &str) -> Result<Vec<Tok>, NotNative> {
     Ok(out)
 }
 
+fn too_deep() -> NotNative {
+    NotNative("expression is nested too deeply".into())
+}
+
+/// Whether no path from `root` to a leaf is longer than `max` nodes.
+/// Iterative, so a deep tree cannot overflow the stack here.
+fn depth_within(root: &Node, max: usize) -> bool {
+    let mut stack: Vec<(&Node, usize)> = vec![(root, 1)];
+    while let Some((n, d)) = stack.pop() {
+        if d > max {
+            return false;
+        }
+        let d = d + 1;
+        match n {
+            Node::Num(_)
+            | Node::Time
+            | Node::Frame
+            | Node::MeDigits
+            | Node::Par { .. }
+            | Node::Chan { .. } => {}
+            Node::Neg(a) | Node::Not(a) => stack.push((a, d)),
+            Node::Bin(_, a, b) | Node::And(a, b) | Node::Or(a, b) => {
+                stack.extend([(&**a, d), (&**b, d)]);
+            }
+            Node::Compare(first, rest) => {
+                stack.push((first, d));
+                stack.extend(rest.iter().map(|(_, r)| (r, d)));
+            }
+            Node::If { cond, then, other } => {
+                stack.extend([(&**cond, d), (&**then, d), (&**other, d)]);
+            }
+            Node::Call(_, args) => stack.extend(args.iter().map(|a| (a, d))),
+            Node::Cell { row, col, .. } => {
+                for at in [row, col] {
+                    if let At::Index(i) = at {
+                        stack.push((i, d));
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    /// Current nesting, bounded by [`MAX_EXPR_NESTING`].
+    depth: usize,
     refs: Vec<String>,
     cells: Vec<CellSpec>,
     uses_time: bool,
@@ -807,7 +877,26 @@ impl Parser {
         }
     }
 
+    /// Runs `f` one nesting level deeper; past [`MAX_EXPR_NESTING`] the
+    /// expression is not native (so the recursion is bounded).
+    fn nested(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<Node, NotNative>,
+    ) -> Result<Node, NotNative> {
+        if self.depth >= MAX_EXPR_NESTING {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let node = f(self);
+        self.depth -= 1;
+        node
+    }
+
     fn ternary(&mut self) -> Result<Node, NotNative> {
+        self.nested(Self::ternary_body)
+    }
+
+    fn ternary_body(&mut self) -> Result<Node, NotNative> {
         let then = self.or()?;
         if self.eat_name("if") {
             let cond = self.or()?;
@@ -842,7 +931,7 @@ impl Parser {
 
     fn not(&mut self) -> Result<Node, NotNative> {
         if self.eat_name("not") {
-            return Ok(Node::Not(Box::new(self.not()?)));
+            return self.nested(|p| Ok(Node::Not(Box::new(p.not()?))));
         }
         self.compare()
     }
@@ -904,10 +993,10 @@ impl Parser {
 
     fn unary(&mut self) -> Result<Node, NotNative> {
         if self.eat_op("-") {
-            return Ok(Node::Neg(Box::new(self.unary()?)));
+            return self.nested(|p| Ok(Node::Neg(Box::new(p.unary()?))));
         }
         if self.eat_op("+") {
-            return self.unary();
+            return self.nested(Self::unary);
         }
         self.power()
     }
@@ -917,7 +1006,8 @@ impl Parser {
         if self.eat_op("**") {
             // Right-associative, and binds tighter than a unary minus on
             // its left: -2 ** 2 == -4.
-            return Ok(Node::Bin(Bin::Pow, Box::new(base), Box::new(self.unary()?)));
+            let exponent = self.nested(Self::unary)?;
+            return Ok(Node::Bin(Bin::Pow, Box::new(base), Box::new(exponent)));
         }
         Ok(base)
     }

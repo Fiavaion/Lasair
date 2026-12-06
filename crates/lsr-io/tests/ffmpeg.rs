@@ -139,3 +139,26 @@ fn damaged_files_are_errors() {
     std::fs::remove_dir_all(&dir).ok();
     assert!(Decoder::open(&data("missing.mp4"), true).is_err());
 }
+
+/// A movie path from a project names a local file: FFmpeg must not fetch a
+/// URL or read through `concat:`/`subfile:` for it.
+#[test]
+fn urls_are_not_opened() {
+    let local = data("h264.mp4");
+    let local = local.to_str().unwrap();
+    for url in [
+        "http://127.0.0.1:9/clip.mp4".to_owned(),
+        "https://example.invalid/clip.mp4".to_owned(),
+        format!("file:{local}"),
+        format!("concat:{local}|{local}"),
+        format!("subfile:,,start,0,end,0,,:{local}"),
+        "tcp://127.0.0.1:9".to_owned(),
+        "pipe:0".to_owned(),
+        "data:video/mp4;base64,AAAA".to_owned(),
+    ] {
+        let e = Decoder::open(std::path::Path::new(&url), false).unwrap_err();
+        assert!(e.contains("not a file"), "{url}: {e}");
+    }
+    // A plain path still opens (the shim allows FFmpeg's `file` protocol).
+    Decoder::open(&data("h264.mp4"), false).unwrap();
+}

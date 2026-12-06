@@ -19,7 +19,7 @@ Each socket has a **wire type**. A wire joins two sockets of the same type only.
 | **Geo** | Points and meshes (PNT and MSH share this one type) |
 | **Dat** | Text and tables |
 | **Mat** | A material: how a surface looks |
-| **Cmp** | A wire type for the CMP family (the built-in Window node works on Img wires) |
+| **Cmp** | A wire type for the CMP family (the built-in Window node works on Img wires, the Panel and its widgets on Sig wires) |
 
 The wire type decides what you can connect. If you try to join mismatched sockets, the edit is
 refused with a message. A wire that would make a loop is also refused, except into a *feedback*
@@ -148,9 +148,14 @@ DAT wires (chapter 8).
 
 ## CMP: compound and output nodes
 
-1 built-in operator today: [Window](../operators/cmp/window.md), an output to a projector or
-screen (chapter 7). **Packs** also live in this family: a Pack instance in a network is a node
-of type `cmp.pack_<name>` (chapter 6).
+7 built-in operators today. [Window](../operators/cmp/window.md) is an output to a projector or
+screen (chapter 7). [Panel](../operators/cmp/panel.md) and the widgets
+[Button](../operators/cmp/button.md), [Slider](../operators/cmp/slider.md),
+[XY Pad](../operators/cmp/xy.md), [Field](../operators/cmp/field.md) and
+[List](../operators/cmp/list.md) make an interface of your own, which perform mode shows alone
+on the screen ([chapter 3](03-views.md#perform-mode-your-own-interface)). The widgets work on
+Sig wires: each puts its value out as a channel. **Packs** also live in this family: a Pack
+instance in a network is a node of type `cmp.pack_<name>` (chapter 6).
 
 ## AI: models
 

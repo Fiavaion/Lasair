@@ -663,6 +663,48 @@ fn nested_packs_promote_through_and_rewrite_expressions() {
             .any(|w| w.from.node == a_tail && w.to == Endpoint::new(b_mix, "a"))
     );
     assert_eq!(flat.display(b_mix), "b1/g1/mix1");
+    // A promoted parameter names the flat parameters that took its value,
+    // through the nested Pack, set or left at its default; a parameter
+    // that is the inner Pack's own belongs to no instance.
+    let a_mix = f.node_by_name("a1__g1__mix1").unwrap().id;
+    assert_eq!(flat.targets(b, "level"), [(b_mix, "gain".to_owned())]);
+    assert_eq!(flat.targets(a, "level"), [(a_mix, "gain".to_owned())]);
+    assert!(flat.targets(a, "nope").is_empty());
+    assert!(flat.targets(tail_b.id, "gain").is_empty());
+    // And back, from the inner parameter to the promoted one.
+    assert_eq!(flat.origin(b_mix, "gain"), Some((b, "level")));
+    assert_eq!(flat.origin(b_mix, "nope"), None);
+    assert_eq!(flat.origin(tail_b.id, "gain"), None);
+    let mut inside: Vec<NodeId> = flat.inside(a).collect();
+    inside.sort();
+    let mut names: Vec<&str> = inside
+        .iter()
+        .map(|id| f.node(*id).unwrap().name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        ["a1__g1__gen1", "a1__g1__mix1", "a1__lfo1", "a1__tail1"]
+    );
+    // A node inside is named by its path: a leaf is its flat node, and an
+    // instance at any depth is viewed by the node behind its first output.
+    assert_eq!(cooked_id(&[], a), a);
+    assert_eq!(cooked_id(&[b], tail), tail_b.id);
+    // Glow's mix is its node 1.
+    assert_eq!(cooked_id(&[b, gi], NodeId(1)), b_mix);
+    assert_eq!(flat.view(cooked_id(&[b], tail)), Some(tail_b.id));
+    assert_eq!(flat.view(a), Some(a_tail));
+    assert_eq!(flat.view(cooked_id(&[b], gi)), Some(b_mix));
+    assert_eq!(
+        flat.followed(cooked_id(&[b], gi)),
+        None,
+        "glow has no SIG output"
+    );
+    assert_eq!(
+        flat.output(cooked_id(&[b], gi), "out"),
+        None,
+        "top level only"
+    );
 }
 
 #[test]
@@ -1297,4 +1339,59 @@ fn random_pack_sets_never_panic() {
         }
     }
     assert!(ok > 20 && failed > 20, "{ok} valid, {failed} invalid");
+}
+
+/// Packs `p0`…`p{levels-1}`, each holding `fan` instances of the next; the
+/// last holds `fan` generators. An instance of `p0` expands to fan^levels.
+fn fan(levels: usize, fan: usize) -> PackSet {
+    let mut set = PackSet::default();
+    for i in 0..levels {
+        let ty = if i + 1 < levels {
+            type_id(&format!("p{}", i + 1))
+        } else {
+            "img.gen".into()
+        };
+        let nodes: Vec<_> = (0..fan)
+            .map(|k| json!({"id": k, "type_id": ty, "name": format!("inner{k}"), "pos": [0, 0]}))
+            .collect();
+        let net =
+            serde_json::from_value(json!({"next_id": fan, "nodes": nodes, "wires": []})).unwrap();
+        set.insert(PackDef {
+            outputs: vec![PackOutput {
+                name: "out".into(),
+                source: Endpoint::new(NodeId(0), "out"),
+            }],
+            network: net,
+            ..PackDef::new(format!("p{i}"))
+        });
+    }
+    set
+}
+
+#[test]
+fn a_pack_that_expands_too_far_is_an_error() {
+    let reg = base();
+    // 10 per level, 8 levels: 10^8 nodes if it were expanded.
+    let packs = fan(8, 10);
+    let r = packs.register(&reg).unwrap();
+    let mut top = Network::default();
+    node(&mut top, &r, "cmp.pack_p0", "bomb1");
+    let start = std::time::Instant::now();
+    let err = packs.flatten(&top, &r).unwrap_err();
+    let took = start.elapsed();
+    assert_eq!(err, PackError::TooLarge("p0".into()));
+    assert_eq!(
+        err.to_string(),
+        format!("Pack `p0` expands to more than {MAX_FLAT_NODES} nodes")
+    );
+    // It is counted before anything is built: a few milliseconds.
+    assert!(took.as_secs_f64() < 0.25, "took {took:?}");
+
+    // Below the limit it still flattens: 10^4 generators.
+    let packs = fan(4, 10);
+    let r = packs.register(&reg).unwrap();
+    let mut top = Network::default();
+    node(&mut top, &r, "cmp.pack_p0", "ok1");
+    let flat = packs.flatten(&top, &r).unwrap();
+    assert_eq!(flat.network.len(), 10_000);
 }

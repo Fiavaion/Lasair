@@ -7,15 +7,18 @@
 //! values, the attribute buffer pool and compute building blocks ([`geo`]);
 //! M3: output mapping for `cmp.window` ([`output`]).
 
+mod build;
 pub mod capture;
 pub mod engine;
 pub mod expr;
 pub mod fullscreen;
+pub mod gate;
 pub mod geo;
 pub mod isf;
 pub mod mat;
 pub mod output;
 pub mod pool;
+pub mod report;
 pub mod timer;
 
 use lsr_core::{GpuVendor, PlatformInfo};
@@ -159,6 +162,20 @@ impl GpuContext {
 pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC
 }
+
+/// A buffer map that has not reported for this long is taken as lost: the
+/// buffer is unmapped and used again.
+///
+/// The app renders from two threads on one device (the editor and the
+/// show, PRD A78). `Surface::configure` waits for the device to be idle
+/// and fails when the other thread submits meanwhile (a window opening or
+/// being resized during a show); wgpu 30 then drops the `map_async`
+/// callbacks it had collected during that wait, although the buffers are
+/// mapped. Without this a read-back slot whose callback went that way
+/// would wait for ever. A real map takes a few frames. The app's two
+/// threads now take turns ([`gate`]), so a configure should not fail
+/// this way; this stays for a thread that submits outside the gate.
+pub const MAP_LOST: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Storage buffers per shader stage requested when the adapter offers them
 /// (design: geometry-attributes.md §7; the WebGPU default is 8).

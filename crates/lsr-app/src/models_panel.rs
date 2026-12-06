@@ -48,22 +48,22 @@ pub struct ModelsPanel {
 
 /// Badge colours from the Okabe–Ito palette (distinct under the common
 /// colour-vision deficiencies); the text carries the meaning either way.
-fn badge(class: LicenceClass) -> (Color32, &'static str) {
+fn badge(theme: &crate::theme::Theme, class: LicenceClass) -> (Color32, &'static str) {
     match class {
-        LicenceClass::CommercialSafe => (Color32::from_rgb(0, 158, 115), "COMMERCIAL-SAFE"),
-        LicenceClass::Restricted => (Color32::from_rgb(230, 159, 0), "RESTRICTED"),
-        LicenceClass::NonCommercial => (Color32::from_rgb(213, 94, 0), "NON-COMMERCIAL"),
+        LicenceClass::CommercialSafe => (theme.views.licence_safe, "COMMERCIAL-SAFE"),
+        LicenceClass::Restricted => (theme.views.licence_restricted, "RESTRICTED"),
+        LicenceClass::NonCommercial => (theme.views.licence_noncommercial, "NON-COMMERCIAL"),
     }
 }
 
 fn badge_ui(ui: &mut Ui, class: LicenceClass) {
-    let (colour, text) = badge(class);
+    let (colour, text) = badge(crate::theme::Theme::of(ui), class);
     egui::Frame::new()
         .fill(colour)
         .corner_radius(3.0)
         .inner_margin(egui::Margin::symmetric(4, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().strong().color(Color32::BLACK));
+            ui.label(RichText::new(text).small().strong().color(crate::theme::Theme::of(ui).views.on_licence));
         })
         .response
         .on_hover_text(match class {
@@ -84,7 +84,7 @@ fn size_text(bytes: u64) -> String {
 }
 
 /// Opens an https URL in the system browser, on its own thread.
-fn open_url(url: &str) {
+pub(crate) fn open_url(url: &str) {
     if !url.starts_with("https://") {
         return;
     }
@@ -267,9 +267,9 @@ impl ModelsPanel {
         let blocked = models::blocked(cat, ai.commercial_safe_only, manifest);
         if !blocked.is_empty() {
             ui.colored_label(
-                Color32::from_rgb(213, 94, 0),
+                crate::theme::Theme::of(ui).warning_text,
                 format!(
-                    "Warning: this project uses {}, which is not commercial-safe. AI nodes will refuse it.",
+                    "Warning: this project uses {}, which is not commercial-safe. AI nodes still run it: the filter only reports.",
                     blocked.join(", ")
                 ),
             );
@@ -359,7 +359,7 @@ impl ModelsPanel {
             };
             if let Some(t) = text {
                 let colour = match status {
-                    Some(Status::Corrupt) => Color32::from_rgb(213, 94, 0),
+                    Some(Status::Corrupt) => crate::theme::Theme::of(ui).error_text,
                     _ => ui.visuals().text_color(),
                 };
                 ui.label(RichText::new(format!("Status: {t}")).color(colour));
@@ -437,7 +437,7 @@ impl ModelsPanel {
         }
         if let Some((text, error)) = self.notes.get(&m.id) {
             if *error {
-                ui.colored_label(Color32::from_rgb(213, 94, 0), text);
+                ui.colored_label(crate::theme::Theme::of(ui).error_text, text);
             } else {
                 ui.weak(text);
             }
@@ -553,10 +553,15 @@ mod tests {
 
     #[test]
     fn badges_carry_their_meaning_in_text() {
-        let texts: Vec<&str> = LicenceClass::ALL.iter().map(|c| badge(*c).1).collect();
+        let texts: Vec<&str> = LicenceClass::ALL
+            .iter()
+            .map(|c| badge(&crate::theme::DARK, *c).1)
+            .collect();
         assert_eq!(texts, ["COMMERCIAL-SAFE", "RESTRICTED", "NON-COMMERCIAL"]);
-        let colours: std::collections::HashSet<_> =
-            LicenceClass::ALL.iter().map(|c| badge(*c).0).collect();
+        let colours: std::collections::HashSet<_> = LicenceClass::ALL
+            .iter()
+            .map(|c| badge(&crate::theme::DARK, *c).0)
+            .collect();
         assert_eq!(colours.len(), 3);
     }
 

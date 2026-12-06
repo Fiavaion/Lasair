@@ -83,14 +83,44 @@ fn message(buf: &[c_char]) -> String {
         .into_owned()
 }
 
+/// Whether FFmpeg would read `text` as a URL (`http://…`, `concat:…`,
+/// `file:…`) rather than a file path: it starts with a scheme of two or
+/// more characters and a colon, or a scheme with options after a comma
+/// (`subfile,,start,0,end,0,,:…`). (Every FFmpeg protocol name is longer
+/// than one letter, so `C:\…` stays a path.)
+fn looks_like_url(text: &str) -> bool {
+    let len = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+        .unwrap_or(text.len());
+    let rest = &text[len..];
+    len >= 2
+        && text.starts_with(|c: char| c.is_ascii_alphabetic())
+        && (rest.starts_with(':') || (rest.starts_with(',') && rest.contains(':')))
+}
+
+/// Refuses a path FFmpeg would read as a URL.
+fn file_only(text: &str, what: &str) -> Result<(), String> {
+    if looks_like_url(text) {
+        return Err(format!("{text}: not a file ({what})"));
+    }
+    Ok(())
+}
+
 impl Decoder {
     /// Opens `path`, scanning its video packets for frame times. `hardware`
-    /// allows a hardware decoder.
+    /// allows a hardware decoder. Only local files are opened: a URL is
+    /// refused here, and the shim allows FFmpeg only its `file` protocol.
     pub fn open(path: &Path, hardware: bool) -> Result<Self, String> {
         // FFmpeg takes UTF-8 paths (converting to wide strings on Windows).
         let text = path
             .to_str()
             .ok_or_else(|| format!("{}: the path is not valid UTF-8", path.display()))?;
+        file_only(text, "movies are read from files only")?;
+        Self::open_text(text, hardware)
+    }
+
+    /// [`Self::open`] without the URL check: the shim's whitelist alone.
+    fn open_text(text: &str, hardware: bool) -> Result<Self, String> {
         let c_path = std::ffi::CString::new(text).map_err(|_| "a NUL in the path".to_owned())?;
         let mut err = [0 as c_char; 512];
         // SAFETY: valid NUL-terminated path; `err` is writable for its length.
@@ -239,6 +269,7 @@ impl Encoder {
         let text = path
             .to_str()
             .ok_or_else(|| format!("{}: the path is not valid UTF-8", path.display()))?;
+        file_only(text, "recordings are written to files only")?;
         let c_path = std::ffi::CString::new(text).map_err(|_| "a NUL in the path".to_owned())?;
         let c_name =
             std::ffi::CString::new(encoder).map_err(|_| "a NUL in the encoder name".to_owned())?;
@@ -296,5 +327,80 @@ impl Encoder {
         // SAFETY: `raw` is open; the shim frees it whatever the result.
         let r = unsafe { lsr_encoder_finish(raw.as_ptr(), err.as_mut_ptr(), err.len() as c_int) };
         if r == 0 { Ok(()) } else { Err(message(&err)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decoder, Encoder, looks_like_url};
+
+    #[test]
+    fn urls_are_told_from_paths() {
+        for url in [
+            "http://x/a.mp4",
+            "concat:a|b",
+            "subfile:,,:a",
+            "subfile,,start,0,end,0,,:/x.mp4",
+            "file:a.mp4",
+            "rtmp://h",
+            "a+b.c-d:x",
+        ] {
+            assert!(looks_like_url(url), "{url}");
+        }
+        for path in [
+            "clip.mp4",
+            "/movies/a:b.mp4",
+            "C:\\movies\\clip.mp4",
+            "c:/movies/clip.mp4",
+            "./http://x",
+            "media/clip:1.mp4",
+            "1http:x",
+            "clip,1.mp4",
+            "",
+        ] {
+            assert!(!looks_like_url(path), "{path}");
+        }
+    }
+
+    fn sample() -> String {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/h264.mp4").to_owned()
+    }
+
+    /// Past the Rust check, the shim's whitelist still keeps FFmpeg to its
+    /// `file` protocol: these open the sample through another protocol,
+    /// which works without the whitelist.
+    #[test]
+    fn the_shim_allows_only_the_file_protocol() {
+        let local = sample();
+        for url in [
+            format!("subfile,,start,0,end,0,,:{local}"),
+            format!("subfile:,,start,0,end,0,,:{local}"),
+            format!("concat:{local}"),
+        ] {
+            assert!(Decoder::open_text(&url, false).is_err(), "{url}");
+            assert!(Decoder::open(std::path::Path::new(&url), false).is_err());
+        }
+        Decoder::open_text(&local, false).unwrap();
+        Decoder::open_text(&format!("file:{local}"), false).unwrap();
+    }
+
+    #[test]
+    fn recordings_are_not_sent_to_urls() {
+        for url in [
+            "http://127.0.0.1:9/out.mov",
+            "tcp://127.0.0.1:9",
+            "file:out.mov",
+        ] {
+            let e = Encoder::open(
+                std::path::Path::new(url),
+                "prores_ks",
+                (64, 32),
+                (30, 1),
+                2,
+                0,
+            )
+            .unwrap_err();
+            assert!(e.contains("not a file"), "{url}: {e}");
+        }
     }
 }

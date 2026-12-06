@@ -35,7 +35,7 @@ A Stage deck: composites up to 16 layers bottom (`layer0`) to top, each with an 
 
 | Name | Label | Type | Default | Range / options | Description |
 |---|---|---|---|---|---|
-| `stage` | Stage Deck | toggle | `false` |  | The deck the Stage tab shows (the first Mixer when none is marked). |
+| `stage` | Stage Deck | toggle | `false` |  | The deck the Stage tab shows (when none is marked: the first Mixer that is not a group of another). |
 | `crossfader` | Crossfader | float | `0.5` | 0 – 1 | 0 shows group A, 1 group B; both at full in the middle. Layers in no group ignore it. |
 | `master` | Master | float | `1.0` | 0 – 1 | Multiplies the composite's colour (fade to black). |
 | `autopilot` | Autopilot | menu | `"off"` | `off`, `next`, `random`, `column` | The Stage launches columns by itself: `next` in order, `random`, or always `column` Autopilot Column (FR-S8). App behaviour, like one-shot returns and flash releases: none of them run in `lasair render`. |
@@ -97,5 +97,7 @@ All platforms.
 
 ## Examples
 
+- [Movie deck](../../../examples/movie-deck.lasair/) — `deck`
 - [Soak show](../../../examples/soak-show.lasair/) — `deck`
-- [Stage deck](../../../examples/stage-deck.lasair/) — `deck`
+- [Stage deck](../../../examples/stage-deck.lasair/) — `deck`, `overlays`
+- [Test set](../../../examples/test-set.lasair/) — `deck`

@@ -47,6 +47,7 @@ fn schema(
         cook_budget_us: 1000,
         time_dependent,
         sink: false,
+        grows: false,
     }
 }
 
@@ -524,4 +525,320 @@ fn revision_counts_network_changes() {
     let r3 = e.revision();
     e.load(e.network().clone()).unwrap();
     assert!(e.revision() > r3, "load");
+}
+
+/// IMG operators made on worker threads (audit R7,
+/// `Engine::set_background_builds`).
+mod background {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    use lsr_gpu::engine::CookMode;
+
+    use super::*;
+
+    const INVERT: &str = "let c = textureSample(in0, samp, uv); return vec4f(1.0 - c.rgb, c.a);";
+
+    /// Holds factories back until the test opens it, and counts the
+    /// operators made behind it that have been dropped since.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicUsize>);
+
+    /// An Invert that tells its gate when it is dropped.
+    struct Gated(Invert, Arc<AtomicUsize>);
+
+    impl GpuOp for Gated {
+        fn cook(&mut self, ctx: &mut CookCtx<'_>) -> Result<(), String> {
+            self.0.cook(ctx)
+        }
+    }
+
+    impl Drop for Gated {
+        fn drop(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Gate {
+        fn dropped(&self) -> usize {
+            self.1.load(Ordering::SeqCst)
+        }
+
+        fn open(&self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+
+        /// Waits until it is open. Gives up after 20 seconds, so an
+        /// operator made in the cook fails its test and does not hang it.
+        fn pass(&self) {
+            let (open, changed) = &*self.0;
+            let _ = changed
+                .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(20), |open| !*open)
+                .unwrap();
+        }
+    }
+
+    /// An engine that makes its operators in the background, with four
+    /// more: `img.gated`, an Invert made once `gate` is open; `img.gated2`,
+    /// the same with two image inputs; `img.counted`, an Invert that counts
+    /// in `made` when it has been made; `img.panics`.
+    fn engine(gate: &Gate, made: &Arc<AtomicUsize>) -> Option<Engine> {
+        let mut e = super::engine()?;
+        e.set_background_builds(true);
+        let (gate, made) = (gate.clone(), made.clone());
+        e.extend(|reg, lib| {
+            for type_id in ["img.gated", "img.counted"] {
+                reg.register(schema(type_id, vec![socket("in", false)], vec![], false))
+                    .unwrap();
+            }
+            reg.register(schema("img.panics", vec![], vec![], false))
+                .unwrap();
+            let two = vec![socket("a", false), socket("b", false)];
+            reg.register(schema("img.gated2", two, vec![], false))
+                .unwrap();
+            for type_id in ["img.gated", "img.gated2"] {
+                let gate = gate.clone();
+                lib.add(type_id, move |d, f| {
+                    gate.pass();
+                    let invert = Invert(FullscreenPass::new(d, "gated", f, 1, "", INVERT));
+                    Box::new(Gated(invert, gate.1.clone()))
+                });
+            }
+            lib.add("img.counted", move |d, f| {
+                let op = Box::new(Invert(FullscreenPass::new(d, "counted", f, 1, "", INVERT)));
+                made.fetch_add(1, Ordering::SeqCst);
+                op
+            });
+            lib.add("img.panics", |_, _| panic!("no such shader"));
+        });
+        Some(e)
+    }
+
+    fn wait(what: &str, done: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Cooks `node`, a frame a millisecond, until `done`.
+    fn cook_until(e: &mut Engine, node: NodeId, what: &str, done: impl Fn(&Engine) -> bool) {
+        let start = Instant::now();
+        loop {
+            e.cook(&[node], start.elapsed().as_secs_f64()).unwrap();
+            if done(e) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "never: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_node_shows_its_input_until_its_operator_is_made() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let fill = add(&mut e, "img.fill", "fill1");
+        set_colour(&mut e, fill, [1.0, 0.0, 0.2, 1.0]);
+        cook_until(&mut e, fill, "the fill is made", |e| !e.pending());
+        assert_eq!(pixel(&e, fill), [255, 0, 51, 255]);
+        let cooks = e.stat(fill).unwrap().cooks;
+
+        // With no image input there is nothing to show meanwhile.
+        let alone = add(&mut e, "img.gated", "alone");
+        e.cook(&[alone], 1.0).unwrap();
+        assert!(e.pending());
+        assert_eq!(pixel(&e, alone), [0, 0, 0, 0]);
+
+        // The cook does not wait for the operator (the gate is shut): the
+        // node shows its input and asks to cook again.
+        let gated = add(&mut e, "img.gated", "gated1");
+        wire(&mut e, fill, gated, "in");
+        for frame in 0..3 {
+            e.cook(&[gated], 2.0 + f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert_eq!(e.error(gated), None);
+            assert_eq!(pixel(&e, gated), [255, 0, 51, 255]);
+        }
+        assert_eq!(e.building(), 2);
+        assert_eq!(
+            e.stat(fill).unwrap().cooks,
+            cooks,
+            "its source is left alone"
+        );
+
+        gate.open();
+        cook_until(&mut e, gated, "the operator is made", |e| !e.pending());
+        assert_eq!(pixel(&e, gated), [0, 255, 204, 255]);
+        cook_until(&mut e, alone, "both are made", |e| {
+            e.building() == 0 && !e.pending()
+        });
+        assert_eq!(pixel(&e, alone), [255, 255, 255, 0]);
+    }
+
+    /// Which of several image inputs a node shows (a Stage layer's clip, a
+    /// mixer's layers) only its operator knows: until it is made the node
+    /// shows nothing and its inputs do not cook on its account.
+    #[test]
+    fn a_node_with_several_inputs_shows_nothing_until_its_operator_is_made() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let a = add(&mut e, "img.fill", "a");
+        set_colour(&mut e, a, [1.0, 0.0, 0.2, 1.0]);
+        let b = add(&mut e, "img.fill", "b");
+        let mix = add(&mut e, "img.gated2", "mix");
+        wire(&mut e, a, mix, "a");
+        wire(&mut e, b, mix, "b");
+        let cooks = |e: &Engine, n| e.stat(n).map_or(0, |s| s.cooks);
+        for frame in 0..3 {
+            e.cook(&[mix], f64::from(frame)).unwrap();
+            assert!(e.pending());
+            assert_eq!(pixel(&e, mix), [0, 0, 0, 0], "not its first input");
+        }
+        assert_eq!((cooks(&e, a), cooks(&e, b)), (0, 0), "inputs wait");
+
+        gate.open();
+        cook_until(&mut e, mix, "the operator is made", |e| {
+            e.building() == 0 && !e.pending()
+        });
+        assert_eq!(pixel(&e, mix), [0, 255, 204, 255]);
+        assert!(cooks(&e, a) > 0);
+    }
+
+    /// An operator still being made when a project is loaded is dropped
+    /// where it is made: it does not wait in the engine with its pipelines
+    /// until some later build is taken.
+    #[test]
+    fn an_operator_made_across_a_load_is_dropped() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let gated = add(&mut e, "img.gated", "gated1");
+        assert_eq!(e.building(), 1);
+        e.load(e.network().clone()).unwrap();
+        assert_eq!(e.building(), 1, "asked for again");
+        gate.open();
+        // No cook in between: nothing takes it from the engine.
+        wait("the first is dropped", || gate.dropped() == 1);
+        cook_until(&mut e, gated, "the second is made", |e| {
+            e.building() == 0 && !e.pending()
+        });
+        assert_eq!(pixel(&e, gated), [255, 255, 255, 0]);
+        assert_eq!(gate.dropped(), 1);
+    }
+
+    /// A check wants its first frame to be the real one: it can wait for
+    /// the operators, with a bound.
+    #[test]
+    fn a_check_can_wait_for_its_operators() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let gated = add(&mut e, "img.gated", "gated1");
+        assert!(
+            !e.finish_builds(Duration::from_millis(20)),
+            "the gate is shut"
+        );
+        assert_eq!(e.building(), 1);
+        gate.open();
+        assert!(e.finish_builds(Duration::from_secs(10)));
+        assert_eq!(e.building(), 0);
+        e.cook(&[gated], 0.0).unwrap();
+        assert!(!e.pending(), "the first cook is the real one");
+        assert_eq!(pixel(&e, gated), [255, 255, 255, 0]);
+    }
+
+    /// A node's operator is asked for when the node appears (an edit, a
+    /// load), so one that first cooks later, as a Stage clip does, cooks
+    /// with it at once.
+    #[test]
+    fn an_operator_is_made_before_its_node_first_cooks() {
+        let made = Arc::new(AtomicUsize::new(0));
+        let Some(mut e) = engine(&Gate::default(), &made) else {
+            return no_gpu();
+        };
+        let node = add(&mut e, "img.counted", "counted1");
+        wait("made after the edit", || made.load(Ordering::SeqCst) == 1);
+        e.cook(&[node], 0.0).unwrap();
+        assert!(!e.pending(), "the first cook is the real one");
+        assert_eq!(pixel(&e, node), [255, 255, 255, 0]);
+        assert_eq!(e.building(), 0);
+
+        e.load(e.network().clone()).unwrap();
+        assert_eq!(e.building(), 1);
+        wait("made after the load", || made.load(Ordering::SeqCst) == 2);
+        e.cook(&[node], 1.0).unwrap();
+        assert!(!e.pending());
+        assert_eq!(pixel(&e, node), [255, 255, 255, 0]);
+    }
+
+    /// The operator of a node that was removed meanwhile is dropped, and
+    /// the node that returns with its ID (an undo) gets one of its own.
+    #[test]
+    fn a_node_removed_while_its_operator_is_made_gets_none() {
+        let gate = Gate::default();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        let gated = add(&mut e, "img.gated", "gated1");
+        e.cook(&[gated], 0.0).unwrap();
+        assert!(e.pending());
+        e.edit("remove", [Edit::RemoveNode { id: gated }]).unwrap();
+        assert_eq!(e.building(), 0);
+        e.cook(&[], 1.0).unwrap();
+        assert!(!e.pending());
+
+        e.undo().unwrap();
+        assert_eq!(e.building(), 1, "asked for again");
+        gate.open();
+        cook_until(&mut e, gated, "the operator is made", |e| {
+            e.building() == 0 && !e.pending()
+        });
+        assert_eq!(pixel(&e, gated), [255, 255, 255, 0]);
+    }
+
+    #[test]
+    fn an_operator_that_panics_while_it_is_made_is_its_nodes_error() {
+        let Some(mut e) = engine(&Gate::default(), &Arc::default()) else {
+            return no_gpu();
+        };
+        let node = add(&mut e, "img.panics", "panics1");
+        cook_until(&mut e, node, "the failure is known", |e| {
+            e.error(node).is_some()
+        });
+        assert!(e.error(node).unwrap().contains("no such shader"));
+        assert!(!e.pending(), "not tried again every frame");
+        // The workers go on.
+        let fill = add(&mut e, "img.fill", "fill1");
+        cook_until(&mut e, fill, "the fill is made", |e| !e.pending());
+        assert_eq!(pixel(&e, fill), [0, 0, 0, 255]);
+    }
+
+    /// Offline every frame is a function of the project and the frame
+    /// alone (FR-H1): operators are made in the cook.
+    #[test]
+    fn an_offline_render_makes_its_operators_in_the_cook() {
+        let gate = Gate::default();
+        gate.open();
+        let Some(mut e) = engine(&gate, &Arc::default()) else {
+            return no_gpu();
+        };
+        e.set_mode(CookMode::Offline { fps: 60.0 });
+        let fill = add(&mut e, "img.fill", "fill1");
+        let gated = add(&mut e, "img.gated", "gated1");
+        wire(&mut e, fill, gated, "in");
+        e.cook(&[gated], 0.0).unwrap();
+        assert!(!e.pending());
+        assert_eq!(e.building(), 0);
+        assert_eq!(pixel(&e, gated), [255, 255, 255, 255]);
+    }
 }

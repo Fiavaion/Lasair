@@ -397,13 +397,22 @@ impl Renderer {
             self.warnings.push(format!("AI host tokens: {e}"));
             Default::default()
         });
-        lsr_ai::hosts::apply(&project.ai, &tokens, self.supervisor);
+        let (ai, held) = crate::project::ai_settings(&project.ai, dir);
+        self.warnings.extend(held);
+        lsr_ai::hosts::apply(&ai, &tokens, self.supervisor);
         lsr_ai::router::spend().reset();
+        // The timeline names the network as written: what plays names the
+        // flat one (a promoted parameter is the parameters it drives).
+        let mut unplayed = Vec::new();
+        let timeline = project
+            .timeline
+            .as_ref()
+            .map(|doc| lsr_format::cooked::timeline(doc, &net, &flat, &mut unplayed));
         self.source = Some(Source {
             net: net.clone(),
             packs: project.packs.clone(),
             registry: registry.clone(),
-            timeline: project.timeline.clone(),
+            timeline: project.timeline.take(),
             node: opts.node.clone(),
         });
         self.engine
@@ -424,15 +433,12 @@ impl Renderer {
         self.python = Some(python);
         // Live values belong to the project they were set for.
         self.engine.clear_live();
-        self.timeline = project
-            .timeline
-            .take()
-            .map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
+        self.timeline = timeline.map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
         if let Some(p) = &self.timeline {
             self.warnings.extend(
-                p.timeline()
-                    .problems()
+                unplayed
                     .iter()
+                    .chain(p.timeline().problems())
                     .map(|e| format!("timeline.toml: {e}")),
             );
         }
@@ -487,9 +493,13 @@ impl Renderer {
             src.node.as_deref(),
             &[WireType::Img],
         )?;
+        // Problems were said when the project was loaded.
+        let timeline = src
+            .timeline
+            .as_ref()
+            .map(|doc| lsr_format::cooked::timeline(doc, &net, &flat, &mut Vec::new()));
         let mut cooked = flat.network;
         place(&mut cooked, &src.registry)?;
-        let timeline = src.timeline.clone();
         self.engine.load(cooked)?;
         // Network Python (Script DATs, Python expressions): the same flag
         // allows what the project holds as opened.
@@ -830,6 +840,9 @@ pub fn classify(type_id: &str) -> Option<Class> {
         // Maps its input into the output image; the native window is the
         // app's, so a render (and `check`) produces the mapped image.
         "cmp.window" => Pure,
+        // A Panel and its widgets put out their stored values (and what a
+        // timeline track sets): nobody moves a widget in a render.
+        "cmp.panel" | "cmp.button" | "cmp.slider" | "cmp.xy" | "cmp.field" | "cmp.list" => Pure,
         "mat.line" | "mat.matcap" | "mat.pbr" | "mat.point_sprite" | "mat.splat" | "mat.toon"
         | "mat.unlit" => {
             Pure
@@ -1648,6 +1661,64 @@ mod tests {
         assert_eq!(render(&mut c, [48])[0].1, fa[48].1);
         // And going back to frame 24 un-fires it.
         assert_eq!(render(&mut c, [24])[0].1, fa[24].1);
+    }
+
+    /// A track on a Pack's promoted parameter animates the parameters
+    /// inside that take it: Vignette's Amount held at 0 by the timeline
+    /// (it is stored as 0.9) leaves the image alone. One on a parameter
+    /// the Pack does not promote is said and left out.
+    #[test]
+    fn a_timeline_track_animates_a_promoted_parameter() {
+        use lsr_format::timeline::{Key, TimelineDoc};
+        let Some(mut r) = renderer() else { return };
+        let mut project = lsr_format::load(&example("pack-vignette")).unwrap();
+        let instance = project.networks[lsr_format::MAIN]
+            .node_by_name("vignette1")
+            .unwrap()
+            .id;
+        let dir = TempProject(std::env::temp_dir().join(format!(
+            "lsr-render-pack-track-{}.lasair",
+            std::process::id()
+        )));
+        lsr_format::save(&dir.0, &project).unwrap();
+        let frames = |r: &mut Renderer, node: &str| {
+            let o = RenderOptions {
+                node: Some(node.into()),
+                ..opts(0..3)
+            };
+            r.load(&dir.0, &o).unwrap();
+            let warnings = r.take_warnings();
+            (render(r, 0..3), warnings)
+        };
+        let worst = |a: &[(u64, Frame)], b: &[(u64, Frame)]| {
+            a.iter()
+                .zip(b)
+                .flat_map(|(a, b)| a.1.rgba.iter().zip(&b.1.rgba))
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap()
+        };
+        let (source, _) = frames(&mut r, "clouds");
+        let (stored, warnings) = frames(&mut r, "vignette1");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(worst(&stored, &source) > 40, "the vignette shows as stored");
+        let mut doc = TimelineDoc::default();
+        doc.track_mut(instance, "amount", None).keys = vec![Key::new(0.0, 0.0), Key::new(1.0, 0.0)];
+        doc.track_mut(instance, "nope", None).keys = vec![Key::new(0.0, 0.0)];
+        project.timeline = Some(doc);
+        lsr_format::save(&dir.0, &project).unwrap();
+        let (animated, warnings) = frames(&mut r, "vignette1");
+        assert_eq!(
+            warnings,
+            [
+                "timeline.toml: track node 1 `nope`: vignette1 (a Pack) has no promoted parameter `nope`"
+            ]
+        );
+        assert!(
+            worst(&animated, &source) <= 1,
+            "amount 0 from the track: {}",
+            worst(&animated, &source)
+        );
     }
 
     /// A cue's condition reads a SIG node nothing is wired to: the render

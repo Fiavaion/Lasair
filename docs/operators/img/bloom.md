@@ -38,3 +38,4 @@ All platforms.
 - [PNT Solver](../../../examples/pnt-solver.lasair/) — `glow`
 - [Render Solids](../../../examples/render-solids.lasair/) — `bloom`
 - [Soak show](../../../examples/soak-show.lasair/) — `bloom`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_bloom_1`, `heavy_particles_3`, `master_glow`

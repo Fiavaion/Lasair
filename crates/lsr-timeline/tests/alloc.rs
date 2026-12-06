@@ -145,6 +145,19 @@ fn a_bound_timeline_plays_without_allocating() {
         tl.reset();
         fired
     };
+    // A take under way on eight parameters (arming it allocates).
+    let layers = [1, 2, 3, 4, 5, 6, 7, 8].map(NodeId);
+    let mut recorder = lsr_timeline::Recorder::default();
+    recorder.arm();
+    recorder.frame(
+        lsr_timeline::Motion::Forward {
+            from: 0.0,
+            to: 0.0,
+            include_from: true,
+        },
+        layers,
+        |n| Some(n.0 as f64),
+    );
     // Warm up: one full pass.
     run(&mut tl, &mut transport, 1200);
     transport.stop();
@@ -153,7 +166,28 @@ fn a_bound_timeline_plays_without_allocating() {
     let fired = run(&mut tl, &mut transport, 1200);
     tl.chase(7.0);
     tl.evaluate(7.0, &Beat);
+    // A recorder's frames, with a change now and then and a loop's wraps.
+    let changes = recorder.changed();
+    for frame in 0..1200u32 {
+        let t = f64::from(frame % 400) / 60.0;
+        let motion = if frame > 0 && frame % 400 == 0 {
+            lsr_timeline::Motion::Wrapped {
+                from: 399.0 / 60.0,
+                end: 400.0 / 60.0,
+                start: 0.0,
+                to: t,
+            }
+        } else {
+            lsr_timeline::Motion::Forward {
+                from: t,
+                to: t,
+                include_from: false,
+            }
+        };
+        recorder.frame(motion, layers, |n| Some(f64::from(frame / 70) + n.0 as f64));
+    }
     ON.store(false, Ordering::Relaxed);
+    assert_eq!(recorder.changed() - changes, 17 * 8, "changes recorded");
     assert_eq!(
         ALLOCS.load(Ordering::Relaxed),
         0,

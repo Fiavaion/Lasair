@@ -450,6 +450,17 @@ impl PointReadback {
         device
             .poll(wgpu::PollType::Poll)
             .map_err(|e| e.to_string())?;
+        for slot in &self.slots {
+            if slot.state.load(Ordering::Acquire) == MAPPING
+                && slot.since.elapsed() > crate::MAP_LOST
+                && let Some(buffer) = &slot.buffer
+            {
+                // The map's callback was lost (see `MAP_LOST`): the slot
+                // is taken back, and the next copy uses it.
+                buffer.unmap();
+                slot.state.store(IDLE, Ordering::Release);
+            }
+        }
         self.take_ready()
     }
 

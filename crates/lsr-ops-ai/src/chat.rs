@@ -32,7 +32,7 @@ pub fn schema() -> OperatorSchema {
                 "Who answers: `ollama` (local, the default), `openai_compat` (any server with `/v1/chat/completions`; `OPENAI_API_KEY` from the environment if set) or `anthropic` (internet; needs `ANTHROPIC_API_KEY` in the environment and Sovereign mode off).",
             ),
             ParamSchema::string("endpoint", "Endpoint", "").help(
-                "Base URL of the server; empty: the provider's default (`http://127.0.0.1:11434` for Ollama, `http://127.0.0.1:8080` for OpenAI-compatible, `https://api.anthropic.com`). A LAN address is allowed in Sovereign mode; an internet address is not.",
+                "Base URL of the server; empty: the provider's default (`http://127.0.0.1:11434` for Ollama, `http://127.0.0.1:8080` for OpenAI-compatible, `https://api.anthropic.com`). A LAN address is allowed in Sovereign mode; an internet address is not. The environment's API key goes only to the provider's own host (`https://api.anthropic.com`, `https://api.openai.com`), this machine, or hosts you list in `LSR_LLM_KEY_HOSTS` (comma-separated): elsewhere Anthropic is refused and an OpenAI-compatible server gets no key.",
             ),
             ParamSchema::string("model", "Model", "").help(
                 "Model name; empty: the provider's default (`qwen2.5-coder:7b` on Ollama, `claude-haiku-5-5` on Anthropic, whatever the OpenAI-compatible server loaded).",
@@ -95,6 +95,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 50,
         time_dependent: true,
         sink: true,
+        grows: false,
     }
 }
 

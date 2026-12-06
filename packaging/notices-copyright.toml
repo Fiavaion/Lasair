@@ -1,0 +1,83 @@
+# Copyright notices for crates whose licence text, as cargo-about finds it,
+# is the bare template ("Copyright (c) <year> <copyright holders>"):
+# crates that publish no licence file of their own, or whose file cargo-about
+# does not pick. Read by packaging/third-party-notices.py, which puts the
+# notice in place of the template line for that crate and fails the
+# packaging step if a shipped crate with a template line is missing here (or
+# if any template line is left), so the gap cannot reopen silently.
+#
+# Keyed by crate name, so a new version of a crate keeps its entry; check the
+# notice again when a crate moves to a new major version or changes hands.
+# `source` says where each notice was taken from (fetched once, 2026-11-14).
+#
+# Crates offered under several licences that include Apache-2.0 are given
+# under Apache-2.0 (about.toml lists it first), whose text needs no
+# per-crate copyright line, so they do not appear here.
+
+[block2]
+notice = "Copyright (c) Steven Sheldon\nCopyright (c) Mads Marquart"
+source = """MIT. block2 0.5.1: https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt \
+("Copyright (c) Steven Sheldon"). block2 0.6.2 (commit b4167b582b2f75f9a1be75495c41b765344fd03c): the repository's \
+LICENSE.md names no holder; Cargo.toml authors: Mads Marquart."""
+
+[objc2]
+notice = "Copyright (c) Steven Sheldon\nCopyright (c) Mads Marquart"
+source = """MIT. objc2 0.5.3: https://raw.githubusercontent.com/madsmtm/objc2/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt \
+("Copyright (c) Steven Sheldon"; Cargo.toml authors: Steven Sheldon, Mads Marquart). objc2 0.6.5 (commit \
+d7d2fa23ceaa5e6096c923b081040e5d81b3b9df): LICENSE.md names no holder; Cargo.toml authors: Mads Marquart."""
+
+[objc-sys]
+notice = "Copyright (c) Steven Sheldon\nCopyright (c) Mads Marquart"
+source = """MIT. objc-sys 0.3.5: https://raw.githubusercontent.com/madsmtm/objc2/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt \
+("Copyright (c) Steven Sheldon"); Cargo.toml authors: Mads Marquart."""
+
+[objc2-app-kit]
+notice = "Copyright (c) Steven Sheldon\nCopyright (c) Mads Marquart"
+source = """MIT. objc2-app-kit 0.2.2: https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt \
+("Copyright (c) Steven Sheldon"); the objc2 project is maintained by Mads Marquart. (0.3.x is Zlib OR Apache-2.0 OR MIT \
+and ships under Apache-2.0.)"""
+
+[objc2-foundation]
+notice = "Copyright (c) Steven Sheldon\nCopyright (c) Mads Marquart"
+source = """MIT. objc2-foundation 0.2.2: https://raw.githubusercontent.com/madsmtm/objc2/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt \
+("Copyright (c) Steven Sheldon"). 0.3.2 (commit 7b1abfd750a2cacaea71d6a56ecfb83cb7de560b): LICENSE.md names no holder; \
+the objc2 project is maintained by Mads Marquart."""
+
+[objc2-encode]
+notice = "Copyright (c) Mads Marquart"
+source = """MIT. objc2-encode 4.1.0 (commit 8d214f5477365ffcbcbb7de058c86ed9a518efb7): \
+https://raw.githubusercontent.com/madsmtm/objc2/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md names no holder; \
+Cargo.toml authors: Mads Marquart."""
+
+[dispatch]
+notice = "Copyright (c) Steven Sheldon"
+source = """MIT. dispatch 0.2.0: the repository (https://github.com/SSheldon/rust-dispatch, commit \
+82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748) has no licence file; Cargo.toml authors: Steven Sheldon."""
+
+[libm]
+notice = """Copyright (c) 2018 Jorge Aparicio
+Portions derived from musl libc: Copyright © 2005-2020 Rich Felker, et al.
+Math library code from musl (src/math/*, src/complex/*): Copyright © 1993,2004 Sun Microsystems or
+Copyright © 2003-2011 David Schultz or Copyright © 2003-2009 Steven G. Kargl or
+Copyright © 2003-2009 Bruce D. Evans or Copyright © 2008 Stephen L. Moshier or
+Copyright © 2017-2018 Arm Limited
+CORE-MATH routines (https://core-math.gitlabpages.inria.fr/) are under the MIT licence per file."""
+source = "MIT. The crate's own LICENSE.txt (libm 0.2.16, packaged on crates.io), section \"This Rust library contains the following copyrights\"."
+
+[dpi]
+notice = """Copyright (c) 2018 Jorge Aparicio
+Portions derived from musl libc: Copyright © 2005-2020 Rich Felker, et al.
+Math library code from musl: Copyright © 1993,2004 Sun Microsystems or
+Copyright © 2003-2011 David Schultz or Copyright © 2003-2009 Steven G. Kargl or
+Copyright © 2003-2009 Bruce D. Evans or Copyright © 2008 Stephen L. Moshier or
+Copyright © 2017-2018 Arm Limited"""
+source = "Apache-2.0 AND MIT; the MIT part is vendored libm code. The crate's own LICENSE-LIBM-MIT (dpi 0.1.2, packaged on crates.io)."
+
+[wayland-protocols-plasma]
+notice = "Copyright (c) 2015 Elinor Berger"
+source = "MIT. The crate's own LICENSE.txt (wayland-protocols-plasma 0.3.12, packaged on crates.io); cargo-about picks the template in plasma-wayland-protocols/LICENSES/MIT.txt instead."
+
+[exr]
+notice = """Copyright (c) Contributors to the OpenEXR Project. All rights reserved.
+Copyright (c) Contributors to the exrs Project. All rights reserved."""
+source = "BSD-3-Clause. The crate's own LICENSE.md (exr 1.73.0, packaged on crates.io), which cargo-about does not recognise."

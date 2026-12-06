@@ -33,3 +33,4 @@ All platforms.
 ## Examples
 
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `switch1`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `background`

@@ -5,16 +5,17 @@
 //! and the panel polls for the result (rule 1). Conflicts are resolved
 //! through [`Session`], whose methods are what the buttons call; "Save
 //! merged" stays disabled until every conflict has a resolution. Merging
-//! into the open project applies the merged patch as one undo step.
+//! into the open project applies the merged patch as one undo step, and
+//! its mappings and timeline as another.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use egui::{Color32, RichText, Ui};
+use crate::session::Session as ProjectSession;
+use egui::{RichText, Ui};
 use lsr_format::Project;
 use lsr_format::git::Source;
 use lsr_format::merge::{self, Merge, Resolution};
-use lsr_gpu::engine::Engine;
 
 use crate::project::ProjectState;
 
@@ -60,12 +61,17 @@ impl Side {
     }
 }
 
+/// Why a merge does not go into the open project when it uses Packs.
+const PACKS_NOT_MERGED: &str = "This project uses Packs, and a merge into the open project does \
+     not carry changes to Packs yet. Save it, then merge the folders (`lasair merge`, or the three \
+     fields above) and open the result.";
+
 /// The open project as saving would write it: the engine's patch with
 /// portable paths, and its settings. A project with Packs is compared as
-/// saved on disk (the engine holds it expanded).
-pub fn open_side(engine: &Engine, state: &ProjectState) -> Result<Side, String> {
-    if !state.meta.packs.is_empty() {
-        let dir = state.dir.clone().ok_or(crate::project::PACKS_READ_ONLY)?;
+/// saved on disk (a merge into the open project does not carry Packs).
+pub fn open_side(engine: &ProjectSession, state: &ProjectState) -> Result<Side, String> {
+    if !engine.packs().is_empty() {
+        let dir = state.dir.clone().ok_or(PACKS_NOT_MERGED)?;
         return Ok(Side::Source(Source::Folder(dir)));
     }
     let net = match &state.dir {
@@ -178,11 +184,13 @@ impl Session {
 }
 
 /// Makes the open project the merged one: the patch as one undo step
-/// ("Merge"), the settings directly.
+/// ("Merge"), its mappings and timeline as a second one in `history`, the
+/// other settings directly.
 pub fn apply_to_open(
-    engine: &mut Engine,
+    engine: &mut ProjectSession,
     state: &mut ProjectState,
     merged: Project,
+    history: &mut crate::meta_undo::MetaHistory,
 ) -> Result<(), String> {
     let net = merged
         .networks
@@ -201,8 +209,7 @@ pub fn apply_to_open(
     meta.name = merged.name;
     meta.description = merged.description;
     meta.resolution = merged.resolution;
-    meta.mappings = merged.mappings;
-    meta.timeline = merged.timeline;
+    history.replace("Merge", meta, merged.mappings, merged.timeline);
     meta.ai = merged.ai;
     meta.models = merged.models;
     Ok(())
@@ -299,7 +306,7 @@ impl MergePanel {
     pub fn window(
         &mut self,
         ctx: &egui::Context,
-        engine: Option<&Engine>,
+        engine: Option<&ProjectSession>,
         state: &ProjectState,
     ) -> Option<Project> {
         if self.poll() {
@@ -324,7 +331,7 @@ impl MergePanel {
     fn ui(
         &mut self,
         ui: &mut Ui,
-        engine: Option<&Engine>,
+        engine: Option<&ProjectSession>,
         state: &ProjectState,
     ) -> Option<Project> {
         let dir = state.dir.as_deref();
@@ -386,7 +393,10 @@ impl MergePanel {
         });
         if let Some((msg, error)) = &self.status {
             if *error {
-                ui.colored_label(Color32::from_rgb(230, 80, 80), format!("Error: {msg}"));
+                ui.colored_label(
+                    crate::theme::Theme::of(ui).error_text,
+                    format!("Error: {msg}"),
+                );
             } else {
                 ui.label(msg.as_str());
             }
@@ -427,9 +437,9 @@ impl MergePanel {
                     for (i, c) in session.merge.conflicts.iter().enumerate() {
                         // A sign as well as colour: ✔ resolved, ● open.
                         let (mark, colour) = if c.is_resolved() {
-                            ("✔", Color32::from_rgb(90, 170, 110))
+                            ("✔", crate::theme::Theme::of(ui).views.ok)
                         } else {
-                            ("●", Color32::from_rgb(230, 160, 40))
+                            ("●", crate::theme::Theme::of(ui).warning_text)
                         };
                         let text = RichText::new(format!("{mark} [{}] {}", c.kind.name(), c.label))
                             .color(colour);
@@ -452,7 +462,7 @@ impl MergePanel {
 
     fn sides(
         &self,
-        engine: Option<&Engine>,
+        engine: Option<&ProjectSession>,
         state: &ProjectState,
         dir: Option<&Path>,
     ) -> Result<([Side; 3], Target), String> {
@@ -460,8 +470,8 @@ impl MergePanel {
         let theirs = Side::parse(&self.inputs[2], dir)?;
         if self.inputs[1].trim().is_empty() {
             let engine = engine.ok_or("no engine")?;
-            if !state.meta.packs.is_empty() {
-                return Err(crate::project::PACKS_READ_ONLY.into());
+            if !engine.packs().is_empty() {
+                return Err(PACKS_NOT_MERGED.into());
             }
             return Ok(([base, open_side(engine, state)?, theirs], Target::Open));
         }
@@ -529,7 +539,7 @@ fn conflict_editor(ui: &mut Ui, s: &mut Session) {
         }
     });
     if let Some(e) = &s.edit_error {
-        ui.colored_label(Color32::from_rgb(230, 80, 80), e.as_str());
+        ui.colored_label(crate::theme::Theme::of(ui).error_text, e.as_str());
     }
 }
 
@@ -735,8 +745,9 @@ params.gamma = 1.2
         let Saved::Apply(p) = s.save().unwrap() else {
             panic!("applies to the open project");
         };
-        apply_to_open(&mut engine, &mut state, *p).unwrap();
-        let n = |e: &Engine, id| {
+        let mut history = crate::meta_undo::MetaHistory::default();
+        apply_to_open(&mut engine, &mut state, *p, &mut history).unwrap();
+        let n = |e: &ProjectSession, id| {
             e.network()
                 .node(lsr_core::graph::NodeId(id))
                 .cloned()
@@ -789,14 +800,23 @@ params.gamma = 1.2
         };
         // Their change elsewhere: ours stays allowed.
         let calm = with(&ours_src).replace("params.gamma = 1.2", "params.gamma = 1.4");
-        apply_to_open(&mut engine, &mut state, merged(&calm)).unwrap();
+        let mut history = crate::meta_undo::MetaHistory::default();
+        apply_to_open(&mut engine, &mut state, merged(&calm), &mut history).unwrap();
         assert!(crate::project::blocked_python(&engine).is_empty());
         // Their change to the expression's tail: blocked, listed in full.
-        apply_to_open(&mut engine, &mut state, merged(&with(&theirs_src))).unwrap();
+        apply_to_open(
+            &mut engine,
+            &mut state,
+            merged(&with(&theirs_src)),
+            &mut history,
+        )
+        .unwrap();
         let blocked = crate::project::blocked_python(&engine);
         assert_eq!(blocked.len(), 1);
         assert!(
-            blocked[0].describe(engine.network()).ends_with(&theirs_src),
+            blocked[0]
+                .describe(|id| engine.display(id))
+                .ends_with(&theirs_src),
             "the dialog shows all of it"
         );
         assert!(

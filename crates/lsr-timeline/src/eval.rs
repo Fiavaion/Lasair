@@ -597,6 +597,13 @@ impl Timeline {
         self.cues[i].armed
     }
 
+    /// The error of cue `i`'s condition as a value that is cheap to keep
+    /// and compare; [`Self::cue_error`] formats it.
+    pub fn cue_error_code(&self, i: usize) -> Option<lsr_core::expr::EvalError> {
+        let c = &self.cues[i];
+        c.cond.as_ref().and(c.error)
+    }
+
     /// Why cue `i`'s condition failed on its last evaluation.
     pub fn cue_error(&self, i: usize) -> Option<String> {
         let c = &self.cues[i];

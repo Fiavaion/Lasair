@@ -3,15 +3,19 @@
 //! (outputs, sharing and DMX run as in the app); the agent's typed tools
 //! (`lsr_agent`) are offered over MCP on stdio (`--mcp-stdio`, for Claude
 //! Code and other MCP clients) and over HTTP on loopback (`--http`: `POST
-//! /mcp`, and REST `POST /api/tools/<tool>` with the arguments as the body);
-//! OSC `/lsr/<node>/<param> <value>` sets parameters (`--osc <port>`).
-//! Everything goes through one agent session, so Show Lock (`agent.toml`)
-//! and the session's scopes apply to every route. Accepted changes are
-//! saved to the project folder (unless `--no-save`).
+//! /mcp`, and REST `POST /api/tools/<tool>` with the arguments as the body;
+//! browsers are refused, and `--http-token` adds a bearer token); OSC
+//! `/lsr/<node>/<param> <value>` sets parameters (`--osc <port>`, on
+//! loopback unless `--osc-bind` names another address). MCP and REST share
+//! one agent session, so Show Lock (`agent.toml`) and the session's scopes
+//! apply to both; OSC has its own narrower session. Accepted changes are
+//! saved to the project folder (unless `--no-save`). Ctrl-C stops the
+//! server cleanly.
 
 use std::collections::BTreeSet;
-use std::net::{TcpListener, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -35,12 +39,22 @@ pub struct ServeArgs {
     #[arg(long)]
     pub mcp_stdio: bool,
     /// Serve MCP and REST over HTTP on this loopback address, e.g.
-    /// 127.0.0.1:7421.
+    /// 127.0.0.1:7421. Requests from web pages (an Origin header) or for
+    /// another Host are refused.
     #[arg(long)]
     pub http: Option<String>,
-    /// Receive OSC on this UDP port (loopback and LAN).
+    /// Require `Authorization: Bearer <token>` on every HTTP request
+    /// (default: the LSR_SERVE_TOKEN environment variable, when set).
+    #[arg(long)]
+    pub http_token: Option<String>,
+    /// Receive OSC on this UDP port (on the `--osc-bind` address).
     #[arg(long)]
     pub osc: Option<u16>,
+    /// The address OSC listens on. The default, loopback, takes messages
+    /// from this machine only; another address (e.g. 0.0.0.0) lets any
+    /// host on that network set parameters, without authentication.
+    #[arg(long, default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    pub osc_bind: IpAddr,
     /// Let the agent accept its own staged changes (no person reviews them).
     #[arg(long)]
     pub auto_accept: bool,
@@ -335,6 +349,12 @@ impl Workspace for ServeWorkspace {
         Some(&self.dir)
     }
 
+    /// `--no-save` keeps changes in memory, and reloading kernels reopens
+    /// the project from disk, so kernels cannot be written then.
+    fn can_write_files(&self) -> bool {
+        self.save
+    }
+
     fn files_changed(&mut self) -> Result<(), String> {
         // New kernel operators: open the project again, and keep the
         // project as accepted so far (in memory, so it holds with
@@ -385,8 +405,8 @@ fn png_scaled(px: &[u8], w: u32, h: u32, max: u32) -> Result<Vec<u8>, String> {
 }
 
 /// OSC `/lsr/<node>/<param> <value>` → `set_param` through the session.
-fn osc(port: u16, tx: Sender<Request>) -> Result<()> {
-    let sock = UdpSocket::bind(("0.0.0.0", port)).with_context(|| format!("OSC port {port}"))?;
+fn osc(bind: IpAddr, port: u16, tx: Sender<Request>) -> Result<()> {
+    let sock = UdpSocket::bind((bind, port)).with_context(|| format!("OSC on {bind}:{port}"))?;
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok((n, _)) = sock.recv_from(&mut buf) {
@@ -452,10 +472,63 @@ fn flatten(p: rosc::OscPacket, out: &mut Vec<rosc::OscMessage>) {
     }
 }
 
+/// The `--http` address, checked before anything listens: an IP address
+/// and port (or `localhost:<port>`) on loopback.
+fn http_addr(addr: &str) -> Result<SocketAddr> {
+    let parsed = match addr.strip_prefix("localhost:") {
+        Some(port) => port
+            .parse()
+            .map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p))
+            .ok(),
+        None => addr.parse::<SocketAddr>().ok(),
+    };
+    let a = parsed.ok_or_else(|| {
+        anyhow!("--http wants a loopback address and port, e.g. 127.0.0.1:7421 (got {addr:?})")
+    })?;
+    if !a.ip().is_loopback() {
+        bail!("--http listens on loopback only (got {a})");
+    }
+    Ok(a)
+}
+
+/// The one-line warning for OSC on `bind`, if it reaches beyond this
+/// machine.
+fn osc_warning(bind: IpAddr, auto_accept: bool) -> Option<String> {
+    if bind.is_loopback() {
+        return None;
+    }
+    Some(if auto_accept {
+        format!(
+            "lasair serve: warning: OSC listens on {bind} with --auto-accept: any host on that network can set parameters, and the changes are applied and saved to the project"
+        )
+    } else {
+        format!(
+            "lasair serve: warning: OSC listens on {bind}: any host on that network can set parameters (staged; nothing is applied without --auto-accept)"
+        )
+    })
+}
+
+/// The one-line warning for `--http` with powers no person reviews.
+fn http_warning(auto_accept: bool, python_exec: bool) -> Option<&'static str> {
+    match (auto_accept, python_exec) {
+        (false, false) => None,
+        (true, false) => Some(
+            "lasair serve: warning: --http with --auto-accept: any program on this machine that can reach the port changes the project without review (consider --http-token)",
+        ),
+        (false, true) => Some(
+            "lasair serve: warning: --http with --scope python.exec: any program on this machine that can reach the port can write Python (consider --http-token)",
+        ),
+        (true, true) => Some(
+            "lasair serve: warning: --http with --auto-accept and --scope python.exec: any program on this machine that can reach the port can write and apply Python without review (consider --http-token)",
+        ),
+    }
+}
+
 pub fn run(args: ServeArgs) -> Result<()> {
     if !args.mcp_stdio && args.http.is_none() && args.osc.is_none() {
         bail!("nothing to serve: give --mcp-stdio, --http <addr> and/or --osc <port>");
     }
+    let http = args.http.as_deref().map(http_addr).transpose()?;
     let mut ws = ServeWorkspace::open(&args.project, !args.no_save, args.allow_python_ops)?;
     let mut scopes: BTreeSet<Scope> = Scope::defaults();
     if args.auto_accept {
@@ -464,36 +537,66 @@ pub fn run(args: ServeArgs) -> Result<()> {
     for s in &args.scope {
         scopes.insert(Scope::parse(s).ok_or_else(|| anyhow!("unknown scope {s:?}"))?);
     }
-    ws.allow_agent_python(scopes.contains(&Scope::PythonExec));
+    let python_exec = scopes.contains(&Scope::PythonExec);
+    ws.allow_agent_python(python_exec);
     let lock = ShowLock::load(&args.project).map_err(|e| anyhow!(e))?;
     let mut agent = Agent::new(scopes, lock.clone());
-    // OSC (UDP, any host on the LAN, no authentication) is its own session
-    // with only the scopes it needs: never `python.exec`, so it cannot write
-    // Python, whatever the MCP session was granted. It accepts its own
-    // changes only with --auto-accept (Show Lock moves apply at once).
+    // OSC (UDP, no authentication; any host on the network with a
+    // non-loopback --osc-bind) is its own session with only the scopes it
+    // needs: never `python.exec`, so it cannot write Python, whatever the
+    // MCP session was granted. It accepts its own changes only with
+    // --auto-accept (Show Lock moves apply at once).
     let mut osc_agent = Agent::new(osc_scopes(args.auto_accept), lock);
+
+    // Ctrl-C (and SIGTERM) end the loop between frames; accepted changes
+    // are saved as they are accepted, so nothing is pending then.
+    let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
+        .context("installing the Ctrl-C handler")?;
 
     let (tx, rx): (Sender<Request>, Receiver<Request>) = channel();
     let stdio = args.mcp_stdio.then(mcp::read_stdio);
-    if let Some(addr) = &args.http {
+    if let Some(addr) = http {
         let listener = TcpListener::bind(addr).with_context(|| format!("listen on {addr}"))?;
         let local = listener.local_addr()?;
-        if !local.ip().is_loopback() {
-            bail!("--http listens on loopback only (got {local})");
-        }
         eprintln!(
             "lasair serve: MCP at http://{local}/mcp, REST at http://{local}/api/tools/<tool>"
         );
-        mcp::serve_http(listener, tx.clone());
+        if let Some(w) = http_warning(args.auto_accept, python_exec) {
+            eprintln!("{w}");
+        }
+        let token = args
+            .http_token
+            .clone()
+            .or_else(|| std::env::var("LSR_SERVE_TOKEN").ok())
+            .filter(|t| !t.is_empty());
+        mcp::serve_http(
+            listener,
+            tx.clone(),
+            mcp::HttpConfig {
+                token,
+                ..mcp::HttpConfig::default()
+            },
+        )?;
     }
     let (osc_tx, osc_rx): (Sender<Request>, Receiver<Request>) = channel();
     if let Some(port) = args.osc {
-        osc(port, osc_tx)?;
-        eprintln!("lasair serve: OSC on udp port {port} (/lsr/<node>/<param>)");
+        osc(args.osc_bind, port, osc_tx)?;
+        eprintln!(
+            "lasair serve: OSC on udp {}:{port} (/lsr/<node>/<param>)",
+            args.osc_bind
+        );
+        if let Some(w) = osc_warning(args.osc_bind, args.auto_accept) {
+            eprintln!("{w}");
+        }
     }
     let start = Instant::now();
     let frame = Duration::from_secs_f64(1.0 / 60.0);
     loop {
+        if stop.load(Ordering::SeqCst) {
+            eprintln!("lasair serve: stopped");
+            return Ok(());
+        }
         let t = Instant::now();
         for source in [stdio.as_ref(), Some(&rx)].into_iter().flatten() {
             loop {
@@ -550,6 +653,83 @@ pub(crate) fn session(dir: &Path, scopes: BTreeSet<Scope>) -> Result<(Agent, Ser
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    fn args(line: &[&str]) -> ServeArgs {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            serve: ServeArgs,
+        }
+        let argv = ["lasair-serve"].iter().chain(line).copied();
+        <Cli as clap::Parser>::try_parse_from(argv).unwrap().serve
+    }
+
+    #[test]
+    fn osc_listens_on_loopback_unless_told_otherwise() {
+        let a = args(&["show.lasair", "--osc", "9000"]);
+        assert_eq!(a.osc_bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(osc_warning(a.osc_bind, true).is_none());
+        let a = args(&["show.lasair", "--osc", "9000", "--osc-bind", "0.0.0.0"]);
+        assert_eq!(a.osc_bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert!(osc_warning("::1".parse().unwrap(), false).is_none());
+    }
+
+    #[test]
+    fn osc_beyond_loopback_warns_and_says_whether_changes_are_saved() {
+        let lan: IpAddr = "0.0.0.0".parse().unwrap();
+        let staged = osc_warning(lan, false).unwrap();
+        assert!(staged.contains("any host on that network can set parameters"));
+        assert!(!staged.contains("saved"), "{staged}");
+        let saved = osc_warning(lan, true).unwrap();
+        assert!(saved.contains("applied and saved"), "{saved}");
+        assert!(!saved.contains('\n') && !staged.contains('\n'));
+    }
+
+    #[test]
+    fn http_warns_with_auto_accept_or_python_exec() {
+        assert!(http_warning(false, false).is_none());
+        assert!(http_warning(true, false).unwrap().contains("--auto-accept"));
+        assert!(http_warning(false, true).unwrap().contains("python.exec"));
+        let both = http_warning(true, true).unwrap();
+        assert!(both.contains("--auto-accept") && both.contains("python.exec"));
+    }
+
+    #[test]
+    fn the_http_address_is_checked_before_listening() {
+        assert_eq!(
+            http_addr("127.0.0.1:7421").unwrap(),
+            "127.0.0.1:7421".parse().unwrap()
+        );
+        assert_eq!(
+            http_addr("localhost:7421").unwrap(),
+            "127.0.0.1:7421".parse().unwrap()
+        );
+        assert!(http_addr("[::1]:7421").is_ok());
+        for bad in ["0.0.0.0:7421", "192.168.1.5:7421", "example.com:80", "7421"] {
+            assert!(http_addr(bad).is_err(), "{bad}");
+        }
+        assert!(
+            http_addr("0.0.0.0:7421")
+                .unwrap_err()
+                .to_string()
+                .contains("loopback only")
+        );
+    }
+
+    #[test]
+    fn the_http_token_defaults_to_none() {
+        assert!(
+            args(&["show.lasair", "--http", "127.0.0.1:0"])
+                .http_token
+                .is_none()
+        );
+        assert_eq!(
+            args(&["show.lasair", "--http-token", "abc"])
+                .http_token
+                .as_deref(),
+            Some("abc")
+        );
+    }
 
     fn text(v: &Option<Value>) -> String {
         v.as_ref().unwrap()["result"]["content"][0]["text"]
@@ -689,6 +869,32 @@ mod tests {
             ws.network().node_by_name("noise1").unwrap().params["scale"].value,
             json!(3.0)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--no-save` keeps changes in memory, so `write_kernel` (a file) is
+    /// refused at staging and nothing reaches the project folder.
+    #[test]
+    fn no_save_refuses_kernels() {
+        let Ok(gpu) = lsr_gpu::GpuContext::headless() else {
+            return;
+        };
+        drop(gpu);
+        let dir =
+            std::env::temp_dir().join(format!("lsr-serve-nosave-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ws = ServeWorkspace::open(&dir, false, false).unwrap();
+        let mut agent = Agent::new(Scope::defaults(), ShowLock::default());
+        let answer = agent.call(
+            &mut ws,
+            "write_kernel",
+            &json!({"name": "lift", "target": "points", "source": "@P.y += 1;\n"}),
+        );
+        let lsr_agent::Output::Error(why) = answer else {
+            panic!("expected a refusal, got {answer:?}");
+        };
+        assert!(why.contains("--no-save"), "{why}");
+        assert!(!dir.join("kernels/lift.atk").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

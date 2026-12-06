@@ -252,6 +252,8 @@ pub fn find_app() -> Result<PathBuf> {
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub kiosk: bool,
+    /// Pass `--perform` to the app: it starts in perform mode.
+    pub perform: bool,
     pub max_restarts: u32,
     pub restart_delay: f64,
     /// Seconds; 0 turns the heartbeat watch off.
@@ -260,6 +262,9 @@ pub struct RunOptions {
     /// Pass `--allow-python-ops` to the app: the project's Python runs
     /// without the Allow dialog (an unattended show cannot answer it).
     pub allow_python_ops: bool,
+    /// Pass `--allow-file-writes` to the app: nodes may write files outside
+    /// the project folder without the dialog (PRD A75).
+    pub allow_file_writes: bool,
 }
 
 /// `lasair run`.
@@ -301,8 +306,14 @@ pub fn run(project: &Path, opts: &RunOptions) -> Result<()> {
         if opts.kiosk {
             cmd.arg("--kiosk");
         }
+        if opts.perform {
+            cmd.arg("--perform");
+        }
         if opts.allow_python_ops {
             cmd.arg("--allow-python-ops");
+        }
+        if opts.allow_file_writes {
+            cmd.arg("--allow-file-writes");
         }
         cmd
     };

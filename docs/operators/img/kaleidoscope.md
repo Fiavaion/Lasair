@@ -32,4 +32,5 @@ All platforms.
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `kaleidoscope1`
 - [Soak show](../../../examples/soak-show.lasair/) — `tunnel`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `tunnel`
+- [Test set](../../../examples/test-set.lasair/) — `backs_tunnel_1`, `lines_rays_1`, `motion_funnel_2`, `motion_warp_1`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `kaleido`

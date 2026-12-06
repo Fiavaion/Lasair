@@ -15,6 +15,13 @@
                         requirements; precompiled), installed as
                         INSTALLFOLDER\ai-host. Optional extras go to the
                         user's %LOCALAPPDATA%\Lasair\ai-host on request
+    -d Notices=...      THIRD-PARTY-NOTICES.txt (every Rust crate's licence,
+                        CPython's, FFmpeg's when bundled), installed beside
+                        the executables
+    -d FfmpegDir=...    optional (LSR_BUNDLE_FFMPEG=1): a folder holding
+                        FFmpeg's four LGPL DLLs (PRD A23), installed beside
+                        the executables, which load them at start-up; they
+                        can be replaced by the user's own build
 
   The Microsoft Visual C++ runtime is not in this MSI: the setup bundle
   (bundle.wxs, Lasair-<version>-windows-x64-setup.exe) installs it first.
@@ -134,6 +141,9 @@
       <Component>
         <File Id="PythonLicence" Source="$(PythonDir)\LICENSE.txt" Name="Python-License.txt" KeyPath="yes" />
       </Component>
+      <Component>
+        <File Id="ThirdPartyNotices" Source="$(Notices)" Name="THIRD-PARTY-NOTICES.txt" KeyPath="yes" />
+      </Component>
       <Component Id="SystemPath" Condition="ADDTOPATH = 1">
         <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Part="last"
                      Action="set" System="yes" Permanent="no" />
@@ -161,11 +171,20 @@
       <Files Include="$(AiHostDir)\**" />
     </ComponentGroup>
 
+<?ifdef FfmpegDir ?>
+    <ComponentGroup Id="FFmpeg" Directory="INSTALLFOLDER">
+      <Files Include="$(FfmpegDir)\*.dll" />
+    </ComponentGroup>
+<?endif ?>
+
     <Feature Id="Main" Title="Lasair" Level="1">
       <ComponentGroupRef Id="Program" />
       <ComponentGroupRef Id="Examples" />
       <ComponentGroupRef Id="Python" />
       <ComponentGroupRef Id="AiHost" />
+<?ifdef FfmpegDir ?>
+      <ComponentGroupRef Id="FFmpeg" />
+<?endif ?>
     </Feature>
   </Package>
 </Wix>

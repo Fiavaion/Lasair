@@ -50,6 +50,18 @@ cues**, type for example `darker, slower on the next drop`, and press **Cue**.
 - The move is **on the clock**. By default it happens on the next bar. `now` means the next
   beat. `next drop` means the next 16 beats and `next phrase` the next 32.
 - Parameters driven by an expression or a binding are left alone.
+- A cue starts **from what plays**. If a controller, the timeline, a launch or a hand in a Panel
+  holds a parameter (a live value), `a bit darker` is a bit darker than that.
+- A cue **takes the parameter** (so does an accepted change of the assistant, for each
+  parameter it changes, and your own change in the Parameters panel). Its value shows at once, also where a controller, a launch or a
+  hand in a Panel held the parameter, and saving keeps it. A mapped fader then sits somewhere
+  else than the picture: it has the parameter again as soon as you move it (with pick-up, once
+  it reaches the cue's value). The panel says under the cue when this will happen
+  (`level1.brightness is held at 0.5 … the cue takes it …`).
+- **The timeline keeps what it plays.** Where a track of the timeline plays the parameter, the
+  cue sets the stored value and the track goes on showing: the panel says so under the cue and
+  again when the move fires. The cue's value shows when the timeline stops, or when you remove
+  the track.
 - **Cancel queued** drops cues that have not fired.
 
 ## Show Lock
@@ -94,10 +106,15 @@ lasair serve show.lasair --osc 9000                  # /lsr/<node>/<param> <valu
 **MCP** (Model Context Protocol) is the standard way for AI programs, such as editors and coding
 assistants, to use tools. Lasair's tools include `list_ops`, `get_schema`, `get_network`,
 `create_node`, `connect`, `set_param`, `review_changes`, `accept_changes`, `screenshot_viewer`,
-`write_kernel`, `stage_launch`, `stage_crossfader` and `cue`. Each tool needs a **scope**
-(`edit`, `accept`, `files`, `stage`, or `python.exec`). The agent's changes are staged and
-reviewed first, and the agent accepts its own changes only if you start the server with
-`--auto-accept`. `python_exec` exists only if you grant `--scope python.exec`.
+`write_kernel`, `cue`, the Stage tools (`stage_launch`, `stage_column`, `stage_stop`,
+`stage_crossfader`, `stage_level`) and the Panel tools (`panel_list`, `panel_set`, which set
+the widgets of your own interface). The Stage and Panel tools play the show: they act at once
+and are not held for your review, so start a session without the `stage` scope if an agent
+should only build. Each tool that changes something needs a **scope**
+(`edit`, `accept`, `files`, `stage`, or `python.exec`). The agent's changes, a kernel file
+included, are staged and reviewed first, and the agent accepts its own changes only if you
+start the server with `--auto-accept`. With `--scope python.exec` the agent may also write
+Python into Script nodes and expressions; no tool runs Python directly.
 
 To add Lasair to Claude Code:
 
@@ -105,8 +122,15 @@ To add Lasair to Claude Code:
 claude mcp add lasair -- lasair serve /path/to/show.lasair --mcp-stdio --auto-accept
 ```
 
-The HTTP server listens on the loopback address only. Use `--no-save` to keep an agent's
-changes in memory only.
+The HTTP server listens on the loopback address only, and refuses requests from web pages, so a
+site you visit cannot reach it. Besides MCP (`POST /mcp`) it offers each tool at
+`POST /api/tools/<tool>` with the tool's arguments as JSON. `--http-token <token>` makes every
+HTTP request need that token. Use `--no-save` to keep an agent's changes in memory only, and
+press Ctrl-C to stop the server.
+
+OSC listens on this computer only by default. To take OSC from controllers on your network, add
+`--osc-bind 0.0.0.0`; Lasair then warns that any device on that network can set parameters
+(and, with `--auto-accept`, that their changes are applied and saved).
 
 **Safety.** Only run `--auto-accept` on projects you can afford to change, and keep a copy
 (or use Git, [chapter 11](11-collaboration.md)).

@@ -81,12 +81,20 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 
 ## Limits
 
-- **10-bit and HDR output** are not available yet: eframe gives every window the same 8-bit
-  surface format, and the engine renders 8-bit images. A 10-bit path needs an output window
-  with its own surface (Rgb10a2 or Rgba16Float where the display supports it) and an engine
-  format to match.
+- **10-bit and HDR output** are not available yet. Each output window has a surface of its
+  own, but it is given the editor's 8-bit format and the engine renders 8-bit images. A
+  10-bit path needs the surface set to Rgb10a2 or Rgba16Float where the display supports it,
+  and an engine format to match.
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).
-- Each window paints in its own pass (an egui deferred viewport) when the engine cooked a new
-  frame, but the cook runs in the main window's frame: an output does not update faster than
-  the app's own frame rate.
+- **Frame rate.** The show cooks and presents on a thread of its own (PRD A78), so an
+  output keeps moving while the editor is busy: a menu held open, a file dialog, an editor
+  window covered by a fullscreen output. One output sets the pace: the show makes one frame
+  for each refresh of that output's display. It is the output whose window opened first;
+  when a project opens, that is the first enabled Window node in the project. Turning an
+  output off and on again puts it last. The other outputs are given the same frames: one on
+  a slower display takes the newest without holding the show up and so skips frames, one on
+  a display as fast or faster shows every frame (and repeats some, on a faster display).
+  Open the output that matters most first. With no output open the show runs at the main
+  display's rate.
+- An output window takes no keyboard or mouse input; closing it turns the node's Enabled off.

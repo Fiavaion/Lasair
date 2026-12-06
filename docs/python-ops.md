@@ -172,7 +172,11 @@ allow them:
   exactly those files opens, it runs without asking; any change to any file in `ops/` (or a
   new file) asks again.
 - While a project is open and allowed, your own edits hot-reload without asking (you are the
-  one editing). They do not update the remembered hash, so the next open asks again.
+  one editing). They do not update the remembered hash, so the next open asks again. The app
+  cannot tell your save from another program's, so anything else that changes `ops/` while the
+  project is open (a sync client, a `git pull`) also hot-reloads; that is within the threat
+  model below (it can already write to your disk). Close the project before pulling in someone
+  else's changes if you want to be asked.
 - **Headless:** `lasair check`, `render`, `bake`, `batch`, `serve`, `soak` and `agent ask` /
   `agent eval` run a project's Python (operators, Script nodes and Python expressions) only with
   `--allow-python-ops` (for that run; nothing is remembered). Without it, `check` reports the
@@ -235,6 +239,20 @@ regular expression, say) cannot be stopped by anything in-process: the node stil
 timeout and the show keeps running, but every Python worker waits until that call returns.
 The render thread never waits for any of this. Offline, a frame waits at most the Timeout plus
 2 s (30 s with Timeout 0).
+
+**Expression timeouts.** One evaluation of a Python expression may take 1 s
+(`lsr_py::expr::EVAL_TIMEOUT`). One that runs longer (an endless generator, say) gets a
+`TimeoutError` raised inside it; one that does not stop within another second (a blocking call
+such as `time.sleep`) has its worker abandoned for a fresh one, which evaluates the frame's
+other expressions again. Either way its parameter reports the timeout and keeps its stored
+value, and the others keep updating every frame. The deadline is wall time, so an expression
+that was only slow once (a first import, or another Python worker holding the interpreter) can
+time out too: it is tried again after 5 s, then 10 s, 20 s and so on up to every 60 s while it
+keeps timing out, and at once if you change its text; one evaluation in time resets the wait.
+While a worker abandoned in an expression is still stuck (the `time.sleep` above), that
+expression is not tried again, so each expression text strands at most one thread. The same limit as for Scripts applies: a C call that holds the GIL cannot
+be stopped in-process. The render thread never waits for expressions (online it picks up
+results without blocking; offline it waits at most 10 s per frame).
 
 ## Where it lives
 

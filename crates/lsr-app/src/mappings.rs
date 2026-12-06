@@ -1,236 +1,191 @@
-//! MIDI/OSC mappings in the app (FR-S5, docs/mappings.md): the runtime
-//! applied each frame, learn from the Parameters panel, the Mappings
-//! window (list, edit, delete, live input monitor) and OSCQuery.
+//! MIDI/OSC mappings in the app (FR-S5, docs/mappings.md): learn from the
+//! Parameters panel and the Mappings window (list, edit, delete, live
+//! input monitor). What runs (the inputs, the runtime applied each frame,
+//! OSCQuery) is in the show (PRD A78, `control_run.rs`); this module sends
+//! it the project's mappings and reads back its state.
 //!
 //! The project's mappings live in `ProjectState::meta.mappings` (saved as
-//! `mappings.toml`); this module holds what runs: the I/O, learn state and
-//! the window. Mapped values are live values (A54): not edits, not saved.
-//! Saving stores what each mapping last wrote as its parameter's value
-//! ([`Control::stored_values`]), so a show reopens where it was left.
+//! `mappings.toml`). Mapped values are live values (A54): not edits, not
+//! saved. Saving stores what each mapping last wrote as its parameter's
+//! value ([`stored_values`]), so a show reopens where it was left.
+//! Learning, editing and deleting a mapping are undo steps
+//! ([`MetaHistory`]); a drag or typing in one field is one step.
+//!
+//! Learn and the input monitor use the hub the inputs deliver to, which
+//! this module makes and shares with the show: a learned control becomes a
+//! mapping here, in the document.
 
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use crate::session::Session;
 use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_core::registry::ParamSchema;
 use lsr_format::Mappings;
-use lsr_format::mappings::{Curve, Mode, Source, Target};
-use lsr_gpu::engine::Engine;
-use lsr_io::mapping::{self, MappingRuntime, Waker};
-use lsr_io::oscquery::{self, OscQueryServer, ServerOptions};
+use lsr_format::mappings::{Curve, Mode, Target};
+use lsr_io::mapping::{self, ControlHub, Waker};
 
-/// What runs for the open project's mappings.
+use crate::control_run::{ControlCommand, ControlSettings, QUIET, QueryStatus};
+use crate::meta_undo::{Gesture, MetaHistory};
+use crate::settings::UiSettings;
+
+/// A change made in the Mappings window: its undo label and gesture.
+type Change = (&'static str, Option<Gesture>);
+
+/// The editor's side of the open project's mappings.
+#[derive(Debug)]
 pub struct Control {
-    rt: MappingRuntime,
-    server: Option<OscQueryServer>,
-    /// Network structure the routes were built for.
-    fingerprint: Option<u64>,
+    /// Where the inputs deliver; the show's running half has a clone.
+    hub: ControlHub,
+    /// The show was given the hub.
+    attached: bool,
+    /// The mappings and project name the show has.
+    sent: Option<(Mappings, String)>,
+    /// [`Session::expansion`] when they were sent.
+    expansion: u64,
+    sent_settings: Option<ControlSettings>,
     /// `ProjectState::opened` last seen.
     opened: Option<u64>,
-    /// The OSC port wanted and the result of binding it.
-    osc: Option<(u16, Result<u16, String>)>,
-    server_error: Option<String>,
-    midi_open: bool,
     /// `--oscquery`: advertise even if the project does not ask to.
     force_oscquery: bool,
+    /// Listen for OSC without an OSC mapping (to watch the monitor); for
+    /// this session only.
+    pub listen: bool,
     /// The Mappings window is shown.
     pub open: bool,
-    waker_set: bool,
-}
-
-impl std::fmt::Debug for Control {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Control").finish_non_exhaustive()
-    }
+    /// Asked for in the window, sent with the next frame.
+    retry: bool,
+    rescan: bool,
 }
 
 impl Control {
     pub fn new(force_oscquery: bool) -> Self {
         Self {
-            rt: MappingRuntime::new(),
-            server: None,
-            fingerprint: None,
+            hub: ControlHub::default(),
+            attached: false,
+            sent: None,
+            expansion: 0,
+            sent_settings: None,
             opened: None,
-            osc: None,
-            server_error: None,
-            midi_open: false,
             force_oscquery,
+            listen: false,
             open: false,
-            waker_set: false,
+            retry: false,
+            rescan: false,
         }
     }
 
-    /// Once per frame, before the cook: I/O to match the project, learn,
-    /// OSCQuery, and the latest mapped values as live values.
+    /// Once per frame: learn (an undo step in `history`), then the show is
+    /// given the mappings and switches if they changed (inputs on this
+    /// computer only when `local`).
+    #[allow(clippy::too_many_arguments)]
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
-        engine: &mut Engine,
+        engine: &mut Session,
         maps: &mut Mappings,
         name: &str,
         opened: u64,
+        history: &mut MetaHistory,
+        local: bool,
     ) {
-        if !self.waker_set {
-            let c = ctx.clone();
-            self.rt
-                .hub()
-                .set_waker(Some(Waker(std::sync::Arc::new(move || {
-                    c.request_repaint()
-                }))));
-            self.waker_set = true;
+        if !self.attached {
+            // A control that arrives asks for a frame, of the show (which
+            // may be asleep with nothing to do) and of the editor.
+            let (c, show) = (ctx.clone(), engine.show_waker());
+            self.hub.set_waker(Some(Waker(Arc::new(move || {
+                if let Some(show) = &show {
+                    show.unpark();
+                }
+                crate::wake::editor(&c);
+            }))));
         }
-        if self.opened != Some(opened) {
-            // Another project: the old one's live values must not land on
-            // nodes that happen to share an ID.
+        let fresh = self.opened != Some(opened);
+        if fresh {
             self.opened = Some(opened);
-            engine.clear_live();
-            self.rt.forget_written();
-            self.rt.cancel_learn();
-            self.fingerprint = None;
+            self.hub.cancel_learn();
         }
-        self.io(maps);
-        self.oscquery(ctx, engine, maps, name);
+        history.follow(opened, maps);
         if self
-            .rt
+            .hub
             .learn_into(maps, |t| {
                 param_schema(engine, t.node, &t.param).map(|p| p.kind)
             })
             .is_some()
         {
+            history.mappings_changed("Learn mapping", None, maps);
             self.open = true;
         }
-        self.apply(engine, maps);
-    }
-
-    /// The latest mapped values as live values. A parameter no mapping
-    /// drives any more (deleted or retargeted) gets its live value cleared,
-    /// unless another writer has set it since.
-    fn apply(&mut self, engine: &mut Engine, maps: &Mappings) {
-        self.rt.update(
-            maps,
-            |n, p| {
-                mapping::resolve(
-                    engine.network(),
-                    engine.registry(),
-                    n,
-                    p,
-                    engine.live_values().get(n, p),
-                )
-            },
-            |n, p, i| engine.driven_component(n, p, i),
-        );
-        for (n, p, v) in self.rt.released() {
-            engine.clear_live_if(n, p, v);
-        }
-        for (n, p, v) in self.rt.writes() {
-            engine.set_live(n, p, Some(v));
+        self.sync(engine, maps, name, fresh, local);
+        if engine.control_report().waiting {
+            // A changed port waits to settle: come back when it has.
+            ctx.request_repaint_after(QUIET);
         }
     }
 
-    /// Edits storing what each mapping last wrote as its parameter's value
-    /// (only the components mappings drive), for saving: a show reopens
-    /// where the controls left it. Bindings and expressions stay;
-    /// parameters no mapping has written, and live values from the
-    /// timeline or OSCQuery, are left alone.
-    pub fn stored_values(&self, engine: &Engine) -> Vec<Edit> {
-        store_edits(engine, self.rt.written())
-    }
-
-    /// Opens or closes the OSC socket and MIDI inputs the project needs.
-    fn io(&mut self, maps: &Mappings) {
-        let wants_osc = self.oscquery_on(maps)
-            || self.open
-            || self.rt.armed().is_some()
-            || maps
-                .mappings
-                .iter()
-                .any(|m| matches!(m.source, Source::Osc { .. }));
-        let port = maps.osc.port;
-        match (&self.osc, wants_osc) {
-            (Some((p, _)), true) if *p == port => {}
-            (_, true) => {
-                let r = self
-                    .rt
-                    .listen_osc(port, false)
-                    .map_err(|e| format!("OSC port {port}: {e}"));
-                if let Err(e) = &r {
-                    log::warn!("{e}");
-                }
-                self.osc = Some((port, r));
-            }
-            (Some(_), false) => {
-                self.rt.stop_osc();
-                self.osc = None;
-            }
-            (None, false) => {}
+    /// Gives the show what its running half needs: the hub (once), the
+    /// mappings and the switches when they changed, and what the window
+    /// asked for. `fresh`: another project was opened, whose nodes must
+    /// not get the old one's live values.
+    fn sync(
+        &mut self,
+        engine: &mut Session,
+        maps: &Mappings,
+        name: &str,
+        fresh: bool,
+        local: bool,
+    ) {
+        if !self.attached {
+            engine.control(ControlCommand::Hub(self.hub.clone()));
+            self.attached = true;
         }
-        // MIDI inputs open once something needs them and stay open; on
-        // Windows they are exclusive, so not before (docs/mappings.md).
-        let wants_midi = self.open
-            || self.rt.armed().is_some()
-            || maps
-                .mappings
-                .iter()
-                .any(|m| matches!(m.source, Source::Midi { .. }));
-        if wants_midi && !self.midi_open {
-            self.rt.open_midi();
-            self.midi_open = true;
-        }
-    }
-
-    fn oscquery_on(&self, maps: &Mappings) -> bool {
-        maps.osc.oscquery || self.force_oscquery
-    }
-
-    fn oscquery(&mut self, ctx: &egui::Context, engine: &Engine, maps: &Mappings, name: &str) {
-        let wanted = self.oscquery_on(maps);
-        let port = maps.osc.oscquery_port;
-        if self.server.as_ref().is_some_and(|s| s.port() != port) && port != 0 {
-            self.server = None;
-        }
-        if !wanted {
-            if self.server.take().is_some() {
-                self.rt.set_routes(Vec::new());
-                self.fingerprint = None;
-            }
-            self.server_error = None;
-            return;
-        }
-        if self.server.is_none() && self.server_error.is_none() {
-            match OscQueryServer::start(ServerOptions {
-                name: if name.is_empty() { "Lasair" } else { name }.to_owned(),
-                http_port: port,
-                osc_port: maps.osc.port,
-                loopback: false,
-                mdns: true,
-            }) {
-                Ok(s) => {
-                    let c = ctx.clone();
-                    s.set_waker(Some(Waker(std::sync::Arc::new(move || {
-                        c.request_repaint()
-                    }))));
-                    self.server = Some(s);
-                    self.fingerprint = None;
-                }
-                Err(e) => self.server_error = Some(format!("OSCQuery port {port}: {e}")),
-            }
-        }
-        let Some(server) = &self.server else { return };
-        let fp = oscquery::fingerprint(engine.network());
-        let changed = self.fingerprint != Some(fp);
-        if changed || server.wants_values() {
-            let list = oscquery::advertise(engine.network(), engine.registry(), |n, p| {
-                engine.live_values().get(n, p)
+        // Also when what a Pack's promoted parameter drives changed: the
+        // show gets the mappings for the network as it cooks now.
+        if fresh
+            || self.expansion != engine.expansion()
+            || self
+                .sent
+                .as_ref()
+                .is_none_or(|(m, n)| m != maps || n != name)
+        {
+            self.expansion = engine.expansion();
+            self.sent = Some((maps.clone(), name.to_owned()));
+            engine.control(ControlCommand::Mappings {
+                doc: Box::new(maps.clone()),
+                name: name.to_owned(),
+                fresh,
             });
-            if changed {
-                self.rt.set_routes(oscquery::routes(&list));
-                self.fingerprint = Some(fp);
-            }
-            server.publish(list);
+        }
+        let settings = ControlSettings {
+            local,
+            listen: self.listen,
+            window: self.open,
+            force_oscquery: self.force_oscquery,
+        };
+        if self.sent_settings != Some(settings) {
+            self.sent_settings = Some(settings);
+            engine.control(ControlCommand::Settings(settings));
+        }
+        if std::mem::take(&mut self.retry) {
+            engine.control(ControlCommand::Retry);
+        }
+        if std::mem::take(&mut self.rescan) {
+            engine.control(ControlCommand::Rescan);
         }
     }
 
     /// The parameter waiting for a control, if any.
     fn armed(&self) -> Option<Target> {
-        self.rt.armed()
+        self.hub.armed()
+    }
+
+    /// The mapped parameters, as the show has them.
+    fn targets(&self) -> impl Iterator<Item = &Target> {
+        self.sent
+            .iter()
+            .flat_map(|(maps, _)| &maps.mappings)
+            .map(|m| &m.target)
     }
 
     /// Adds learn to a parameter's label (right-click) and marks mapped
@@ -241,7 +196,6 @@ impl Control {
         }
         let armed = self.armed().filter(|t| t.node == node && t.param == p.name);
         let mapped: Vec<String> = self
-            .rt
             .targets()
             .filter(|t| t.node == node && t.param == p.name)
             .map(|t| match t.component {
@@ -251,10 +205,12 @@ impl Control {
             .collect();
         let ui_painter = label.ctx.layer_painter(label.layer_id);
         if armed.is_some() || !mapped.is_empty() {
+            let theme =
+                crate::theme::Theme::for_dark_mode(label.ctx.global_style().visuals.dark_mode);
             let colour = if armed.is_some() {
-                egui::Color32::from_rgb(240, 170, 40)
+                theme.views.learn_active
             } else {
-                egui::Color32::from_rgb(90, 170, 240)
+                theme.views.learn_mapped
             };
             ui_painter.circle_filled(label.rect.left_center() - egui::vec2(5.0, 0.0), 2.5, colour);
         }
@@ -273,7 +229,7 @@ impl Control {
         label.context_menu(|ui| {
             if armed.is_some() {
                 if ui.button("Cancel learn").clicked() {
-                    self.rt.cancel_learn();
+                    self.hub.cancel_learn();
                     ui.close();
                 }
                 return;
@@ -284,7 +240,7 @@ impl Control {
                     .on_hover_text("Move a MIDI control or send OSC to map it here")
                     .clicked()
                 {
-                    self.rt.arm(Target {
+                    self.hub.arm(Target {
                         node,
                         param: p.name.clone(),
                         component,
@@ -309,13 +265,28 @@ impl Control {
     }
 
     /// The Mappings window: settings, the list (edit, delete) and the
-    /// live input monitor.
-    pub fn window(&mut self, ctx: &egui::Context, engine: Option<&Engine>, maps: &mut Mappings) {
+    /// live input monitor. Each change to the project's settings is an
+    /// undo step in `history`; "this computer only" is the user's
+    /// (`settings`), saved there.
+    pub fn window(
+        &mut self,
+        ctx: &egui::Context,
+        engine: Option<&Session>,
+        maps: &mut Mappings,
+        history: &mut MetaHistory,
+        settings: &mut UiSettings,
+    ) {
         let mut open = self.open;
+        let mut change = None;
         egui::Window::new("Mappings")
             .open(&mut open)
             .default_size([620.0, 480.0])
-            .show(ctx, |ui| self.window_ui(ui, engine, maps));
+            .show(ctx, |ui| {
+                change = self.window_ui(ui, engine, maps, settings)
+            });
+        if let Some((label, gesture)) = change {
+            history.mappings_changed(label, gesture, maps);
+        }
         self.open = open;
         if open {
             // The monitor updates as messages arrive.
@@ -323,17 +294,24 @@ impl Control {
         }
     }
 
-    fn window_ui(&mut self, ui: &mut Ui, engine: Option<&Engine>, maps: &mut Mappings) {
-        self.status_ui(ui, maps);
+    /// The window's contents; returns the change made this frame.
+    fn window_ui(
+        &mut self,
+        ui: &mut Ui,
+        engine: Option<&Session>,
+        maps: &mut Mappings,
+        settings: &mut UiSettings,
+    ) -> Option<Change> {
+        let mut change = self.status_ui(ui, engine, maps, settings);
         ui.separator();
         if let Some(t) = self.armed() {
             ui.horizontal(|ui| {
                 ui.colored_label(
-                    egui::Color32::from_rgb(240, 170, 40),
+                    crate::theme::Theme::of(ui).views.learn_active,
                     format!("Learning {}: move a control…", target_label(engine, &t)),
                 );
                 if ui.button("Cancel").clicked() {
-                    self.rt.cancel_learn();
+                    self.hub.cancel_learn();
                 }
             });
         }
@@ -352,7 +330,7 @@ impl Control {
                             let missing =
                                 engine.is_some_and(|e| e.network().node(m.target.node).is_none());
                             if missing {
-                                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), target)
+                                ui.colored_label(crate::theme::Theme::of(ui).error_text, target)
                                     .on_hover_text("This node is not in the patch");
                             } else {
                                 ui.label(target);
@@ -362,13 +340,21 @@ impl Control {
                             }
                         });
                         ui.horizontal(|ui| {
+                            let (curve, mode) = (m.curve, m.mode);
                             ui.weak("in");
-                            ui.add(egui::DragValue::new(&mut m.input[0]).speed(0.1));
-                            ui.add(egui::DragValue::new(&mut m.input[1]).speed(0.1));
+                            let mut range =
+                                ui.add(egui::DragValue::new(&mut m.input[0]).speed(0.1));
+                            range |= ui.add(egui::DragValue::new(&mut m.input[1]).speed(0.1));
                             ui.weak("out");
-                            ui.add(egui::DragValue::new(&mut m.output[0]).speed(0.01));
-                            ui.add(egui::DragValue::new(&mut m.output[1]).speed(0.01));
+                            range |= ui.add(egui::DragValue::new(&mut m.output[0]).speed(0.01));
+                            range |= ui.add(egui::DragValue::new(&mut m.output[1]).speed(0.01));
+                            if range.changed() {
+                                change = Some(("Edit mapping range", Some(("map range", m.id))));
+                            }
                             curve_ui(ui, m.id, &mut m.curve);
+                            if m.curve != curve {
+                                change = Some(("Edit mapping curve", Some(("map curve", m.id))));
+                            }
                             egui::ComboBox::from_id_salt(("lsr-map-mode", m.id))
                                 .selected_text(m.mode.name())
                                 .show_ui(ui, |ui| {
@@ -376,9 +362,18 @@ impl Control {
                                         ui.selectable_value(&mut m.mode, mode, mode.name());
                                     }
                                 });
-                            ui.checkbox(&mut m.pickup, "pick-up").on_hover_text(
-                                "Soft takeover: wait until the control reaches the value",
-                            );
+                            if m.mode != mode {
+                                change = Some(("Edit mapping mode", None));
+                            }
+                            if ui
+                                .checkbox(&mut m.pickup, "pick-up")
+                                .on_hover_text(
+                                    "Soft takeover: wait until the control reaches the value",
+                                )
+                                .changed()
+                            {
+                                change = Some(("Edit mapping pick-up", None));
+                            }
                         });
                     });
                     ui.separator();
@@ -386,51 +381,121 @@ impl Control {
             });
         if let Some(id) = remove {
             maps.remove(id);
+            change = Some(("Delete mapping", None));
         }
         ui.separator();
         self.monitor_ui(ui);
+        change
     }
 
-    fn status_ui(&mut self, ui: &mut Ui, maps: &mut Mappings) {
+    /// Ports, where OSC is received, OSCQuery and MIDI inputs; returns the
+    /// change made to the project.
+    fn status_ui(
+        &mut self,
+        ui: &mut Ui,
+        engine: Option<&Session>,
+        maps: &mut Mappings,
+        settings: &mut UiSettings,
+    ) -> Option<Change> {
+        // What runs, as of the show's last frame (nothing without a GPU).
+        let report = engine.map(Session::control_report);
+        let red = crate::theme::Theme::of(ui).error_text;
+        let mut change = None;
         ui.horizontal(|ui| {
             ui.label("OSC port");
-            ui.add(egui::DragValue::new(&mut maps.osc.port).range(1..=65535));
-            match &self.osc {
-                Some((_, Ok(p))) => ui.weak(format!("listening on {p}")),
-                Some((_, Err(e))) => ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e),
-                None => ui.weak("not listening"),
+            if ui
+                .add(egui::DragValue::new(&mut maps.osc.port).range(1..=65535))
+                .changed()
+            {
+                change = Some(("OSC port", Some(("osc port", 0))));
+            }
+            match report.and_then(|r| r.osc.as_ref()) {
+                None => ui.weak("not listening (no OSC mapping, learn or Listen)"),
+                Some(None) => ui.weak("opening…"),
+                Some(Some(Ok(a))) => ui.weak(listening_text(*a)),
+                Some(Some(Err(e))) => ui.colored_label(red, format!("cannot listen: {e}")),
             };
         });
         ui.horizontal(|ui| {
-            ui.checkbox(&mut maps.osc.oscquery, "OSCQuery")
-                .on_hover_text("Advertise every parameter over HTTP JSON and mDNS (_oscjson._tcp)");
+            ui.checkbox(&mut self.listen, "Listen").on_hover_text(
+                "Receive OSC now, without an OSC mapping (to watch the input monitor). \
+                 This session only.",
+            );
+            if ui
+                .checkbox(&mut settings.osc_local, "This computer only")
+                .on_hover_text(
+                    "Receive OSC and answer OSCQuery on 127.0.0.1 only: phones and \
+                     controllers on the network cannot reach them. Off: they can (the \
+                     usual). Your setting, not saved in the project.",
+                )
+                .changed()
+            {
+                settings.save();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut maps.osc.oscquery, "OSCQuery")
+                .on_hover_text("Advertise every parameter over HTTP JSON and mDNS (_oscjson._tcp)")
+                .changed()
+            {
+                change = Some(("OSCQuery", None));
+            }
             ui.label("HTTP port");
-            ui.add(egui::DragValue::new(&mut maps.osc.oscquery_port).range(1..=65535));
+            if ui
+                .add(egui::DragValue::new(&mut maps.osc.oscquery_port).range(1..=65535))
+                .changed()
+            {
+                change = Some(("OSCQuery port", Some(("oscquery port", 0))));
+            }
             if self.force_oscquery {
                 ui.weak("(on: --oscquery)");
             }
-            if let Some(e) = &self.server_error {
-                ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e);
-                if ui.small_button("retry").clicked() {
-                    self.server_error = None;
+            let on = maps.osc.oscquery || self.force_oscquery;
+            match report.map(|r| &r.query) {
+                None => {}
+                // On, but not started yet: the show has not had a frame
+                // since, or the port is still changing (see `QUIET`).
+                Some(QueryStatus::Off) => {
+                    if on {
+                        ui.weak("starting…");
+                    }
                 }
-            } else if let Some(s) = &self.server {
-                ui.weak(format!("http://localhost:{}/", s.port()));
-                if let Some(e) = s.mdns_error() {
-                    ui.colored_label(egui::Color32::from_rgb(230, 80, 80), format!("mDNS: {e}"));
+                Some(QueryStatus::Starting) => {
+                    ui.weak("starting…");
+                }
+                Some(QueryStatus::Failed(e)) => {
+                    ui.colored_label(red, e);
+                    // Holds no socket: started again next frame.
+                    self.retry |= ui.small_button("retry").clicked();
+                }
+                Some(QueryStatus::Running {
+                    local,
+                    port,
+                    mdns_error,
+                }) => {
+                    let ip = if *local {
+                        Ipv4Addr::LOCALHOST
+                    } else {
+                        Ipv4Addr::UNSPECIFIED
+                    };
+                    ui.weak(listening_text(SocketAddr::from((ip, *port))));
+                    if let Some(e) = mdns_error {
+                        ui.colored_label(red, format!("mDNS: {e}"));
+                    }
                 }
             }
         });
-        let inputs = self.rt.midi_inputs();
+        let inputs = report.map_or(&[][..], |r| &r.midi);
         ui.horizontal_wrapped(|ui| {
             ui.label("MIDI in:");
             if inputs.is_empty() {
                 ui.weak("none");
             }
-            for (name, error) in &inputs {
+            for (name, error) in inputs {
                 match error {
                     Some(e) => ui
-                        .colored_label(egui::Color32::from_rgb(230, 80, 80), name)
+                        .colored_label(crate::theme::Theme::of(ui).error_text, name)
                         .on_hover_text(e),
                     None => ui.label(name),
                 };
@@ -440,17 +505,17 @@ impl Control {
                 .on_hover_text("Open MIDI inputs plugged in since")
                 .clicked()
             {
-                self.rt.open_midi();
-                self.midi_open = true;
+                self.rescan = true;
             }
         });
+        change
     }
 
     fn monitor_ui(&self, ui: &mut Ui) {
-        let log = self.rt.monitor();
+        let log = self.hub.monitor();
         ui.horizontal(|ui| {
             ui.strong("Input monitor");
-            ui.weak(format!("{} messages", self.rt.hub().received()));
+            ui.weak(format!("{} messages", self.hub.received()));
         });
         egui::ScrollArea::vertical()
             .id_salt("lsr-mappings-monitor")
@@ -466,6 +531,18 @@ impl Control {
                     ui.label(RichText::new(format!("{age:>6.1}s  {}", e.text)).monospace());
                 }
             });
+    }
+}
+
+/// Where a socket listens, in words.
+fn listening_text(a: SocketAddr) -> String {
+    if a.ip().is_unspecified() {
+        format!(
+            "listening on every network interface, port {} ({a})",
+            a.port()
+        )
+    } else {
+        format!("listening on {a} (this computer only)")
     }
 }
 
@@ -501,7 +578,7 @@ fn curve_ui(ui: &mut Ui, id: u64, curve: &mut Curve) {
     }
 }
 
-fn param_schema(engine: &Engine, node: NodeId, param: &str) -> Option<ParamSchema> {
+fn param_schema(engine: &Session, node: NodeId, param: &str) -> Option<ParamSchema> {
     let n = engine.network().node(node)?;
     engine
         .registry()
@@ -512,7 +589,7 @@ fn param_schema(engine: &Engine, node: NodeId, param: &str) -> Option<ParamSchem
         .cloned()
 }
 
-fn target_label(engine: Option<&Engine>, t: &Target) -> String {
+fn target_label(engine: Option<&Session>, t: &Target) -> String {
     let node = engine
         .and_then(|e| e.network().node(t.node))
         .map_or_else(|| t.node.to_string(), |n| n.name.clone());
@@ -522,9 +599,22 @@ fn target_label(engine: Option<&Engine>, t: &Target) -> String {
     }
 }
 
+/// Edits storing what each mapping last wrote as its parameter's value
+/// (only the components mappings drive), for saving: a show reopens where
+/// the controls left it. Bindings and expressions stay; parameters no
+/// mapping has written, and live values from the timeline or OSCQuery,
+/// are left alone.
+pub fn stored_values(engine: &Session) -> Vec<Edit> {
+    let written = engine.control_written();
+    store_edits(engine, written.iter().map(|(t, y)| (t, *y)))
+}
+
 /// Edits setting each target's stored value to what its mapping wrote,
 /// component by component; unchanged values give no edit.
-fn store_edits<'a>(engine: &Engine, written: impl Iterator<Item = (&'a Target, f64)>) -> Vec<Edit> {
+fn store_edits<'a>(
+    engine: &Session,
+    written: impl Iterator<Item = (&'a Target, f64)>,
+) -> Vec<Edit> {
     let (net, reg) = (engine.network(), engine.registry());
     let mut values: Vec<(NodeId, &str, serde_json::Value)> = Vec::new();
     for (t, y) in written {
@@ -566,10 +656,11 @@ fn store_edits<'a>(engine: &Engine, written: impl Iterator<Item = (&'a Target, f
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lsr_core::registry::ParamKind;
-    use lsr_format::mappings::MidiControl;
+    use lsr_format::mappings::{MidiControl, Source};
+    use lsr_io::mapping::MappingRuntime;
 
     /// What learn gives a parameter kind.
     fn learned_mode(kind: &ParamKind) -> Mode {
@@ -624,7 +715,7 @@ mod tests {
         );
     }
 
-    fn add_constant(e: &mut Engine, name: &str) -> NodeId {
+    fn add_constant(e: &mut Session, name: &str) -> NodeId {
         let id = e.alloc_id();
         e.edit(
             "add",
@@ -651,15 +742,32 @@ mod tests {
         )
     }
 
-    /// One frame of the mappings, after `x` arrived on `address`.
-    fn osc(c: &mut Control, e: &mut Engine, maps: &Mappings, address: &str, x: f64) {
-        // The hub matches against the mappings the last update synced.
-        c.apply(e, maps);
-        c.rt.hub().push_osc(address, &[x]);
-        c.apply(e, maps);
+    /// One show frame with `maps`, as the app's frame gives them to it.
+    fn apply(c: &mut Control, e: &mut Session, maps: &Mappings) {
+        c.sync(e, maps, "", false, true);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
     }
 
-    fn colour(e: &Engine, id: NodeId) -> serde_json::Value {
+    /// Gives the show `maps`; its next frame has them.
+    pub(crate) fn sync(c: &mut Control, e: &mut Session, maps: &Mappings) {
+        c.sync(e, maps, "", false, true);
+    }
+
+    /// `x` arrives on `address`: the show's next frame has it, if a frame
+    /// since [`sync`] has taken the mappings in.
+    pub(crate) fn push(c: &Control, address: &str, x: f64) {
+        c.hub.push_osc(address, &[x]);
+    }
+
+    /// Show frames around `x` arriving on `address`.
+    pub(crate) fn osc(c: &mut Control, e: &mut Session, maps: &Mappings, address: &str, x: f64) {
+        // The hub matches against the mappings the last update synced.
+        apply(c, e, maps);
+        c.hub.push_osc(address, &[x]);
+        apply(c, e, maps);
+    }
+
+    fn colour(e: &Session, id: NodeId) -> serde_json::Value {
         e.network()
             .param_value(e.registry(), id, "colour")
             .unwrap()
@@ -695,7 +803,7 @@ mod tests {
         let blocker = std::env::temp_dir().join(format!("lsr-app-blocker-{}", std::process::id()));
         std::fs::write(&blocker, "file").unwrap();
         let before = e.network().clone();
-        let store = c.stored_values(&e);
+        let store = stored_values(&e);
         assert_eq!(store.len(), 1, "one parameter to store");
         state.save_to(&mut e, &blocker.join("x.lasair"), store);
         assert_eq!(state.message.as_ref().map(|m| m.1), Some(true));
@@ -705,7 +813,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("lsr-app-mapped-{}.lasair", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = c.stored_values(&e);
+        let store = stored_values(&e);
         state.save_to(&mut e, &dir, store);
         assert_eq!(
             state.message.as_ref().map(|m| m.1),
@@ -724,9 +832,166 @@ mod tests {
             e.live_values().get(id, "colour").is_some(),
             "still live after saving"
         );
-        // Nothing written by a mapping: nothing to store.
-        assert!(Control::new(false).stored_values(&e).is_empty());
+        // Stored: nothing more to store.
+        assert!(stored_values(&e).is_empty());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A control mapped to a Pack's promoted parameter moves the
+    /// parameters inside that take its value (a number, and one component
+    /// of a colour); Save stores what it wrote on the instance; and the
+    /// mapping drives again once the instance, deleted, is brought back.
+    #[test]
+    fn a_control_moves_a_promoted_parameter() {
+        use serde_json::json;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "pack-vignette.lasair");
+        let v = e.network().node_by_name("vignette1").unwrap().id;
+        let inside = |local: u64| lsr_core::pack::cooked_id(&[v], NodeId(local));
+        let (falloff, darken) = (inside(0), inside(2));
+        let mut state = crate::project::ProjectState::untitled(e.network());
+        state.meta.name = "Mapped Pack".into();
+        for (address, param, component) in
+            [("/amount", "amount", None), ("/blue", "colour", Some(2))]
+        {
+            state.meta.mappings.add(
+                Source::Osc {
+                    address: address.into(),
+                    arg: 0,
+                },
+                Target {
+                    node: v,
+                    param: param.into(),
+                    component,
+                },
+                [0.0, 1.0],
+            );
+        }
+        let maps = state.meta.mappings.clone();
+        let mut c = Control::new(false);
+        osc(&mut c, &mut e, &maps, "/amount", 0.25);
+        osc(&mut c, &mut e, &maps, "/blue", 0.75);
+        assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.25)));
+        assert_eq!(e.live_value(v, "amount"), Some(&json!(0.25)));
+        assert_eq!(e.param_number(v, "amount", true), Some(0.25));
+        // The other components stay as the instance has them.
+        assert_eq!(
+            e.live_values().get(falloff, "colour_b"),
+            Some(&json!([0.0, 0.05, 0.75, 1.0]))
+        );
+        assert!(c.targets().all(|t| t.node == v), "as written, for the UI");
+
+        // Save stores both on the instance, where the document has them.
+        let store = stored_values(&e);
+        assert_eq!(store.len(), 2, "{store:?}");
+        assert!(
+            store
+                .iter()
+                .all(|edit| matches!(edit, Edit::SetParam { node, .. } if *node == v))
+        );
+        let dir =
+            std::env::temp_dir().join(format!("lsr-app-mapped-pack-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        state.save_to(&mut e, &dir, store);
+        assert_eq!(
+            state.message.as_ref().map(|m| m.1),
+            Some(false),
+            "{:?}",
+            state.message
+        );
+        let stored = |e: &Session, param: &str| {
+            e.network()
+                .param_value(e.registry(), v, param)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(stored(&e, "amount"), json!(0.25));
+        assert_eq!(stored(&e, "colour"), json!([0.0, 0.05, 0.75, 1.0]));
+        let project = lsr_format::load(&dir).unwrap();
+        let node = project.main().unwrap().node(v).unwrap();
+        assert_eq!(node.params["amount"].value, json!(0.25), "the file has it");
+        assert!(stored_values(&e).is_empty(), "nothing more to store");
+        std::fs::remove_dir_all(&dir).ok();
+
+        // The show is given the mappings again when what they drive
+        // changes: given while the instance is gone they drive nothing,
+        // and once it is back they drive it.
+        e.edit("Delete", [Edit::RemoveNode { id: v }]).unwrap();
+        let mut c = Control::new(false);
+        osc(&mut c, &mut e, &maps, "/amount", 0.5);
+        assert_eq!(e.live_values().get(darken, "opacity"), None);
+        assert!(e.undo().unwrap());
+        osc(&mut c, &mut e, &maps, "/amount", 0.6);
+        assert_eq!(e.live_values().get(darken, "opacity"), Some(&json!(0.6)));
+        assert_eq!(e.live_value(v, "amount"), Some(&json!(0.6)));
+        // What the show reports is read by the mappings it had: still the
+        // instance's, although the document has changed since.
+        e.edit("Delete", [Edit::RemoveNode { id: v }]).unwrap();
+        let written = e.control_written();
+        assert!(!written.is_empty());
+        assert!(written.iter().all(|(t, _)| t.node == v), "{written:?}");
+    }
+
+    /// The whole way round: a learn armed here is collected here as a
+    /// mapping in the document (one undo step), the show is given the
+    /// mappings, and the control then moves the parameter there.
+    #[test]
+    fn a_learned_control_reaches_the_show() {
+        use serde_json::json;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let id = add_constant(&mut e, "constant1");
+        let mut maps = Mappings::default();
+        let mut history = MetaHistory::default();
+        let ctx = egui::Context::default();
+        let mut c = Control::new(false);
+        let frame = |c: &mut Control, e: &mut Session, maps: &mut Mappings, h: &mut MetaHistory| {
+            c.frame(&ctx, e, maps, "Show", 1, h, true);
+            e.cook_frame_with(None, &[], 0.0).unwrap();
+        };
+        frame(&mut c, &mut e, &mut maps, &mut history);
+        c.hub.arm(Target {
+            node: id,
+            param: "colour".into(),
+            component: Some(2),
+        });
+        c.hub.push_osc("/blue", &[0.25]);
+        frame(&mut c, &mut e, &mut maps, &mut history);
+        assert_eq!(maps.mappings.len(), 1, "learned into the document");
+        assert!(c.open, "the window opens on it");
+        assert_eq!(c.targets().count(), 1, "the show has it");
+        assert_eq!(c.armed(), None);
+
+        c.hub.push_osc("/blue", &[0.75]);
+        frame(&mut c, &mut e, &mut maps, &mut history);
+        let live = e.live_values().get(id, "colour").expect("mapped, live");
+        assert_eq!(live[2], json!(0.75));
+        assert_eq!(e.control_report().written.len(), 1);
+    }
+
+    /// Another project opened: the old one's mapped values are cleared
+    /// and forgotten, so they neither play on nor get stored in nodes that
+    /// share an ID.
+    #[test]
+    fn another_project_starts_without_the_old_live_values() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let id = add_constant(&mut e, "constant1");
+        let mut maps = Mappings::default();
+        osc_map(&mut maps, "/red", id, 0);
+        let mut c = Control::new(false);
+        osc(&mut c, &mut e, &maps, "/red", 0.5);
+        assert!(e.live_values().get(id, "colour").is_some());
+        assert_eq!(stored_values(&e).len(), 1);
+
+        c.sync(&mut e, &maps, "", true, true);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(e.live_values().get(id, "colour"), None);
+        assert!(stored_values(&e).is_empty());
     }
 
     /// A deleted or retargeted mapping releases its parameter (or it
@@ -749,7 +1014,7 @@ mod tests {
         assert!(e.live_values().get(a, "colour").is_some());
 
         maps.remove(green);
-        c.apply(&mut e, &maps);
+        apply(&mut c, &mut e, &maps);
         assert!(
             e.live_values().get(a, "colour").is_some(),
             "another mapping still drives it"
@@ -757,7 +1022,7 @@ mod tests {
 
         // Retargeted to another node: the first one is released.
         maps.mappings[0].target.node = b;
-        c.apply(&mut e, &maps);
+        apply(&mut c, &mut e, &maps);
         assert_eq!(e.live_values().get(a, "colour"), None, "retargeted");
         osc(&mut c, &mut e, &maps, "/red", 0.75);
         assert!(e.live_values().get(b, "colour").is_some());
@@ -766,7 +1031,7 @@ mod tests {
         let theirs = json!([0.1, 0.2, 0.3, 1.0]);
         e.set_live(b, "colour", Some(&theirs));
         maps.remove(red);
-        c.apply(&mut e, &maps);
+        apply(&mut c, &mut e, &maps);
         assert_eq!(e.live_values().get(b, "colour"), Some(&theirs));
 
         // Deleted with its value still live: released.
@@ -774,7 +1039,7 @@ mod tests {
         osc(&mut c, &mut e, &maps, "/blue", 1.0);
         assert!(e.live_values().get(a, "colour").is_some());
         maps.remove(blue);
-        c.apply(&mut e, &maps);
+        apply(&mut c, &mut e, &maps);
         assert_eq!(e.live_values().get(a, "colour"), None, "deleted");
     }
 }

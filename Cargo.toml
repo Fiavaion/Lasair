@@ -1,12 +1,40 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-default-members = ["crates/*"]
+# Everything but the optional plugins (lsr-plugin-*), which are outside the
+# core licence policy (CLAUDE.md rule 3, PRD A14): a plain `cargo build` or
+# `cargo run` never builds them. `--workspace` (CI's tests and clippy) still
+# covers them. A new core crate must be added to this list too.
+default-members = [
+    "crates/lsr-agent",
+    "crates/lsr-ai",
+    "crates/lsr-app",
+    "crates/lsr-cli",
+    "crates/lsr-core",
+    "crates/lsr-format",
+    "crates/lsr-gpu",
+    "crates/lsr-interop",
+    "crates/lsr-io",
+    "crates/lsr-kernel",
+    "crates/lsr-ops-ai",
+    "crates/lsr-ops-cmp",
+    "crates/lsr-ops-dat",
+    "crates/lsr-ops-img",
+    "crates/lsr-ops-mat",
+    "crates/lsr-ops-msh",
+    "crates/lsr-ops-pnt",
+    "crates/lsr-ops-sig",
+    "crates/lsr-py",
+    "crates/lsr-stage",
+    "crates/lsr-timeline",
+]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2024"
-rust-version = "1.95"
+# The pinned toolchain (rust-toolchain.toml, CI): the only version built
+# and tested.
+rust-version = "1.97"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/fiavaion/lasair"
 authors = ["The Lasair Contributors"]
@@ -39,6 +67,8 @@ wgpu = "=30.0.1"
 naga = { version = "=30.0.1", features = ["glsl-in", "wgsl-in", "wgsl-out"] }
 egui = "0.37"
 eframe = { version = "0.37", default-features = false }
+# The event loop eframe runs on: the app wraps it to own the output windows (A78).
+winit = { version = "0.30", default-features = false }
 pyo3 = "0.30"
 
 # General
@@ -73,6 +103,8 @@ epaint_default_fonts = "0.37"
 toml_edit = "0.25"
 rfd = "0.17"
 sha2 = "0.10"
+# The OS random source for AI Host session tokens (MIT OR Apache-2.0).
+getrandom = "0.3"
 ctrlc = { version = "3", features = ["termination"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 # Splat In (FR-C1): SPZ is gzip (v1-3) or zstd streams (v4); SOG is lossless
@@ -80,19 +112,21 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 ruzstd = "0.9"
 image-webp = "0.2"
-# Model downloads (FR-A12): rustls with the ring provider and the OS trust
-# store (platform verifier), so no bundled root list and no native-tls.
-ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# Model downloads (FR-A12), LLM and web calls, ComfyUI (lsr-ai::comfy):
+# rustls with the ring provider and the OS trust store (platform verifier),
+# so no bundled root list and no native-tls. The egress gate is ureq's
+# resolver, which lives in `ureq::unversioned` (may change in a minor
+# release): `~3.5` so a new minor is taken only by a deliberate bump, after
+# checking that every connection still goes through the gate.
+ureq = { version = "~3.5", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # WebSocket `wss://` (lsr-ops-dat): the same OS trust store as the downloads.
 rustls-platform-verifier = "0.7"
 # Tests only: certificates for local TLS servers (MIT OR Apache-2.0).
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 time = "0.3"
-# ComfyUI client (lsr-ai::comfy): plain HTTP and WebSocket to a local or LAN
-# server through the egress gate. ureq 2 for its resolver hook (the gate
-# pins the resolved address); to move to ureq 3 with the model downloads.
-ureq2 = { package = "ureq", version = "2.12", default-features = false }
+# ComfyUI events (lsr-ai::comfy): WebSocket over a socket the egress gate
+# resolved.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 # Serial ports (lsr-ops-dat `dat.serial`): termios on Unix, the comm API on
 # Windows.

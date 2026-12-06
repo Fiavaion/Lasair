@@ -1,0 +1,23 @@
+# Lasair timeline. Times are in seconds; tracks and cues refer to node IDs.
+format = 1
+length = 32.0
+fps = 60.0
+loop = [0.0, 32.0]
+
+[[track]]
+node = 165
+param = "saturation"
+keys = [
+    { t = 0.0, v = 1.0, interp = "bezier" },
+    { t = 16.0, v = 1.3, interp = "bezier" },
+    { t = 32.0, v = 1.0 },
+]
+
+[[track]]
+node = 166
+param = "rotate"
+keys = [
+    { t = 0.0, v = 0.0 },
+    { t = 16.0, v = 1.5 },
+    { t = 32.0, v = 0.0 },
+]

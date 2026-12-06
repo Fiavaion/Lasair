@@ -35,3 +35,4 @@ All platforms.
 ## Examples
 
 - [Pixel map](../../../examples/pixel-map.lasair/) — `pixel_map1`
+- [Test set](../../../examples/test-set.lasair/) — `lights`

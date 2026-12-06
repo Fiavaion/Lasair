@@ -178,3 +178,75 @@ fn bad_settings_fail_with_messages() {
     .unwrap();
     assert!(rec.wait_open().is_err());
 }
+
+/// A recording cut short (a crash, a power cut) still plays, up to its
+/// last second or so (audit R13): the file as it is on disk in the middle
+/// of a recording opens and decodes. Finished the usual way it is a whole
+/// movie.
+#[test]
+fn a_recording_cut_short_still_plays() {
+    const LONG: u32 = 120;
+    // The muxer's `hybrid_fragmented` came with FFmpeg 7.1 (libavcodec
+    // 61.19); an older FFmpeg (Ubuntu 24.04 has 6.1) writes as before, so
+    // a file cut short does not open. What Lasair ships is newer.
+    if lsr_io::video::ffmpeg::avcodec_version() < (61, 19, 0) {
+        eprintln!(
+            "skipping: FFmpeg before 7.1 ({:?}) cannot write a recoverable file",
+            lsr_io::video::ffmpeg::avcodec_version()
+        );
+        return;
+    }
+    for (codec, file) in [(Codec::ProRes422, "cut.mov"), (Codec::H264, "cut.mp4")] {
+        if let Err(e) = encoder_for(codec) {
+            eprintln!("skipping {}: {e}", codec.name());
+            continue;
+        }
+        let path = out(file);
+        let mut rec = Recorder::start(Settings {
+            path: path.clone(),
+            width: W,
+            height: H,
+            fps: (30, 1),
+            codec,
+            bitrate: Some(8_000_000),
+        })
+        .unwrap();
+        if let Err(e) = rec.wait_open() {
+            eprintln!("skipping {}: {e}", codec.name());
+            continue;
+        }
+        // Four seconds, then a moment for the encoder's thread to write
+        // what it was given.
+        for i in 0..LONG {
+            rec.push_wait(&pattern(i % FRAMES)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let cut = out(&format!("as-on-disk-{file}"));
+        std::fs::copy(&path, &cut).unwrap();
+        let mut d = Decoder::open(&cut, false)
+            .unwrap_or_else(|e| panic!("{file}: the cut file does not open: {e}"));
+        let frames = d.frames();
+        assert!(
+            frames >= 60 && frames <= LONG as usize,
+            "{file}: {frames} frames in the cut file"
+        );
+        let mut rgba = Vec::new();
+        d.frame(frames - 1, &mut rgba).unwrap();
+        let (mean, _) = diff(&rgba, &pattern((frames as u32 - 1) % FRAMES), false);
+        assert!(mean < 8.0, "{file}: the last frame is off by {mean}");
+        drop(d);
+
+        let stats = rec.finish().unwrap();
+        assert_eq!((stats.frames, stats.dropped), (u64::from(LONG), 0));
+        let d = Decoder::open(&path, false).unwrap();
+        assert_eq!(d.frames(), LONG as usize, "{file}: every frame");
+        for (i, t) in d.times.iter().enumerate() {
+            assert!(
+                (t - i as f64 / 30.0).abs() < 1e-3,
+                "{file}: frame {i} at {t}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&cut);
+    }
+}

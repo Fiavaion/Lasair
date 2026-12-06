@@ -2,7 +2,7 @@ import importlib.util
 import time
 
 import pytest
-from conftest import Client, InProcessHost, RpcFailure, SlowAdapter, open_inline, open_shm, pixels
+from conftest import Client, RpcFailure, SlowAdapter, hello, open_inline, open_shm, pixels
 
 from lsr_ai_host import PROTOCOL_VERSION
 from lsr_ai_host.adapters import video
@@ -13,7 +13,6 @@ from lsr_ai_host.errors import (
     INVALID_PARAMS,
     INVALID_REQUEST,
     STALE_FRAME,
-    UNAUTHORIZED,
     UNKNOWN_MODEL,
     UNSUPPORTED,
     VERSION_MISMATCH,
@@ -66,7 +65,7 @@ def test_errors(host, ring_path):
     c = Client(host.addr)
     assert error_code(c, c.send("host.health")) == INVALID_REQUEST  # before session.open
     assert (
-        error_code(c, c.send("session.open", {"protocol_version": "9.9", "transport": {"kind": "inline"}}))
+        error_code(c, c.send("session.hello", {"protocol_version": "9.9", "client_nonce": "00" * 16}))
         == VERSION_MISMATCH
     )
     ring = open_shm(c, ring_path)
@@ -222,6 +221,7 @@ def test_inline_rgba8_and_codec_negotiation(host):
         == INVALID_PARAMS
     )
     other = Client(host.addr)
+    hello(other)
     assert (
         error_code(
             other,
@@ -251,31 +251,6 @@ def test_inline_jpeg_codec(host):
     assert img.size == (16, 8)
     r, g, b = img.convert("RGB").getpixel((8, 4))
     assert abs(r - 200) < 8 and abs(g - 40) < 8 and abs(b - 90) < 8
-
-
-def test_token_is_checked_in_session_open():
-    h = InProcessHost(token="s3cret")
-    try:
-        c = Client(h.addr)
-        assert error_code(c, c.send("host.capabilities")) == UNAUTHORIZED
-        c = Client(h.addr)
-        assert (
-            error_code(
-                c,
-                c.send(
-                    "session.open",
-                    {"protocol_version": PROTOCOL_VERSION, "transport": {"kind": "inline"}, "token": "nope"},
-                ),
-            )
-            == UNAUTHORIZED
-        )
-        with pytest.raises(ConnectionError):
-            c.call("host.health")  # the host hangs up after a wrong token
-        c = Client(h.addr)
-        assert open_inline(c, token="s3cret")["codec"] == "rgba8"
-        assert "builtin" in c.call("host.capabilities")["adapters"]
-    finally:
-        h.close()
 
 
 def test_capabilities_shape(host):

@@ -38,5 +38,6 @@ pub mod midi_clock;
 pub mod midi_clock_out;
 pub mod osc;
 pub mod oscquery;
+pub mod reopen;
 pub mod timecode;
 pub mod video;

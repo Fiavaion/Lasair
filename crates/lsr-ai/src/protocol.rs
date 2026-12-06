@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Protocol version negotiated in `session.open`.
-pub const PROTOCOL_VERSION: &str = "1.0";
+/// Protocol version checked in `session.hello` and `session.open`.
+pub const PROTOCOL_VERSION: &str = "2.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -82,13 +82,36 @@ pub enum Transport {
     Inline { codecs: Vec<String> },
 }
 
+/// The first message of a session: the engine's fresh nonce (32 hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHello {
+    pub protocol_version: String,
+    pub client_nonce: String,
+}
+
+/// The host's answer to `session.hello`. With a token (`auth`), the host
+/// proves it knows it: `host_proof` is `HMAC-SHA-256(token, "lsr-host" ||
+/// client_nonce || host_nonce)` in hex ([`crate::hmac`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloInfo {
+    pub protocol_version: String,
+    pub host_nonce: String,
+    #[serde(default)]
+    pub auth: bool,
+    #[serde(default)]
+    pub host_proof: Option<String>,
+}
+
+/// Sent after `session.hello`. The token never travels: `client_proof` is
+/// `HMAC-SHA-256(token, "lsr-client" || client_nonce || host_nonce)` in hex
+/// when the host asked for one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOpen {
     pub protocol_version: String,
     pub client: String,
     pub transport: Transport,
     #[serde(default)]
-    pub token: Option<String>,
+    pub client_proof: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -173,6 +173,40 @@ fn layer_fades_and_wipes_over_time() {
     near(cook_px(&mut e, layer, 3.5, W - 2), BLUE);
 }
 
+/// FR-S3: a clip's own transition (its slot's line) replaces the layer's
+/// when that clip is launched, and follows edits of the `slots` text.
+#[test]
+fn a_clip_launches_with_its_own_transition() {
+    let mut e = engine_or_skip!();
+    let layer = red_blue_layer(
+        &mut e,
+        &[
+            ("target", json!(0)),
+            ("transition", json!("fade")),
+            ("transition_unit", json!("seconds")),
+            ("transition_length", json!(1.0)),
+            ("slots", json!("3,trigger/cut\n0,trigger/wipe/2\n")),
+        ],
+    );
+    near(cook_px(&mut e, layer, 0.0, 0), RED);
+    // Its own cut, on a layer that fades: there in the launch frame.
+    set(&mut e, layer, "target", json!(3));
+    near(cook_px(&mut e, layer, 1.0, 0), BLUE);
+    assert!(!e.pending(), "a cut asks for no more cooks");
+    // Its own wipe over 2 seconds.
+    set(&mut e, layer, "target", json!(0));
+    cook_px(&mut e, layer, 2.0, 0);
+    near(cook_px(&mut e, layer, 3.0, 2), RED);
+    near(cook_px(&mut e, layer, 3.0, W - 2), BLUE);
+    near(cook_px(&mut e, layer, 4.0, W - 2), RED);
+    // Without its own, the layer's fade again.
+    set(&mut e, layer, "slots", json!(""));
+    set(&mut e, layer, "target", json!(3));
+    cook_px(&mut e, layer, 5.0, 0);
+    near(cook_px(&mut e, layer, 5.5, 0), [64, 0, 191, 255]);
+    near(cook_px(&mut e, layer, 6.0, 0), BLUE);
+}
+
 #[test]
 fn quantised_launch_switches_on_the_clock_boundary() {
     let mut e = engine_or_skip!();

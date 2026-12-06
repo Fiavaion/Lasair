@@ -200,3 +200,98 @@ fn without_the_lock_changes_are_staged_until_accepted() {
     ));
     println!("type mismatch: {e}");
 }
+
+/// PRD A109: an explicit `set_param` wins over a controller holding the
+/// parameter, as a cue's move does: under Show Lock at once, otherwise when
+/// the change is accepted. An accepted change takes only what it changed.
+#[test]
+fn set_param_takes_the_parameter_from_a_controller() {
+    let mut ws = NetworkWorkspace::new(registry());
+    show(&mut ws);
+    let level = ws.network().node_by_name("level1").unwrap().id;
+    let noise = ws.network().node_by_name("noise1").unwrap().id;
+    let fader = |ws: &mut NetworkWorkspace, node, param: &str| {
+        ws.live.push((node, param.to_owned(), json!(0.9)));
+    };
+
+    // Under Show Lock: applied and taken at once.
+    let lock = ShowLock {
+        engaged: true,
+        stage: false,
+        allow: vec![Allow {
+            node: Some("level1".into()),
+            param: Some("brightness".into()),
+            pack: None,
+            min: Some(0.0),
+            max: Some(1.0),
+        }],
+    };
+    let mut agent = Agent::new(Scope::defaults(), lock);
+    fader(&mut ws, level, "brightness");
+    let out = json(&agent.call(
+        &mut ws,
+        "set_param",
+        &json!({"node": "level1", "param": "brightness", "value": 0.4}),
+    ));
+    assert_eq!(out["applied"], true);
+    assert_eq!(ws.live(level, "brightness"), None, "taken from the fader");
+
+    // Without the lock: nothing is taken while staged; Accept takes what
+    // it changed, and leaves a parameter set to the value it had.
+    ws.live.clear();
+    let mut agent = Agent::new(Scope::defaults(), ShowLock::default());
+    let default = ws
+        .registry()
+        .get("img.level")
+        .and_then(|s| s.params.iter().find(|p| p.name == "brightness"))
+        .map(|p| p.default.as_f64().unwrap())
+        .unwrap();
+    // Set up: noise1.scale stored at 2.0; level1.brightness back at its
+    // default, which the network keeps as no entry.
+    for (node, param, value) in [
+        ("noise1", "scale", json!(2.0)),
+        ("level1", "brightness", json!(default)),
+    ] {
+        json(&agent.call(
+            &mut ws,
+            "set_param",
+            &json!({"node": node, "param": param, "value": value}),
+        ));
+    }
+    agent.accept(&mut ws, "set up").unwrap();
+    assert!(
+        !ws.network()
+            .node(level)
+            .unwrap()
+            .params
+            .contains_key("brightness")
+    );
+    fader(&mut ws, level, "contrast");
+    fader(&mut ws, noise, "scale");
+    fader(&mut ws, level, "brightness");
+    // A change, the value it has, and the default as `1` for `1.0`.
+    for (node, param, value) in [
+        ("level1", "contrast", json!(1.5)),
+        ("noise1", "scale", json!(2.0)),
+        ("level1", "brightness", json!(default as i64)),
+    ] {
+        json(&agent.call(
+            &mut ws,
+            "set_param",
+            &json!({"node": node, "param": param, "value": value}),
+        ));
+    }
+    assert_eq!(ws.live(level, "contrast"), Some(json!(0.9)), "staged only");
+    agent.accept(&mut ws, "Assistant: contrast").unwrap();
+    assert_eq!(ws.live(level, "contrast"), None, "taken on Accept");
+    assert_eq!(
+        ws.live(noise, "scale"),
+        Some(json!(0.9)),
+        "not changed, not taken"
+    );
+    assert_eq!(
+        ws.live(level, "brightness"),
+        Some(json!(0.9)),
+        "the default stated again is no change"
+    );
+}

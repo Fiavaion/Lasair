@@ -6,14 +6,31 @@
 //! FR-G2). Undoing applies the stored inverse edits as a transaction, and
 //! the inverse of *that* becomes the redo step, so undo and redo can never
 //! drift apart.
+//!
+//! Every step carries a stamp from one process-wide counter
+//! ([`next_stamp`]), kept while the step moves between the undo and redo
+//! stacks. Other histories (the app's timeline and mappings) take stamps
+//! from the same counter, so one undo order runs across all of them: undo
+//! the newest stamp, redo the oldest.
+
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::graph::{Edit, GraphError, Network, NodeId};
 use crate::registry::Registry;
+
+static STAMP: AtomicU64 = AtomicU64::new(1);
+
+/// A new stamp, greater than every stamp given before in this process.
+pub fn next_stamp() -> u64 {
+    STAMP.fetch_add(1, Ordering::Relaxed)
+}
 
 /// One undoable step.
 #[derive(Debug, Clone, PartialEq)]
 struct Step {
     label: String,
+    /// When the step was committed ([`next_stamp`]).
+    stamp: u64,
     /// Edits that revert the step, in application order.
     edits: Vec<Edit>,
     /// Steps with the same key merge while unsealed (a slider drag).
@@ -66,6 +83,8 @@ pub struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
     limit: usize,
+    /// Stamp of the newest step that was dropped ([`Self::forgotten`]).
+    forgotten: u64,
 }
 
 impl Default for History {
@@ -81,6 +100,25 @@ impl History {
             undo: Vec::new(),
             redo: Vec::new(),
             limit: limit.max(1),
+            forgotten: 0,
+        }
+    }
+
+    /// The stamp of the newest step that can no longer be undone, because
+    /// the limit dropped it or [`Self::forget_before`] did; 0 while none
+    /// was. A history kept beside this one (steps of another kind, in the
+    /// same stamp order) drops its own steps up to here: what they would
+    /// put back is older than changes that cannot be undone any more.
+    pub fn forgotten(&self) -> u64 {
+        self.forgotten
+    }
+
+    /// Drops the undo steps older than `stamp`, when a step of another
+    /// kind with that stamp can no longer be undone.
+    pub fn forget_before(&mut self, stamp: u64) {
+        if self.undo.first().is_some_and(|s| s.stamp < stamp) {
+            self.undo.retain(|s| s.stamp > stamp);
+            self.forgotten = self.forgotten.max(stamp);
         }
     }
 
@@ -116,6 +154,10 @@ impl History {
                 .is_some_and(|s| s.merge.as_deref() == Some(key.as_str()));
         if merging {
             let (_, dirty) = transact(net, registry, edits)?;
+            // The gesture goes on now: it is the newest step again.
+            if let Some(step) = self.undo.last_mut() {
+                step.stamp = next_stamp();
+            }
             return Ok(Committed { dirty });
         }
         self.push(net, registry, label.into(), Some(key), edits)
@@ -140,11 +182,12 @@ impl History {
         if !inverse.is_empty() {
             self.undo.push(Step {
                 label,
+                stamp: next_stamp(),
                 edits: inverse,
                 merge,
             });
             if self.undo.len() > self.limit {
-                self.undo.remove(0);
+                self.forgotten = self.undo.remove(0).stamp;
             }
             self.redo.clear();
         }
@@ -166,6 +209,43 @@ impl History {
 
     pub fn redo_label(&self) -> Option<&str> {
         self.redo.last().map(|s| s.label.as_str())
+    }
+
+    /// Stamp of the step [`Self::undo`] would revert.
+    pub fn undo_stamp(&self) -> Option<u64> {
+        self.undo.last().map(|s| s.stamp)
+    }
+
+    /// Stamp of the step [`Self::redo`] would re-apply.
+    pub fn redo_stamp(&self) -> Option<u64> {
+        self.redo.last().map(|s| s.stamp)
+    }
+
+    /// Whether the step [`Self::undo`] would revert set `param` of `node`,
+    /// to whatever value (its inverse sets it back).
+    pub fn undo_step_sets(&self, node: NodeId, param: &str) -> bool {
+        self.undo.last().is_some_and(|s| {
+            s.edits.iter().any(|e| {
+                matches!(e, Edit::SetParam { node: n, param: p, .. } if *n == node && p == param)
+            })
+        })
+    }
+
+    /// The edits [`Self::undo`] would apply, in order: a copy of the
+    /// network kept elsewhere (the app's engine, PRD A78) follows an undo
+    /// by applying the same edits.
+    pub fn undo_edits(&self) -> Option<&[Edit]> {
+        self.undo.last().map(|s| s.edits.as_slice())
+    }
+
+    /// The edits [`Self::redo`] would apply, in order.
+    pub fn redo_edits(&self) -> Option<&[Edit]> {
+        self.redo.last().map(|s| s.edits.as_slice())
+    }
+
+    /// Drops the redo steps (a new step in another history).
+    pub fn clear_redo(&mut self) {
+        self.redo.clear();
     }
 
     /// Reverts the last step. `Ok(None)` when there is nothing to undo.
@@ -199,6 +279,7 @@ impl History {
             Ok((inverse, dirty)) => {
                 to.push(Step {
                     label: step.label,
+                    stamp: step.stamp,
                     edits: inverse,
                     merge: None,
                 });
@@ -405,5 +486,91 @@ mod tests {
         history.undo(&mut net, &reg).unwrap();
         assert!(!history.can_undo());
         assert_eq!(net.node(g).unwrap().pos, [2.0, 0.0]);
+    }
+
+    /// A step the limit dropped is reported by its stamp, and the steps
+    /// older than a given stamp can be dropped by hand.
+    #[test]
+    fn dropped_steps_are_reported_and_older_ones_can_be_forgotten() {
+        let reg = test_registry();
+        let mut net = Network::default();
+        let g = add(&mut net, &reg, "img.gen");
+        let mut history = History::with_limit(3);
+        let mut stamps = Vec::new();
+        for i in 0..3 {
+            let pos = [i as f32 + 1.0, 0.0];
+            history
+                .commit(&mut net, &reg, "move", [Edit::Move { node: g, pos }])
+                .unwrap();
+            stamps.push(history.undo_stamp().unwrap());
+        }
+        assert_eq!(history.forgotten(), 0);
+        // Nothing is older than the first step.
+        history.forget_before(stamps[0]);
+        assert_eq!(history.forgotten(), 0);
+        // A step of another kind sat between the second and the third.
+        history.forget_before(stamps[2] - 1);
+        assert_eq!(history.forgotten(), stamps[2] - 1);
+        assert!(history.undo(&mut net, &reg).unwrap().is_some());
+        assert!(!history.can_undo(), "the two older steps went");
+        assert_eq!(net.node(g).unwrap().pos, [2.0, 0.0]);
+        history.redo(&mut net, &reg).unwrap();
+        for i in 0..3 {
+            let pos = [i as f32 + 10.0, 0.0];
+            history
+                .commit(&mut net, &reg, "move", [Edit::Move { node: g, pos }])
+                .unwrap();
+        }
+        assert_eq!(history.forgotten(), stamps[2], "the limit dropped it");
+    }
+
+    /// Stamps grow with each step, stay with a step through undo and
+    /// redo, and a coalesced edit makes its step the newest again.
+    #[test]
+    fn stamps_order_steps_across_histories() {
+        let reg = test_registry();
+        let mut net = Network::default();
+        let g = add(&mut net, &reg, "img.gen");
+        let mut history = History::default();
+        let mv = |x: f32| Edit::Move {
+            node: g,
+            pos: [x, 0.0],
+        };
+        assert_eq!(history.undo_stamp(), None);
+        history.commit(&mut net, &reg, "a", [mv(1.0)]).unwrap();
+        let a = history.undo_stamp().unwrap();
+        let between = next_stamp();
+        history.commit(&mut net, &reg, "b", [mv(2.0)]).unwrap();
+        let b = history.undo_stamp().unwrap();
+        assert!(a < between && between < b, "one counter for every history");
+
+        history.undo(&mut net, &reg).unwrap();
+        assert_eq!(history.undo_stamp(), Some(a));
+        assert_eq!(history.redo_stamp(), Some(b), "kept when undone");
+        history.undo(&mut net, &reg).unwrap();
+        assert_eq!(history.redo_stamp(), Some(a), "the oldest redoes first");
+        history.redo(&mut net, &reg).unwrap();
+        assert_eq!(history.undo_stamp(), Some(a), "kept when redone");
+        assert_eq!(history.redo_stamp(), Some(b));
+
+        history.clear_redo();
+        assert!(!history.can_redo());
+        assert_eq!(history.undo_stamp(), Some(a), "undo untouched");
+
+        history
+            .commit_coalesced(&mut net, &reg, "drag", "x", [mv(3.0)])
+            .unwrap();
+        let first = history.undo_stamp().unwrap();
+        let other = next_stamp();
+        history
+            .commit_coalesced(&mut net, &reg, "drag", "x", [mv(4.0)])
+            .unwrap();
+        let merged = history.undo_stamp().unwrap();
+        assert!(
+            first < other && other < merged,
+            "a merge takes a fresh stamp"
+        );
+        history.undo(&mut net, &reg).unwrap();
+        assert_eq!(history.undo_stamp(), Some(a), "still one step");
     }
 }

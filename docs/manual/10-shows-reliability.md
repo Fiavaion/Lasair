@@ -21,6 +21,96 @@ compare ([chapter 11](11-collaboration.md)).
 
 Use **File, Save** (Cmd/Ctrl+S), **Save As** (Cmd/Ctrl+Shift+S), **Open Project** (Cmd/Ctrl+O)
 and **New Project** (Cmd/Ctrl+N). The app asks first before it replaces a project that has unsaved work.
+**File, Open Recent** lists the last 10 project folders you opened or saved. If you choose one
+that is no longer there, Lasair says it could not open it and drops it from the list. **Clear
+Recent** at the end of the list empties it.
+
+### Settings and the window layout
+
+**File, Settings** (Cmd/Ctrl+,) holds what Lasair keeps for your user account, not in any
+project: the interface scale (applied when you let go of the slider), wire type labels, whether a mouse
+wheel pans the canvas instead of zooming it (for touchpads that scroll like a wheel), whether
+OSC and OSCQuery listen on this computer only, the AI assist state (changed in the AI Hosts
+window), and the recent projects (remove one, or clear them all). Each change applies at once.
+They are kept in `ui.toml` in your Lasair settings folder, which the window names at the bottom.
+
+The window layout is kept there too: which tabs are in which panel, the panel sizes, and the
+main window's size, place and (on Windows and Linux) maximised state. It is written a second
+after you stop moving things, and restored the next time Lasair starts. If the saved place is
+on a screen that is no longer connected, the window opens on the main screen; if the saved
+panels do not fit this version of Lasair, you get the default layout. **Reset window layout**
+in Settings puts both back as a new user has them. Kiosk mode and smoke runs neither read nor
+write the layout.
+
+### Help
+
+**Help, Manual** opens this manual on the project's website in your browser (the installers do
+not include it). **Help, Keyboard Shortcuts** lists the keys. **Help, About Lasair** shows the
+version, the licence (MIT OR Apache-2.0), the GPU in use and where the third-party notices
+file is (`THIRD-PARTY-NOTICES.txt`, beside the app on Windows, in `Lasair.app/Contents/Resources`
+on macOS).
+
+### Frame rate and dropped frames
+
+The menu bar shows the frame rate and a count of dropped frames, for example `60 fps · 0
+dropped` (`idle` when nothing is moving and Lasair draws only when needed). A frame is dropped
+when Lasair is showing something that moves and a 1/60 s frame slot passes without a new
+frame: a 50 ms gap counts 2. Pauses over a second (a hidden window, sleep) are not counted.
+Click the readout to start the count again; point at it for the same explanation.
+
+A node you add while a show runs does not hold the picture up while its shader compiles. For
+a frame or two (longer on Windows, where compiling is slower) an effect on one picture shows
+that picture unchanged, and then its own. An operator with no image input, or with several (a
+mixer, a Stage layer, a Window), shows nothing until it is ready. The
+operators of a project are compiled when it opens, so a Stage clip is ready before you launch
+it for the first time.
+
+Point and mesh operators are compiled the same way. One that is not ready yet keeps the
+geometry it had (none, if it is new), and so does every point or mesh operator after it in the
+chain: a simulation waits for its real starting points and does not begin from an empty or
+half-made input. A 3D Render draws what is ready. Splats are the one thing compiled later:
+the first time a Render draws them it shows the rest of the scene for a frame or two, then
+the splats.
+
+### Autosave and recovery
+
+While a project has unsaved changes, Lasair writes a copy of it every 30 seconds, in the
+same text format as a saved project. It never replaces your saved project:
+
+- a saved project's copy goes in `.cache/autosave/` inside the project folder (`.cache/` is
+  left out of Git);
+- an untitled project's copy goes in the `autosave` folder of your Lasair settings folder
+  (`%APPDATA%\Lasair` on Windows, `~/Library/Application Support/Lasair` on macOS).
+
+The copy is deleted when you save, when you choose **Discard changes**, and when you quit
+normally. If Lasair crashes, it stays. The next time you open that project (or start Lasair
+without a project, for untitled work), Lasair asks whether to recover the unsaved changes
+and shows when they were written:
+
+- **Recover** puts the changes back as unsaved changes in the same project. Check them, then
+  save to keep them.
+- **Discard** deletes the copy.
+
+Until you answer, Lasair does not autosave that project, so the copy is never written over.
+
+If the saved project changed after the copy was written (you pulled changes with Git, edited
+it on another computer, or ran a command on it), the question says so: "The project on disk
+has been changed since. Recover the older unsaved changes anyway?" Recovering and then saving
+would replace the newer work, so choose Recover only if the copy holds work you need.
+
+Recovered work is checked like any project you open: Python asks before it runs, files
+outside the project folder ask before they are written, and changed AI settings ask for
+approval in the AI Hosts window.
+
+If a copy cannot be read, or cannot be recovered, Lasair moves it aside so it is kept and
+nothing writes over it. The message names where it went, for example
+`.cache/autosave-unreadable-1` in the project folder, or `autosave/<session>-unreadable-1` in
+the settings folder. Look inside it or delete it yourself.
+
+If you open the same project in a second Lasair window, only the first window autosaves it.
+The second says that the project is open in another Lasair window and does not autosave.
+Projects that use Packs, kiosk mode and smoke runs do not autosave either. After **Remove app
+data** in the Storage window, untitled work is not autosaved until you restart Lasair.
 
 Two checks you can run on a project from a terminal:
 
@@ -75,6 +165,10 @@ lasair run examples/audio-reactive-feedback.lasair --kiosk
 **Kiosk mode** opens the app full screen, with no window frame and no cursor. It shows only the
 Viewer, with no menu and no editor panels. Output windows from Window nodes open as usual.
 
+If the installation has a screen people use, add `--perform`: the app shows the project's
+Panel in place of the Viewer, with the cursor
+([chapter 3](03-views.md#perform-mode-your-own-interface)).
+
 `lasair run` is the **supervisor**. It starts the app and watches it. It restarts the app if:
 
 - the app **crashes** (exits with an error or is killed), or
@@ -110,9 +204,24 @@ Python expression results arrive one frame late for the same reason.
 ## Soak testing
 
 A **soak test** runs a show for hours to find memory leaks and slow-downs. The target is a 24
-hour run with no leak over 100 MB and no frame spike over 50 ms. The command that will run it
-(`lasair soak`) is planned for the last milestone and is **not built yet**. Today you can run
-your own show under `lasair run` and watch it.
+hour run with no leak over 100 MB and no frame spike over 50 ms. `lasair soak` runs it headless
+and writes a report ([`docs/soak.md`](../soak.md)).
+
+## Testing a set for dropped frames
+
+A **show test** plays a scripted set in the app and counts the frames the show drops:
+
+```sh
+lasair show-test my-show.lasair --minutes 10
+```
+
+It opens your project with its output windows and plays a script you write
+(`show-test.toml` in the project folder): column and clip launches, parameter moves and OSC
+and MIDI messages at set times, repeated until the time is up. It can also listen for the show's
+Art-Net, as a stand-in for your lights. The run passes when no frame was dropped, no node had
+an error and the DMX kept arriving. The report names each dropped frame and the script step
+before it. The script format and the report are in [`docs/show-test.md`](../show-test.md);
+[`examples/test-set.lasair`](../../examples/test-set.lasair/) is a full set with its script.
 
 Lasair also keeps its own checks on frame-time memory use: the work done on every frame is
 tested to allocate nothing after warm-up.

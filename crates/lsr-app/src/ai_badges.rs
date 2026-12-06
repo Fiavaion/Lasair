@@ -253,7 +253,7 @@ pub fn paint_route(
     route.write(buf);
     let warn = route.waiting();
     let text_colour = if warn {
-        ui.visuals().warn_fg_color
+        crate::theme::Theme::of(ui).warning_text
     } else {
         ui.visuals().text_color()
     };
@@ -271,7 +271,7 @@ pub fn paint_route(
     );
     let fill = ui.visuals().extreme_bg_color.gamma_multiply(0.9);
     let stroke = if warn {
-        ui.visuals().warn_fg_color
+        crate::theme::Theme::of(ui).warning_text
     } else {
         ui.visuals().widgets.noninteractive.bg_stroke.color
     };
@@ -295,7 +295,7 @@ pub fn paint_capability(
 ) {
     buf.clear();
     let _ = write!(buf, "! {flag}");
-    let colour = ui.visuals().warn_fg_color;
+    let colour = crate::theme::Theme::of(ui).warning_text;
     let font = FontId::proportional(FONT * zoom);
     let galley = painter.layout_no_wrap(buf.clone(), font, colour);
     let pad = Vec2::new(4.0, 1.0) * zoom;

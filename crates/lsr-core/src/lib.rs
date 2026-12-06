@@ -18,6 +18,7 @@ pub mod registry;
 pub mod runtime;
 pub mod user_data;
 pub mod wgsl;
+pub mod writes;
 
 pub use capability::{CapabilityFlag, CapabilityRequirement, Fallback};
 pub use platform::{Arch, GpuVendor, Os, PlatformInfo};

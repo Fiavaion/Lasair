@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use lsr_core::Registry;
 use lsr_core::graph::Network;
-use lsr_core::registry::{OperatorSchema, ParamKind, ParamSchema, WireType};
+use lsr_core::registry::{OperatorSchema, ParamKind, ParamSchema, WireType, grown};
 
 use crate::assistant::{Ollama, post_json};
 
@@ -247,7 +247,11 @@ pub fn op_chunk(op: &OperatorSchema) -> String {
         op.label,
         op.family,
         op.summary.trim(),
-        sockets(&op.inputs),
+        if op.grows {
+            grown(&op.inputs)
+        } else {
+            sockets(&op.inputs)
+        },
         sockets(&op.outputs)
     );
     for p in &op.params {
@@ -979,6 +983,7 @@ pub(crate) mod testkit {
             cook_budget_us: 100,
             time_dependent: false,
             sink: false,
+            grows: false,
         }
     }
 

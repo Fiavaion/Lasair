@@ -104,6 +104,21 @@ void lsr_encoder_free(lsr_encoder *e) {
     free(e);
 }
 
+/* A MOV or MP4 file has its index (the moov atom) at the end, so one cut
+ * short by a crash or a power cut cannot be played at all. Written in
+ * fragments it can be, up to its last whole fragment: one starts at a
+ * keyframe, at most once a second. With `hybrid_fragmented` the muxer
+ * turns the file into an ordinary one when it is finished, so a recording
+ * that ends well opens in every player and editor as before.
+ *
+ * A muxer without the option (another container, an older FFmpeg) writes
+ * as it always did. */
+static void make_recoverable(AVFormatContext *fmt) {
+    if (!fmt->priv_data || !fmt->oformat->priv_class) return;
+    if (av_opt_set(fmt->priv_data, "movflags", "+hybrid_fragmented+frag_keyframe", 0) < 0) return;
+    av_opt_set_int(fmt->priv_data, "min_frag_duration", 1000000, 0);
+}
+
 /* Opens `path` (container from the extension) for `width` x `height`
  * frames at fps_num/fps_den with the encoder `name`. `profile` is the
  * ProRes profile for prores_ks (2 standard, 3 HQ, 4 4444 with alpha) and
@@ -237,12 +252,20 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     }
 
     if (!(e->fmt->oformat->flags & AVFMT_NOFILE)) {
-        r = avio_open(&e->fmt->pb, path, AVIO_FLAG_WRITE);
+        /* Local files only: an output path such as `http://...` or
+         * `tcp://...` must not make FFmpeg send the recording anywhere. */
+        AVDictionary *io_opts = NULL;
+        r = av_dict_set(&io_opts, "protocol_whitelist", "file", 0);
+        if (r >= 0) {
+            r = avio_open2(&e->fmt->pb, path, AVIO_FLAG_WRITE, NULL, &io_opts);
+        }
+        av_dict_free(&io_opts);
         if (r < 0) {
             set_err(err, errlen, "creating the file", r);
             goto fail;
         }
     }
+    make_recoverable(e->fmt);
     r = avformat_write_header(e->fmt, NULL);
     if (r < 0) {
         set_err(err, errlen, "writing the file header", r);
@@ -271,11 +294,16 @@ static int drain(lsr_encoder *e, AVFrame *frame, char *err, int errlen) {
         }
         av_packet_rescale_ts(e->pkt, e->enc->time_base, e->st->time_base);
         e->pkt->stream_index = e->st->index;
+        int key = e->pkt->flags & AV_PKT_FLAG_KEY;
         r = av_interleaved_write_frame(e->fmt, e->pkt);
         if (r < 0) {
             set_err(err, errlen, "writing", r);
             return -1;
         }
+        /* A keyframe closes the fragment before it (`make_recoverable`).
+         * FFmpeg keeps up to 256 KiB of a file in memory; a fragment that
+         * a crash would take with it there recovers nothing. */
+        if (key && e->fmt->pb) avio_flush(e->fmt->pb);
     }
 }
 

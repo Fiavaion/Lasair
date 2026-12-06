@@ -128,6 +128,37 @@ impl Entry {
     }
 }
 
+/// Expression values by node and parameter, as
+/// [`Params`](crate::engine::Params) reads them: the engine's table while
+/// it cooks, a copy of the values afterwards ([`ExprSnapshot`]).
+pub trait ExprValues: std::fmt::Debug {
+    /// The value the expression of `node`'s `param` gave last.
+    fn value(&self, node: NodeId, param: &str) -> Option<ExprValue>;
+}
+
+impl ExprValues for ExprTable {
+    fn value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
+        ExprTable::value(self, node, param)
+    }
+}
+
+/// The value of every expression after a cook, without the expressions:
+/// what a [`Report`](crate::report::Report) carries.
+#[derive(Debug, Default)]
+pub struct ExprSnapshot {
+    nodes: HashMap<NodeId, Vec<(String, Option<ExprValue>)>>,
+}
+
+impl ExprValues for ExprSnapshot {
+    fn value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
+        self.nodes
+            .get(&node)?
+            .iter()
+            .find(|(name, _)| name == param)?
+            .1
+    }
+}
+
 /// Every expression in the network.
 #[derive(Debug, Default)]
 pub struct ExprTable {
@@ -263,6 +294,27 @@ impl ExprTable {
     /// The value an expression gave a parameter this frame.
     pub(crate) fn value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
         self.entry(node, param)?.value.get()
+    }
+
+    /// Copies every expression's value into `out`. Allocates only when the
+    /// set of expressions changed since the last copy into `out`.
+    pub(crate) fn copy_values(&self, out: &mut ExprSnapshot) {
+        out.nodes.retain(|id, _| self.nodes.contains_key(id));
+        for (id, entries) in &self.nodes {
+            let list = out.nodes.entry(*id).or_default();
+            let same = list.len() == entries.len()
+                && list
+                    .iter()
+                    .zip(entries)
+                    .all(|((name, _), e)| *name == e.param);
+            if !same {
+                list.clear();
+                list.extend(entries.iter().map(|e| (e.param.clone(), None)));
+            }
+            for ((_, value), e) in list.iter_mut().zip(entries) {
+                *value = e.value.get();
+            }
+        }
     }
 
     /// The first expression error on `node`, if any.

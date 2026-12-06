@@ -30,6 +30,22 @@
 #   LSR_WIN_SIGN_PFX_PASSWORD    its password
 #   LSR_WIN_TIMESTAMP_URL        RFC 3161 timestamp server
 #                                (default http://timestamp.digicert.com)
+#   LSR_BUNDLE_FFMPEG=1          also build the LGPL FFmpeg from its pinned
+#                                source release (packaging\ffmpeg\build-ffmpeg.sh,
+#                                run in MSYS2's bash with MSVC), build the
+#                                programs with the `ffmpeg` feature against it
+#                                and install its four DLLs beside them (PRD A23).
+#                                Off by default until a dry run has been
+#                                checked; without it only HAP and stills play.
+#                                Needs MSYS2 (LSR_MSYS2, default C:\msys64) with
+#                                make, diffutils, pkgconf and nasm, and Visual
+#                                Studio's C++ build tools (found with vswhere)
+#
+# THIRD-PARTY-NOTICES.txt (every Rust crate's licence, CPython's and, when
+# bundled, FFmpeg's) is generated with cargo-about at the version pinned in
+# packaging\tools.env (about.toml), rendered by packaging\third-party-notices.py
+# with packaging\notices-copyright.toml, and installed beside the executables:
+#   cargo install cargo-about --locked --features cli --version <that version>
 param([switch]$SkipBuild)
 $ErrorActionPreference = 'Stop'
 
@@ -90,15 +106,98 @@ $minor = ($pins.PBS_PYTHON -split '\.')[0..1] -join ''
 $pyDll = "python$minor.dll"
 if (-not (Test-Path "$pyHome\$pyDll")) { throw "$pyHome\$pyDll is missing" }
 
+# The bundled FFmpeg (LSR_BUNDLE_FFMPEG=1): built from source by the same
+# script as macOS and Linux, in MSYS2's bash with the MSVC compiler, so the
+# DLLs carry only FFmpeg's own LGPL code and the import libraries are MSVC's.
+$bundleFfmpeg = $env:LSR_BUNDLE_FFMPEG -eq '1'
+$ffmpegDlls = @('avformat-63.dll', 'avcodec-63.dll', 'avutil-61.dll', 'swscale-10.dll')
+if ($bundleFfmpeg) {
+    $msys = if ($env:LSR_MSYS2) { $env:LSR_MSYS2 } else { 'C:\msys64' }
+    $bash = "$msys\usr\bin\bash.exe"
+    if (-not (Test-Path $bash)) { throw "MSYS2 not found at $msys (set LSR_MSYS2)" }
+    # The VS developer environment (cl.exe, link.exe, the Windows SDK), as
+    # VsDevCmd.bat sets it, copied into this process.
+    if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+        $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        if (-not $vs) { throw "Visual Studio C++ build tools not found (vswhere)" }
+        $vars = & cmd.exe /c "`"$vs\Common7\Tools\VsDevCmd.bat`" -arch=x64 -host_arch=x64 -no_logo && set"
+        if ($LASTEXITCODE) { throw "VsDevCmd.bat failed" }
+        foreach ($line in $vars) {
+            if ($line -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
+        }
+    }
+    $clDir = Split-Path (Get-Command cl.exe).Source
+    # MSYS2's bash with Windows' PATH after its own; MSVC's folder first, so
+    # its link.exe wins over coreutils' link.
+    $env:MSYSTEM = 'MSYS'
+    $env:MSYS2_PATH_TYPE = 'inherit'
+    $env:CHERE_INVOKING = '1'
+    $script = 'export PATH="$(cygpath -u "$LSR_CL_DIR"):$PATH"; ' +
+        'for t in make diff pkg-config nasm; do command -v $t > /dev/null || { echo "MSYS2 lacks $t: pacman -S --needed make diffutils pkgconf nasm" >&2; exit 1; }; done; ' +
+        'p=$(packaging/ffmpeg/build-ffmpeg.sh windows target/ffmpeg) && cygpath -w "$p"'
+    $env:LSR_CL_DIR = $clDir
+    Push-Location $root
+    $ffOut = & $bash -lc $script
+    $ffStatus = $LASTEXITCODE
+    Pop-Location
+    if ($ffStatus) { throw "building FFmpeg failed" }
+    $ffHome = ($ffOut | Select-Object -Last 1).Trim()
+    foreach ($dll in $ffmpegDlls) {
+        if (-not (Test-Path "$ffHome\bin\$dll")) { throw "$ffHome\bin\$dll is missing (FFmpeg's library versions changed? update `$ffmpegDlls)" }
+    }
+    $ffNotice = "$ffHome\share\lasair\FFmpeg-NOTICE.txt"
+    $ffVersion = (Select-String -Path "$root\packaging\ffmpeg\ffmpeg.env" -Pattern '^FFMPEG_VERSION=(.*)$').Matches[0].Groups[1].Value
+}
+
 if (-not $SkipBuild) {
     # Link against the bundled runtime (python313.lib in its libs\ folder).
     $env:PYO3_PYTHON = "$pyHome\python.exe"
-    cargo build --release -p lsr-app -p lsr-cli
+    if ($bundleFfmpeg) {
+        $env:FFMPEG_DIR = $ffHome
+        cargo build --release -p lsr-app -p lsr-cli --features lsr-app/ffmpeg,lsr-cli/ffmpeg
+    } else {
+        cargo build --release -p lsr-app -p lsr-cli
+    }
     if ($LASTEXITCODE) { throw "cargo build failed" }
 }
 foreach ($exe in 'lasair-app.exe', 'lasair.exe') {
     if (-not (Test-Path "$bin\$exe")) { throw "$bin\$exe is missing (build first)" }
 }
+
+# THIRD-PARTY-NOTICES.txt, as packaging/third-party-notices.sh writes it:
+# the Rust crates for this target (cargo-about, as JSON), rendered by
+# packaging\third-party-notices.py with the bundled Python, then the other
+# components. Every command's failure stops the script.
+$toolPins = @{}
+foreach ($line in Get-Content "$root\packaging\tools.env") {
+    if ($line -match '^\s*([A-Za-z0-9_]+)=(.*)$') { $toolPins[$Matches[1]] = $Matches[2].Trim() }
+}
+$aboutVersion = (& cargo about --version 2>$null) -replace '^cargo-about\s+', ''
+if ($aboutVersion -ne $toolPins.CARGO_ABOUT_VERSION) {
+    throw "cargo-about $($toolPins.CARGO_ABOUT_VERSION) is needed (found: $aboutVersion): cargo install cargo-about --locked --features cli --version $($toolPins.CARGO_ABOUT_VERSION)"
+}
+# cargo-about scans the whole workspace: the optional plugins (not shipped)
+# must have no dependencies, or the notices would list crates not shipped.
+$metadata = cargo metadata --format-version 1 --no-deps
+if ($LASTEXITCODE) { throw "cargo metadata failed" }
+$plugins = ($metadata | ConvertFrom-Json).packages.name | Where-Object { $_ -like 'lsr-plugin-*' }
+foreach ($p in $plugins) {
+    $tree = cargo tree -p $p -e normal --target $triple --prefix none -f '{p}'
+    if ($LASTEXITCODE) { throw "cargo tree -p $p failed" }
+    if ($tree | Where-Object { $_ -notlike 'lsr-plugin-*' }) {
+        throw "$p has dependencies; generate the notices per shipped package instead"
+    }
+}
+$notices = "$dist\THIRD-PARTY-NOTICES.txt"
+cargo about generate --workspace --locked --fail --target $triple -c about.toml --format json -o "$notices.json"
+if ($LASTEXITCODE) { throw "cargo about failed (a crate's licence not in about.toml's accepted list?)" }
+$sections = @('CPython (python-build-standalone runtime), PSF License', "$pyHome\LICENSE.txt")
+if ($bundleFfmpeg) { $sections += @("FFmpeg $ffVersion (LGPL-2.1-or-later)", $ffNotice) }
+& "$pyHome\python.exe" -I "$root\packaging\third-party-notices.py" "$notices.json" `
+    "$root\packaging\notices-copyright.toml" $notices @sections
+if ($LASTEXITCODE) { throw "writing THIRD-PARTY-NOTICES.txt failed (see the message above)" }
+Remove-Item -Force "$notices.json"
 
 function Find-SignTool {
     $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue
@@ -172,6 +271,31 @@ if ($signing) {
 } else {
     Write-Host "no LSR_WIN_SIGN_THUMBPRINT or LSR_WIN_SIGN_PFX: unsigned (SmartScreen will warn)"
 }
+# FFmpeg's DLLs, installed beside the executables (which load them at
+# start-up); signed like them. Every FFmpeg DLL an executable imports must be
+# one of these.
+$wixFfmpeg = @()
+if ($bundleFfmpeg) {
+    $ffStage = "$stage\ffmpeg"
+    New-Item -ItemType Directory -Force $ffStage | Out-Null
+    foreach ($dll in $ffmpegDlls) {
+        Copy-Item "$ffHome\bin\$dll" $ffStage
+        Sign "$ffStage\$dll"
+    }
+    # dumpbin comes with the VS environment imported above.
+    $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if (-not $dumpbin) { throw "dumpbin.exe not found (the Visual Studio C++ tools); it checks the FFmpeg imports" }
+    foreach ($exe in 'lasair-app.exe', 'lasair.exe') {
+        $deps = & $dumpbin.Source /nologo /dependents "$stage\$exe"
+        if ($LASTEXITCODE) { throw "dumpbin /dependents $exe failed" }
+        $imports = $deps | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(av|sw|postproc)[a-z]*-\d+\.dll$' }
+        if (-not $imports) { throw "$exe does not import FFmpeg (built without the ffmpeg feature?)" }
+        foreach ($i in $imports) {
+            if ($ffmpegDlls -notcontains $i) { throw "$exe imports $i, which is not a bundled FFmpeg DLL" }
+        }
+    }
+    $wixFfmpeg = @('-d', "FfmpegDir=$ffStage")
+}
 # The examples without their caches.
 Copy-Item -Recurse "$root\examples" "$stage\examples"
 Get-ChildItem "$stage\examples" -Recurse -Directory -Force -Filter .cache |
@@ -196,7 +320,7 @@ if (Get-ChildItem $aiHost -Recurse -File -Include *.pyd, *.dll, *.exe, *.safeten
 $msi = "$dist\Lasair-$version-windows-x64.msi"
 wix build packaging\windows\lasair.wxs -arch x64 -ext WixToolset.Util.wixext `
     -d "Version=$msiVersion" -d "BinDir=$stage" -d "Root=$root" -d "ExamplesDir=$stage\examples" `
-    -d "PythonDir=$pyHome" -d "PythonDll=$pyDll" -d "AiHostDir=$aiHost" -o $msi
+    -d "PythonDir=$pyHome" -d "PythonDll=$pyDll" -d "AiHostDir=$aiHost" -d "Notices=$notices" @wixFfmpeg -o $msi
 if ($LASTEXITCODE) { throw "wix build failed" }
 Sign $msi
 
@@ -216,4 +340,5 @@ if ($signing) {
     Sign $setup
 }
 Remove-Item -Recurse -Force $stage
+Remove-Item -Force $notices
 foreach ($f in $msi, $setup) { (Get-FileHash -Algorithm SHA256 $f).Hash + "  " + $f }

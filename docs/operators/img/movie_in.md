@@ -26,6 +26,8 @@ None.
 | `speed` | Speed | float | `1.0` |  | Playback rate; negative plays backwards. |
 | `cue` | Cue | float | `0.0` | ≥ 0 | Position in seconds while stopped; playback starts from here. |
 | `size` | Size | menu | `"native"` | `native`, `project` | `native` outputs at the file's resolution; `project` at the project resolution. |
+| `on_launch` | On Launch | menu | `"restart"` | `restart`, `continue`, `run_on` | What playback does when the movie is shown again after a time in which nothing read it (its clip is launched on a Stage layer, or it is viewed again): `restart` starts at Cue, `continue` goes on where it stopped, `run_on` plays as if it had never been hidden. Not in `lasair render`, where the position follows the render's time. |
+| `launched` | Launched At | float | `-1.0` |  | The Stage's, while the movie is a clip on a layer; leave it at −1. The show's time in seconds at which the clip was launched: a movie that restarts On Launch plays from Cue as of that time (with Legato on the layer, the time of the clip it took over from). A time still to come makes the movie wait: the clip is queued for its beat or bar. |
 
 ## Platforms
 
@@ -34,4 +36,5 @@ All platforms.
 ## Examples
 
 - [Keying](../../../examples/keying.lasair/) — `footage`
+- [Movie deck](../../../examples/movie-deck.lasair/) — `plain`, `hue_movie`, `keeps_place`, `plain_b`, `hue_movie_b`, `edges_movie`
 - [Time effects](../../../examples/time-effects.lasair/) — `clip`

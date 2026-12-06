@@ -2,7 +2,7 @@
 
 IMG · version 1 · cook budget 80 µs
 
-A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation, a movie) pauses while hidden.
+A Stage layer: plays the clip wired into slot `target` and switches to a new target with a cut, fade or wipe, at once or on the next beat or bar of its clock. Clips are any IMG nodes wired into `clip0`…`clip15`. Clips not shown do not cook, so a stateful clip (feedback, a simulation) pauses while hidden; a Movie In clip restarts, continues or runs on by its On Launch setting.
 
 ## Inputs
 
@@ -37,14 +37,15 @@ A Stage layer: plays the clip wired into slot `target` and switches to a new tar
 | Name | Label | Type | Default | Range / options | Description |
 |---|---|---|---|---|---|
 | `target` | Target | int | `-1` | -1 – 15 | The clip slot to play; −1 plays nothing. Launching a clip sets this (an undoable edit); the layer switches when quantise allows. |
-| `transition` | Transition | menu | `"cut"` | `cut`, `fade`, `wipe` | How the layer changes clip: `cut` at once, `fade` through the blend, `wipe` from left to right. |
+| `transition` | Transition | menu | `"cut"` | `cut`, `fade`, `wipe` | How the layer changes clip: `cut` at once, `fade` through the blend, `wipe` from left to right. A clip may have its own (Slots). |
 | `transition_length` | Transition Length | float | `1.0` | ≥ 0 | Length of a fade or wipe, in Transition Unit; 0 cuts. |
 | `transition_unit` | Transition Unit | menu | `"beats"` | `beats`, `seconds` | Beats follow the clock input's tempo (120 BPM without a clock); seconds are wall-clock (frame time offline). |
 | `quantise` | Quantise | menu | `"off"` | `off`, `beat`, `bar` | `beat` or `bar` waits for the next boundary of the clock input's `beat` or `bar` channel before switching; `off`, or no clock, switches in the same frame. |
 | `opacity` | Opacity | float | `1.0` | 0 – 1 | Multiplies the layer's alpha. |
 | `blend` | Transition Blend | menu | `"over"` | `over`, `add`, `multiply`, `screen`, `subtract`, `difference`, `maximum`, `minimum`, `average` | How the incoming clip combines with the outgoing one half-way through a fade (`over` is a plain crossfade for opaque clips). Blending onto the layers below is set on the Mixer. |
 | `bypass` | Bypass | toggle | `false` |  | Outputs nothing (transparent) while on; launches still queue and switch. |
-| `slots` | Slots | string | `""` |  | Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). Slots without a line are trigger clips named after their source node. |
+| `legato` | Legato | toggle | `false` |  | A clip launched over a playing clip takes over its place in time: its Movie In nodes play as if they had been launched with the clip before (those that restart On Launch). After a stop the next clip starts afresh. The Stage's doing, like launch modes: not in `lasair render`. |
+| `slots` | Slots | string | `""` |  | Clip settings for the Stage, one line per slot: `slot,mode,beats,label`, e.g. `2,one_shot,4,Strobe hit`. Modes: trigger, toggle, flash, one_shot; beats is the clip length (one-shot return, autopilot clip end). A clip's own transition follows its mode: `2,one_shot/cut,4,Strobe hit`, `3,trigger/fade/0.5,0,Clouds` (the length in Transition Unit; without one, or with 0, Transition Length). The layer uses it when that clip is launched; stopping, and clips without one, use Transition. Slots without a line are trigger clips named after their source node. |
 
 ## Platforms
 
@@ -52,5 +53,7 @@ All platforms.
 
 ## Examples
 
+- [Movie deck](../../../examples/movie-deck.lasair/) — `restarts`, `legato`
 - [Soak show](../../../examples/soak-show.lasair/) — `backs`, `shapes`, `accents`
-- [Stage deck](../../../examples/stage-deck.lasair/) — `backs`, `shapes`, `accents`
+- [Stage deck](../../../examples/stage-deck.lasair/) — `backs`, `shapes`, `accents`, `sparks`
+- [Test set](../../../examples/test-set.lasair/) — `backs`, `textures`, `shapes`, `lines`, `motion`, `heavy`, `titles`, `accents`

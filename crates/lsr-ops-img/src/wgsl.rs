@@ -66,6 +66,7 @@ pub fn schema() -> OperatorSchema {
         // Time-based shaders are common; the cost is one draw.
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }
 

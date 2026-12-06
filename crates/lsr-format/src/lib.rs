@@ -25,6 +25,7 @@
 //! relative to the project folder (`Params::resolve` in `lsr-gpu`).
 
 pub mod batch;
+pub mod cooked;
 pub mod diff;
 pub mod git;
 pub mod mappings;
@@ -33,6 +34,7 @@ pub mod merge;
 pub mod models;
 mod network;
 pub mod pack;
+pub mod show_test;
 pub mod timeline;
 
 use std::collections::BTreeMap;
@@ -385,11 +387,78 @@ pub fn save(dir: &Path, project: &Project) -> Result<(), FormatError> {
 }
 
 /// Writes `text` to a temporary file beside `path`, then renames it over
-/// `path`, so readers see the old or the new file, never half of one.
+/// `path`, so readers see the old or the new file, never half of one. The
+/// new file is on disk before the rename, so a crash or power cut leaves
+/// the old file or the complete new one under the name, not an empty one.
+/// A failed write leaves `path` as it was and no temporary file behind.
+/// A file that already holds `text` is left alone: a save usually changes
+/// one or two of a project's files, and each sync costs milliseconds on
+/// the thread that saves.
 fn write_atomic(path: &Path, text: &str) -> Result<(), FormatError> {
+    use std::io::Write as _;
+    if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
     let tmp = path.with_extension("tmp~");
-    std::fs::write(&tmp, text).map_err(io(&tmp))?;
-    std::fs::rename(&tmp, path).map_err(io(path))
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(&tmp)(e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(path)(e));
+    }
+    // The rename is durable once the folder is on disk too. Windows has
+    // no way to sync a folder and does not need one here.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod write_tests {
+    use super::write_atomic;
+
+    #[test]
+    fn a_write_replaces_whole_files_and_a_failed_one_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("lsr-write-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.toml");
+        write_atomic(&file, "one\n").unwrap();
+        write_atomic(&file, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+        // The same text again: the file is not rewritten.
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_atomic(&file, "two\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+        // A name that cannot be replaced (a folder with something in it):
+        // the error names it, the folder is untouched, nothing is left over.
+        let taken = dir.join("taken.toml");
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        let e = write_atomic(&taken, "three\n").unwrap_err();
+        assert!(e.to_string().contains("taken.toml"), "{e}");
+        assert!(taken.join("inside").is_dir());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with('~'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

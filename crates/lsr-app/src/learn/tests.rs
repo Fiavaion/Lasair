@@ -201,7 +201,8 @@ fn quests_cover_the_prd_list() {
 }
 
 /// Every operator and parameter the quests name exists in the registry the
-/// app builds. ComfyUI workflow operators come from the example project.
+/// app builds. ComfyUI workflow operators and Packs come from the example
+/// projects.
 #[test]
 fn quests_name_only_operators_and_parameters_that_exist() {
     let mut registry = crate::app::builtin_registry();
@@ -212,6 +213,8 @@ fn quests_name_only_operators_and_parameters_that_exist() {
             .replace_custom(schema.clone(), COMFY_CUSTOM)
             .unwrap();
     }
+    let packs = lsr_format::load(&root().join("examples/pack-beat-flash.lasair")).unwrap();
+    let registry = packs.packs.register(&registry).unwrap();
     let mut problems = Vec::new();
     for q in shipped() {
         problems.extend(q.check_against(&registry));
@@ -981,8 +984,8 @@ fn student_finishes_dmx() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// What the app shows after opening a project with Packs: the patch
-/// expanded, and the Packs it uses found from the expanded names.
+/// What the app shows after opening an example: the patch as written (a
+/// Pack instance is one node) and the Packs it has an instance of.
 fn open_example(name: &str) -> (World, PathBuf, lsr_format::Project) {
     let dir = root().join("examples").join(name);
     let mut project = lsr_format::load(&dir).unwrap();
@@ -994,12 +997,7 @@ fn open_example(name: &str) -> (World, PathBuf, lsr_format::Project) {
     }
     let registry = project.packs.register(&registry).unwrap();
     let net = project.networks.remove(lsr_format::MAIN).unwrap();
-    let authored = net.validated(&registry).unwrap();
-    let net = if project.packs.is_empty() {
-        authored
-    } else {
-        project.packs.flatten(&authored, &registry).unwrap().network
-    };
+    let net = net.validated(&registry).unwrap();
     let mut w = World::with(registry, net);
     w.packs = pack_instances(&w.net, &project.packs);
     w.dir = Some(dir.clone());
@@ -1013,21 +1011,17 @@ fn student_finishes_packs() {
     // Opening the project finishes the first two steps.
     let mut s = Student::new("09-packs");
     s.opens(&w, 2);
+    // The tempo is a promoted parameter of the one Pack node.
     s.act(&mut w, |w| {
-        let clock = w.by_type("sig.beat");
-        w.set(clock, "bpm", json!(150.0));
+        let flash = w.by_type("cmp.pack_beat_flash");
+        w.set(flash, "bpm", json!(150.0));
     });
     // Binding a new Transform to the Pack's flash and viewing it finishes
     // the next two; the Pack's own help ships with the project.
     s.act_to(&mut w, 6, |w| {
-        let boost = w
-            .net
-            .nodes()
-            .find(|n| n.name.ends_with("__boost"))
-            .unwrap()
-            .id;
+        let flash = w.by_type("cmp.pack_beat_flash");
         let t = w.add("img.transform");
-        w.bind(t, "rotate", boost, "out");
+        w.bind(t, "rotate", flash, "trigger");
         w.cooked(t);
     });
     s.finish();

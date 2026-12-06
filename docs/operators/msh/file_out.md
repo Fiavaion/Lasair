@@ -2,7 +2,7 @@
 
 MSH · version 1 · cook budget 100 µs
 
-Writes its input to an OBJ, PLY or glTF 2.0 (.gltf, .glb) file whenever it changes, and passes it through. Files are byte-identical for the same geometry.
+Writes its input to an OBJ, PLY or glTF 2.0 (.gltf, .glb) file whenever it changes, and passes it through. Files are byte-identical for the same geometry. A file outside the project folder is written only after you allow it (File > Allow File Writes…).
 
 ## Inputs
 

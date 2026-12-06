@@ -24,6 +24,8 @@ log.workspace = true
 [dev-dependencies]
 pollster.workspace = true
 tungstenite.workspace = true
+lsr-ops-cmp.workspace = true
+lsr-ops-dat.workspace = true
 lsr-ops-img.workspace = true
 lsr-stage.workspace = true
 

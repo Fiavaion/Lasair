@@ -42,3 +42,4 @@ All platforms.
 ## Examples
 
 - [Simulations](../../../examples/simulations.lasair/) — `smoke`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_fluid`

@@ -38,4 +38,5 @@ All platforms.
 
 ## Examples
 
+- [Test set](../../../examples/test-set.lasair/) — `left`, `right`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `left`, `right`

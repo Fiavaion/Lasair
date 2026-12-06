@@ -116,11 +116,29 @@ The Learn quest [Use a Pack](../../learn/quests/09-packs.toml) takes about 12 mi
 
 What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../learn.md):
 
-- Projects that use Packs **open and play** in the app. The Packs appear expanded into their
-  inner nodes.
-- **Saving a project that uses Packs from the app is refused for now.** Saving the expanded
-  patch would replace the Packs with their insides. Make Pack, the Palette, entering and leaving
-  Packs and update indicators in the app are not built yet.
+- Projects that use Packs **open, play and save** in the app. A Pack instance is one node, and
+  its parameters are the ones the Pack promotes. The viewer shows the first output of the Pack.
+- The **Palette** tab (left; View, Palette if it is closed) lists the shipped Packs with their
+  help, and the example projects. **Add** puts an instance in the patch. The first instance
+  copies the Pack into the project, in the same undo step.
+- **Edit, Make Pack from Selection** turns the selected nodes into a new Pack of the project
+  and one instance of it. You name it and tick the parameters to promote. Wires that crossed
+  the selection become the Pack's sockets. One undo gives the nodes back. The Pack is listed
+  under "This project" in the Palette.
+- **Double-click a Pack node to go inside it** (or select it and press Enter; U goes back
+  up). The canvas then shows the Pack's own nodes,
+  with a bar at the top that leads back (Project, or Leave). The Parameters and Viewer tabs
+  work on the nodes inside. A locked Pack can be looked at but not changed. **Unlock** in the
+  bar gives that instance its own copy (`<name>_local1`) to edit. Edits inside an unlocked
+  Pack change every instance of it, and each is an undo step.
+- When the library has a newer version of a Pack than the project's copy, its nodes say
+  "update" and the Palette offers **Update to …**. A window shows what changes first: the
+  interface changes and what happens to each instance's values (kept, clamped or reset). A
+  breaking update is marked. The update changes every instance and is one undo step.
+- A promoted parameter takes **MIDI and OSC mappings, timeline keys and cue actions** like any
+  other parameter: right-click it for Learn, or select the Pack node and key it in the
+  Timeline. Parameters inside a Pack that are not promoted cannot be mapped or keyed.
+- On the **Stage** a Pack can be a clip, or an effect between a layer and the Mixer.
 - The assistant can stage a new Pack from selected nodes (`create_pack`, chapter 9).
 - A Pack is locked in a library. A project can unlock a copy and edit that.
 - You can check Packs from the command line: `lasair check packs/*/` and `lasair fmt`.

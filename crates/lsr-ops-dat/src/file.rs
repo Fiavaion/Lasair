@@ -1,10 +1,11 @@
-//! File In and File Out. Files are read and written on worker threads; the
-//! cook only hands work over and picks results up (CLAUDE.md rule 1). An
-//! offline render (FR-H1) reads a file on the cook instead, so every
-//! frame sees it from the first.
+//! File In and File Out. Files are read (and parsed) and written on worker
+//! threads; the cook only hands work over and picks results up (CLAUDE.md
+//! rule 1). An offline render (FR-H1) reads a file on the cook instead, so
+//! every frame sees it from the first.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime};
@@ -48,7 +49,7 @@ pub fn file_out_schema() -> OperatorSchema {
     let mut s = op_schema(
         "file_out",
         "File Out",
-        "Writes its input to a file on a worker thread, whenever the input changes or on the Write pulse: text as it is, a table as CSV or TSV. Append adds each value to the end of the file (a log). Relative paths are relative to the project folder; missing folders are created. Outputs its input unchanged.",
+        "Writes its input to a file on a worker thread, whenever the input changes or on the Write pulse: text as it is, a table as CSV or TSV. Append adds each value to the end of the file (a log). Relative paths are relative to the project folder; missing folders are created. A file outside the project folder is written only after you allow it (File > Allow File Writes…). Outputs its input unchanged.",
         vec![
             ParamSchema::path("file", "File").help("The file to write."),
             ParamSchema::menu("format", "Format", &FORMATS, "auto").help(
@@ -88,6 +89,13 @@ fn format_of(menu: &str, path: &Path) -> &'static str {
     }
 }
 
+/// The formats as the worker is told them.
+const AS: [&str; 3] = ["text", "csv", "tsv"];
+
+fn format_code(format: &str) -> u8 {
+    AS.iter().position(|f| *f == format).unwrap_or(0) as u8
+}
+
 fn parse(text: &str, format: &str) -> Dat {
     match format {
         "csv" => Dat::table(delim::parse(text, "comma")),
@@ -96,28 +104,116 @@ fn parse(text: &str, format: &str) -> Dat {
     }
 }
 
+fn too_large(path: &Path, mb: String) -> String {
+    format!(
+        "{} is {mb} MB; File In reads up to {} MB",
+        path.display(),
+        MAX_BYTES / (1024 * 1024)
+    )
+}
+
+/// Reads `path`: a regular file of at most [`MAX_BYTES`]. Anything else (a
+/// FIFO, a device) is refused before it is opened, and at most one byte
+/// over the cap is read, so a file that grows while it is read is refused
+/// too rather than read without end.
 fn read(path: &Path) -> Result<String, String> {
-    let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    if meta.len() > MAX_BYTES {
+    let cannot = |e: std::io::Error| format!("cannot read {}: {e}", path.display());
+    // On Windows a device (`COM1`, `NUL`, a pipe) can pass for a file.
+    #[cfg(windows)]
+    if windows_device(&path.to_string_lossy()) {
         return Err(format!(
-            "{} is {} MB; File In reads up to {} MB",
-            path.display(),
-            meta.len() / (1024 * 1024),
-            MAX_BYTES / (1024 * 1024)
+            "cannot read {}: not a regular file",
+            path.display()
         ));
     }
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    let regular = |meta: &std::fs::Metadata| -> Result<(), String> {
+        if !meta.is_file() {
+            return Err(format!(
+                "cannot read {}: not a regular file",
+                path.display()
+            ));
+        }
+        if meta.len() > MAX_BYTES {
+            return Err(too_large(path, (meta.len() / (1024 * 1024)).to_string()));
+        }
+        Ok(())
+    };
+    regular(&std::fs::metadata(path).map_err(cannot)?)?;
+    let file = std::fs::File::open(path).map_err(cannot)?;
+    // The file opened may not be the one looked at (replaced in between).
+    regular(&file.metadata().map_err(cannot)?)?;
+    read_capped(file, path)
+}
+
+/// Whether a Windows path names a device rather than a file: the device
+/// namespace (`\\.\COM1`, `\\.\pipe\x`, `\\?\` forms other than a drive or
+/// UNC path) or a reserved device name as the last component (`NUL`,
+/// `com1.txt`, any case, with or without an extension). Lexical, so it is
+/// tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_device(path: &str) -> bool {
+    let p = path.replace('/', "\\");
+    let drive = |rest: &str| {
+        let b = rest.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+    };
+    if let Some(rest) = p.strip_prefix("\\\\.\\") {
+        if !drive(rest) {
+            return true;
+        }
+    } else if let Some(rest) = p.strip_prefix("\\\\?\\")
+        && !drive(rest)
+        && !rest
+            .get(..4)
+            .is_some_and(|u| u.eq_ignore_ascii_case("UNC\\"))
+    {
+        return true;
+    }
+    let last = p.rsplit('\\').next().unwrap_or("");
+    let stem = last
+        .split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// Reads `r` as UTF-8 text, refusing it once it passes [`MAX_BYTES`].
+fn read_capped(r: impl std::io::Read, path: &Path) -> Result<String, String> {
+    let mut text = String::new();
+    r.take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(too_large(path, "over".into()));
+    }
+    Ok(text)
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// A file as read and parsed: the value, the bytes read and the format it
+/// was parsed as.
+type Parsed = (Dat, usize, &'static str);
+
 #[derive(Debug, Default)]
 struct Loaded {
     seq: u64,
-    result: Option<Result<String, String>>,
+    /// The latest result only: an older one not yet picked up is replaced.
+    result: Option<Result<Parsed, String>>,
+    /// A file to read instead (the `file` parameter changed).
+    path: Option<PathBuf>,
+    /// Something changed (path, format, reload, stop): the worker looks
+    /// again now. Under the lock, so no wake-up is lost.
+    poke: bool,
 }
 
 #[derive(Debug, Default)]
@@ -127,37 +223,89 @@ struct Shared {
     stop: AtomicBool,
     reload: AtomicBool,
     watch: AtomicBool,
+    /// The format to parse as (an index into [`AS`]).
+    format: AtomicU8,
 }
 
-/// Reads one file whenever asked or (watching) when it changes.
+/// Reads and parses one file whenever asked, when it changes (watching) or,
+/// with the text it last read, when the format changes. A new path goes to
+/// the same worker, so the newest result always comes through.
 #[derive(Debug)]
 struct Reader {
     shared: Arc<Shared>,
 }
 
 impl Reader {
-    fn start(path: PathBuf, watch: bool) -> Self {
+    /// Changes what the worker sees (`f`) and wakes it.
+    fn poke(&self, f: impl FnOnce(&mut Loaded)) {
+        let mut l = self.shared.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut l);
+        l.poke = true;
+        self.shared.wake.notify_all();
+    }
+
+    fn start(path: PathBuf, watch: bool, format: &str) -> Self {
         let shared = Arc::new(Shared::default());
         shared.watch.store(watch, Ordering::Release);
+        shared.format.store(format_code(format), Ordering::Release);
         let s = shared.clone();
         std::thread::Builder::new()
             .name("lsr-file-in".into())
             .spawn(move || {
+                let mut path = path;
                 let mut stamp: Option<Option<SystemTime>> = None;
+                // The text last read and the format it was last parsed as.
+                let mut text: Option<String> = None;
+                let mut parsed_as = None;
                 while !s.stop.load(Ordering::Acquire) {
+                    let moved = {
+                        let mut l = s.loaded.lock().unwrap_or_else(|e| e.into_inner());
+                        l.poke = false;
+                        l.path.take()
+                    };
+                    if let Some(p) = moved {
+                        path = p;
+                        stamp = None;
+                        text = None;
+                    }
                     let now = modified(&path);
                     let due = stamp.is_none()
                         || s.reload.swap(false, Ordering::AcqRel)
                         || (s.watch.load(Ordering::Acquire) && stamp != Some(now));
-                    if due {
+                    let format = AS[usize::from(s.format.load(Ordering::Acquire)) % AS.len()];
+                    let result = if due {
                         stamp = Some(now);
-                        let result = read(&path);
+                        match read(&path) {
+                            Ok(t) => {
+                                text = Some(t);
+                                None
+                            }
+                            Err(e) => {
+                                // Nothing to parse again until it reads.
+                                text = None;
+                                Some(Err(e))
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let result = match (result, &text) {
+                        (Some(err), _) => Some(err),
+                        (None, Some(t)) if due || parsed_as != Some(format) => {
+                            parsed_as = Some(format);
+                            Some(Ok((parse(t, format), t.len(), format)))
+                        }
+                        _ => None,
+                    };
+                    if let Some(result) = result {
                         let mut l = s.loaded.lock().unwrap_or_else(|e| e.into_inner());
                         l.result = Some(result);
                         l.seq += 1;
                     }
                     let l = s.loaded.lock().unwrap_or_else(|e| e.into_inner());
-                    drop(s.wake.wait_timeout(l, WATCH_EVERY));
+                    drop(s.wake.wait_timeout_while(l, WATCH_EVERY, |l| {
+                        !l.poke && !s.stop.load(Ordering::Acquire)
+                    }));
                 }
             })
             .expect("spawning a thread");
@@ -168,7 +316,7 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.wake.notify_all();
+        self.poke(|_| {});
     }
 }
 
@@ -179,11 +327,33 @@ struct FileInOp {
     file: String,
     format: String,
     seen: u64,
-    /// The file's text as last read, kept to re-parse on a format change.
-    text: Option<String>,
     error: Option<String>,
     last_reload: bool,
     status: String,
+    /// Offline only: the text read in the cook, parsed again in the cook
+    /// on a format change so every frame is deterministic.
+    text: Option<String>,
+}
+
+impl FileInOp {
+    /// Offline: reads `path` now.
+    fn read_now(&mut self, path: &Path) {
+        match read(path) {
+            Ok(t) => {
+                self.text = Some(t);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    /// Offline: the held text as `format`, now.
+    fn parse_now(&mut self, output: &mut Dat, format: &str) {
+        if let Some(t) = &self.text {
+            output.replace(parse(t, format));
+            self.status = format!("{} bytes as {format}", t.len());
+        }
+    }
 }
 
 impl DatOp for FileInOp {
@@ -191,28 +361,38 @@ impl DatOp for FileInOp {
         let p = ctx.params;
         let file = p.str("file");
         let format = format_of(p.str("format"), Path::new(file));
+        // Offline every change is applied in this cook (FR-H1); live, the
+        // worker reads and parses.
+        let offline = p.mode().is_offline();
+        let reformat = format != self.format;
+        if reformat {
+            self.format.clear();
+            self.format.push_str(format);
+        }
         if file != self.file {
             let path = p.resolve(file);
             self.file.clear();
             self.file.push_str(file);
-            self.reader = None;
-            self.text = None;
             self.error = None;
-            self.seen = 0;
+            self.text = None;
             if file.trim().is_empty() {
+                self.reader = None;
+                self.seen = 0;
                 self.status.clear();
                 ctx.output.replace(Dat::default());
                 return Ok(());
             }
-            if p.mode().is_offline() {
-                // Offline: read now, so the first frame has the file.
-                match read(&path) {
-                    Ok(t) => self.text = Some(t),
-                    Err(e) => self.error = Some(e),
-                }
-                self.format.clear();
+            if offline {
+                // Read now, so this frame has the file.
+                self.read_now(&path);
+                self.parse_now(ctx.output, format);
             }
-            self.reader = Some(Reader::start(path, p.bool("watch")));
+            match &self.reader {
+                Some(reader) => reader.poke(|l| l.path = Some(path)),
+                None => self.reader = Some(Reader::start(path, p.bool("watch"), format)),
+            }
+        } else if offline && reformat {
+            self.parse_now(ctx.output, format);
         }
         let Some(reader) = &self.reader else {
             return Ok(());
@@ -221,34 +401,47 @@ impl DatOp for FileInOp {
             .shared
             .watch
             .store(p.bool("watch"), Ordering::Release);
-        let reload = p.bool("reload");
-        if reload && !self.last_reload {
-            reader.shared.reload.store(true, Ordering::Release);
-            reader.shared.wake.notify_all();
+        if reformat {
+            // Live, parsed again on the worker from the text it read.
+            reader
+                .shared
+                .format
+                .store(format_code(format), Ordering::Release);
+            reader.poke(|_| {});
         }
+        let reload = p.bool("reload");
+        let pulsed = reload && !self.last_reload;
         self.last_reload = reload;
-        let mut fresh = false;
+        if pulsed {
+            reader.shared.reload.store(true, Ordering::Release);
+            reader.poke(|_| {});
+        }
+        if offline && pulsed {
+            let path = p.resolve(file);
+            self.read_now(&path);
+            self.parse_now(ctx.output, format);
+        }
+        let Some(reader) = &self.reader else {
+            return Ok(());
+        };
         if let Ok(mut l) = reader.shared.loaded.try_lock()
             && l.seq != self.seen
         {
+            // The newest finished result, even while a newer one is on its
+            // way (so a value that changes every frame still shows).
             self.seen = l.seq;
             match l.result.take() {
-                Some(Ok(t)) => {
-                    self.text = Some(t);
+                // Offline the cook read and parsed this frame's value
+                // itself; the worker's may be from an earlier one.
+                Some(_) if offline => {}
+                Some(Ok((dat, bytes, as_format))) => {
+                    ctx.output.replace(dat);
                     self.error = None;
-                    fresh = true;
+                    self.status = format!("{bytes} bytes as {as_format}");
                 }
                 Some(Err(e)) => self.error = Some(e),
                 None => {}
             }
-        }
-        if (fresh || format != self.format)
-            && let Some(text) = &self.text
-        {
-            self.format.clear();
-            self.format.push_str(format);
-            ctx.output.replace(parse(text, format));
-            self.status = format!("{} bytes as {format}", text.len());
         }
         match &self.error {
             Some(e) => Err(e.clone()),
@@ -267,6 +460,8 @@ pub fn create_file_in() -> Box<dyn DatOp> {
 
 struct Job {
     path: PathBuf,
+    /// The project folder: writes inside it need no approval (PRD A75).
+    project: Option<PathBuf>,
     bytes: Vec<u8>,
     append: bool,
 }
@@ -278,11 +473,17 @@ struct Written {
     done: u64,
     error: Option<String>,
     status: String,
+    /// The last write was refused for want of approval while
+    /// [`lsr_core::writes::generation`] had this value; a different value
+    /// now means the approvals changed and the write is tried again.
+    refused_at: Option<u64>,
 }
 
-fn write(job: &Job) -> std::io::Result<()> {
+/// Writes the job's bytes to `path`: the job's file as
+/// [`lsr_core::writes::check`] resolved it.
+fn write(job: &Job, path: &Path) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(dir) = job.path.parent()
+    if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
         std::fs::create_dir_all(dir)?;
@@ -292,7 +493,7 @@ fn write(job: &Job) -> std::io::Result<()> {
         .write(true)
         .append(job.append)
         .truncate(!job.append)
-        .open(&job.path)?;
+        .open(path)?;
     f.write_all(&job.bytes)
 }
 
@@ -325,9 +526,21 @@ impl FileOutOp {
                 .name("lsr-file-out".into())
                 .spawn(move || {
                     for job in rx {
-                        let r = write(&job);
+                        // Read before the check, so an approval given
+                        // while it runs is never missed.
+                        let approvals = lsr_core::writes::generation();
+                        let allowed = lsr_core::writes::check(job.project.as_deref(), &job.path);
+                        let r = match &allowed {
+                            Ok(path) => write(&job, path),
+                            Err(_) => Ok(()),
+                        };
                         let mut w = written.lock().unwrap_or_else(|e| e.into_inner());
                         w.done += 1;
+                        w.refused_at = allowed.is_err().then_some(approvals);
+                        if let Err(e) = allowed {
+                            w.error = Some(e);
+                            continue;
+                        }
                         match r {
                             Ok(()) => {
                                 w.error = None;
@@ -371,7 +584,17 @@ impl DatOp for FileOutOp {
         let changed = self.last.as_ref().is_none_or(|l| !Dat::ptr_eq(l, &input))
             || file != self.file
             || format != self.format;
-        let due = pulsed || (p.str("mode") == "on_change" && changed);
+        // A write refused for want of approval is sent again once the
+        // approvals change (the user answered the dialog).
+        // Once: not again while that retry is still on its way to the
+        // worker, or an appended line could be written twice.
+        let retry = {
+            let w = self.written.lock().unwrap_or_else(|e| e.into_inner());
+            w.done == w.sent
+                && w.refused_at
+                    .is_some_and(|g| g != lsr_core::writes::generation())
+        };
+        let due = pulsed || retry || (p.str("mode") == "on_change" && changed);
         if due && !file.trim().is_empty() {
             let mut text = match format {
                 "csv" => delim::write(&input.as_table(), "comma"),
@@ -384,6 +607,7 @@ impl DatOp for FileOutOp {
             }
             self.send(Job {
                 path: p.resolve(file),
+                project: p.project_dir().map(Path::to_path_buf),
                 bytes: text.into_bytes(),
                 append,
             });
@@ -394,7 +618,9 @@ impl DatOp for FileOutOp {
             self.format.push_str(format);
         }
         let w = self.written.lock().unwrap_or_else(|e| e.into_inner());
-        // Cook again until the worker reports, to show its result.
+        // Cook again until the worker reports, to show its result. (A
+        // write waiting for approval is cooked again by the engine when
+        // the approvals change.)
         ctx.cook_again = w.done < w.sent;
         if self.status != w.status {
             self.status.clone_from(&w.status);
@@ -456,10 +682,9 @@ mod tests {
         // Saved again: reloaded.
         std::fs::write(dir.join("words.csv"), "x,y\n").unwrap();
         wait_for(&mut h, op.as_mut(), "x\ty");
-        // A format change re-parses what was read.
+        // A format change re-parses what was read (on the worker).
         h.set("format", json!("text"));
-        h.cook(op.as_mut()).unwrap();
-        assert_eq!(h.text(), "x,y\n");
+        wait_for(&mut h, op.as_mut(), "x,y\n");
         assert!(h.out.is_text());
         // A missing file is an error.
         h.set("file", json!("missing.txt"));
@@ -475,17 +700,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn offline_renders_read_before_the_first_frame() {
-        let dir = temp("offline");
-        std::fs::write(dir.join("t.txt"), "hello").unwrap();
-        let mut h = Harness::new(file_in_schema());
-        h.set("file", json!(dir.join("t.txt").to_string_lossy()));
-        let mut op = create_file_in();
-        // Cook through the engine's offline mode.
+    /// Cooks once as an offline render does.
+    fn cook_offline(h: &mut Harness, op: &mut dyn DatOp) -> Result<(), String> {
         let params = lsr_gpu::engine::Params::new(&h.net, &h.registry, &h.sig, h.node)
+            .with_project_dir(h.dir.as_deref())
             .with_mode(lsr_gpu::engine::CookMode::Offline { fps: 30.0 });
-        h.out = Dat::default();
         let mut ctx = DatCtx {
             inputs: lsr_gpu::engine::DatInputs::none(),
             sig_inputs: lsr_gpu::engine::SigInputs::new(&[], &h.sig),
@@ -497,8 +716,194 @@ mod tests {
             frame: 0,
             cook_again: false,
         };
-        op.cook(&mut ctx).unwrap();
+        op.cook(&mut ctx)
+    }
+
+    #[test]
+    fn offline_renders_read_before_the_first_frame() {
+        let dir = temp("offline");
+        std::fs::write(dir.join("t.txt"), "hello").unwrap();
+        let mut h = Harness::new(file_in_schema());
+        h.set("file", json!(dir.join("t.txt").to_string_lossy()));
+        let mut op = create_file_in();
+        h.out = Dat::default();
+        cook_offline(&mut h, op.as_mut()).unwrap();
         assert_eq!(h.out.as_text(), "hello");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Offline, a change of format, file or a Reload shows in the same
+    /// cook, whatever the worker is doing (renders are deterministic).
+    #[test]
+    fn offline_changes_apply_in_the_same_cook() {
+        let dir = temp("offline-changes");
+        std::fs::write(dir.join("a.csv"), "x,y\n").unwrap();
+        std::fs::write(dir.join("b.csv"), "p,q\n").unwrap();
+        let mut h = Harness::new(file_in_schema());
+        h.dir = Some(dir.clone());
+        let mut op = create_file_in();
+        h.set("file", json!("a.csv"));
+        cook_offline(&mut h, op.as_mut()).unwrap();
+        assert_eq!(h.text(), "x\ty");
+        for _ in 0..20 {
+            h.set("format", json!("text"));
+            cook_offline(&mut h, op.as_mut()).unwrap();
+            assert_eq!(h.text(), "x,y\n");
+            assert!(h.out.is_text());
+            h.set("format", json!("csv"));
+            cook_offline(&mut h, op.as_mut()).unwrap();
+            assert_eq!(h.text(), "x\ty");
+        }
+        h.set("file", json!("b.csv"));
+        cook_offline(&mut h, op.as_mut()).unwrap();
+        assert_eq!(h.text(), "p\tq");
+        std::fs::write(dir.join("b.csv"), "r,s\n").unwrap();
+        h.set("reload", json!(true));
+        cook_offline(&mut h, op.as_mut()).unwrap();
+        assert_eq!(h.text(), "r\ts");
+        // Later cooks keep it (nothing from the worker overrides it).
+        for _ in 0..50 {
+            cook_offline(&mut h, op.as_mut()).unwrap();
+            assert_eq!(h.text(), "r\ts");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Live, a file or format that changes on every cook still shows the
+    /// newest result the worker finished.
+    #[test]
+    fn values_changing_every_cook_still_show() {
+        let dir = temp("every-cook");
+        std::fs::write(dir.join("a.txt"), "aaa").unwrap();
+        std::fs::write(dir.join("b.txt"), "bbb").unwrap();
+        let mut h = Harness::new(file_in_schema());
+        h.dir = Some(dir.clone());
+        let mut op = create_file_in();
+        let mut shown = false;
+        for i in 0..2000 {
+            h.set("file", json!(if i % 2 == 0 { "a.txt" } else { "b.txt" }));
+            let _ = h.cook(op.as_mut());
+            if !h.text().is_empty() {
+                shown = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(shown, "a file changing every cook never showed");
+        std::fs::write(dir.join("t.csv"), "1,2\n").unwrap();
+        h.set("file", json!("t.csv"));
+        wait_for(&mut h, op.as_mut(), "1\t2");
+        let mut text = false;
+        for i in 0..2000 {
+            h.set("format", json!(if i % 2 == 0 { "text" } else { "tsv" }));
+            let _ = h.cook(op.as_mut());
+            if h.out.is_text() {
+                text = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(text, "a format changing every cook never showed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_devices_are_told_from_files() {
+        for dev in [
+            "NUL",
+            "C:\\work\\con",
+            "com1.txt",
+            "D:/x/Lpt9.log",
+            "aux.tar.gz",
+            "nul:",
+            "CONOUT$",
+            "C:\\x\\prn .txt",
+            "\\\\.\\COM1",
+            "\\\\.\\pipe\\x",
+            "//./pipe/x",
+            "\\\\?\\GLOBALROOT\\Device\\Null",
+            "\\\\.\\C:",
+        ] {
+            assert!(windows_device(dev), "{dev}");
+        }
+        for file in [
+            "data.csv",
+            "C:\\work\\console.txt",
+            "com10.txt",
+            "lpt0",
+            "nullable.json",
+            "\\\\.\\C:\\data\\a.txt",
+            "\\\\?\\C:\\data\\a.txt",
+            "\\\\?\\UNC\\server\\share\\a.txt",
+            "\\\\server\\share\\a.txt",
+            "/home/me/aux/notes.txt",
+        ] {
+            assert!(!windows_device(file), "{file}");
+        }
+    }
+
+    #[test]
+    fn the_worker_hands_over_a_parsed_value() {
+        let dir = temp("parsed");
+        let path = dir.join("rows.csv");
+        let mut csv = String::new();
+        for i in 0..20_000 {
+            csv.push_str(&format!("{i},\"cell, {i}\"\n"));
+        }
+        std::fs::write(&path, &csv).unwrap();
+        let reader = Reader::start(path, false, "csv");
+        let mut got = None;
+        for _ in 0..2000 {
+            if let Some(r) = reader.shared.loaded.lock().unwrap().result.take() {
+                got = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The cook takes a finished table: nothing is left to parse.
+        let (dat, bytes, format) = got.expect("the worker answered").unwrap();
+        assert!(!dat.is_text());
+        assert_eq!((dat.rows(), bytes, format), (20_000, csv.len(), "csv"));
+        assert_eq!(dat.cell(19_999, 1), Some("cell, 19999"));
+        drop(reader);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Runs `f` on a thread and fails if it does not finish in time (a read
+    /// that blocks or never ends).
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the read did not finish")
+    }
+
+    #[test]
+    fn reads_are_capped_and_only_of_regular_files() {
+        // A stream with no end (a growing file, a device): refused at the cap.
+        let e = within(|| read_capped(std::io::repeat(b'a'), Path::new("endless")));
+        assert!(e.unwrap_err().contains("File In reads up to 64 MB"));
+        let dir = temp("special");
+        let e = within({
+            let dir = dir.clone();
+            move || read(&dir)
+        });
+        assert!(e.unwrap_err().contains("not a regular file"));
+        // A FIFO with no writer: opening it to read would wait for ever.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            let e = within(move || read(&fifo));
+            assert!(e.unwrap_err().contains("not a regular file"));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -545,5 +950,79 @@ mod tests {
             "three"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cooks until the worker has answered every job; the node's result then.
+    fn answered(h: &mut Harness, op: &mut FileOutOp) -> Result<(), String> {
+        for _ in 0..5000 {
+            let _ = h.cook(op);
+            let idle = {
+                let w = op.written.lock().unwrap();
+                w.done == w.sent
+            };
+            if idle {
+                return h.cook(op).map(|_| ());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        Err("the worker did not answer".into())
+    }
+
+    #[test]
+    fn a_file_outside_the_project_waits_for_approval() {
+        use lsr_core::writes;
+        let dir = temp("approval-project");
+        let outside = temp("approval-outside");
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, "keep\n").unwrap();
+        let real_victim = writes::resolve(&victim).unwrap();
+        let mut h = Harness::new(file_out_schema());
+        h.dir = Some(dir.clone());
+        let mut op = FileOutOp::default();
+        // What a project from someone else could hold: a path that climbs
+        // out of its folder, in append mode, written on the first cook.
+        let climbing = format!(
+            "../{}/victim.txt",
+            outside.file_name().unwrap().to_string_lossy()
+        );
+        h.input(0, Some(Dat::text("added")))
+            .set("file", json!(climbing))
+            .set("append", json!(true));
+        let e = answered(&mut h, &mut op).unwrap_err();
+        assert!(e.starts_with(writes::NEEDS_APPROVAL), "{e}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        // The same file by its absolute path, and a new file there.
+        h.set("file", json!(victim.to_string_lossy()));
+        assert!(answered(&mut h, &mut op).is_err());
+        h.set(
+            "file",
+            json!(outside.join("new/made.txt").to_string_lossy()),
+        );
+        assert!(answered(&mut h, &mut op).is_err());
+        assert!(!outside.join("new").exists(), "no folder is made either");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(writes::blocked().iter().any(|b| b.path == real_victim));
+        // Approved: the waiting write goes out with no change to the node.
+        h.set("file", json!(victim.to_string_lossy()));
+        assert!(answered(&mut h, &mut op).is_err());
+        writes::allow([real_victim]);
+        answered(&mut h, &mut op).unwrap();
+        // More cooks before and after the answer write nothing more.
+        for _ in 0..3 {
+            answered(&mut h, &mut op).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep\nadded\n");
+        // A link in the project to a file that is not there yet: writing
+        // through it would create that file outside.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("planted.txt"), dir.join("log.txt")).unwrap();
+            h.set("file", json!("log.txt"));
+            let e = answered(&mut h, &mut op).unwrap_err();
+            assert!(e.starts_with(writes::NEEDS_APPROVAL), "{e}");
+            assert!(!outside.join("planted.txt").exists());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }

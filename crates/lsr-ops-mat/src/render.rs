@@ -26,6 +26,8 @@
 //!   stable GPU sort fixes (so it too repeats exactly), tested against the
 //!   opaque depth without writing it. Splat slots are drawn in slot order.
 
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
 use lsr_core::geo::{AttrClass, AttrType, header, names};
 use lsr_core::registry::{OpFamily, OperatorSchema, ParamSchema, SocketSchema, WireType};
 use lsr_gpu::engine::{CookCtx, GpuOp};
@@ -129,6 +131,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 250,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 
@@ -466,6 +469,8 @@ pub struct Render {
     status: Option<String>,
     /// Splat drawing per slot, made when a slot first has a Splat material.
     splats: Vec<Option<SplatDraw>>,
+    /// Those being made on a worker thread (see [`Self::splat_ready`]).
+    splat_builds: Vec<Option<Receiver<SplatDraw>>>,
 }
 
 impl std::fmt::Debug for Render {
@@ -581,7 +586,7 @@ impl Render {
             .flags
             .contains(msaa | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
             && depth.flags.contains(msaa);
-        Self {
+        let mut render = Self {
             format,
             module,
             pipeline_layout,
@@ -600,7 +605,70 @@ impl Render {
             status: (!msaa_ok)
                 .then(|| "antialiasing is not available for this image format".to_owned()),
             splats: (0..SLOTS).map(|_| None).collect(),
+            splat_builds: (0..SLOTS).map(|_| None).collect(),
+        };
+        // Both sets now, where the operator is made (on a worker thread in
+        // the app, audit R7), so that neither the first cook nor turning
+        // Antialias on compiles a pipeline in a frame.
+        render.pipelines(device, 1);
+        if msaa_ok {
+            render.pipelines(device, SAMPLES);
         }
+        render
+    }
+
+    /// Whether slot `k` has its splat drawing. That is two kernels, a sort
+    /// and a pipeline for each sample count, wanted by few renders, so it
+    /// is made when a slot first draws splats: live on a worker thread
+    /// (audit R7; the slot draws nothing until it is there), offline here.
+    /// An error if the worker ended without one.
+    fn splat_ready(
+        &mut self,
+        k: usize,
+        device: &wgpu::Device,
+        offline: bool,
+    ) -> Result<bool, String> {
+        if self.splats[k].is_some() {
+            return Ok(true);
+        }
+        let (format, msaa) = (self.format, self.msaa_ok);
+        let make = move |device: &wgpu::Device| {
+            let mut draw = SplatDraw::new(device, format, GLOBALS_WGSL);
+            draw.pipeline(device, 1);
+            if msaa {
+                draw.pipeline(device, SAMPLES);
+            }
+            draw
+        };
+        match self.splat_builds[k].take() {
+            Some(rx) => match rx.try_recv() {
+                Ok(draw) => self.splats[k] = Some(draw),
+                Err(TryRecvError::Empty) => self.splat_builds[k] = Some(rx),
+                // It panicked. Making one here would panic in the cook,
+                // every frame: the slot reports it and is not tried again.
+                Err(TryRecvError::Disconnected) => {
+                    self.splat_builds[k] = Some(rx);
+                    return Err("the splat drawing could not be made".into());
+                }
+            },
+            None => {
+                let (tx, rx) = channel();
+                let on = device.clone();
+                let spawned = !offline
+                    && std::thread::Builder::new()
+                        .name("lsr-splat-build".into())
+                        .spawn(move || {
+                            let _ = tx.send(make(&on));
+                        })
+                        .is_ok();
+                if spawned {
+                    self.splat_builds[k] = Some(rx);
+                } else {
+                    self.splats[k] = Some(make(device));
+                }
+            }
+        }
+        Ok(self.splats[k].is_some())
     }
 
     fn pipelines(&mut self, device: &wgpu::Device, samples: u32) -> &Pipelines {
@@ -884,9 +952,18 @@ impl GpuOp for Render {
             let mat_inputs = ctx.mat_inputs;
             let material = mat_inputs.get(2 * k + 1).cloned().unwrap_or_default();
             if material.model == Model::Splat {
-                let format = self.format;
-                let draw = self.splats[k]
-                    .get_or_insert_with(|| SplatDraw::new(ctx.device, format, GLOBALS_WGSL));
+                match self.splat_ready(k, ctx.device, p.mode().is_offline()) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        ctx.cook_again = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert_with(|| format!("`{}`: {e}", slot_sockets(k).0));
+                        continue;
+                    }
+                }
+                let draw = self.splats[k].as_mut().expect("ready");
                 match draw.prepare(
                     ctx.device,
                     ctx.queue,

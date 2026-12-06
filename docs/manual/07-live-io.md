@@ -54,6 +54,12 @@ range (reverse it to invert), a curve (linear, exponential or stepped) and a mod
 value, so a fader does not make the value jump. The **input monitor** shows the last 64 MIDI and
 OSC messages.
 
+**Where OSC is received.** Lasair listens for OSC only while the project has an OSC mapping, a
+learn is waiting, OSCQuery is on, or you turn on **Listen** in the Mappings window (this session
+only). The window shows the address and port it listens on. By default that is every network
+interface, so a phone or controller on the network can send; tick **This computer only** to
+listen on 127.0.0.1 instead. That choice is yours, not saved in the project.
+
 Saving stores the value each mapping last wrote as the parameter's value, so the project
 reopens looking the way your controls left it. Mappings are saved in `mappings.toml`.
 
@@ -66,9 +72,10 @@ or LTC).
 **OSCQuery.** Turn it on in the Mappings window (or start the app with `--oscquery`). Other
 software on your network can then discover every parameter, read it and set it by OSC at
 `/<node name>/<param>` on the project's OSC port (default 9000). Lasair announces itself over
-mDNS.
+mDNS (not with **This computer only**).
 
-Notes: the OSC socket listens on every network interface, so your firewall may ask about it. On
+Notes: unless **This computer only** is on, the OSC socket and OSCQuery listen on every network
+interface, so your firewall may ask about them. On
 Windows a MIDI input can be open in only one place at a time.
 
 ## DMX and lights
@@ -117,6 +124,10 @@ same is true of tempo sharing between programs over a network (`lsr-plugin-link`
   what the Viewer shows at 60 frames a second until you press **Stop**. View the Mixer to
   record a whole composition. Needs a build with FFmpeg. If the computer cannot keep up, frames
   are dropped and counted in the status.
+  A recording cut short by a crash or a power cut is not lost: the file plays up to about its
+  last second. Some editing programs do not open a file in that state; `ffmpeg -i cut.mov -c
+  copy whole.mov` turns it into an ordinary one. A recording you stop yourself is an ordinary
+  file already.
 - For exact, repeatable movies use an offline render (chapter 13).
 
 ## Outputs: projectors and mapping

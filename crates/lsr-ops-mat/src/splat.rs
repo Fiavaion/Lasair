@@ -394,6 +394,32 @@ fn degree(geo: &Geometry, max: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// Bytes of the per-splat records buffer for `capacity` splats, the largest
+/// of the splat buffers (and bound whole).
+fn records_bytes(capacity: u32) -> u64 {
+    16 + u64::from(capacity) * RECORD
+}
+
+/// How many splats to make room for, for a cloud of `n` on a device with
+/// `limits`: the next power of two (so a growing cloud does not reallocate
+/// every frame), cut back to what one buffer binding may hold. A cloud too
+/// large for the device is an error on the node, not a buffer the device
+/// refuses.
+fn capacity(n: u32, limits: &wgpu::Limits) -> Result<u32, String> {
+    let max_bytes = limits
+        .max_storage_buffer_binding_size
+        .min(limits.max_buffer_size);
+    let fits = u32::try_from(max_bytes.saturating_sub(16) / RECORD).unwrap_or(u32::MAX);
+    if n > fits {
+        return Err(format!(
+            "{n} splats need {} MB of GPU buffer; this GPU allows {} MB, so at most {fits} splats",
+            records_bytes(n).div_ceil(1 << 20),
+            max_bytes >> 20
+        ));
+    }
+    Ok(n.next_power_of_two().max(1024).min(fits))
+}
+
 const fn coefs(degree: u32) -> u32 {
     match degree {
         0 => 0,
@@ -474,7 +500,8 @@ impl SplatDraw {
         }
     }
 
-    fn pipeline(&mut self, device: &wgpu::Device, samples: u32) {
+    /// Makes the draw pipeline for `samples`, if it is not made.
+    pub(crate) fn pipeline(&mut self, device: &wgpu::Device, samples: u32) {
         if self.pipelines.iter().any(|(s, _)| *s == samples) {
             return;
         }
@@ -527,11 +554,11 @@ impl SplatDraw {
         self.pipelines.push((samples, pipeline));
     }
 
-    fn buffers(&mut self, device: &wgpu::Device, n: u32) {
+    fn buffers(&mut self, device: &wgpu::Device, n: u32) -> Result<(), String> {
         if self.buffers.as_ref().is_some_and(|b| b.capacity >= n) {
-            return;
+            return Ok(());
         }
-        let capacity = n.next_power_of_two().max(1024);
+        let capacity = capacity(n, &device.limits())?;
         let buffer = |label, bytes: u64, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -553,6 +580,7 @@ impl SplatDraw {
             keys: buffer("splat.keys", n * 4, none),
             vals: buffer("splat.vals", n * 4, none),
         });
+        Ok(())
     }
 
     /// Records the colour, projection and sort passes for `geo` drawn with
@@ -577,8 +605,8 @@ impl SplatDraw {
         let pos = geo
             .point_typed(names::P, AttrType::VEC3)
             .ok_or("the geometry has no `P`")?;
+        self.buffers(device, n)?;
         self.pipeline(device, samples);
-        self.buffers(device, n);
         let cd = geo.point_typed(names::CD, AttrType::VEC4);
         let scale = geo.point_typed(names::SCALE, AttrType::VEC3);
         let orient = geo.point_typed(names::ORIENT, AttrType::VEC4);
@@ -694,6 +722,54 @@ impl SplatDraw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R15 (audit 2026-11-14): buffers were sized to the next power of two,
+    /// up to 805 MB of records for the largest cloud, whatever the device
+    /// allowed; a device that binds less refused the buffer.
+    #[test]
+    fn splat_buffers_fit_the_device_or_the_node_says_why() {
+        let with = |bytes: u64| wgpu::Limits {
+            max_storage_buffer_binding_size: bytes,
+            max_buffer_size: bytes.max(256 << 20),
+            ..wgpu::Limits::default()
+        };
+        let small = wgpu::Limits::default();
+        let binding = small
+            .max_storage_buffer_binding_size
+            .min(small.max_buffer_size);
+        let fits = ((binding - 16) / RECORD) as u32;
+        // Small clouds: a power of two, at least 1024.
+        assert_eq!(capacity(0, &small), Ok(1024));
+        assert_eq!(capacity(1025, &small), Ok(2048));
+        // Just under the limit: room for exactly what fits, not the next
+        // power of two (which would not).
+        let cap = capacity(fits, &small).unwrap();
+        assert!(cap >= fits && records_bytes(cap) <= binding, "{cap}");
+        assert!(
+            fits.next_power_of_two() > fits && records_bytes(fits.next_power_of_two()) > binding
+        );
+        // Past it: an error that says what and how many.
+        let e = capacity(fits + 1, &small).unwrap_err();
+        assert!(e.contains(&format!("at most {fits} splats")), "{e}");
+        // The largest cloud on the most this app asks for (1 GiB).
+        let big = with(lsr_gpu::TARGET_BUFFER_BYTES);
+        let cap = capacity(MAX_SPLATS, &big).unwrap();
+        assert!(cap >= MAX_SPLATS && records_bytes(cap) <= lsr_gpu::TARGET_BUFFER_BYTES);
+        assert!(capacity(MAX_SPLATS, &small).is_err());
+        // Whatever the limit and the count, the buffer fits when it is made.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..10_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let limit = 1024 + (state >> 34);
+            let n = (state as u32) % (MAX_SPLATS + 1);
+            match capacity(n, &with(limit)) {
+                Ok(cap) => assert!(cap >= n && records_bytes(cap) <= limit, "{n} {limit}"),
+                Err(_) => assert!(records_bytes(n) > limit, "{n} {limit}"),
+            }
+        }
+    }
 
     #[test]
     fn the_degree_follows_the_attributes_the_detail_and_the_material() {

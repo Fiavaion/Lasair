@@ -36,9 +36,11 @@ All platforms.
 - [Pack: Beat Flash](../../../examples/pack-beat-flash.lasair/) — `wheel`
 - [Pack: Film Grain](../../../examples/pack-film-grain.lasair/) — `sky`
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `backdrop`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `ramp`
 - [PNT Capture](../../../examples/pnt-capture.lasair/) — `depth_map`
 - [Render Textures](../../../examples/render-textures.lasair/) — `sphere_look`
 - [Soak show](../../../examples/soak-show.lasair/) — `sunset`, `glow_ramp`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `sunset`, `glow_ramp`
+- [Test set](../../../examples/test-set.lasair/) — `backs_sunset`, `backs_glow`, `backs_horizon`, `backs_dusk`, `textures_ripples`, `lines_scan`, `lines_radial`, `lines_rays`, `lines_stripes`, `motion_spin`, `motion_funnel`, `motion_swirl`, `motion_slide`, `accents_sweep`
 - [Time effects](../../../examples/time-effects.lasair/) — `columns`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `sky`

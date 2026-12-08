@@ -238,7 +238,8 @@ impl Grid {
             &[pos, &keys, &vals],
             Work::Elements(n2),
         );
-        self.sorter.record(&mut ps);
+        // Keys are hashes below n2: only their low bits need sorting.
+        self.sorter.record(&mut ps, n2.trailing_zeros());
         self.table.run_in(
             device,
             &mut ps,

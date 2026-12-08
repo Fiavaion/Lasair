@@ -1,6 +1,8 @@
 # Handoff: continuing M1 locally
 
-> **2026-12-06, evening (newest; read this first):** Mark: "push it, then start R14". `234e59b` (A110) pushed to PR #1. **R14 narrowed** (PRD A111, **Proposed**): audit document, "R14 again, 6 December".
+> **2026-12-08 (newest; read this first):** Mark: "A107 accepted, go on with the next phase as recommended", in answer to the A107 report of 5 December. **A107's details are Accepted** in the PRD (the timeline keeps a parameter while paused; a controller's value over a track goes with the cue). The phase that report recommended, a Panel's input cap, was already built (A108), and its alternative too (A109), so no phase was started: Mark was asked which one he means. `d7bec7c` (R14, A111) is on PR #1; A111 is still Proposed.
+
+> **2026-12-06, evening:** Mark: "push it, then start R14". `234e59b` (A110) pushed to PR #1. **R14 narrowed** (PRD A111, **Proposed**): audit document, "R14 again, 6 December".
 > - **Built:** a bench case `pnt.normals_1m` and `lasair bench --only <prefix>`; Normals, Smooth and Connect take their points in grid order (`GRID_ORDER_MAIN`); the grid's table kernel writes each point's position and number in grid order (`GridPoint`), which every query reads (Transfer, Proximity, Find Neighbours and Flock too). Same bytes (bench `N` hash unchanged), no atomics, A29 unchanged.
 > - **Measured** (M5 Pro): Normals at 1M points 62.1 → 18.2 ms a frame, at 250,000 4.0 → 2.5 ms. Left at 1M: about 7 ms of bitonic sort, 11 of search.
 > - **For Mark:** A111's rule (1M points inside a 60 fps frame, A29 kept) and its next step, a radix sort that needs no atomics (about a day, one review, measured on the RTX 4070 too). Not run on Windows or the 4070.

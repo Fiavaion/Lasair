@@ -28,9 +28,13 @@ fn engine(sup: &'static Supervisor) -> Option<Engine> {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
     let mut reg = Registry::default();
     lsr_ops_img::register(&mut reg);
+    lsr_ops_cmp::register(&mut reg);
+    lsr_ops_dat::register(&mut reg);
     lsr_ops_ai::register(&mut reg);
     let mut lib = OpLibrary::default();
     lsr_ops_img::library(&mut lib);
+    lsr_ops_cmp::library(&mut lib);
+    lsr_ops_dat::library(&mut lib);
     lsr_ops_ai::library_with(&mut lib, sup);
     let config = EngineConfig {
         width: 32,
@@ -76,8 +80,9 @@ fn colour(text: &str) -> [f64; 3] {
     [0, 1, 2].map(|i| f64::from((h >> (8 * i)) as u8))
 }
 
-#[test]
-fn a_prompt_crossfade_is_smooth_at_60_fps() {
+/// An engine whose `local` AI Host is a reference host in this process;
+/// `None` without a GPU adapter (a failure where one is required).
+fn hosted_engine() -> Option<Engine> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || serve(listener, RefHostOptions::default()));
@@ -86,12 +91,132 @@ fn a_prompt_crossfade_is_smooth_at_60_fps() {
         name: "local".into(),
         kind: HostKind::Remote { addr, token: None },
     });
-    let Some(mut e) = engine(sup) else {
+    let e = engine(sup);
+    if e.is_none() {
         let required = std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
         assert!(
             !required,
             "LSR_REQUIRE_GPU is set but there is no GPU adapter"
         );
+    }
+    e
+}
+
+/// PRD A102: a text wired into Diffusion's `prompt` input is Prompt 1. A
+/// Panel's Field is wired there; what is typed into it is what the host
+/// is sent, a new text changes the picture, and an empty Field gives the
+/// Prompt 1 parameter back. `builtin.prompts` paints a colour per prompt.
+#[test]
+fn a_wired_text_is_prompt_1() {
+    let Some(mut e) = hosted_engine() else {
+        return;
+    };
+    let src = add(&mut e, "img.constant", "src", &[]);
+    let field = add(
+        &mut e,
+        "cmp.field",
+        "typed",
+        &[("value", json!("a red moon"))],
+    );
+    let ai = add(
+        &mut e,
+        "ai.diffusion",
+        "diffusion",
+        &[
+            ("model", json!("builtin.prompts")),
+            ("prompt1", json!("the parameter")),
+            ("policy", json!("blend")),
+            ("width", json!(32)),
+            ("height", json!(16)),
+        ],
+    );
+    wire(&mut e, src, ai, "image");
+    let mut t = 0.0;
+    let mut shows = |e: &mut Engine, prompt: &str| {
+        let want = colour(prompt);
+        let start = Instant::now();
+        loop {
+            e.cook_frame(Some(ai), t).unwrap();
+            t += 1.0 / 60.0;
+            let p = read_rgba8(e.device(), e.queue(), e.result(ai).unwrap()).unwrap();
+            let far = (0..3)
+                .map(|i| (f64::from(p[i]) - want[i]).abs())
+                .fold(0.0, f64::max);
+            if far <= 2.0 {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "never showed `{prompt}`: {:?} is {far} off, {:?}",
+                &p[..4],
+                e.status(ai)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Nothing wired: the parameter.
+    shows(&mut e, "the parameter");
+    e.edit(
+        "wire",
+        [Edit::Connect {
+            wire: Wire::new(Endpoint::new(field, "text"), Endpoint::new(ai, "prompt")),
+        }],
+    )
+    .unwrap();
+    shows(&mut e, "a red moon");
+    let type_in = |e: &mut Engine, text: &str| {
+        e.edit(
+            "type",
+            [Edit::SetParam {
+                node: field,
+                param: "value".into(),
+                value: Some(Param::constant(json!(text))),
+            }],
+        )
+        .unwrap();
+    };
+    type_in(&mut e, "blue hills in the rain");
+    shows(&mut e, "blue hills in the rain");
+    // Spaces around it are not part of the prompt; an empty Field (or
+    // one of spaces only) gives the parameter back.
+    type_in(&mut e, "  a red moon ");
+    shows(&mut e, "a red moon");
+    type_in(&mut e, "   ");
+    shows(&mut e, "the parameter");
+    // A table is no prompt: wired in the Field's place, the parameter
+    // shows (the Field still holds a text, so the wire is what changed).
+    type_in(&mut e, "blue hills in the rain");
+    shows(&mut e, "blue hills in the rain");
+    let table = add(&mut e, "dat.table", "table", &[]);
+    wire(&mut e, table, ai, "prompt");
+    shows(&mut e, "the parameter");
+}
+
+/// The input a cook reads the wired prompt from is where the schema has
+/// the `prompt` socket, for each operator that takes prompts and for none
+/// of the others.
+#[test]
+fn the_prompt_input_is_where_the_cook_reads_it() {
+    use lsr_ops_ai::schemas::{Kind, prompt_input_index, schema};
+    for (type_id, kind) in [
+        ("ai.diffusion", Kind::Diffusion),
+        ("ai.video_model", Kind::Video),
+        ("ai.model", Kind::Model),
+        ("ai.depth", Kind::Vision("depth")),
+    ] {
+        let at = schema(type_id)
+            .inputs
+            .iter()
+            .position(|i| i.name == "prompt");
+        assert_eq!(prompt_input_index(kind), at, "{type_id}");
+    }
+    assert_eq!(prompt_input_index(Kind::Diffusion), Some(2));
+    assert_eq!(prompt_input_index(Kind::Video), Some(1));
+}
+
+#[test]
+fn a_prompt_crossfade_is_smooth_at_60_fps() {
+    let Some(mut e) = hosted_engine() else {
         return;
     };
     let (pa, pb) = ("a forest at dawn", "a neon city at night");

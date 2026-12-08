@@ -1,4 +1,7 @@
 import io
+import os
+import stat
+import sys
 
 import pytest
 
@@ -25,6 +28,15 @@ def test_payload_follows_the_line_both_ways():
 def test_empty_payload_is_allowed():
     msg, payload = read_message(wire(({"id": 1}, b"")))
     assert msg["payload"] == 0 and payload == b""
+
+
+def test_before_open_lines_are_short_and_payloads_refused():
+    with pytest.raises(FramingError):
+        read_message(wire(({"id": 1, "pad": "x" * 100}, None)), max_line=64)
+    with pytest.raises(FramingError):
+        read_message(wire(({"id": 1}, b"abc")), payloads=False)
+    msg, payload = read_message(wire(({"id": 1}, None)), max_line=64, payloads=False)
+    assert msg == {"id": 1} and payload is None
 
 
 @pytest.mark.parametrize(
@@ -60,3 +72,34 @@ def test_ring_takes_frames_smaller_than_its_capacity(ring_path):
             ring.seq(2)
     finally:
         ring.close()
+
+
+def test_ring_create_refuses_an_existing_file(ring_path):
+    with open(ring_path, "wb") as f:
+        f.write(b"someone else's")
+    with pytest.raises(FileExistsError):
+        FrameRing.create(ring_path, 2, 8, 8)
+    with open(ring_path, "rb") as f:
+        assert f.read() == b"someone else's"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
+def test_ring_create_never_follows_a_link(ring_path, tmp_path):
+    target = tmp_path / "target"
+    target.write_bytes(b"target")
+    os.symlink(target, ring_path)
+    with pytest.raises(FileExistsError):
+        FrameRing.create(ring_path, 2, 8, 8)
+    assert target.read_bytes() == b"target"
+    target.unlink()  # a dangling link is refused too
+    with pytest.raises(FileExistsError):
+        FrameRing.create(ring_path, 2, 8, 8)
+    assert not target.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_ring_is_owner_only_and_removed_on_close(ring_path):
+    ring = FrameRing.create(ring_path, 2, 8, 8)
+    assert stat.S_IMODE(os.stat(ring_path).st_mode) & 0o077 == 0
+    ring.close()
+    assert not os.path.exists(ring_path)

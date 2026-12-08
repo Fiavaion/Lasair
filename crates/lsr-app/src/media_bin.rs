@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, SystemTime};
 
+use crate::session::Session;
 use egui::{Color32, ColorImage, TextureHandle, TextureOptions, Ui};
 use lsr_core::graph::{Edit, Endpoint, Network, Node, NodeId, Param, Wire};
 use lsr_format::media_bin::{BinEntry, MediaBin};
-use lsr_gpu::engine::Engine;
 use serde_json::json;
 
 /// Thumbnail size (longest side), in pixels.
@@ -109,7 +109,7 @@ fn run_loader(dir: &Path, rx: &Receiver<ToLoader>, tx: &Sender<FromLoader>, ctx:
             if tx.send(FromLoader::Index(bin)).is_err() {
                 return;
             }
-            ctx.request_repaint();
+            crate::wake::editor(ctx);
         }
         match rx.recv_timeout(WATCH) {
             Ok(ToLoader::Thumb(hash, path)) => {
@@ -117,7 +117,7 @@ fn run_loader(dir: &Path, rx: &Receiver<ToLoader>, tx: &Sender<FromLoader>, ctx:
                 if tx.send(FromLoader::Thumb(hash, img)).is_err() {
                     return;
                 }
-                ctx.request_repaint();
+                crate::wake::editor(ctx);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -246,7 +246,7 @@ impl MediaBinPanel {
     pub fn ui(
         &mut self,
         ui: &mut Ui,
-        engine: &mut Engine,
+        engine: &mut Session,
         free_slot: Option<(NodeId, usize)>,
     ) -> Option<(&'static str, Vec<Edit>)> {
         let dir = engine.project_dir().map(Path::to_owned);

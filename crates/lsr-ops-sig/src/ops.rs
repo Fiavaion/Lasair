@@ -33,6 +33,7 @@ pub(crate) fn sig(
         cook_budget_us: 20,
         time_dependent,
         sink: false,
+        grows: false,
     }
 }
 

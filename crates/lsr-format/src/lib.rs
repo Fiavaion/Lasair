@@ -15,9 +15,10 @@
 //! ```
 //!
 //! Saving the same project always writes the same bytes, and loading what
-//! was saved gives the same project back (CLAUDE.md rule 8). Files are
-//! written to a temporary name and renamed, so a crash mid-save leaves the
-//! previous version intact. Loading checks structure only; check networks
+//! was saved gives the same project back (CLAUDE.md rule 8). A save is one
+//! step: its files are staged in `.cache/saving/` and swapped in, so a
+//! crash mid-save leaves the previous version or the new one, never a mix
+//! ([`save`]). Loading checks structure only; check networks
 //! against a registry with [`lsr_core::graph::Network::validated`] (or
 //! `Engine::load`) before use.
 //!
@@ -25,6 +26,7 @@
 //! relative to the project folder (`Params::resolve` in `lsr-gpu`).
 
 pub mod batch;
+pub mod cooked;
 pub mod diff;
 pub mod git;
 pub mod mappings;
@@ -33,6 +35,8 @@ pub mod merge;
 pub mod models;
 mod network;
 pub mod pack;
+pub mod show_test;
+mod swap;
 pub mod timeline;
 
 use std::collections::BTreeMap;
@@ -234,6 +238,8 @@ pub fn load(dir: &Path) -> Result<Project, FormatError> {
 }
 
 pub(crate) fn load_with(dir: &Path, allow_conflicts: bool) -> Result<Project, FormatError> {
+    // A save that stopped after its list of changes is finished first.
+    swap::recover(dir)?;
     let path = dir.join("project.toml");
     let text = std::fs::read_to_string(&path).map_err(io(&path))?;
     let mut project = project_from_str(&text).map_err(|e| e.in_file("project.toml"))?;
@@ -313,8 +319,15 @@ pub(crate) fn load_with(dir: &Path, allow_conflicts: bool) -> Result<Project, Fo
 }
 
 /// Writes a project folder, creating it if needed. Network files no longer
-/// in the project are removed, and `timeline.toml` when the project has no
-/// timeline; other files in the folder are left alone.
+/// in the project are removed, and `mappings.toml` and `timeline.toml`
+/// when the project has none, and the files of a Pack it no longer has;
+/// other files in the folder are left alone.
+///
+/// The save is one step (PRD A110, [`swap`]): every changed file is staged
+/// in `.cache/saving/` and renamed into place after a list of them is on
+/// disk, so a crash leaves the old project or, once the next load has
+/// finished the swap, the new one; never some files of each. Files that
+/// already hold their text are not rewritten.
 pub fn save(dir: &Path, project: &Project) -> Result<(), FormatError> {
     for id in project.networks.keys() {
         if !valid_network_id(id) {
@@ -323,73 +336,153 @@ pub fn save(dir: &Path, project: &Project) -> Result<(), FormatError> {
             )));
         }
     }
-    let mut files = vec![(PathBuf::from("project.toml"), project_to_string(project))];
+    // A save that stopped after its list is finished first, so this one
+    // starts from whole files.
+    swap::recover(dir)?;
+    let mut swap = swap::Swap::default();
+    swap.write(dir, "project.toml".into(), project_to_string(project));
     for (id, net) in &project.networks {
-        let text = network_to_string(net).map_err(|e| e.in_file(&format!("networks/{id}.toml")))?;
-        files.push((Path::new("networks").join(format!("{id}.toml")), text));
+        let rel = format!("networks/{id}.toml");
+        let text = network_to_string(net).map_err(|e| e.in_file(&rel))?;
+        swap.write(dir, rel, text);
     }
-    let mappings_path = dir.join(mappings::FILE);
-    let write_mappings = !project.mappings.is_empty();
-    if write_mappings {
+    if project.mappings.is_empty() {
+        swap.remove(dir, mappings::FILE.into());
+    } else {
         let text = mappings_to_string(&project.mappings).map_err(|e| e.in_file(mappings::FILE))?;
-        files.push((PathBuf::from(mappings::FILE), text));
+        swap.write(dir, mappings::FILE.into(), text);
     }
-    if let Some(tl) = &project.timeline {
-        let text = timeline_to_string(tl).map_err(|e| e.in_file(timeline::FILE))?;
-        files.push((PathBuf::from(timeline::FILE), text));
+    match &project.timeline {
+        Some(tl) => {
+            let text = timeline_to_string(tl).map_err(|e| e.in_file(timeline::FILE))?;
+            swap.write(dir, timeline::FILE.into(), text);
+        }
+        None => swap.remove(dir, timeline::FILE.into()),
+    }
+    if std::fs::symlink_metadata(dir.join(".gitignore")).is_err() {
+        swap.write(dir, ".gitignore".into(), ".cache/\n".into());
     }
     let networks = dir.join("networks");
-    std::fs::create_dir_all(&networks).map_err(io(&networks))?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        write_atomic(&ignore, ".cache/\n")?;
-    }
-    for (rel, text) in &files {
-        write_atomic(&dir.join(rel), text)?;
-    }
-    for entry in std::fs::read_dir(&networks).map_err(io(&networks))? {
-        let path = entry.map_err(io(&networks))?.path();
-        let stale = path.extension().is_some_and(|e| e == "toml")
-            && path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|id| !project.networks.contains_key(id));
-        if stale {
-            std::fs::remove_file(&path).map_err(io(&path))?;
+    if networks.is_dir() {
+        for entry in std::fs::read_dir(&networks).map_err(io(&networks))? {
+            let path = entry.map_err(io(&networks))?.path();
+            let stale = path.extension().is_some_and(|e| e == "toml")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|id| !project.networks.contains_key(id));
+            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                && stale
+            {
+                let rel = format!("networks/{name}");
+                // Not `._main.toml` (a shared drive's) and the like: the list holds
+                // only names a save writes.
+                if swap::owned_file(&rel) {
+                    swap.remove(dir, rel);
+                }
+            }
         }
     }
-    // No mappings left: the file goes, so the folder matches the project.
-    if !write_mappings && mappings_path.exists() {
-        std::fs::remove_file(&mappings_path).map_err(io(&mappings_path))?;
-    }
-    let tl = dir.join(timeline::FILE);
-    if project.timeline.is_none() && tl.exists() {
-        std::fs::remove_file(&tl).map_err(io(&tl))?;
-    }
-    let packs = dir.join("packs");
     for def in project.packs.iter() {
-        pack::save_pack(&packs.join(&def.name), def)
-            .map_err(|e| e.in_file(&format!("packs/{}", def.name)))?;
-    }
-    // A Pack no longer in the project: its files go, other files stay.
-    for path in pack::subdirs(&packs)? {
-        let stale = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|name| project.packs.get(name).is_none());
-        if stale {
-            pack::remove_pack(&path)?;
+        let rel = format!("packs/{}", def.name);
+        for (name, text) in pack::pack_files(def).map_err(|e| e.in_file(&rel))? {
+            swap.write(dir, format!("{rel}/{name}"), text);
         }
+        if def.help.is_empty() {
+            swap.remove(dir, format!("{rel}/help.md"));
+        }
+    }
+    // A Pack no longer in the project: its files go, then its folder if
+    // nothing else is in it.
+    for path in pack::subdirs(&dir.join("packs"))? {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let rel = format!("packs/{name}");
+        if project.packs.get(name).is_some() || !swap::owned_folder(&rel) {
+            continue;
+        }
+        for f in pack::FILES {
+            swap.remove(dir, format!("{rel}/{f}"));
+        }
+        swap.remove_folder(rel);
+    }
+    swap.commit(dir)
+}
+
+/// Writes `text` to a temporary file beside `path`, then renames it over
+/// `path`, so readers see the old or the new file, never half of one. The
+/// new file is on disk before the rename, so a crash or power cut leaves
+/// the old file or the complete new one under the name, not an empty one.
+/// A failed write leaves `path` as it was and no temporary file behind.
+/// A file that already holds `text` is left alone: a save usually changes
+/// one or two of a project's files, and each sync costs milliseconds on
+/// the thread that saves.
+fn write_atomic(path: &Path, text: &str) -> Result<(), FormatError> {
+    use std::io::Write as _;
+    if std::fs::read(path).is_ok_and(|old| old == text.as_bytes()) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("tmp~");
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(&tmp)(e));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io(path)(e));
+    }
+    // The rename is durable once the folder is on disk too. Windows has
+    // no way to sync a folder and does not need one here.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent()
+        && let Ok(dir) = std::fs::File::open(dir)
+    {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
 
-/// Writes `text` to a temporary file beside `path`, then renames it over
-/// `path`, so readers see the old or the new file, never half of one.
-fn write_atomic(path: &Path, text: &str) -> Result<(), FormatError> {
-    let tmp = path.with_extension("tmp~");
-    std::fs::write(&tmp, text).map_err(io(&tmp))?;
-    std::fs::rename(&tmp, path).map_err(io(path))
+#[cfg(test)]
+mod write_tests {
+    use super::write_atomic;
+
+    #[test]
+    fn a_write_replaces_whole_files_and_a_failed_one_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("lsr-write-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.toml");
+        write_atomic(&file, "one\n").unwrap();
+        write_atomic(&file, "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+        // The same text again: the file is not rewritten.
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        write_atomic(&file, "two\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+        // A name that cannot be replaced (a folder with something in it):
+        // the error names it, the folder is untouched, nothing is left over.
+        let taken = dir.join("taken.toml");
+        std::fs::create_dir_all(taken.join("inside")).unwrap();
+        let e = write_atomic(&taken, "three\n").unwrap_err();
+        assert!(e.to_string().contains("taken.toml"), "{e}");
+        assert!(taken.join("inside").is_dir());
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with('~'))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]

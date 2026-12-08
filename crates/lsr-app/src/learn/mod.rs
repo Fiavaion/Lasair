@@ -4,16 +4,16 @@
 //! [`Snapshot`], evaluated a few times a second.
 
 pub mod check;
-mod markdown;
+pub mod markdown;
 pub mod progress;
 pub mod quest;
 
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Ui};
+use crate::session::Session;
+use egui::{RichText, Ui};
 use lsr_core::graph::{Network, NodeId};
 use lsr_core::pack::PackSet;
-use lsr_gpu::engine::Engine;
 use lsr_stage::Stage;
 
 use crate::project::ProjectState;
@@ -43,10 +43,6 @@ pub struct LearnPanel {
     show_hint: bool,
     last_tick: f64,
     request: Option<Request>,
-    /// The Packs the open project uses, found when a project opens
-    /// (`packs_for` is the project counter they were read at).
-    packs: Vec<String>,
-    packs_for: Option<u64>,
     /// A line of feedback (an example that could not be found, a save that
     /// failed).
     note: Option<String>,
@@ -78,8 +74,6 @@ impl LearnPanel {
             show_hint: false,
             last_tick: f64::NEG_INFINITY,
             request: None,
-            packs: Vec::new(),
-            packs_for: None,
             note: None,
         }
     }
@@ -126,17 +120,19 @@ impl LearnPanel {
     /// Once per frame: evaluates the open quest's step when it is time.
     /// Reads the project, never writes it, and does nothing while no quest
     /// is open.
-    pub fn frame(&mut self, now: f64, engine: &Engine, project: &ProjectState) {
+    pub fn frame(&mut self, now: f64, engine: &Session, project: &ProjectState) {
         let Some(need_stage) = self.wants_tick(now) else {
             return;
         };
-        if self.packs_for != Some(project.opened) {
-            self.packs_for = Some(project.opened);
-            self.packs = pack_instances(engine.network(), &project.meta.packs);
-        }
-        let stage = need_stage.then(|| Stage::read(engine.network(), engine.registry()));
+        let packs = pack_instances(engine.network(), engine.packs());
+        // With what plays: Stage launches are live values (A80).
+        let stage = need_stage.then(|| {
+            let mut stage = Stage::read(engine.network(), engine.registry());
+            let live = engine.live_values();
+            stage.follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
+            stage
+        });
         let cook = EngineCook(engine);
-        let packs = std::mem::take(&mut self.packs);
         let snapshot = Snapshot {
             network: engine.network(),
             registry: engine.registry(),
@@ -147,7 +143,6 @@ impl LearnPanel {
             project_dir: project.dir.as_deref(),
         };
         self.tick(now, &snapshot);
-        self.packs = packs;
     }
 
     /// Whether the panel wants frames even when nothing else changes, so
@@ -290,7 +285,7 @@ impl LearnPanel {
             }
         });
         if let Some(note) = &self.note {
-            ui.colored_label(Color32::from_rgb(230, 160, 60), note);
+            ui.colored_label(crate::theme::Theme::of(ui).warning_text, note);
         }
         ui.separator();
         for (i, step) in quest.steps.iter().enumerate() {
@@ -337,7 +332,7 @@ impl LearnPanel {
 }
 
 /// The engine's cook counts and errors, as checks see them.
-struct EngineCook<'a>(&'a Engine);
+struct EngineCook<'a>(&'a Session);
 
 impl CookInfo for EngineCook<'_> {
     fn cooks(&self, node: NodeId) -> u64 {
@@ -349,29 +344,15 @@ impl CookInfo for EngineCook<'_> {
     }
 }
 
-/// The Packs a project's patch uses. A project with Packs opens expanded
-/// (`project::open`): an instance `flash1` of a Pack shows as nodes named
-/// `flash1__<inner name>`. An instance is a name prefix whose inner names
-/// are exactly the nodes of one of the project's Packs.
+/// The names of the Packs a project's patch has an instance of, sorted. An
+/// instance is one node whose type is a Pack the project carries.
 pub fn pack_instances(net: &Network, packs: &PackSet) -> Vec<String> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut inner: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for n in net.nodes() {
-        if let Some((instance, rest)) = n.name.split_once("__") {
-            let first = rest.split("__").next().unwrap_or(rest);
-            inner.entry(instance).or_default().insert(first);
-        }
-    }
-    let mut found = BTreeSet::new();
-    for names in inner.values() {
-        for def in packs.iter() {
-            let want: BTreeSet<&str> = def.network.nodes().map(|n| n.name.as_str()).collect();
-            if want == *names {
-                found.insert(def.name.clone());
-            }
-        }
-    }
-    found.into_iter().collect()
+    let found: std::collections::BTreeSet<&str> = net
+        .nodes()
+        .filter_map(|n| packs.for_type(&n.type_id))
+        .map(|def| def.name.as_str())
+        .collect();
+    found.into_iter().map(str::to_owned).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -387,8 +368,7 @@ fn mark(ui: &mut Ui, kind: Mark) {
     let size = ui.text_style_height(&egui::TextStyle::Body);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let (label, colour) = match kind {
-        Mark::Done if ui.visuals().dark_mode => ("done", Color32::from_rgb(110, 200, 120)),
-        Mark::Done => ("done", Color32::from_rgb(30, 130, 50)),
+        Mark::Done => ("done", crate::theme::Theme::of(ui).views.ok),
         Mark::Now => ("current step", ui.visuals().strong_text_color()),
         Mark::Todo => ("not yet", ui.visuals().weak_text_color()),
     };

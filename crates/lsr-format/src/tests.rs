@@ -263,6 +263,7 @@ fn dat_text_and_wires_round_trip() {
         cook_budget_us: 1,
         time_dependent: false,
         sink: false,
+        grows: false,
     };
     let mut reg = Registry::default();
     reg.register(schema(
@@ -545,6 +546,22 @@ fn errors_say_what_and_where() {
     // Schema problems surface when validated against a registry.
     let net = network_from_str(&format!("{base}params.nope = 1\n")).unwrap();
     assert!(net.validated(&registry()).is_err());
+    // IDs at the top of the range: an error, never a wrap or a panic.
+    let top = i64::MAX;
+    let one = "[[node]]\nname = \"a\"\ntype = \"img.noise\"\n";
+    assert!(
+        err(&format!("format = 1\n{one}id = {top}\n")).contains("largest ID"),
+        "{}",
+        err(&format!("format = 1\n{one}id = {top}\n"))
+    );
+    let mut net = network_from_str(&format!(
+        "format = 1\nnext_id = {top}\n{one}id = {}\n",
+        top - 1
+    ))
+    .unwrap();
+    let id = net.alloc_id();
+    let node = Node::new(id, "img.noise", "b");
+    assert!(net.apply(&registry(), Edit::AddNode { node }).is_err());
 }
 
 /// Damaged files (cut, duplicated ranges, changed bytes) are errors, never

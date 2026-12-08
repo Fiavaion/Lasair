@@ -65,6 +65,7 @@ pub fn out_schema() -> OperatorSchema {
         cook_budget_us: 150,
         time_dependent: false,
         sink: true,
+        grows: false,
     }
 }
 
@@ -86,6 +87,7 @@ pub fn in_schema() -> OperatorSchema {
         cook_budget_us: 150,
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }
 

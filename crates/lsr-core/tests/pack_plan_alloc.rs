@@ -55,6 +55,7 @@ fn schema(type_id: &str, inputs: Vec<SocketSchema>, time_dependent: bool) -> Ope
         cook_budget_us: 10,
         time_dependent,
         sink: false,
+        grows: false,
     }
 }
 

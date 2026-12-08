@@ -46,9 +46,6 @@ track or mapping wins until it is released. **Stop** on the Timeline clears its 
 fails, the parameter uses its stored value. Common causes: a typo in a node name inside
 `op('...')`, a node that was renamed, or dividing by zero ([chapter 5](05-expressions-bindings.md)).
 
-**A Pack project will not save.** Saving projects that use Packs from the app is not built yet.
-It is refused so that the Packs are not replaced by their insides ([chapter 6](06-kernels-python-packs.md)).
-
 **The project says it has conflicts and will not open.** It was written by a merge with
 unresolved conflicts. Open it with **View, Merge, Open conflicted**
 ([chapter 11](11-collaboration.md)).
@@ -63,6 +60,8 @@ fallback under **Platforms**.
 (`resolution` in `project.toml`) or a node's size; turn off heavy effects such as Fluid, Bloom
 and large Blurs; check the AI Hosts window for hosts that are restarting; build with
 `--release` (`cargo run --release -p lsr-app`). `lasair bench` measures the standard cases.
+The frame rate and dropped-frame count in the menu bar show whether a change helped
+([chapter 10](10-shows-reliability.md)).
 
 **An AI node is slow or delayed.** Model results are asynchronous. The Governor fills the gaps
 (`hold`, `blend`, `flow` or `passthrough`). Real-time diffusion runs well on a Windows PC with

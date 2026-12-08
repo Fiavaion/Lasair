@@ -36,6 +36,10 @@ pub struct Config {
     pub fail_class: Option<String>,
     /// Whether to send WebSocket events at all.
     pub events: bool,
+    /// Bytes of padding added to every `/history` reply (oversized replies).
+    pub history_padding: usize,
+    /// The Content-Length a `/view` reply claims instead of its own.
+    pub view_claims: Option<u64>,
 }
 
 impl Default for Config {
@@ -45,6 +49,8 @@ impl Default for Config {
             node_delay: Duration::ZERO,
             fail_class: None,
             events: true,
+            history_padding: 0,
+            view_claims: None,
         }
     }
 }
@@ -218,18 +224,26 @@ impl MockComfy {
             ("GET", p) if p.starts_with("/history/") => {
                 let id = &p["/history/".len()..];
                 let s = self.state.lock().unwrap();
-                ok_json(&match s.history.get(id) {
+                let mut reply = match s.history.get(id) {
                     Some(h) => json!({ id: h }),
                     None => json!({}),
-                })
+                };
+                let pad = self.config.lock().unwrap().history_padding;
+                if pad > 0 {
+                    reply["padding"] = Value::from("x".repeat(pad));
+                }
+                ok_json(&reply)
             }
             _ => (404, "text/plain", b"not found".to_vec()),
         };
         let reason = if status == 200 { "OK" } else { "Error" };
+        let claimed = match self.config.lock().unwrap().view_claims {
+            Some(n) if path == "/view" => n,
+            _ => out.len() as u64,
+        };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            out.len()
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {claimed}\r\nConnection: close\r\n\r\n"
         );
         let _ = stream.write_all(&out);
     }

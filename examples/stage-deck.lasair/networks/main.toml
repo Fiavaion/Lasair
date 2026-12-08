@@ -1,6 +1,6 @@
 # Lasair network. Node IDs are stable: inputs and bindings refer to them.
 format = 1
-next_id = 23
+next_id = 28
 
 [[node]]
 id = 0
@@ -177,7 +177,7 @@ params.slots = '''
 0,trigger,8,Tunnel
 1,trigger,8,Sunset
 2,trigger,8,Grid
-3,trigger,8,Glow'''
+3,trigger/wipe/1,8,Glow'''
 params.target = 0
 params.transition = "fade"
 params.transition_length = 2.0
@@ -227,9 +227,56 @@ type = "img.mixer"
 pos = [960.0, 640.0]
 inputs.layer0 = { node = 19, output = "out" }
 inputs.layer1 = { node = 20, output = "out" }
-inputs.layer2 = { node = 21, output = "out" }
+inputs.layer2 = { node = 27, output = "out" }
 params.blend1 = "add"
 params.group0 = "a"
 params.group1 = "b"
 params.opacity2 = 0.8
 params.stage = true
+
+[[node]]
+id = 23
+name = "spot"
+type = "img.shape"
+pos = [440.0, 1520.0]
+params.centre = [0.75, 0.5]
+params.fill = [0.3, 1.0, 0.8, 1.0]
+params.size = [0.25, 0.25]
+
+[[node]]
+id = 24
+name = "stripe"
+type = "img.shape"
+pos = [440.0, 1640.0]
+params.fill = [1.0, 1.0, 1.0, 1.0]
+params.shape = "rectangle"
+params.size = [1.9, 0.08]
+
+[[node]]
+id = 25
+name = "sparks"
+type = "img.layer"
+pos = [700.0, 1580.0]
+inputs.clip0 = { node = 23, output = "out" }
+inputs.clip1 = { node = 24, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "beat"
+params.slots = '''
+0,toggle,0,Spot
+1,flash/fade/0.25,0,Stripe'''
+params.target = -1
+
+[[node]]
+id = 26
+name = "overlays"
+type = "img.mixer"
+pos = [960.0, 1360.0]
+inputs.layer0 = { node = 21, output = "out" }
+inputs.layer1 = { node = 25, output = "out" }
+
+[[node]]
+id = 27
+name = "overlay_level"
+type = "img.level"
+pos = [1180.0, 1360.0]
+inputs.in = { node = 26, output = "out" }

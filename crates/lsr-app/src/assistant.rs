@@ -22,19 +22,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use egui::{Color32, RichText, Ui};
+use crate::session::Session;
+use egui::{RichText, Ui};
 use lsr_agent::assistant::{self, Anthropic, Llm, Ollama};
-use lsr_agent::cues::{CueContext, CueQueue, apply_move};
-use lsr_agent::{Agent, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
+use lsr_agent::cues::{CueContext, CueQueue, apply_move, held_at};
+use lsr_agent::{Agent, LiveCopy, NetworkWorkspace, Scope, ShowLock, Workspace, tools};
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Network, NodeId};
-use lsr_gpu::engine::Engine;
 use serde_json::{Value, json};
 
 use crate::canvas::View;
 use crate::diff_view::{Compared, compared_ui};
 
-const ERROR: Color32 = Color32::from_rgb(230, 80, 80);
 /// Model turns per request (as `lasair agent ask`).
 const MAX_STEPS: u32 = 40;
 /// Lines kept in the progress log.
@@ -144,7 +143,7 @@ pub struct Review {
 /// The open patch as Accept sees it: the engine in the app, a network with
 /// a history in tests.
 /// The open show as a cue sees it: moves apply through the engine's undo.
-struct LiveShow<'a>(&'a mut Engine);
+struct LiveShow<'a>(&'a mut Session);
 
 impl Workspace for LiveShow<'_> {
     fn network(&self) -> &Network {
@@ -159,21 +158,57 @@ impl Workspace for LiveShow<'_> {
     fn cook_errors(&mut self) -> Vec<(NodeId, String)> {
         Vec::new()
     }
+    fn live(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.0.live_value(node, param).cloned()
+    }
+    fn track(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.0.track(node, param).cloned()
+    }
+    fn take(&mut self, node: NodeId, param: &str) {
+        self.0.take(node, param);
+    }
+}
+
+/// The live values of the show as of now, for a job that works on a copy
+/// of the patch: what a mapped controller, the timeline, a Stage launch
+/// or a hand in a Panel holds over the stored values.
+pub fn live_copy(e: &Session) -> LiveCopy {
+    let registry = e.registry();
+    e.network()
+        .nodes()
+        .filter_map(|n| Some((n.id, registry.get(&n.type_id)?)))
+        .flat_map(|(id, op)| {
+            op.params
+                .iter()
+                .filter_map(move |p| Some((id, p.name.clone(), e.live_value(id, &p.name)?.clone())))
+        })
+        .collect()
 }
 
 pub trait Live {
     fn network(&self) -> &Network;
+    fn registry(&self) -> &Registry;
     /// Applies `edits` as one undo step.
     fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String>;
+    /// Takes `node.param` from a controller holding it ([`Session::take`]).
+    fn take(&mut self, node: NodeId, param: &str);
 }
 
-impl Live for Engine {
+impl Live for Session {
     fn network(&self) -> &Network {
-        Engine::network(self)
+        Session::network(self)
+    }
+
+    fn registry(&self) -> &Registry {
+        Session::registry(self)
     }
 
     fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {
-        Engine::edit(self, label, edits).map_err(|e| e.to_string())
+        Session::edit(self, label, edits).map_err(|e| e.to_string())
+    }
+
+    fn take(&mut self, node: NodeId, param: &str) {
+        Session::take(self, node, param);
     }
 }
 
@@ -197,7 +232,18 @@ pub fn accept(review: &Review, lock: &ShowLock, live: &mut dyn Live) -> Result<(
         return Ok(());
     }
     let label: String = review.request.chars().take(40).collect();
-    live.edit(&format!("Assistant: {label}"), review.edits.clone())
+    live.edit(&format!("Assistant: {label}"), review.edits.clone())?;
+    // What the change sets wins over a controller (PRD A109).
+    let taken = lsr_agent::tools::changed_params(
+        live.registry(),
+        &review.base,
+        live.network(),
+        &review.edits,
+    );
+    for (node, param) in taken {
+        live.take(node, &param);
+    }
+    Ok(())
 }
 
 /// A model that reports each turn, tool call and refusal, and stops when
@@ -271,11 +317,13 @@ impl Llm for Reporting {
     }
 }
 
-/// Runs `request` against a copy of `base` and stages the result.
+/// Runs `request` against a copy of `base` and stages the result. `live`
+/// are the show's live values as of the request.
 fn build_job(
     make: MakeLlm,
     base: Network,
     registry: Registry,
+    live: LiveCopy,
     request: String,
     tx: Sender<Progress>,
     stop: Arc<AtomicBool>,
@@ -296,6 +344,7 @@ fn build_job(
     };
     let mut ws = NetworkWorkspace::new(registry);
     ws.network = base.clone();
+    ws.live = live;
     // Staging only: a person accepts in the app, so no Accept scope; no
     // files or Stage either (the copy has neither).
     let mut agent = Agent::new([Scope::Edit].into_iter().collect(), ShowLock::default());
@@ -343,7 +392,12 @@ fn build_job(
 /// The messages that ask for an explanation of `net` (or one node of it),
 /// grounded in the operator catalogue and the schemas of the operators it
 /// uses: the corpus the operator docs are generated from.
-pub fn explain_messages(net: &Network, registry: &Registry, node: Option<NodeId>) -> Vec<Value> {
+pub fn explain_messages(
+    net: &Network,
+    registry: &Registry,
+    node: Option<NodeId>,
+    live: &LiveCopy,
+) -> Vec<Value> {
     let mut system = String::from(
         "You explain node networks (patches) in Lasair, a real-time visual instrument, to \
          the person who built them. Be concrete and brief: what the network makes, how signal \
@@ -371,13 +425,28 @@ pub fn explain_messages(net: &Network, registry: &Registry, node: Option<NodeId>
         }
     }
     let text = lsr_format::network_to_string(net).unwrap_or_else(|e| format!("({e})"));
-    let ask = match node.and_then(|id| net.node(id)) {
+    let mut ask = match node.and_then(|id| net.node(id)) {
         Some(n) => format!(
             "Explain the node `{}` ({}) and its part in this network:\n\n{text}",
             n.name, n.type_id
         ),
         None => format!("Explain this network:\n\n{text}"),
     };
+    let held: Vec<String> = live
+        .iter()
+        .filter_map(|(id, param, value)| {
+            Some(format!("- {}.{param} = {value}", net.node(*id)?.name))
+        })
+        .collect();
+    if !held.is_empty() {
+        let _ = write!(
+            ask,
+            "\n\nRight now the show holds these values over the stored ones above (a mapped \
+             controller, the timeline, a Stage launch or a hand in a Panel set them; they are \
+             what plays, and they are not saved in the network):\n{}",
+            held.join("\n")
+        );
+    }
     vec![
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": ask}),
@@ -508,7 +577,13 @@ impl AssistantPanel {
 
     /// Starts a build of `request` on a worker, against a copy of `base`.
     /// A pending review is dropped (rejected).
-    pub fn start_build(&mut self, make: MakeLlm, base: &Network, registry: &Registry) {
+    pub fn start_build(
+        &mut self,
+        make: MakeLlm,
+        base: &Network,
+        registry: &Registry,
+        live: LiveCopy,
+    ) {
         let request = self.prompt.trim().to_owned();
         if request.is_empty() || self.busy() {
             return;
@@ -520,7 +595,7 @@ impl AssistantPanel {
         let (base, registry) = (base.clone(), registry.clone());
         self.stop = Arc::default();
         let stop = self.stop.clone();
-        self.spawn(move |tx| build_job(make, base, registry, request, tx, stop));
+        self.spawn(move |tx| build_job(make, base, registry, live, request, tx, stop));
     }
 
     /// Starts an explanation of `net` (or `node`) on a worker.
@@ -530,6 +605,7 @@ impl AssistantPanel {
         net: &Network,
         registry: &Registry,
         node: Option<NodeId>,
+        live: &LiveCopy,
     ) {
         if self.busy() {
             return;
@@ -539,7 +615,7 @@ impl AssistantPanel {
             .map_or("the network".to_owned(), |n| format!("`{}`", n.name));
         self.note(Line::Note, format!("Explain {what}"));
         self.explanation = None;
-        let messages = explain_messages(net, registry, node);
+        let messages = explain_messages(net, registry, node, live);
         self.spawn(move |tx| explain_job(make, messages, tx));
     }
 
@@ -687,7 +763,7 @@ impl AssistantPanel {
     pub fn frame(
         &mut self,
         ctx: &egui::Context,
-        engine: Option<&mut Engine>,
+        engine: Option<&mut Session>,
         dir: Option<&Path>,
         beat: Option<f64>,
     ) {
@@ -703,13 +779,15 @@ impl AssistantPanel {
         match self.intent.take() {
             Some(Intent::Build) => {
                 let make = make_llm(self.provider, self.model.clone());
-                self.start_build(make, engine.network(), engine.registry());
+                let live = live_copy(engine);
+                self.start_build(make, engine.network(), engine.registry(), live);
                 // Show the lock state alongside the run.
                 self.refresh_lock(dir);
             }
             Some(Intent::Explain(node)) => {
                 let make = make_llm(self.provider, self.model.clone());
-                self.start_explain(make, engine.network(), engine.registry(), node);
+                let live = live_copy(engine);
+                self.start_explain(make, engine.network(), engine.registry(), node, &live);
             }
             Some(Intent::Accept) => self.request_accept(dir),
             Some(Intent::Cue) => {
@@ -737,8 +815,7 @@ impl AssistantPanel {
             && let Some(text) = self.cue_waiting.take()
         {
             let lock = self.lock.clone().unwrap_or_default();
-            let plan =
-                CueContext::capture(show.network(), show.registry(), &lock).plan(&text, beat, None);
+            let plan = CueContext::capture(&*show, &lock).plan(&text, beat, None);
             self.cue_notes = plan.notes.clone();
             self.status = Some(if plan.moves.is_empty() {
                 (format!("Cue \"{text}\" moves nothing."), true)
@@ -764,7 +841,15 @@ impl AssistantPanel {
         let lock = self.lock.clone().unwrap_or_default();
         for m in &due {
             match apply_move(show, &lock, m) {
-                Ok(v) => self.note(Line::Note, format!("Cue: {}.{} = {v:.3}", m.node, m.param)),
+                Ok(v) => {
+                    let held = held_at(&*show, &m.node, &m.param).map_or_else(String::new, |l| {
+                        format!(" stored; the timeline goes on playing {l}")
+                    });
+                    self.note(
+                        Line::Note,
+                        format!("Cue: {}.{} = {v:.3}{held}", m.node, m.param),
+                    );
+                }
                 Err(e) => self.note(Line::Error, format!("Cue refused: {e}")),
             }
         }
@@ -804,7 +889,7 @@ impl AssistantPanel {
         });
         let refused = self.provider.refused();
         if let Some(why) = refused {
-            ui.colored_label(ERROR, why);
+            ui.colored_label(crate::theme::Theme::of(ui).error_text, why);
         }
         ui.add(
             egui::TextEdit::multiline(&mut self.prompt)
@@ -854,14 +939,14 @@ impl AssistantPanel {
             && lock.engaged
         {
             ui.colored_label(
-                ERROR,
+                crate::theme::Theme::of(ui).error_text,
                 "Show Lock is engaged (agent.toml): graph edits are refused during the show, \
                  so the assistant's changes cannot be accepted.",
             );
         }
         if let Some((msg, error)) = &self.status {
             if *error {
-                ui.colored_label(ERROR, msg.as_str());
+                ui.colored_label(crate::theme::Theme::of(ui).error_text, msg.as_str());
             } else {
                 ui.label(msg.as_str());
             }
@@ -917,7 +1002,7 @@ impl AssistantPanel {
                 ui.label(match line {
                     Line::Note => t.weak(),
                     Line::Tool => t.monospace(),
-                    Line::Error => t.color(ERROR),
+                    Line::Error => t.color(crate::theme::Theme::of(ui).error_text),
                     Line::Model => t,
                 });
             }
@@ -994,17 +1079,25 @@ mod tests {
         net: Network,
         registry: Registry,
         history: History,
+        /// What an Accept took from controllers.
+        taken: Vec<(NodeId, String)>,
     }
 
     impl Live for Fake {
         fn network(&self) -> &Network {
             &self.net
         }
+        fn registry(&self) -> &Registry {
+            &self.registry
+        }
         fn edit(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {
             self.history
                 .commit(&mut self.net, &self.registry, label, edits)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
+        }
+        fn take(&mut self, node: NodeId, param: &str) {
+            self.taken.push((node, param.to_owned()));
         }
     }
 
@@ -1039,6 +1132,7 @@ inputs.in = { node = 0, output = "out" }
             net,
             registry: registry(),
             history: History::default(),
+            taken: Vec::new(),
         }
     }
 
@@ -1081,12 +1175,13 @@ inputs.in = { node = 0, output = "out" }
                 ),
                 call(
                     "set_param",
-                    json!({"node": "noise1", "param": "scale", "value": 4.0}),
+                    json!({"node": "noise1", "param": "scale", "value": 6.0}),
                 ),
                 call("create_node", json!({"type": "img.nope"})),
             ]),
             &live.net,
             &live.registry,
+            Vec::new(),
         );
         wait(&mut panel);
         panel
@@ -1126,6 +1221,21 @@ inputs.in = { node = 0, output = "out" }
             live.history.undo_label(),
             Some("Assistant: blur it"),
             "one labelled step"
+        );
+        // The parameter it changed is taken from a controller (PRD A109);
+        // the nodes it left alone are not touched.
+        assert!(
+            live.taken.contains(&(NodeId(0), "scale".to_owned())),
+            "{:?}",
+            live.taken
+        );
+        let blur = live.net.node_by_name("blur1").unwrap().id;
+        assert!(
+            live.taken
+                .iter()
+                .all(|(n, _)| *n == NodeId(0) || *n == blur),
+            "{:?}",
+            live.taken
         );
         live.history.undo(&mut live.net, &live.registry).unwrap();
         // Nodes, wires and parameters are the original's (the ID counter
@@ -1216,7 +1326,220 @@ inputs.in = { node = 0, output = "out" }
         assert!((0.2..1.0).contains(&v), "darker and within range: {v}");
         assert_eq!(ws.history.len(), 1, "one undo step");
         assert_eq!(ws.network.len(), before.len(), "no graph edit");
+        assert!(panel.cue_notes.is_empty(), "{:?}", panel.cue_notes);
+        let said = |p: &AssistantPanel| p.log.last().unwrap().1.clone();
+        assert!(!said(&panel).contains("held"), "{}", said(&panel));
+
+        // A fader holds the brightness at 0.5: the cue starts from there,
+        // says when planned that it takes the parameter, and does.
+        let level = ws.network.node_by_name("level1").unwrap().id;
+        ws.live.push((level, "brightness".into(), json!(0.5)));
+        panel.cue_waiting = Some("a bit darker".into());
+        panel.cue_frame(&mut ws, 8.5);
+        assert!(
+            panel
+                .cue_notes
+                .iter()
+                .any(|n| n.contains("held at 0.5") && n.contains("the cue takes it")),
+            "{:?}",
+            panel.cue_notes
+        );
+        panel.cue_frame(&mut ws, 12.0);
+        assert_eq!(said(&panel), "Cue: level1.brightness = 0.420");
+        assert_eq!(ws.live(level, "brightness"), None, "taken from the fader");
+
+        // The timeline holds it at 0.5: the cue leaves it there, and says
+        // so when planned and again when it fires.
+        ws.live.push((level, "brightness".into(), json!(0.5)));
+        ws.tracks.push((level, "brightness".into(), json!(0.5)));
+        panel.cue_waiting = Some("a bit darker".into());
+        panel.cue_frame(&mut ws, 12.5);
+        assert!(
+            panel
+                .cue_notes
+                .iter()
+                .any(|n| n.contains("held at 0.5 by the timeline")),
+            "{:?}",
+            panel.cue_notes
+        );
+        panel.cue_frame(&mut ws, 16.0);
+        assert_eq!(
+            said(&panel),
+            "Cue: level1.brightness = 0.420 stored; the timeline goes on playing 0.5"
+        );
+        assert_eq!(ws.live(level, "brightness"), Some(json!(0.5)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole way in the app (PRD A107): a cue on a parameter a mapped
+    /// fader holds sets the stored value and takes the parameter in the
+    /// show, so the cue's value plays and a save has nothing of the
+    /// mapping's to store; the fader has it again with its next move. A
+    /// parameter the timeline plays stays the timeline's, whatever a
+    /// controller set over it, and the cue's value shows when it stops.
+    #[test]
+    fn a_cue_takes_a_mapped_parameter_in_the_show_and_leaves_a_track() {
+        use crate::mappings::tests::osc;
+        use crate::show::TransportCommand;
+        use lsr_agent::cues::Move;
+        use lsr_agent::lock::Allow;
+        use lsr_format::mappings::{Mappings, Source, Target};
+        use lsr_format::timeline::{Key, TimelineDoc, Track};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let level = e.alloc_id();
+        e.edit(
+            "add",
+            [Edit::AddNode {
+                node: lsr_core::graph::Node::new(level, "img.level", "level1"),
+            }],
+        )
+        .unwrap();
+        let mut maps = Mappings::default();
+        maps.add(
+            Source::Osc {
+                address: "/fader".into(),
+                arg: 0,
+            },
+            Target {
+                node: level,
+                param: "brightness".into(),
+                component: None,
+            },
+            [0.0, 1.0],
+        );
+        maps.mappings[0].pickup = false;
+        let mut c = crate::mappings::Control::new(false);
+        let lock = ShowLock {
+            engaged: true,
+            stage: false,
+            allow: vec![Allow {
+                node: Some("level1".into()),
+                param: Some("brightness".into()),
+                pack: None,
+                min: Some(0.0),
+                max: Some(1.0),
+            }],
+        };
+        let cue = |e: &mut Session, target: f64| {
+            let m = Move {
+                node: "level1".into(),
+                param: "brightness".into(),
+                target,
+                fire_at_beat: 0.0,
+            };
+            apply_move(&mut LiveShow(e), &lock, &m).unwrap();
+        };
+        let live = |e: &Session| e.live_value(level, "brightness").cloned();
+        let plays = |e: &Session| e.param_number(level, "brightness", true);
+
+        osc(&mut c, &mut e, &maps, "/fader", 0.5);
+        assert_eq!(live(&e), Some(json!(0.5)), "the fader holds it");
+        assert_eq!(e.control_written().len(), 1);
+        cue(&mut e, 0.42);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), None, "taken from the fader");
+        assert_eq!(plays(&e), Some(0.42), "the cue's value plays");
+        assert!(e.control_written().is_empty(), "nothing for a save");
+        assert!(crate::mappings::stored_values(&e).is_empty());
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(plays(&e), Some(0.42), "and stays");
+        // The fader moves: it has the parameter again.
+        osc(&mut c, &mut e, &maps, "/fader", 0.8);
+        assert_eq!(live(&e), Some(json!(0.8)));
+        assert_eq!(e.control_written().len(), 1);
+
+        // A track plays 0.3 on it; the fader then sets 0.9 over the track.
+        let mut doc = TimelineDoc::default();
+        doc.tracks.push(Track {
+            node: level,
+            param: "brightness".into(),
+            component: None,
+            keys: vec![Key::new(0.0, 0.3)],
+        });
+        e.set_timeline(doc, true);
+        e.transport(TransportCommand::Toggle);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), Some(json!(0.3)), "the timeline has it");
+        assert_eq!(e.track(level, "brightness"), Some(&json!(0.3)));
+        assert_eq!(e.track(level, "contrast"), None);
+        osc(&mut c, &mut e, &maps, "/fader", 0.9);
+        assert_eq!(live(&e), Some(json!(0.9)));
+        cue(&mut e, 0.6);
+        assert_eq!(
+            held_at(&LiveShow(&mut e), "level1", "brightness"),
+            Some(json!(0.3)),
+            "what the note says goes on playing: the track's, not the fader's"
+        );
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), Some(json!(0.3)), "the timeline's again");
+        assert_eq!(e.param_number(level, "brightness", false), Some(0.6));
+        assert!(e.control_written().is_empty(), "the fader's 0.9 is gone");
+        // The timeline stops: the cue's value plays.
+        e.transport(TransportCommand::Stop);
+        e.cook_frame_with(None, &[], 0.0).unwrap();
+        assert_eq!(live(&e), None);
+        assert_eq!(plays(&e), Some(0.6));
+        assert_eq!(e.track(level, "brightness"), None);
+    }
+
+    /// PRD A109: a hand in the Parameters panel on a parameter a mapped
+    /// fader holds takes it, so the hand's value plays; the fader has it
+    /// again with its next move. Without the take the fader's value went on
+    /// playing over the edit.
+    #[test]
+    fn a_hand_in_the_parameters_panel_takes_a_mapped_parameter() {
+        use crate::mappings::tests::osc;
+        use lsr_format::mappings::{Mappings, Source, Target};
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let level = e.alloc_id();
+        e.edit(
+            "add",
+            [Edit::AddNode {
+                node: lsr_core::graph::Node::new(level, "img.level", "level1"),
+            }],
+        )
+        .unwrap();
+        let mut maps = Mappings::default();
+        maps.add(
+            Source::Osc {
+                address: "/fader".into(),
+                arg: 0,
+            },
+            Target {
+                node: level,
+                param: "brightness".into(),
+                component: None,
+            },
+            [0.0, 1.0],
+        );
+        maps.mappings[0].pickup = false;
+        let mut c = crate::mappings::Control::new(false);
+        let live = |e: &Session| e.live_value(level, "brightness").cloned();
+        let plays = |e: &Session| e.param_number(level, "brightness", true);
+        let hand = |e: &mut Session, v: f64| {
+            let edit = Edit::SetParam {
+                node: level,
+                param: "brightness".into(),
+                value: Some(lsr_core::graph::Param::constant(json!(v))),
+            };
+            e.edit_here_coalesced("level1.brightness", "k", [edit])
+                .unwrap();
+            e.take_here(level, "brightness");
+            e.cook_frame_with(None, &[], 0.0).unwrap();
+        };
+
+        osc(&mut c, &mut e, &maps, "/fader", 0.5);
+        assert_eq!(live(&e), Some(json!(0.5)), "the fader holds it");
+        hand(&mut e, 0.25);
+        assert_eq!(live(&e), None, "taken from the fader");
+        assert_eq!(plays(&e), Some(0.25), "the hand's value plays");
+        assert!(e.control_written().is_empty(), "nothing for a save");
+        osc(&mut c, &mut e, &maps, "/fader", 0.8);
+        assert_eq!(live(&e), Some(json!(0.8)), "the fader has it again");
     }
 
     #[test]
@@ -1238,6 +1561,80 @@ inputs.in = { node = 0, output = "out" }
         assert_eq!(live.history.undo_label(), Some("user edit"));
     }
 
+    /// What the show holds over the stored values reaches a job that works
+    /// on a copy of the patch: Build's lists give it as `live`, Explain
+    /// names it, and the show a cue sees answers from the engine.
+    #[test]
+    fn a_job_gets_the_live_values_of_the_show() {
+        use std::sync::Mutex;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "stage-deck.lasair");
+        let id = |e: &Session, name: &str| e.network().node_by_name(name).unwrap().id;
+        let (deck, backs) = (id(&e, "deck"), id(&e, "backs"));
+        e.run_frame(None, &[], 0.0);
+        assert_eq!(live_copy(&e), Vec::new());
+        // A mapped fader and a launch, as the show applies them.
+        e.set_live(deck, "master", Some(&json!(0.2)));
+        e.set_live(backs, "target", Some(&json!(2)));
+        e.run_frame(None, &[], 0.0);
+        let mut live = live_copy(&e);
+        live.sort_by_key(|(node, ..)| *node);
+        let mut held = vec![
+            (deck, "master".to_owned(), json!(0.2)),
+            (backs, "target".to_owned(), json!(2)),
+        ];
+        held.sort_by_key(|(node, ..)| *node);
+        assert_eq!(live, held);
+        assert_eq!(LiveShow(&mut e).live(deck, "master"), Some(json!(0.2)));
+        assert_eq!(LiveShow(&mut e).live(deck, "crossfader"), None);
+
+        let msgs = explain_messages(e.network(), e.registry(), None, &live);
+        let ask = msgs[1]["content"].as_str().unwrap();
+        assert!(ask.contains("- deck.master = 0.2"), "{ask}");
+        assert!(ask.contains("- backs.target = 2"), "{ask}");
+        let plain = explain_messages(e.network(), e.registry(), None, &Vec::new());
+        assert!(!plain[1]["content"].as_str().unwrap().contains("holds"));
+
+        // A model that asks for the Stage and keeps what it is told.
+        struct Asks(Arc<Mutex<String>>, bool);
+        impl Llm for Asks {
+            fn chat(&mut self, messages: &[Value], _: &[Value]) -> Result<Value, String> {
+                if std::mem::replace(&mut self.1, true) {
+                    let told = messages.last().and_then(|m| m["content"].as_str());
+                    *self.0.lock().unwrap() = told.unwrap_or_default().to_owned();
+                    return Ok(json!({"content": "done", "tool_calls": []}));
+                }
+                Ok(call("stage_list", json!({})))
+            }
+            fn name(&self) -> String {
+                "asks".into()
+            }
+        }
+        let told = Arc::new(Mutex::new(String::new()));
+        let kept = told.clone();
+        let mut panel = AssistantPanel {
+            prompt: "what plays?".into(),
+            ..Default::default()
+        };
+        panel.start_build(
+            Box::new(move || Ok(Box::new(Asks(kept, false)) as Box<dyn Llm + Send>)),
+            e.network(),
+            e.registry(),
+            live,
+        );
+        wait(&mut panel);
+        let told: Value = serde_json::from_str(&told.lock().unwrap()).expect("JSON");
+        let deck = &told["decks"][0];
+        assert_eq!(deck["mixer"], "deck");
+        assert_eq!(deck["live"], json!({"master": 0.2}));
+        assert_eq!(deck["master"], 1.0, "the stored value stays beside it");
+        // No cook reports to a copy: the launch is read from the live target.
+        assert_eq!(deck["layers"][0]["layer"], "backs");
+        assert_eq!(deck["layers"][0]["playing"], 2);
+    }
+
     #[test]
     fn a_model_that_cannot_be_reached_is_reported() {
         let live = fake();
@@ -1249,6 +1646,7 @@ inputs.in = { node = 0, output = "out" }
             Box::new(|| Err("Ollama is not running".into())),
             &live.net,
             &live.registry,
+            Vec::new(),
         );
         wait(&mut panel);
         let (msg, error) = panel.status.clone().unwrap();
@@ -1259,7 +1657,7 @@ inputs.in = { node = 0, output = "out" }
     #[test]
     fn explain_is_grounded_in_the_operator_docs_and_runs_off_thread() {
         let live = fake();
-        let msgs = explain_messages(&live.net, &live.registry, Some(NodeId(1)));
+        let msgs = explain_messages(&live.net, &live.registry, Some(NodeId(1)), &Vec::new());
         let system = msgs[0]["content"].as_str().unwrap();
         assert!(system.contains("img.noise — "), "the catalogue");
         assert!(system.contains("\"contrast\""), "level's schema");
@@ -1272,6 +1670,7 @@ inputs.in = { node = 0, output = "out" }
             &live.net,
             &live.registry,
             None,
+            &Vec::new(),
         );
         wait(&mut panel);
         assert_eq!(panel.explanation.as_deref(), Some("Noise, levelled."));

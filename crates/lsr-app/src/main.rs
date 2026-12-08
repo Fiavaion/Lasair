@@ -6,30 +6,54 @@ mod ai_badges;
 mod ai_hosts;
 mod app;
 mod assistant;
+mod autosave;
 mod canvas;
 mod channels;
+mod clip_pictures;
+mod control_run;
 mod dat_view;
 mod diff_view;
 mod dock;
+mod frame_stats;
 mod heartbeat;
+mod help;
+mod icons;
+mod layout;
 mod learn;
+mod make_pack;
 mod mappings;
 mod media_bin;
 mod merge;
+mod meta_undo;
 mod models_panel;
+mod output_windows;
 mod outputs;
+mod palette;
+mod panel;
+mod panel_run;
 mod params;
 mod patch;
+mod pictures;
+mod present;
 mod project;
+mod quit_stop;
 mod record;
+mod session;
 mod settings;
+mod settings_window;
+mod show;
+mod show_test;
+mod show_thread;
 mod smoke;
 mod stage;
+mod stage_run;
 mod storage_panel;
 mod suggest;
 mod textport;
+mod theme;
 mod timeline;
 mod viewer;
+mod wake;
 mod wires;
 
 use std::process::ExitCode;
@@ -51,6 +75,12 @@ fn main() -> ExitCode {
         .position(|a| a == "--kiosk")
         .map(|i| args.remove(i))
         .is_some();
+    // Start in perform mode: the project's Panel alone (FR-P6).
+    let perform = args
+        .iter()
+        .position(|a| a == "--perform")
+        .map(|i| args.remove(i))
+        .is_some();
     // Run the opened project's Python without asking (unattended shows,
     // `lasair run --allow-python-ops`; docs/python-ops.md).
     let allow_python = args
@@ -58,6 +88,16 @@ fn main() -> ExitCode {
         .position(|a| a == "--allow-python-ops")
         .map(|i| args.remove(i))
         .is_some();
+    // Let the project's nodes write files outside its folder without asking
+    // (unattended shows, `lasair run --allow-file-writes`; PRD A75).
+    if args
+        .iter()
+        .position(|a| a == "--allow-file-writes")
+        .map(|i| args.remove(i))
+        .is_some()
+    {
+        lsr_core::writes::allow_all(true);
+    }
     let heartbeat = match args.iter().position(|a| a == "--heartbeat") {
         Some(i) if i + 1 < args.len() => {
             args.remove(i);
@@ -69,12 +109,27 @@ fn main() -> ExitCode {
         }
         None => None,
     };
+    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--perform] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
+    // A show test (docs/show-test.md) takes its options out first.
+    let show_test = match show_test::ShowTestArgs::take(&mut args) {
+        Ok(test) if test.is_some() && open.is_none() => {
+            eprintln!("error: --show-test needs the project folder first\n{USAGE}");
+            return ExitCode::from(2);
+        }
+        Ok(test) => test,
+        Err(e) => {
+            eprintln!("error: {e}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     let smoke = match smoke::SmokeArgs::parse(args) {
+        Ok(smoke) if smoke.is_some() && show_test.is_some() => {
+            eprintln!("error: --smoke and --show-test do not go together\n{USAGE}");
+            return ExitCode::from(2);
+        }
         Ok(smoke) => smoke,
         Err(e) => {
-            eprintln!(
-                "error: {e}\nusage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--allow-python-ops] [--heartbeat file] [--smoke [frames]] [--screenshot out.png]"
-            );
+            eprintln!("error: {e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
@@ -93,16 +148,28 @@ fn main() -> ExitCode {
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
         ..Default::default()
     };
+    // Smoke runs and show tests use the defaults and leave the user's
+    // settings alone.
+    let settings = if smoke.is_some() || show_test.is_some() {
+        settings::UiSettings::default()
+    } else {
+        settings::UiSettings::user()
+    };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Lasair")
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([800.0, 500.0])
-            .with_fullscreen(kiosk)
-            .with_decorations(!kiosk)
-            .with_icon(window_icon()),
+        viewport: window_place(
+            egui::ViewportBuilder::default()
+                .with_title("Lasair")
+                .with_inner_size(layout::DEFAULT_SIZE)
+                .with_min_inner_size([800.0, 500.0])
+                .with_fullscreen(kiosk || (perform && smoke.is_none()))
+                .with_decorations(!kiosk)
+                .with_icon(window_icon()),
+            settings
+                .window
+                .filter(|_| !kiosk && smoke.is_none() && show_test.is_none()),
+        ),
         ..Default::default()
     };
     let heartbeat = heartbeat.and_then(|path| {
@@ -110,31 +177,88 @@ fn main() -> ExitCode {
             .inspect_err(|e| eprintln!("warning: heartbeat: {e}"))
             .ok()
     });
+    let outputs = output_windows::OutputHub::default();
     let shell = app::Shell {
         kiosk,
+        perform,
         heartbeat,
         allow_python,
+        settings,
         launched,
+        outputs: outputs.clone(),
     };
-    let result = eframe::run_native(
+    // The event loop is ours, so that the output windows can live beside
+    // eframe's (PRD A78): eframe's handler runs inside one that also
+    // opens and closes them.
+    let event_loop =
+        match winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build() {
+            Ok(event_loop) => event_loop,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    // Other threads wake the editor through the event loop (`wake.rs`).
+    wake::install(event_loop.create_proxy());
+    // eframe reports a window or GPU that would not start only to the log.
+    let testing = show_test.is_some();
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let created = started.clone();
+    let eframe = eframe::create_native(
         "Lasair",
         options,
-        Box::new(|cc| {
-            Ok(Box::new(app::LasairApp::new(
-                cc, smoke, open, oscquery, shell,
-            )))
+        Box::new(move |cc| {
+            let app = app::LasairApp::new(cc, smoke, show_test, open, oscquery, shell);
+            created.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(app))
         }),
+        &event_loop,
     );
+    let mut host = output_windows::WindowHost::new(eframe, outputs);
+    let result = event_loop.run_app(&mut host);
+    // The windows go here, on the main thread, after the app and the show.
+    drop(host);
     // Share workers stop Syphon/Spout and release the GPU on their own
     // threads; exiting under them can trap on macOS, so give them a moment.
     lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(2));
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) if started.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
+        // A show test that could not start ends with 2, not with the 1 of
+        // a test that failed.
+        Ok(()) => {
+            eprintln!("error: the window or the GPU could not be started (see the log above)");
+            if testing {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Err(e) => {
             eprintln!("error: {e}");
-            ExitCode::FAILURE
+            if testing {
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
+}
+
+/// The main window where it was left (`crate::layout`): its size, place and,
+/// except on macOS (see `layout`), its maximised state. A place on no
+/// screen is moved back when the app starts.
+fn window_place(
+    builder: egui::ViewportBuilder,
+    kept: Option<settings::WindowGeometry>,
+) -> egui::ViewportBuilder {
+    let Some(w) = kept else {
+        return builder;
+    };
+    let mut builder = builder.with_inner_size(w.size);
+    if let Some(pos) = w.position {
+        builder = builder.with_position(pos);
+    }
+    builder.with_maximized(w.maximized && !cfg!(target_os = "macos"))
 }
 
 /// The window's icon (title bar, taskbar, Alt-Tab; PRD A69): the 256 px

@@ -1,0 +1,33 @@
+# Coverage-guided fuzzing with cargo-fuzz (libFuzzer); see README.md.
+# Its own workspace, not a member of the root one: it needs a nightly
+# toolchain and libfuzzer-sys, which the product never builds.
+[package]
+name = "lasair-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lsr-core = { path = "../crates/lsr-core" }
+lsr-format = { path = "../crates/lsr-format" }
+
+[workspace]
+
+[[bin]]
+name = "project_loader"
+path = "fuzz_targets/project_loader.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expression"
+path = "fuzz_targets/expression.rs"
+test = false
+doc = false
+bench = false

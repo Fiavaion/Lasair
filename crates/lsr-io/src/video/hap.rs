@@ -58,6 +58,8 @@ pub enum HapError {
     Unsupported(u8),
     #[error("snappy: {0}")]
     Snappy(String),
+    #[error("HAP multi-image sections nest more than {MAX_NESTED} deep")]
+    TooDeep,
     #[error("frame holds {got} bytes of texture data, {want} expected for {w}×{h}")]
     Size {
         got: usize,
@@ -99,12 +101,21 @@ fn snappy(src: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), HapError> {
     Ok(())
 }
 
+/// Most multi-image (`0x0D`) sections unwrapped around an image. The format
+/// uses one; frames are untrusted, so deeper nesting is an error.
+const MAX_NESTED: usize = 4;
+
 /// Decodes a HAP frame for a `width`×`height` movie. `out` is reused.
 pub fn decode(frame: &[u8], width: u32, height: u32, out: &mut HapFrame) -> Result<(), HapError> {
-    let (kind, body, _) = section(frame)?;
-    if kind & 0x0F == 0x0D {
-        // Multiple images (HAP Q Alpha): use the first (the colour image).
-        return decode(body, width, height, out);
+    let (mut kind, mut body, _) = section(frame)?;
+    let mut nested = 0;
+    // Multiple images (HAP Q Alpha): use the first (the colour image).
+    while kind & 0x0F == 0x0D {
+        nested += 1;
+        if nested > MAX_NESTED {
+            return Err(HapError::TooDeep);
+        }
+        (kind, body, _) = section(body)?;
     }
     let format = HapFormat::from_type(kind).ok_or(HapError::Unsupported(kind))?;
     out.format = format;

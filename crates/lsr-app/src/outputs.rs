@@ -6,83 +6,98 @@
 //! node's parameters (`slices` is rewritten in its canonical text), so it
 //! is undoable and saved; the mapping itself happens in the node's cook.
 //!
-//! 10-bit/HDR: eframe gives every window the same 8-bit surface format
-//! (`egui_wgpu::preferred_framebuffer_format`), so outputs are 8-bit for
-//! now (`docs/outputs.md`).
+//! Without a mouse: Tab to the preview, Space / Shift+Space select the
+//! next / previous point (warp, or mask with Edit mask on), the arrows
+//! move it 1% of the output (Shift: 0.1%). Presses less than
+//! [`KEY_BURST`] apart are one undo step, as one drag is.
+//!
+//! The windows are not the editor's: this panel says which ones it wants
+//! (`output_windows.rs`), the main thread opens them and the show presents
+//! to them from its own thread (`present.rs`, PRD A78). The panel draws
+//! only the tab, with a picture of the selected output from the show.
+//!
+//! 10-bit/HDR: each window has a surface of its own, which is given the
+//! editor's 8-bit format for now (`present.rs`, `docs/outputs.md`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use crate::session::Session;
+use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use lsr_core::graph::{Edit, NodeId, Param};
-use lsr_gpu::engine::Engine;
 use lsr_gpu::output::{MAX_GRID, MAX_MASK_POINTS, OutputMap, Pattern, Slice, Warp};
 use lsr_ops_cmp::window::TYPE_ID;
 use serde_json::{Value, json};
 
-use crate::viewer::{Mode, TextureViewer};
+use crate::output_windows::{OutputHub, WindowSpec};
+use crate::theme::Theme;
+use crate::viewer::TextureViewer;
 
 /// Handle radius in the preview, in points.
 const HANDLE: f32 = 5.0;
-const SELECTED: Color32 = Color32::from_rgb(255, 200, 40);
-const OTHER: Color32 = Color32::from_rgb(120, 160, 220);
-const MASK: Color32 = Color32::from_rgb(240, 90, 160);
+/// An arrow key moves a point this far (in output units, 0 to 1); with
+/// Shift, the fine step.
+const KEY_STEP: f32 = 0.01;
+const KEY_STEP_FINE: f32 = 0.001;
+/// Arrow presses closer together than this are one undo step.
+const KEY_BURST: Duration = Duration::from_millis(600);
 
-#[derive(Debug)]
-struct Output {
-    /// The node's image as a display texture (RGB: projectors show no alpha).
-    viewer: TextureViewer,
-    /// What the window's own pass reads and reports.
-    shared: Arc<Mutex<Shared>>,
+/// Point `p` moved one key step in `dir`, kept in the range a drag can
+/// reach.
+fn key_move(p: [f32; 2], dir: Vec2, fine: bool) -> [f32; 2] {
+    let step = if fine { KEY_STEP_FINE } else { KEY_STEP };
+    [
+        (p[0] + dir.x * step).clamp(-0.5, 1.5),
+        (p[1] + dir.y * step).clamp(-0.5, 1.5),
+    ]
 }
 
-/// State shared with a window's (deferred) viewport callback.
-#[derive(Debug, Default)]
-struct Shared {
-    texture: Option<egui::TextureId>,
-    /// The size in pixels of the display under the window, once known.
-    display_px: Option<[u32; 2]>,
-    /// The window was asked to close.
-    close: bool,
-}
-
-impl Default for Output {
-    fn default() -> Self {
-        let mut viewer = TextureViewer::default();
-        viewer.mode = Mode::Rgb;
-        Self {
-            viewer,
-            shared: Default::default(),
-        }
+/// The point after (or with `back`, before) `i` of `len`, wrapping round.
+fn cycle(i: usize, len: usize, back: bool) -> usize {
+    match len {
+        0 => 0,
+        _ if back => (i + len - 1) % len,
+        _ => (i + 1) % len,
     }
 }
 
-fn lock(shared: &Mutex<Shared>) -> std::sync::MutexGuard<'_, Shared> {
-    shared.lock().unwrap_or_else(|e| e.into_inner())
+/// Whether arrow presses are still one burst `now`, the last at `last`.
+fn in_burst(last: Option<Instant>, now: Instant) -> bool {
+    last.is_some_and(|t| now.duration_since(t) < KEY_BURST)
 }
 
 #[derive(Debug, Default)]
 pub struct OutputsPanel {
-    /// Window nodes cooked every frame: the enabled ones and the one the
-    /// tab shows.
+    /// Where the windows wanted are left for the main thread.
+    hub: OutputHub,
+    /// The window node cooked every frame for the tab's preview: the
+    /// selected one. (A node with a window open cooks in any case.)
     cook: Vec<NodeId>,
     /// Enabled window nodes (each has a native window).
     open: Vec<NodeId>,
-    outputs: HashMap<NodeId, Output>,
+    /// The windows wanted this frame (reused).
+    specs: Vec<WindowSpec>,
+    /// The previewed nodes' pictures as egui has them.
+    outputs: HashMap<NodeId, TextureViewer>,
     selected: Option<NodeId>,
     slice: usize,
     /// Clicks and drags in the preview edit the mask instead of the warp.
     edit_mask: bool,
     /// The point being dragged in the preview.
     drag: Option<usize>,
+    /// The point the keyboard moves (warp, or mask in mask mode).
+    key_point: usize,
+    /// When an arrow last moved it: presses within [`KEY_BURST`] are one
+    /// undo step.
+    key_moved: Option<Instant>,
     message: Option<String>,
 }
 
-fn param<'a>(engine: &'a Engine, node: NodeId, name: &str) -> Option<&'a Value> {
+fn param<'a>(engine: &'a Session, node: NodeId, name: &str) -> Option<&'a Value> {
     engine.network().param_value(engine.registry(), node, name)
 }
 
-fn windows(engine: &Engine) -> impl Iterator<Item = NodeId> + '_ {
+fn windows(engine: &Session) -> impl Iterator<Item = NodeId> + '_ {
     engine
         .network()
         .nodes()
@@ -91,9 +106,16 @@ fn windows(engine: &Engine) -> impl Iterator<Item = NodeId> + '_ {
 }
 
 impl OutputsPanel {
+    pub fn new(hub: OutputHub) -> Self {
+        Self {
+            hub,
+            ..Self::default()
+        }
+    }
+
     /// Collects this frame's window nodes; returns those to cook every
-    /// frame along with the viewed node.
-    pub fn prepare(&mut self, engine: &Engine) -> &[NodeId] {
+    /// frame for the editor, along with the viewed node.
+    pub fn prepare(&mut self, engine: &Session) -> &[NodeId] {
         self.open.clear();
         self.cook.clear();
         for id in windows(engine) {
@@ -103,7 +125,7 @@ impl OutputsPanel {
             if enabled {
                 self.open.push(id);
             }
-            if enabled || self.selected == Some(id) {
+            if self.selected == Some(id) {
                 self.cook.push(id);
             }
         }
@@ -112,34 +134,26 @@ impl OutputsPanel {
         &self.cook
     }
 
-    /// Draws each cooked window's image into its display texture.
-    pub fn present(&mut self, engine: &Engine, rs: &eframe::egui_wgpu::RenderState, cooked: usize) {
+    /// Gives egui the previewed window's picture, as the show drew it.
+    pub fn present(&mut self, engine: &Session, rs: &eframe::egui_wgpu::RenderState) {
         for &id in &self.cook {
-            let Some(tex) = engine.result(id) else {
+            let Some(picture) = engine.output_picture(id) else {
                 continue;
             };
-            let out = self.outputs.entry(id).or_default();
-            if cooked > 0 || out.viewer.stale() {
-                let mut renderer = rs.renderer.write();
-                out.viewer
-                    .present(&rs.device, &rs.queue, &mut renderer, tex);
-                lock(&out.shared).texture = out.viewer.texture_id;
-            }
+            self.outputs.entry(id).or_default().follow(
+                &rs.device,
+                &mut rs.renderer.write(),
+                picture,
+            );
         }
     }
 
-    /// Shows a native window per enabled window node, repainted when
-    /// something cooked. Each is a deferred viewport: it paints in its own
-    /// pass, so a window never waits for the main window's UI. Closing one
-    /// turns its node's Enabled off (an undoable edit).
-    pub fn show_windows(&mut self, ctx: &egui::Context, engine: &mut Engine, cooked: usize) {
-        let mut closed = Vec::new();
+    /// Says which windows are wanted: one per enabled window node, as its
+    /// parameters read now. The first paces the show. A window the user
+    /// closed turns its node's Enabled off (an undoable edit).
+    pub fn windows(&mut self, engine: &mut Session) {
+        self.specs.clear();
         for &id in &self.open {
-            let out = self.outputs.entry(id).or_default();
-            if std::mem::take(&mut lock(&out.shared).close) {
-                closed.push(id);
-                continue;
-            }
             let text = |name| {
                 param(engine, id, name)
                     .and_then(Value::as_str)
@@ -153,51 +167,20 @@ impl OutputsPanel {
                 [f(0).unwrap_or(d[0]), f(1).unwrap_or(d[1])]
             };
             let (fullscreen, display) = screen_mode(engine, id);
-            let size = vec2p("window_size", [960.0, 540.0]);
-            let pos = vec2p("position", [80.0, 80.0]);
-            let mut builder = egui::ViewportBuilder::default()
-                .with_title(text("title"))
-                .with_inner_size([size[0].max(64.0), size[1].max(36.0)])
-                .with_position(pos)
-                .with_fullscreen(fullscreen);
-            if fullscreen {
-                builder = builder.with_monitor(display);
-            }
-            let viewport = egui::ViewportId::from_hash_of(("lsr-output", id));
-            let shared = out.shared.clone();
-            ctx.show_viewport_deferred(viewport, builder, move |ui, _class| {
-                let texture = lock(&shared).texture;
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::BLACK))
-                    .show(ui, |ui| {
-                        if let Some(tex) = texture {
-                            ui.painter().image(
-                                tex,
-                                ui.max_rect(),
-                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        }
-                    });
-                let (close, px) = ui.input(|i| {
-                    let v = i.viewport();
-                    let px = v
-                        .monitor_size
-                        .zip(v.native_pixels_per_point)
-                        .map(|(s, p)| [(s.x * p).round() as u32, (s.y * p).round() as u32]);
-                    (v.close_requested(), px)
-                });
-                let mut s = lock(&shared);
-                s.close |= close;
-                if px.is_some() {
-                    s.display_px = px;
-                }
+            self.specs.push(WindowSpec {
+                node: id,
+                title: text("title"),
+                size: vec2p("window_size", [960.0, 540.0]),
+                position: vec2p("position", [80.0, 80.0]),
+                fullscreen,
+                display,
             });
-            if cooked > 0 {
-                ctx.request_repaint_of(viewport);
-            }
         }
-        for id in closed {
+        self.hub.want(&self.specs);
+        for id in self.hub.take_close_requests() {
+            if engine.network().node(id).is_none() {
+                continue;
+            }
             let edit = Edit::SetParam {
                 node: id,
                 param: "enabled".into(),
@@ -209,7 +192,7 @@ impl OutputsPanel {
         }
     }
 
-    fn set(&mut self, engine: &mut Engine, node: NodeId, name: &str, value: Value) {
+    fn set(&mut self, engine: &mut Session, node: NodeId, name: &str, value: Value) {
         let label = engine
             .network()
             .node(node)
@@ -225,7 +208,7 @@ impl OutputsPanel {
     }
 
     /// The Outputs tab.
-    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Engine) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: &mut Session) {
         let nodes: Vec<(NodeId, String)> = windows(engine)
             .map(|id| {
                 let name = engine.network().node(id).map_or("?", |n| n.name.as_str());
@@ -267,6 +250,7 @@ impl OutputsPanel {
                     self.selected = Some(*id);
                     self.slice = 0;
                     self.drag = None;
+                    self.key_point = 0;
                 }
             }
         });
@@ -298,13 +282,20 @@ impl OutputsPanel {
         if changed {
             self.set(engine, node, "slices", json!(map.to_text()));
         }
-        if !ui.input(|i| i.pointer.any_down()) {
+        // A drag, or a burst of arrow presses, is one undo step.
+        let bursting = in_burst(self.key_moved, Instant::now());
+        if bursting {
+            ui.ctx().request_repaint_after(KEY_BURST);
+        } else {
+            self.key_moved = None;
+        }
+        if !ui.input(|i| i.pointer.any_down()) && !bursting {
             engine.seal_history();
         }
     }
 
     /// Window settings: enabled, fullscreen, display, pattern, resolution.
-    fn settings(&mut self, ui: &mut Ui, engine: &mut Engine, node: NodeId) {
+    fn settings(&mut self, ui: &mut Ui, engine: &mut Session, node: NodeId) {
         let b = |name| {
             param(engine, node, name)
                 .and_then(Value::as_bool)
@@ -321,10 +312,7 @@ impl OutputsPanel {
             .and_then(Value::as_str)
             .unwrap_or("off")
             .to_owned();
-        let display_px = self
-            .outputs
-            .get(&node)
-            .and_then(|o| lock(&o.shared).display_px);
+        let display_px = self.hub.display_px(node);
         let mut edits: Vec<(&str, Value)> = Vec::new();
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -529,10 +517,16 @@ impl OutputsPanel {
     /// The node's image with the slices' control points (and masks) drawn
     /// over it; dragging a point of the selected slice moves it. True when
     /// the map changed.
-    fn preview(&mut self, ui: &mut Ui, engine: &Engine, node: NodeId, map: &mut OutputMap) -> bool {
+    fn preview(
+        &mut self,
+        ui: &mut Ui,
+        engine: &Session,
+        node: NodeId,
+        map: &mut OutputMap,
+    ) -> bool {
         let (w, h) = engine
-            .result(node)
-            .map_or((16.0, 9.0), |t| (t.width() as f32, t.height() as f32));
+            .output_picture(node)
+            .map_or((16.0, 9.0), |p| (p.source.0 as f32, p.source.1 as f32));
         let avail = ui.available_size();
         let aspect = w / h.max(1.0);
         let size = if avail.x / avail.y.max(1.0) > aspect {
@@ -541,9 +535,10 @@ impl OutputsPanel {
             vec2(avail.x, avail.x / aspect)
         };
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        let theme = Theme::of(ui);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::BLACK);
-        if let Some(tex) = self.outputs.get(&node).and_then(|o| o.viewer.texture_id) {
+        painter.rect_filled(rect, 0.0, theme.preview_bg);
+        if let Some(tex) = self.outputs.get(&node).and_then(|o| o.texture_id) {
             painter.image(
                 tex,
                 rect,
@@ -558,8 +553,15 @@ impl OutputsPanel {
                 ((q.y - rect.min.y) / rect.height()).clamp(-0.5, 1.5),
             ]
         };
+        let handle = |p: Pos2, colour: Color32| {
+            painter.circle(p, HANDLE, colour, Stroke::new(1.0, theme.warp_outline));
+        };
         for (k, s) in map.slices.iter().enumerate() {
-            let colour = if k == self.slice { SELECTED } else { OTHER };
+            let colour = if k == self.slice {
+                theme.warp_selected
+            } else {
+                theme.warp_other
+            };
             let pts = s.control_points();
             let [cols, rows] = [s.grid[0] as usize, s.grid[1] as usize];
             let stroke = Stroke::new(if k == self.slice { 1.5 } else { 1.0 }, colour);
@@ -573,17 +575,17 @@ impl OutputsPanel {
                         painter.line_segment([p, to_screen(pts[(j + 1) * cols + i])], stroke);
                     }
                     if k == self.slice && !self.edit_mask {
-                        painter.circle_filled(p, HANDLE, colour);
+                        handle(p, colour);
                     }
                 }
             }
             if !s.mask.is_empty() {
                 let mut ring: Vec<Pos2> = s.mask.iter().map(|p| to_screen(*p)).collect();
                 ring.push(ring[0]);
-                painter.line(ring, Stroke::new(1.5, MASK));
+                painter.line(ring, Stroke::new(1.5, theme.warp_mask));
                 if k == self.slice && self.edit_mask {
                     for p in &s.mask {
-                        painter.circle_filled(to_screen(*p), HANDLE, MASK);
+                        handle(to_screen(*p), theme.warp_mask);
                     }
                 }
             }
@@ -629,10 +631,15 @@ impl OutputsPanel {
         if resp.drag_stopped() {
             self.drag = None;
         }
+        changed |= self.keyboard(ui, &resp, &painter, rect, theme, s);
         if self.edit_mask
             && let Some(q) = resp.interact_pointer_pos()
         {
-            if resp.clicked() && nearest(&s.mask, q).is_none() && s.mask.len() < MAX_MASK_POINTS {
+            // A pointer click only: Space on the focused preview is not one.
+            if resp.clicked_by(egui::PointerButton::Primary)
+                && nearest(&s.mask, q).is_none()
+                && s.mask.len() < MAX_MASK_POINTS
+            {
                 if s.mask.is_empty() {
                     s.mask = bounds(&s.control_points());
                 } else {
@@ -649,6 +656,105 @@ impl OutputsPanel {
             }
         }
         changed
+    }
+
+    /// Keys on the focused preview: Space / Shift+Space choose a point of
+    /// the selected slice (its mask's in mask mode), the arrows move it.
+    /// True when a point moved.
+    fn keyboard(
+        &mut self,
+        ui: &Ui,
+        resp: &egui::Response,
+        painter: &egui::Painter,
+        rect: Rect,
+        theme: &Theme,
+        s: &mut Slice,
+    ) -> bool {
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::accesskit::Role::Canvas,
+                true,
+                "Output preview: Space chooses a point, the arrows move it",
+            )
+        });
+        if !resp.has_focus() {
+            return false;
+        }
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                resp.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                    tab: false,
+                },
+            );
+        });
+        painter.rect_stroke(
+            rect.shrink(1.0),
+            0.0,
+            Stroke::new(2.0, theme.warp_focus),
+            egui::StrokeKind::Inside,
+        );
+        let (arrow, shift, next) = ui.input(|i| {
+            let arrow = [
+                (Key::ArrowLeft, Vec2::LEFT),
+                (Key::ArrowRight, Vec2::RIGHT),
+                (Key::ArrowUp, Vec2::UP),
+                (Key::ArrowDown, Vec2::DOWN),
+            ]
+            .into_iter()
+            .find(|(k, _)| i.key_pressed(*k))
+            .map(|(_, d)| d);
+            (arrow, i.modifiers.shift, i.key_pressed(Key::Space))
+        });
+        let mut pts = if self.edit_mask {
+            s.mask.clone()
+        } else {
+            s.control_points()
+        };
+        let hint = if pts.is_empty() {
+            "No mask yet: New mask makes one".to_owned()
+        } else {
+            self.key_point = self.key_point.min(pts.len() - 1);
+            if next {
+                self.key_point = cycle(self.key_point, pts.len(), shift);
+            }
+            let k = self.key_point;
+            if let Some(dir) = arrow {
+                pts[k] = key_move(pts[k], dir, shift);
+                self.key_moved = Some(Instant::now());
+            }
+            let p = rect.min + vec2(pts[k][0] * rect.width(), pts[k][1] * rect.height());
+            painter.circle_stroke(p, HANDLE + 3.0, Stroke::new(2.0, theme.warp_focus));
+            painter.circle_stroke(p, HANDLE + 5.0, Stroke::new(1.0, theme.warp_outline));
+            format!(
+                "Point {} of {} ({:.3}, {:.3}) · Space next · arrows move · Shift fine",
+                k + 1,
+                pts.len(),
+                pts[k][0],
+                pts[k][1]
+            )
+        };
+        let galley =
+            painter.layout_no_wrap(hint, egui::FontId::proportional(12.0), theme.hint_text);
+        let at = rect.left_bottom() + vec2(8.0, -8.0 - galley.size().y);
+        painter.rect_filled(
+            Rect::from_min_size(at, galley.size()).expand(4.0),
+            3.0,
+            theme.hint_bg,
+        );
+        painter.galley(at, galley, theme.hint_text);
+        if arrow.is_none() || pts.is_empty() {
+            return false;
+        }
+        if self.edit_mask {
+            s.mask = pts;
+        } else {
+            s.points = Some(pts);
+        }
+        true
     }
 }
 
@@ -692,7 +798,7 @@ fn set_warp(s: &mut Slice, warp: Warp) {
 
 /// A window node's Fullscreen toggle and Display index as the node reads
 /// them: live, else bound or expression-driven, else stored.
-fn screen_mode(engine: &Engine, id: NodeId) -> (bool, usize) {
+fn screen_mode(engine: &Session, id: NodeId) -> (bool, usize) {
     let fullscreen = engine
         .param_number(id, "fullscreen", true)
         .is_some_and(|v| v >= 0.5);
@@ -717,6 +823,27 @@ fn bounds(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_move_points_in_steps_and_cycle() {
+        let p = key_move([0.5, 0.5], Vec2::RIGHT, false);
+        assert!((p[0] - 0.51).abs() < 1e-6 && p[1] == 0.5, "{p:?}");
+        let p = key_move([0.5, 0.5], Vec2::UP, true);
+        assert!((p[1] - 0.499).abs() < 1e-6 && p[0] == 0.5, "{p:?}");
+        // As far as a drag reaches, no further.
+        assert_eq!(
+            key_move([1.5, -0.5], Vec2::new(1.0, -1.0), false),
+            [1.5, -0.5]
+        );
+        assert_eq!(cycle(0, 4, false), 1);
+        assert_eq!(cycle(3, 4, false), 0);
+        assert_eq!(cycle(0, 4, true), 3);
+        assert_eq!(cycle(0, 0, false), 0);
+        let now = Instant::now();
+        assert!(!in_burst(None, now));
+        assert!(in_burst(Some(now), now + KEY_BURST / 2));
+        assert!(!in_burst(Some(now), now + KEY_BURST));
+    }
 
     #[test]
     fn warp_switches_keep_valid_grids() {
@@ -754,6 +881,8 @@ mod tests {
         assert_eq!(screen_mode(&e, id), (false, 0));
         e.set_live(id, "fullscreen", Some(&json!(true)));
         e.set_live(id, "display", Some(&json!(2)));
+        // Driven values are read as of the last cook.
+        e.cook_frame_with(None, &[], 0.0).unwrap();
         assert_eq!(screen_mode(&e, id), (true, 2));
     }
 

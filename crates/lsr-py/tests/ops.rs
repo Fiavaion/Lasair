@@ -407,6 +407,36 @@ fn the_trust_store_remembers_contents_not_folders() {
     assert!(!store.contains(PythonOps::open(&p.0).hash()));
 }
 
+/// Audit T13, settled as intended (FR-K4, `docs/python-ops.md` § Trust):
+/// edits saved while an allowed project is open hot-reload and keep
+/// running, but they do not become trusted. The hash now differs from the
+/// remembered one, nothing adds it, and the next open of those files asks.
+#[test]
+fn a_hot_reload_runs_this_session_but_asks_on_the_next_open() {
+    let p = TempProject::new("reload-trust", &[("counter.py", COUNTER)]);
+    let store = TrustStore::at(p.0.join("settings").join("allowed.txt"));
+    let mut ops = PythonOps::open(&p.0);
+    store.remember(ops.hash(), &p.0).unwrap();
+    assert!(store.contains(ops.hash()));
+    ops.allow();
+    let (mut reg, mut lib) = (Registry::default(), OpLibrary::default());
+    ops.register(&mut reg, &mut lib);
+    let allowed = ops.hash().to_owned();
+
+    p.write("counter.py", &COUNTER.replace("1.0", "2.0"));
+    let reload = ops.reload(&mut reg, &mut lib).expect("a change");
+    assert_eq!(reload.files, ["ops/counter.py"]);
+    // This session: still allowed, now for the edited files.
+    assert!(ops.is_allowed());
+    assert_ne!(ops.hash(), allowed);
+    // The store did not learn the edit, so the next open asks again.
+    assert!(!store.contains(ops.hash()));
+    let next = PythonOps::open(&p.0);
+    assert_eq!(next.hash(), ops.hash());
+    assert!(!store.contains(next.hash()));
+    assert!(!next.is_allowed());
+}
+
 /// After Remove app data… the trust store writes nothing more this session.
 #[test]
 fn the_trust_store_writes_nothing_after_app_data_is_removed() {

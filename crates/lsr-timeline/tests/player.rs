@@ -198,6 +198,176 @@ fn unkeyed_components_follow_a_driven_colour() {
     );
 }
 
+/// The report an editor reads (PRD A78) is refilled in place while a
+/// show runs: channels, an expression value and live values change every
+/// frame and nothing is allocated for them. It gives the same answers as
+/// the engine.
+#[test]
+fn a_report_is_refilled_without_allocating() {
+    use lsr_gpu::report::Report;
+    let Some(mut e) = engine() else {
+        return;
+    };
+    let lfo = add(&mut e, "sig.lfo");
+    let colour = add(&mut e, "img.constant");
+    let level = add(&mut e, "img.level");
+    e.edit(
+        "wire and drive",
+        [
+            Edit::Connect {
+                wire: Wire::new(Endpoint::new(colour, "out"), Endpoint::new(level, "in")),
+            },
+            Edit::SetParam {
+                node: level,
+                param: "gamma".into(),
+                value: Some(Param {
+                    value: json!(1.0),
+                    expr: Some("0.25 + 0.25".into()),
+                    bind: None,
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    let mut doc = TimelineDoc {
+        length: 100.0,
+        ..TimelineDoc::default()
+    };
+    for (node, param, component) in [(level, "brightness", None), (colour, "colour", Some(0))] {
+        let t = doc.track_mut(node, param, component);
+        t.set_key(0.0, 0.0);
+        t.set_key(100.0, 1.0);
+    }
+    let mut p = Player::new(doc, &e);
+    p.transport.play();
+    let frame = |f: u32| f64::from(f) / 60.0;
+    let mut report = Report::default();
+    let mut step = |e: &mut Engine, report: &mut Report, f: u32| {
+        p.tick(e, frame(f));
+        e.cook(&[level, lfo], frame(f)).unwrap();
+        count(|| e.report(report))
+    };
+    for f in 0..30 {
+        step(&mut e, &mut report, f);
+    }
+    let allocs: usize = (30..150).map(|f| step(&mut e, &mut report, f)).sum();
+    assert_eq!(allocs, 0, "Engine::report, 120 frames");
+
+    assert_eq!(report.frame, e.frame());
+    assert_eq!(report.channels(lfo), e.channels(lfo));
+    assert!(report.channels(lfo).is_some_and(|c| !c.is_empty()));
+    assert_eq!(
+        report.expression_value(level, "gamma"),
+        e.expression_value(level, "gamma")
+    );
+    assert!(report.expression_value(level, "gamma").is_some());
+    assert_eq!(
+        report.live_values().get(level, "brightness"),
+        e.live_values().get(level, "brightness")
+    );
+    assert!(report.live_values().get(colour, "colour").is_some());
+    assert_eq!(report.stat(level), e.stat(level));
+    for with_live in [true, false] {
+        let params = report.params(e.network(), e.registry(), level, with_live);
+        assert_eq!(
+            params.number("brightness"),
+            e.param_number(level, "brightness", with_live)
+        );
+        assert_eq!(params.number("gamma"), Some(0.5));
+        let params = report.params(e.network(), e.registry(), colour, with_live);
+        assert_eq!(
+            params.component("colour", 0),
+            e.param_component(colour, "colour", 0, with_live)
+        );
+    }
+
+    // An error shows while it lasts; a removed node leaves the report.
+    assert_eq!(report.error(level), None);
+    e.edit(
+        "break",
+        [Edit::SetParam {
+            node: level,
+            param: "gamma".into(),
+            value: Some(Param {
+                value: json!(1.0),
+                expr: Some("1 +".into()),
+                bind: None,
+            }),
+        }],
+    )
+    .unwrap();
+    e.cook(&[level], frame(150)).unwrap();
+    e.report(&mut report);
+    assert_eq!(report.error(level), e.error(level));
+    assert!(report.error(level).is_some());
+    e.undo().unwrap();
+    e.cook(&[level], frame(151)).unwrap();
+    e.report(&mut report);
+    assert_eq!(report.error(level), None, "the error is gone");
+    e.edit("remove", [Edit::RemoveNode { id: lfo }]).unwrap();
+    e.cook(&[level], frame(152)).unwrap();
+    e.report(&mut report);
+    assert_eq!(report.channels(lfo), None);
+    assert_eq!(report.stat(lfo), None);
+}
+
+/// A cue's edit is applied to the engine as one undo step, unless the
+/// owner asked for the edits: then they wait for it and the engine's
+/// network is left alone (the app commits them to its document, PRD A78).
+#[test]
+fn cue_edits_are_applied_or_handed_over() {
+    use lsr_format::timeline::{Cue, CueAction};
+    let Some(mut e) = engine() else {
+        return;
+    };
+    let level = add(&mut e, "img.level");
+    let doc = TimelineDoc {
+        length: 10.0,
+        cues: vec![Cue {
+            id: 1,
+            name: "Dim".into(),
+            t: Some(0.0),
+            when: None,
+            actions: vec![CueAction::Set {
+                node: level,
+                param: "brightness".into(),
+                value: json!(0.25),
+            }],
+        }],
+        ..TimelineDoc::default()
+    };
+    let stored = |e: &Engine| {
+        e.network()
+            .param_value(e.registry(), level, "brightness")
+            .cloned()
+    };
+    let before = stored(&e);
+
+    let mut p = Player::new(doc.clone(), &e);
+    p.hand_over_cue_edits();
+    p.transport.play();
+    p.tick(&mut e, 0.0);
+    assert_eq!(stored(&e), before, "the engine's network is untouched");
+    let kept: Vec<_> = p.take_cue_edits().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].0, "Cue Dim");
+    assert_eq!(
+        kept[0].1,
+        vec![Edit::SetParam {
+            node: level,
+            param: "brightness".into(),
+            value: Some(Param::constant(json!(0.25))),
+        }]
+    );
+    assert_eq!(p.take_cue_edits().count(), 0, "taken once");
+
+    let mut p = Player::new(doc, &e);
+    p.transport.play();
+    p.tick(&mut e, 0.0);
+    assert_eq!(stored(&e), Some(json!(0.25)), "applied directly");
+    assert_eq!(p.take_cue_edits().count(), 0);
+}
+
 /// Stop clears what the timeline set, but not a value another writer (a
 /// mapping) set on the same parameter since.
 #[test]

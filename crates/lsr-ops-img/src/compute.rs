@@ -133,6 +133,7 @@ pub fn schema() -> OperatorSchema {
         // State persists, and time() is common.
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }
 

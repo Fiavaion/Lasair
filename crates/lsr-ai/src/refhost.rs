@@ -4,8 +4,8 @@
 //! including killing it mid-run (PT-9). The real host is `ai-host/`.
 //!
 //! Run as `lsr-ai-refhost --listen 127.0.0.1:0 [--token T] [--parent-pid P]
-//! [--fake-vendor V] [--delay-ms N]`; it prints
-//! `lsr-ai-host listening on <addr>` like the Python host.
+//! [--fake-vendor V] [--delay-ms N]` (or the token in `LSR_AI_HOST_TOKEN`);
+//! it prints `lsr-ai-host listening on <addr>` like the Python host.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -16,8 +16,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::client::MAX_LINE;
+use crate::hmac;
 use crate::protocol::{PROTOCOL_VERSION, codes};
 use crate::ring::FrameRing;
+
+/// The longest line before the session is open (the handshake is small).
+const PRE_OPEN_LINE: usize = 4096;
+/// How long a connection may wait between reads before its session is open.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The models this host runs. `builtin.stt_echo` answers `audio.transcribe`.
 const BUILTINS: [&str; 4] = [
@@ -36,8 +43,15 @@ pub struct RefHostOptions {
     pub delay: Duration,
 }
 
-/// Serves sessions on `listener` until the process ends.
-pub fn serve(listener: TcpListener, opts: RefHostOptions) {
+/// Serves sessions on `listener` until the process ends. Without a token in
+/// `opts`, the host takes `LSR_AI_HOST_TOKEN` as the Python host does (the
+/// supervisor passes a local host its token there).
+pub fn serve(listener: TcpListener, mut opts: RefHostOptions) {
+    if opts.token.is_none() {
+        opts.token = std::env::var("LSR_AI_HOST_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
+    }
     let opts = Arc::new(opts);
     let started = Instant::now();
     let frames = Arc::new(AtomicU64::new(0));
@@ -110,20 +124,31 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
             }
         })
     };
+    // Until the session is open: short lines, no payloads, a deadline.
+    let _ = conn.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
     let mut reader = BufReader::new(conn);
-    let mut line = String::new();
+    let mut line = Vec::new();
     let mut open = false;
+    // The client's and this host's nonces once `session.hello` was answered.
+    let mut nonces: Option<([u8; hmac::NONCE_LEN], [u8; hmac::NONCE_LEN])> = None;
     loop {
         line.clear();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
+        let limit = if open { MAX_LINE } else { PRE_OPEN_LINE };
+        match (&mut reader)
+            .take(limit as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(0) | Err(_) => break,
+            Ok(n) if n > limit => break,
+            Ok(_) => {}
         }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+        let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
             break;
         };
         let id = msg["id"].clone();
         let p = msg["params"].clone();
         let pixels = match msg["payload"].as_u64() {
+            Some(_) if !open => break,
             Some(n) => {
                 let mut buf = vec![0; n as usize];
                 if reader.read_exact(&mut buf).is_err() {
@@ -134,7 +159,7 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
             None => None,
         };
         let method = msg["method"].as_str().unwrap_or_default();
-        if !open && method != "session.open" {
+        if !open && method != "session.hello" && method != "session.open" {
             write(
                 &writer,
                 &reply(
@@ -146,14 +171,68 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
             continue;
         }
         let r: Result<Value, (i64, String)> = match method {
-            "session.open" => {
-                if p["protocol_version"] != PROTOCOL_VERSION {
+            "session.hello" => {
+                let client_nonce = p["client_nonce"]
+                    .as_str()
+                    .and_then(hmac::from_hex::<{ hmac::NONCE_LEN }>);
+                if open || nonces.is_some() {
+                    Err((-32600, "session.hello was already sent".into()))
+                } else if p["protocol_version"] != PROTOCOL_VERSION {
                     Err((
                         codes::VERSION_MISMATCH,
                         format!("host speaks {PROTOCOL_VERSION}"),
                     ))
-                } else if opts.token.is_some() && p["token"].as_str() != opts.token.as_deref() {
-                    Err((codes::UNAUTHORIZED, "wrong or missing token".into()))
+                } else if let Some(cn) = client_nonce {
+                    let Ok(hn) = hmac::nonce() else { break };
+                    nonces = Some((cn, hn));
+                    let proof = opts
+                        .token
+                        .as_deref()
+                        .map(|t| hmac::to_hex(&hmac::proof(t, hmac::HOST_LABEL, &cn, &hn)));
+                    Ok(json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "host_nonce": hmac::to_hex(&hn),
+                        "auth": proof.is_some(),
+                        "host_proof": proof,
+                    }))
+                } else {
+                    Err((-32602, "client_nonce must be 32 hex digits".into()))
+                }
+            }
+            "session.open" => {
+                let proved = match (&opts.token, nonces) {
+                    (_, None) => false,
+                    (None, Some(_)) => true,
+                    (Some(t), Some((cn, hn))) => {
+                        let want = hmac::proof(t, hmac::CLIENT_LABEL, &cn, &hn);
+                        let got = p["client_proof"]
+                            .as_str()
+                            .and_then(hmac::from_hex::<32>)
+                            .unwrap_or_default();
+                        hmac::ct_eq(&got, &want)
+                    }
+                };
+                if open {
+                    Err((-32600, "session already open".into()))
+                } else if !proved {
+                    // No second guess on the same connection.
+                    write(
+                        &writer,
+                        &reply(
+                            &id,
+                            Err((
+                                codes::UNAUTHORIZED,
+                                "send session.hello, then prove the token".into(),
+                            )),
+                        ),
+                        None,
+                    );
+                    break;
+                } else if p["protocol_version"] != PROTOCOL_VERSION {
+                    Err((
+                        codes::VERSION_MISMATCH,
+                        format!("host speaks {PROTOCOL_VERSION}"),
+                    ))
                 } else {
                     let kind = p["transport"]["kind"].as_str().unwrap_or_default();
                     let mut r = Ok(());
@@ -246,6 +325,9 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
             other => Err((-32601, format!("unknown method {other:?}"))),
         };
         write(&writer, &reply(&id, r), None);
+        if open {
+            let _ = reader.get_ref().set_read_timeout(None);
+        }
         if method == "session.close" {
             break;
         }

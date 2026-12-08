@@ -37,6 +37,13 @@ enum Transport {
     Stop,
 }
 
+/// The fastest clock sent: 400 pulses a second. A tempo with no bound (a
+/// channel gone wrong, a division by nearly nothing) left no time between
+/// pulses: the thread sent without pause into the port's queue, which has
+/// no bound either, and never let go of the state the cook sets the tempo
+/// through (audit R12).
+pub const MAX_BPM: f64 = 1000.0;
+
 /// The last stretch before a pulse is spent spinning, because a sleeping
 /// thread wakes late (by a millisecond or more on a busy desktop). The
 /// stretch starts at the minimum and follows the lateness actually seen,
@@ -94,9 +101,15 @@ impl ClockOut {
         }
     }
 
-    /// Tempo in beats per minute for the pulses from now on (0 pauses them).
+    /// Tempo in beats per minute for the pulses from now on (0 pauses
+    /// them), at most [`MAX_BPM`]; a tempo that is not a number pauses.
     pub fn set_tempo(&self, bpm: f64) {
-        self.with(|s| s.bpm = bpm.max(0.0));
+        let bpm = if bpm.is_finite() {
+            bpm.clamp(0.0, MAX_BPM)
+        } else {
+            0.0
+        };
+        self.with(|s| s.bpm = bpm);
     }
 
     /// The transport runs from `beats` (quarter notes from the beginning).
@@ -307,6 +320,32 @@ mod tests {
         if strict() {
             assert!(worst < 0.012, "{worst}");
         }
+    }
+
+    /// A tempo out of all bounds is sent at [`MAX_BPM`], and the cook can
+    /// still reach the clock; one that is not a number pauses it.
+    #[test]
+    fn a_runaway_tempo_is_bounded() {
+        let out = MidiOut::detached();
+        let clock = ClockOut::new(out.handle());
+        clock.set_tempo(1e15);
+        let started = Instant::now();
+        clock.begin(0.0);
+        std::thread::sleep(Duration::from_millis(200));
+        // The cook is not kept waiting by a thread that never pauses.
+        let asked = Instant::now();
+        clock.set_tempo(f64::NAN);
+        assert!(asked.elapsed() < Duration::from_millis(100));
+        let most = started.elapsed().as_secs_f64() * MAX_BPM * 24.0 / 60.0;
+        std::thread::sleep(Duration::from_millis(20));
+        let sent = pulses(&out.sent_raw()).len();
+        assert!(sent > 10, "it runs: {sent}");
+        assert!((sent as f64) <= most + 2.0, "{sent} pulses, at most {most}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(pulses(&out.sent_raw()).is_empty(), "paused");
+        clock.set_tempo(f64::INFINITY);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(pulses(&out.sent_raw()).is_empty(), "still paused");
     }
 
     #[test]

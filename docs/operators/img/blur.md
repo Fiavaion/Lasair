@@ -29,3 +29,4 @@ All platforms.
 ## Examples
 
 - [Image processing](../../../examples/image-processing.lasair/) — `soft`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_blurs_1`, `heavy_blurs_2`

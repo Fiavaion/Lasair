@@ -4,6 +4,7 @@
 //! accountable for; results are compared across runs by case `id`.
 
 mod msh;
+mod neighbours;
 mod splat;
 
 use std::path::Path;
@@ -720,6 +721,7 @@ fn render_mesh(gpu: &GpuContext) -> anyhow::Result<Case> {
             cook_budget_us: 1,
             time_dependent: false,
             sink: false,
+            grows: false,
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut library = OpLibrary::default();
@@ -1101,7 +1103,8 @@ fn launch_to_interactive(app: &Path) -> anyhow::Result<f64> {
     }
 }
 
-pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
+pub fn run(out: Option<&Path>, use_gpu: bool, only: Option<&str>) -> anyhow::Result<()> {
+    let want = |id: &str| only.is_none_or(|o| id.starts_with(o));
     let mut platform = PlatformInfo::host();
     let mut adapter = None;
     let mut cases = Vec::new();
@@ -1115,18 +1118,22 @@ pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
     });
 
     // PT-12 runs the MSH operators on the CPU, so it needs no GPU.
-    cases.push(msh::boolean_100k().unwrap_or_else(|err| Case {
-        id: "pt12.boolean_100k",
-        status: Status::Error,
-        ms: None,
-        note: Some(format!("{err:#}")),
-    }));
-    cases.push(msh::polyreduce_1m().unwrap_or_else(|err| Case {
-        id: "pt12.polyreduce_1m",
-        status: Status::Error,
-        ms: None,
-        note: Some(format!("{err:#}")),
-    }));
+    if want("pt12.boolean_100k") {
+        cases.push(msh::boolean_100k().unwrap_or_else(|err| Case {
+            id: "pt12.boolean_100k",
+            status: Status::Error,
+            ms: None,
+            note: Some(format!("{err:#}")),
+        }));
+    }
+    if want("pt12.polyreduce_1m") {
+        cases.push(msh::polyreduce_1m().unwrap_or_else(|err| Case {
+            id: "pt12.polyreduce_1m",
+            status: Status::Error,
+            ms: None,
+            note: Some(format!("{err:#}")),
+        }));
+    }
 
     if use_gpu {
         let (gpu, ms) = timed(GpuContext::headless);
@@ -1140,58 +1147,84 @@ pub fn run(out: Option<&Path>, use_gpu: bool) -> anyhow::Result<()> {
                     ms: Some(ms),
                     note: None,
                 });
-                cases.push(match pt1(&gpu) {
-                    Ok(case) => case,
-                    Err(err) => Case {
-                        id: "pt1.img_chain_4k",
+                if want("pt1.img_chain_4k") {
+                    cases.push(match pt1(&gpu) {
+                        Ok(case) => case,
+                        Err(err) => Case {
+                            id: "pt1.img_chain_4k",
+                            status: Status::Error,
+                            ms: None,
+                            note: Some(format!("{err:#}")),
+                        },
+                    });
+                }
+                if want("pt2.particles_2m") {
+                    cases.push(match pt2(&gpu) {
+                        Ok(case) => case,
+                        Err(err) => Case {
+                            id: "pt2.particles_2m",
+                            status: Status::Error,
+                            ms: None,
+                            note: Some(format!("{err:#}")),
+                        },
+                    });
+                }
+                if want("pt5.composite_500k") {
+                    cases.push(pt5(&gpu).unwrap_or_else(|err| Case {
+                        id: "pt5.composite_500k",
                         status: Status::Error,
                         ms: None,
                         note: Some(format!("{err:#}")),
-                    },
-                });
-                cases.push(match pt2(&gpu) {
-                    Ok(case) => case,
-                    Err(err) => Case {
-                        id: "pt2.particles_2m",
+                    }));
+                }
+                if want("pt7.launch_cut") {
+                    cases.push(pt7_launch_cut(&gpu).unwrap_or_else(|err| Case {
+                        id: "pt7.launch_cut",
                         status: Status::Error,
                         ms: None,
                         note: Some(format!("{err:#}")),
-                    },
-                });
-                cases.push(pt5(&gpu).unwrap_or_else(|err| Case {
-                    id: "pt5.composite_500k",
-                    status: Status::Error,
-                    ms: None,
-                    note: Some(format!("{err:#}")),
-                }));
-                cases.push(pt7_launch_cut(&gpu).unwrap_or_else(|err| Case {
-                    id: "pt7.launch_cut",
-                    status: Status::Error,
-                    ms: None,
-                    note: Some(format!("{err:#}")),
-                }));
-                cases.push(fusion(&gpu).unwrap_or_else(|err| Case {
-                    id: "pnt.fusion_30_transforms_2m",
-                    status: Status::Error,
-                    ms: None,
-                    note: Some(format!("{err:#}")),
-                }));
-                cases.push(render_mesh(&gpu).unwrap_or_else(|err| Case {
-                    id: "render.mesh_1m",
-                    status: Status::Error,
-                    ms: None,
-                    note: Some(format!("{err:#}")),
-                }));
-                cases.push(splat::splats_1m(&gpu).unwrap_or_else(|err| Case {
-                    id: "render.splats_1m",
-                    status: Status::Error,
-                    ms: None,
-                    note: Some(format!("{err:#}")),
-                }));
-                cases.push(pt8(&gpu));
+                    }));
+                }
+                if want("pnt.fusion_30_transforms_2m") {
+                    cases.push(fusion(&gpu).unwrap_or_else(|err| Case {
+                        id: "pnt.fusion_30_transforms_2m",
+                        status: Status::Error,
+                        ms: None,
+                        note: Some(format!("{err:#}")),
+                    }));
+                }
+                if want("pnt.normals_1m") {
+                    cases.push(neighbours::normals_1m(&gpu).unwrap_or_else(|err| Case {
+                        id: "pnt.normals_1m",
+                        status: Status::Error,
+                        ms: None,
+                        note: Some(format!("{err:#}")),
+                    }));
+                }
+                if want("render.mesh_1m") {
+                    cases.push(render_mesh(&gpu).unwrap_or_else(|err| Case {
+                        id: "render.mesh_1m",
+                        status: Status::Error,
+                        ms: None,
+                        note: Some(format!("{err:#}")),
+                    }));
+                }
+                if want("render.splats_1m") {
+                    cases.push(splat::splats_1m(&gpu).unwrap_or_else(|err| Case {
+                        id: "render.splats_1m",
+                        status: Status::Error,
+                        ms: None,
+                        note: Some(format!("{err:#}")),
+                    }));
+                }
+                if want("pt8.osc_to_pixel") {
+                    cases.push(pt8(&gpu));
+                }
                 // The app opens its own device; this one is dropped first.
                 drop(gpu);
-                cases.push(pt11());
+                if want("pt11.cold_start") {
+                    cases.push(pt11());
+                }
             }
             Err(err) => cases.push(Case {
                 id: "startup.gpu_device",

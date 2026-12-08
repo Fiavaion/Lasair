@@ -5,29 +5,70 @@
 //!
 //! - [`Stage::read`] builds the model from a network: decks are `img.mixer`
 //!   nodes, layers are `img.layer` nodes wired into them (directly or
-//!   through effects), clips are the nodes wired into a layer's slots, and
-//!   columns are slot indices.
-//! - [`Launcher`] turns performer actions into graph [`Edit`]s on the
+//!   through effects, which may be Packs), clips are the nodes wired into a
+//!   layer's slots, and columns are slot indices.
+//! - [`Launcher`] turns performer actions into [`Launch`] commands on the
 //!   layers' `target` parameter: trigger, toggle, flash (press and
-//!   release), one-shot (back after the clip's length), column launch (one
-//!   undo step for every layer) and stop. [`Launcher::tick`], called by the
-//!   app each frame with the clock's beat position, returns one-shots and
-//!   runs the autopilot (FR-S8).
+//!   release), one-shot (back after the clip's length), column launch (every
+//!   layer at once) and stop. [`Launcher::tick`], called by the app each
+//!   frame with the clock's beat position, returns one-shots and runs the
+//!   autopilot (FR-S8).
 //!
-//! Quantised switching and transitions happen inside the layer's cook
-//! (`lsr-ops-img`), so launches are undoable, saved, recordable and
-//! deterministic offline.
+//! A launch is live state (decision A80, amending A54): the app applies
+//! each [`Launch`] as a live value of the layer's `target`, not as an edit,
+//! so it is no undo step and does not mark the project unsaved; Save stores
+//! what plays as the stored `target`. [`Stage::follow_live`] puts the live
+//! targets on a model read from the network. Quantised switching and
+//! transitions happen inside the layer's cook (`lsr-ops-img`), so a launch
+//! is still a parameter value on the layer, deterministic offline.
 
 pub mod ai;
+pub mod handover;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
+use lsr_core::pack::is_inner;
 use lsr_core::registry::Registry;
 use serde_json::{Value, json};
 
 /// Clip slots per layer and layers per deck.
 pub const SLOTS: usize = 16;
+
+/// A mixer's opacity parameter for each of its layer inputs: a layer's
+/// level.
+pub const LEVELS: [&str; SLOTS] = [
+    "opacity0",
+    "opacity1",
+    "opacity2",
+    "opacity3",
+    "opacity4",
+    "opacity5",
+    "opacity6",
+    "opacity7",
+    "opacity8",
+    "opacity9",
+    "opacity10",
+    "opacity11",
+    "opacity12",
+    "opacity13",
+    "opacity14",
+    "opacity15",
+];
+
+/// A mixer's blend parameter for each of its layer inputs: how the layer
+/// combines with the layers below it.
+pub const BLENDS: [&str; SLOTS] = [
+    "blend0", "blend1", "blend2", "blend3", "blend4", "blend5", "blend6", "blend7", "blend8",
+    "blend9", "blend10", "blend11", "blend12", "blend13", "blend14", "blend15",
+];
+
+/// A mixer's crossfader-group parameter for each of its layer inputs: the
+/// side of the crossfader the layer is on (`a`, `b` or `none`).
+pub const SIDES: [&str; SLOTS] = [
+    "group0", "group1", "group2", "group3", "group4", "group5", "group6", "group7", "group8",
+    "group9", "group10", "group11", "group12", "group13", "group14", "group15",
+];
 
 /// Operator types the Stage reads.
 pub const LAYER: &str = "img.layer";
@@ -36,9 +77,9 @@ pub const MIXER: &str = "img.mixer";
 /// Beats a one-shot clip plays when its slot gives no length.
 pub const DEFAULT_ONE_SHOT_BEATS: f64 = 4.0;
 
-/// Upstream hops followed from a mixer input to find its layer through
+/// Nodes looked at upstream of a mixer input to find its layer through
 /// effects.
-const MAX_EFFECT_HOPS: usize = 8;
+const MAX_UPSTREAM: usize = 4096;
 
 /// What a click on a clip does (FR-S1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -71,10 +112,96 @@ impl LaunchMode {
     }
 }
 
+/// How a layer changes clip, as its `transition` parameter and a slot's
+/// line name it.
+pub const TRANSITIONS: &[&str] = &["cut", "fade", "wipe"];
+
+/// A clip's own transition, from its slot's line in `slots`: the layer
+/// uses it when that clip is launched, in place of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipTransition {
+    /// Index into [`TRANSITIONS`].
+    pub kind: usize,
+    /// In the layer's Transition Unit, above 0; `None`: the layer's
+    /// Transition Length (a line may say so with 0, or with no length).
+    pub length: Option<f64>,
+}
+
+/// One line of a `slots` parameter, as read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlotLine<'a> {
+    pub slot: usize,
+    pub mode: LaunchMode,
+    pub transition: Option<ClipTransition>,
+    /// The clip's length in beats; 0 when not given.
+    pub beats: f64,
+    /// May contain commas; empty when not given.
+    pub label: &'a str,
+}
+
+/// Reads one line of a `slots` parameter: `slot,mode,beats,label`. The
+/// mode may be followed by the clip's own transition, `mode/transition`
+/// or `mode/transition/length` (`one_shot/fade/0.5`). `None` for a blank
+/// line or a `#` comment; an error for a line that cannot be read, which
+/// then sets nothing. The layer operator and [`parse_slots`] both read
+/// with this, so they agree on every line. Allocates nothing.
+pub fn slot_line(line: &str) -> Option<Result<SlotLine<'_>, ()>> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    Some(read_slot_line(line).ok_or(()))
+}
+
+fn read_slot_line(line: &str) -> Option<SlotLine<'_>> {
+    let mut parts = line.splitn(4, ',').map(str::trim);
+    let slot = parts.next()?.parse::<usize>().ok().filter(|s| *s < SLOTS)?;
+    let mut field = parts.next().unwrap_or("").split('/').map(str::trim);
+    let mode = match field.next() {
+        None | Some("") => LaunchMode::Trigger,
+        Some(mode) => LaunchMode::parse(mode)?,
+    };
+    let transition = match field.next() {
+        None => None,
+        Some(name) => {
+            let kind = TRANSITIONS.iter().position(|t| *t == name)?;
+            let length = match field.next() {
+                None | Some("") => None,
+                // 0 is the layer's length too: a cut is written `cut`.
+                Some(length) => Some(
+                    length
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|l| l.is_finite() && *l >= 0.0)?,
+                )
+                .filter(|l| *l > 0.0),
+            };
+            Some(ClipTransition { kind, length })
+        }
+    };
+    if field.next().is_some() {
+        return None;
+    }
+    let beats = match parts.next() {
+        None | Some("") => 0.0,
+        Some(beats) => beats.parse::<f64>().ok().filter(|b| *b >= 0.0)?,
+    };
+    Some(SlotLine {
+        slot,
+        mode,
+        transition,
+        beats,
+        label: parts.next().unwrap_or(""),
+    })
+}
+
 /// Per-slot clip settings, from a layer's `slots` parameter.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SlotSettings {
     pub mode: LaunchMode,
+    /// The clip's own transition (FR-S3): the layer uses it when this
+    /// clip is launched. `None`: the layer's.
+    pub transition: Option<ClipTransition>,
     /// Clip length in beats; 0 when not given.
     pub beats: f64,
     /// Empty: the source node's name.
@@ -83,45 +210,34 @@ pub struct SlotSettings {
 
 /// Parses a `slots` parameter: one `slot,mode,beats,label` line per slot
 /// (the label may contain commas; blank lines and `#` comments are
-/// skipped). Returns the settings by slot and a message per line that
-/// could not be read.
+/// skipped). The mode may be followed by the clip's own transition:
+/// `mode/transition` or `mode/transition/length`. Returns the settings by
+/// slot and a message per line that could not be read. The layer reads the
+/// same lines the same way ([`slot_line`]).
 pub fn parse_slots(text: &str) -> (BTreeMap<usize, SlotSettings>, Vec<String>) {
     let mut slots = BTreeMap::new();
     let mut errors = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let Some(read) = slot_line(line) else {
             continue;
-        }
-        let mut parts = line.splitn(4, ',').map(str::trim);
-        let slot = parts.next().and_then(|s| s.parse::<usize>().ok());
-        let mode = parts.next().unwrap_or("trigger");
-        let beats = parts.next().unwrap_or("0");
-        let label = parts.next().unwrap_or("");
-        let parsed = (
-            slot.filter(|s| *s < SLOTS),
-            LaunchMode::parse(if mode.is_empty() { "trigger" } else { mode }),
-            if beats.is_empty() {
-                Some(0.0)
-            } else {
-                beats.parse::<f64>().ok().filter(|b| *b >= 0.0)
-            },
-        );
-        match parsed {
-            (Some(slot), Some(mode), Some(beats)) => {
+        };
+        match read.ok() {
+            Some(l) => {
                 slots.insert(
-                    slot,
+                    l.slot,
                     SlotSettings {
-                        mode,
-                        beats,
-                        label: label.to_owned(),
+                        mode: l.mode,
+                        transition: l.transition,
+                        beats: l.beats,
+                        label: l.label.to_owned(),
                     },
                 );
             }
-            _ => errors.push(format!(
-                "slots line {}: expected `slot,mode,beats,label` with slot 0–{} and mode trigger, toggle, flash or one_shot: `{line}`",
+            None => errors.push(format!(
+                "slots line {}: expected `slot,mode,beats,label` with slot 0–{}, mode trigger, toggle, flash or one_shot, and after the mode at most `/cut`, `/fade` or `/wipe` and `/length`: `{}`",
                 n + 1,
-                SLOTS - 1
+                SLOTS - 1,
+                line.trim()
             )),
         }
     }
@@ -133,12 +249,60 @@ pub fn parse_slots(text: &str) -> (BTreeMap<usize, SlotSettings>, Vec<String>) {
 pub fn format_slots(slots: &BTreeMap<usize, SlotSettings>) -> String {
     let mut out = String::new();
     for (slot, s) in slots {
-        let beats = if s.beats.fract() == 0.0 {
-            format!("{}", s.beats as i64)
-        } else {
-            format!("{}", s.beats)
-        };
-        out.push_str(&format!("{slot},{},{beats},{}\n", s.mode.name(), s.label));
+        out.push_str(&write_slot_line(*slot, s));
+        out.push('\n');
+    }
+    out
+}
+
+/// A number as a `slots` line has it: whole numbers without a fraction.
+fn number(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+
+/// One `slot,mode,beats,label` line (without its line break); the clip's
+/// own transition, if any, after its mode.
+fn write_slot_line(slot: usize, s: &SlotSettings) -> String {
+    let mut mode = s.mode.name().to_owned();
+    if let Some(t) = s.transition {
+        mode.push('/');
+        mode.push_str(TRANSITIONS.get(t.kind).copied().unwrap_or(TRANSITIONS[0]));
+        if let Some(length) = t.length.filter(|l| *l > 0.0) {
+            mode.push('/');
+            mode.push_str(&number(length.max(0.0)));
+        }
+    }
+    // A label is one line, read back trimmed.
+    let label = s.label.replace(['\n', '\r'], " ");
+    format!("{slot},{mode},{},{}", number(s.beats), label.trim())
+}
+
+/// A `slots` parameter with `slot`'s settings replaced by `settings` (the
+/// Stage grid's clip editor). The line [`parse_slots`] reads for that slot
+/// is rewritten in place, or a line is added; comments, other slots and
+/// lines it cannot read are kept as they are.
+pub fn with_slot(text: &str, slot: usize, settings: &SlotSettings) -> String {
+    let line = write_slot_line(slot, settings);
+    // The last readable line for the slot is the one that counts.
+    let reads_slot = |l: &str| {
+        parse_slots(l)
+            .0
+            .first_key_value()
+            .is_some_and(|(s, _)| *s == slot)
+    };
+    let mut lines: Vec<&str> = text.lines().collect();
+    match lines.iter().rposition(|l| reads_slot(l)) {
+        Some(at) => lines[at] = &line,
+        None => lines.push(&line),
+    }
+    let mut out = String::new();
+    for l in lines {
+        out.push_str(l);
+        out.push('\n');
     }
     out
 }
@@ -150,6 +314,8 @@ pub struct Clip {
     pub source: NodeId,
     pub label: String,
     pub mode: LaunchMode,
+    /// The clip's own transition, if its slot gives one.
+    pub transition: Option<ClipTransition>,
     /// Length in beats; 0 when not given.
     pub beats: f64,
 }
@@ -159,15 +325,30 @@ pub struct Clip {
 pub struct Layer {
     pub node: NodeId,
     pub name: String,
-    /// The mixer input it reaches (`layer{input}`).
+    /// The deck's mixer input it reaches (`layer{input}`), itself or
+    /// through its group.
     pub input: usize,
-    /// The stored `target` (its fallback value when bound to a channel).
+    /// The group it is in ([`Deck::groups`]), if any.
+    pub group: Option<usize>,
+    /// The mixer it is wired into, the deck's or its group's, and the
+    /// input there.
+    pub mixer: NodeId,
+    pub mixer_input: usize,
+    /// Its level: that mixer's opacity for the input ([`LEVELS`]).
+    pub level: f64,
+    /// What plays: the live `target` once [`Stage::follow_live`] has put
+    /// it on, else [`Self::stored`].
     pub target: Option<usize>,
+    /// The stored `target` (its fallback value when bound to a channel).
+    pub stored: Option<usize>,
     /// Whether `target` follows a channel or an expression rather than
     /// launches.
     pub target_driven: bool,
     /// The SIG node wired into `clock`, if any.
     pub clock: Option<NodeId>,
+    /// A clip launched over another takes over its place in time
+    /// ([`handover`]).
+    pub legato: bool,
     /// Clips by slot, in slot order.
     pub clips: Vec<Clip>,
     /// Problems reading the layer's `slots` parameter.
@@ -208,6 +389,19 @@ pub struct Autopilot {
     pub after: AutopilotAfter,
 }
 
+/// A group of layers (FR-S1): an `img.mixer` wired into a deck's layer
+/// input, directly or through effects. Its layers composite in it, and
+/// what lies between it and the deck is the group's effect chain (FR-S3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub mixer: NodeId,
+    pub name: String,
+    /// The deck's mixer input it reaches.
+    pub input: usize,
+    /// The group's level: its mixer's `master`.
+    pub level: f64,
+}
+
 /// A deck: an `img.mixer` and the layers wired into it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Deck {
@@ -215,14 +409,29 @@ pub struct Deck {
     pub name: String,
     /// Marked as the deck the Stage shows.
     pub stage: bool,
-    /// Layers by mixer input, bottom first.
+    /// This mixer is a group of another deck: the Stage shows it as a
+    /// deck of its own only when it is marked.
+    pub grouped: bool,
+    /// Layers in composite order, bottom first: by mixer input, a group's
+    /// layers together in the place of the group's input.
     pub layers: Vec<Layer>,
+    /// The deck's groups, by mixer input.
+    pub groups: Vec<Group>,
     pub crossfader: f64,
     pub master: f64,
     pub autopilot: Autopilot,
 }
 
 impl Deck {
+    /// The deck's faders, as (node, parameter): its crossfader and master,
+    /// each group's level and each layer's level. Allocates nothing.
+    pub fn faders(&self) -> impl Iterator<Item = (NodeId, &'static str)> + '_ {
+        [(self.mixer, "crossfader"), (self.mixer, "master")]
+            .into_iter()
+            .chain(self.groups.iter().map(|g| (g.mixer, "master")))
+            .chain(self.layers.iter().map(|l| (l.mixer, LEVELS[l.mixer_input])))
+    }
+
     /// Columns the grid shows: one past the highest slot with a clip.
     pub fn columns(&self) -> usize {
         self.layers
@@ -251,6 +460,11 @@ impl Deck {
 
     pub fn layer(&self, node: NodeId) -> Option<&Layer> {
         self.layers.iter().find(|l| l.node == node)
+    }
+
+    /// The layers of group `group` ([`Self::groups`]), bottom first.
+    pub fn group_layers(&self, group: usize) -> impl Iterator<Item = &Layer> {
+        self.layers.iter().filter(move |l| l.group == Some(group))
     }
 }
 
@@ -290,52 +504,198 @@ fn source(net: &Network, node: NodeId, socket: &str) -> Option<NodeId> {
         .map(|(_, src)| src.node)
 }
 
-/// The layer feeding a mixer input: the source itself, or found upstream
-/// through effects with a single wired input.
-fn find_layer(net: &Network, mut node: NodeId) -> Option<&Node> {
-    for _ in 0..=MAX_EFFECT_HOPS {
-        let n = net.node(node)?;
-        if n.type_id == LAYER {
-            return Some(n);
+/// The layer feeding a mixer input: the source itself, or the one layer
+/// upstream of it through effects. An effect may have other things wired
+/// into it (a mask, a clock) and may be a Pack, whose inner nodes are what
+/// the cooked network has in its place: the same layer is found in the
+/// network as written and in the one that cooks. Two layers upstream (a
+/// blend of two) are no layer of this input. Nothing is looked for above a
+/// layer, nor further than [`MAX_UPSTREAM`] nodes.
+///
+/// `groups`: a mixer upstream, with no layer beside it, is found as a
+/// layer is (the input's group, [`Group`]), and nothing is looked for above
+/// it; otherwise it is looked through as an effect.
+///
+/// `own`: the mixer is a node of the project's own network. A layer inside
+/// a Pack (in a cooked network) is then part of an effect and is looked
+/// through, as the instance is in the network as written. `seen` and
+/// `todo` are scratch space.
+fn find_layer<'a>(
+    net: &'a Network,
+    source: NodeId,
+    own: bool,
+    groups: bool,
+    seen: &mut BTreeSet<NodeId>,
+    todo: &mut Vec<NodeId>,
+) -> Option<&'a Node> {
+    let mut found: Option<&Node> = None;
+    // The one mixer met, and whether a second was.
+    let mut mixer: Option<&Node> = None;
+    let mut mixers = false;
+    seen.clear();
+    seen.insert(source);
+    todo.clear();
+    todo.push(source);
+    while let Some(id) = todo.pop() {
+        let n = net.node(id)?;
+        let part_of_an_effect = own && is_inner(id);
+        if n.type_id == LAYER && !part_of_an_effect {
+            if found.is_some_and(|f| f.id != n.id) {
+                return None;
+            }
+            found = Some(n);
+            continue;
         }
-        let mut wired = net.inputs_of(node);
-        let first = wired.next()?;
-        if wired.next().is_some() {
-            return None;
+        if groups && n.type_id == MIXER && !part_of_an_effect {
+            mixers |= mixer.is_some_and(|m| m.id != n.id);
+            mixer = Some(n);
+            continue;
         }
-        node = first.1.node;
+        for (_, from) in net.inputs_of(id) {
+            if seen.insert(from.node) {
+                if seen.len() > MAX_UPSTREAM {
+                    return None;
+                }
+                todo.push(from.node);
+            }
+        }
     }
-    None
+    // A layer beside a mixer is the input's layer, as it was before there
+    // were groups; two mixers are no group.
+    found.or(if mixers { None } else { mixer })
 }
 
 impl Stage {
     pub fn read(net: &Network, reg: &Registry) -> Self {
-        let decks = net
+        let mut decks: Vec<Deck> = net
             .nodes()
             .filter(|n| n.type_id == MIXER)
             .map(|m| read_deck(net, reg, m))
             .collect();
+        // Of the project's own decks: a mixer inside a Pack is part of an
+        // effect, and the network as written does not have it.
+        let groups: BTreeSet<NodeId> = decks
+            .iter()
+            .filter(|d| !is_inner(d.mixer))
+            .flat_map(|d| d.groups.iter().map(|g| g.mixer))
+            .collect();
+        for deck in &mut decks {
+            deck.grouped = groups.contains(&deck.mixer);
+        }
         Self { decks }
     }
 
-    /// The deck the Stage shows: the one marked `stage`, else the first.
+    /// The deck the Stage shows: the one marked `stage`, else the first
+    /// that is not a group of another, else the first, of the decks in the
+    /// project's own network. A deck inside a Pack (in a cooked network)
+    /// is never it: the network as written, which the Stage tab reads,
+    /// does not have it.
     pub fn deck(&self) -> Option<&Deck> {
-        self.decks
-            .iter()
+        let mut own = self.own_decks();
+        own.clone()
             .find(|d| d.stage)
-            .or_else(|| self.decks.first())
+            .or_else(|| own.clone().find(|d| !d.grouped))
+            .or_else(|| own.next())
+    }
+
+    /// The decks of the project's own network, the Stage's and the others
+    /// (a group is one too): a deck inside a Pack is part of an effect,
+    /// and the network as written does not have it. A group's layers and
+    /// faders are in its own deck and in the deck it is a group of.
+    pub fn own_decks(&self) -> impl Iterator<Item = &Deck> + Clone {
+        self.decks.iter().filter(|d| !is_inner(d.mixer))
+    }
+
+    /// Puts what plays on every layer: `live` gives a layer's live
+    /// `target` ([`target_of`] its value), and a layer without one plays
+    /// its stored target. Live values do not change the network, so a
+    /// model cached by revision calls this every frame; it allocates
+    /// nothing.
+    pub fn follow_live(&mut self, live: impl Fn(NodeId) -> Option<Option<usize>>) {
+        for layer in self.decks.iter_mut().flat_map(|d| d.layers.iter_mut()) {
+            layer.target = live(layer.node).unwrap_or(layer.stored);
+        }
+    }
+}
+
+/// The slot a `target` value plays (`None`: stopped), or `None` when the
+/// value is not a number.
+pub fn target_of(value: &Value) -> Option<Option<usize>> {
+    let t = value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f.round() as i64))?;
+    Some(usize::try_from(t).ok().filter(|t| *t < SLOTS))
+}
+
+/// What a number on `target` plays, as a `target` value: the slot it
+/// rounds to, as the Layer reads a channel or an expression, or -1 when
+/// that is no slot. A take keeps this, so a channel that moves within a
+/// slot is no change.
+pub fn played(target: f64) -> f64 {
+    let slot = target.round() as i64;
+    if (0..SLOTS as i64).contains(&slot) {
+        slot as f64
+    } else {
+        -1.0
+    }
+}
+
+/// A launch: what plays on a layer from now (`None` stops it). Plain data
+/// a performer action or the clock produces ([`Launcher`]) and the app
+/// applies in one place as the live value of the layer's `target` (A80);
+/// a show thread can receive the same commands over a channel (A78).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Launch {
+    pub layer: NodeId,
+    pub target: Option<usize>,
+}
+
+impl Launch {
+    /// The `target` value it sets: the slot, or -1 to stop. A number, so
+    /// building one allocates nothing.
+    pub fn value(self) -> Value {
+        self.target.map_or(json!(-1), |t| json!(t))
     }
 }
 
 fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
     let id = mixer.id;
+    let own = !is_inner(id);
     let mut layers = Vec::new();
+    let mut groups = Vec::new();
+    let (mut seen, mut todo) = (BTreeSet::new(), Vec::new());
     for input in 0..SLOTS {
         let Some(src) = source(net, id, &format!("layer{input}")) else {
             continue;
         };
-        if let Some(layer) = find_layer(net, src) {
-            layers.push(read_layer(net, reg, layer, input));
+        let Some(found) = find_layer(net, src, own, true, &mut seen, &mut todo) else {
+            continue;
+        };
+        if found.type_id == LAYER {
+            layers.push(read_layer(net, reg, found, (id, input), input, None));
+            continue;
+        }
+        // A mixer: a group, unless it is this deck (through a feedback).
+        if found.id == id {
+            continue;
+        }
+        let group = groups.len();
+        groups.push(Group {
+            mixer: found.id,
+            name: found.name.clone(),
+            input,
+            level: float(net, reg, found.id, "master"),
+        });
+        for inner in 0..SLOTS {
+            let Some(src) = source(net, found.id, &format!("layer{inner}")) else {
+                continue;
+            };
+            // A mixer further up is an effect of that layer: groups do
+            // not nest.
+            if let Some(layer) = find_layer(net, src, own, false, &mut seen, &mut todo) {
+                let at = (found.id, inner);
+                layers.push(read_layer(net, reg, layer, at, input, Some(group)));
+            }
         }
     }
     let beats = int(net, reg, id, "autopilot_beats").clamp(1, i64::from(u32::MAX)) as u32;
@@ -359,14 +719,23 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
         stage: param(net, reg, id, "stage")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        grouped: false,
         layers,
+        groups,
         crossfader: float(net, reg, id, "crossfader"),
         master: float(net, reg, id, "master"),
         autopilot: Autopilot { mode, after },
     }
 }
 
-fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Layer {
+fn read_layer(
+    net: &Network,
+    reg: &Registry,
+    layer: &Node,
+    (mixer, mixer_input): (NodeId, usize),
+    input: usize,
+    group: Option<usize>,
+) -> Layer {
     let id = layer.id;
     let (settings, warnings) = parse_slots(text(net, reg, id, "slots"));
     let mut clips = Vec::new();
@@ -385,10 +754,13 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
             source: src,
             label,
             mode: s.mode,
+            transition: s.transition,
             beats: s.beats,
         });
     }
-    let target = int(net, reg, id, "target");
+    let target = usize::try_from(int(net, reg, id, "target"))
+        .ok()
+        .filter(|t| *t < SLOTS);
     let driven = layer
         .params
         .get("target")
@@ -397,9 +769,17 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
         node: id,
         name: layer.name.clone(),
         input,
-        target: usize::try_from(target).ok().filter(|t| *t < SLOTS),
+        group,
+        mixer,
+        mixer_input,
+        level: float(net, reg, mixer, LEVELS[mixer_input]),
+        target,
+        stored: target,
         target_driven: driven,
         clock: source(net, id, "clock"),
+        legato: param(net, reg, id, "legato")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         clips,
         warnings,
     }
@@ -409,12 +789,14 @@ fn read_layer(net: &Network, reg: &Registry, layer: &Node, input: usize) -> Laye
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerStatus {
     pub playing: Option<usize>,
+    /// The clip fading out while a transition runs.
+    pub from: Option<usize>,
     /// A launch waiting for its beat or bar: `Some(None)` is a queued stop.
     pub queued: Option<Option<usize>>,
 }
 
 impl LayerStatus {
-    /// Reads `playing 2` or `playing none · queued 3`.
+    /// Reads `playing 2`, `playing 2 · from 0` or `playing none · queued 3`.
     pub fn parse(status: &str) -> Option<Self> {
         let slot = |s: &str| match s.trim() {
             "none" => Some(None),
@@ -422,21 +804,30 @@ impl LayerStatus {
         };
         let mut parts = status.split(" · ");
         let playing = slot(parts.next()?.strip_prefix("playing ")?)?;
-        let queued = match parts.next() {
-            Some(q) => Some(slot(q.strip_prefix("queued ")?)?),
-            None => None,
-        };
-        Some(Self { playing, queued })
+        let (mut from, mut queued) = (None, None);
+        for part in parts {
+            if let Some(f) = part.strip_prefix("from ") {
+                from = slot(f)?;
+            } else {
+                queued = Some(slot(part.strip_prefix("queued ")?)?);
+            }
+        }
+        Some(Self {
+            playing,
+            from,
+            queued,
+        })
     }
 }
 
-/// The edit that launches `target` on `layer` (`None` stops it).
+/// The edit that stores `target` as what `layer` plays (`None`: stopped):
+/// an ordinary undoable edit, for the agent and cues. Stage launches are
+/// live values instead ([`Launch`]).
 pub fn set_target(layer: NodeId, target: Option<usize>) -> Edit {
-    let value = target.map_or(json!(-1), |t| json!(t));
     Edit::SetParam {
         node: layer,
         param: "target".into(),
-        value: Some(Param::constant(value)),
+        value: Some(Param::constant(Launch { layer, target }.value())),
     }
 }
 
@@ -450,32 +841,62 @@ struct Return {
     at: Option<f64>,
 }
 
-/// Launch logic over a deck: performer actions and the clock in, edits
-/// out. Holds the state that is app behaviour rather than graph state
-/// (held flashes, pending one-shot returns, the autopilot's timing).
+/// The launch of `target` on `layer`.
+fn go(layer: NodeId, target: Option<usize>) -> Launch {
+    Launch { layer, target }
+}
+
+/// Launch logic over a deck: performer actions and the clock in,
+/// [`Launch`] commands out. Reads what plays from the layers' `target`
+/// (live, after [`Stage::follow_live`]). Holds the state that is app
+/// behaviour rather than graph state (held flashes, pending one-shot
+/// returns, the autopilot's timing).
 #[derive(Debug, Clone, Default)]
 pub struct Launcher {
     returns: Vec<Return>,
     /// The column the autopilot launched last and the beat it did.
     autopilot: Option<(Option<usize>, f64)>,
     rng: u64,
+    /// The beat position last seen ([`Self::clock`]).
+    seen: Option<f64>,
 }
 
 impl Launcher {
+    /// Takes in the beat position `now`. Returns and the autopilot wait
+    /// for a beat position, and a clock may jump back (it is reset, a Link
+    /// session is joined, the deck gets another clock): what waits is
+    /// moved back as far, so it still waits the beats it had left and not
+    /// until the clock has caught up.
+    fn clock(&mut self, now: f64) {
+        if let Some(seen) = self.seen
+            && now < seen
+        {
+            let back = seen - now;
+            for at in self.returns.iter_mut().filter_map(|r| r.at.as_mut()) {
+                *at -= back;
+            }
+            if let Some((_, since)) = &mut self.autopilot {
+                *since -= back;
+            }
+        }
+        self.seen = Some(now);
+    }
+
     /// A clip pressed at beat position `now`: what its launch mode does.
-    pub fn press(&mut self, layer: &Layer, slot: usize, now: f64) -> Vec<Edit> {
+    pub fn press(&mut self, layer: &Layer, slot: usize, now: f64) -> Vec<Launch> {
+        self.clock(now);
         let Some(clip) = layer.clip(slot) else {
             return Vec::new();
         };
         match clip.mode {
             LaunchMode::Trigger => {
                 self.forget(layer.node);
-                vec![set_target(layer.node, Some(slot))]
+                vec![go(layer.node, Some(slot))]
             }
             LaunchMode::Toggle => {
                 self.forget(layer.node);
                 let next = (layer.target != Some(slot)).then_some(slot);
-                vec![set_target(layer.node, next)]
+                vec![go(layer.node, next)]
             }
             LaunchMode::Flash | LaunchMode::OneShot => {
                 // Pressed again while it plays: return to the original clip.
@@ -499,13 +920,13 @@ impl Launcher {
                     back_to,
                     at,
                 });
-                vec![set_target(layer.node, Some(slot))]
+                vec![go(layer.node, Some(slot))]
             }
         }
     }
 
     /// A clip released: a held flash returns to what played before.
-    pub fn release(&mut self, layer: &Layer, slot: usize) -> Vec<Edit> {
+    pub fn release(&mut self, layer: &Layer, slot: usize) -> Vec<Launch> {
         let Some(i) = self
             .returns
             .iter()
@@ -515,42 +936,40 @@ impl Launcher {
         };
         let r = self.returns.remove(i);
         if layer.target == Some(slot) {
-            vec![set_target(layer.node, r.back_to)]
+            vec![go(layer.node, r.back_to)]
         } else {
             Vec::new()
         }
     }
 
     /// Stops one layer.
-    pub fn stop(&mut self, layer: &Layer) -> Vec<Edit> {
+    pub fn stop(&mut self, layer: &Layer) -> Vec<Launch> {
         self.forget(layer.node);
-        vec![set_target(layer.node, None)]
+        vec![go(layer.node, None)]
     }
 
-    /// Stops every layer of the deck (one undo step).
-    pub fn stop_all(&mut self, deck: &Deck) -> Vec<Edit> {
+    /// Stops every layer of the deck.
+    pub fn stop_all(&mut self, deck: &Deck) -> Vec<Launch> {
         self.returns.clear();
-        deck.layers
-            .iter()
-            .map(|l| set_target(l.node, None))
-            .collect()
+        deck.layers.iter().map(|l| go(l.node, None)).collect()
     }
 
-    /// Launches column `column` on every layer of the deck in one undo
-    /// step: layers with a clip there play it, the others stop. Layers
+    /// Launches column `column` on every layer of the deck at once:
+    /// layers with a clip there play it, the others stop. Layers
     /// already there are left alone; layers whose target follows a channel
     /// are skipped.
-    pub fn column(&mut self, deck: &Deck, column: usize, now: f64) -> Vec<Edit> {
+    pub fn column(&mut self, deck: &Deck, column: usize, now: f64) -> Vec<Launch> {
+        self.clock(now);
         self.autopilot = Some((Some(column), now));
-        let mut edits = Vec::new();
+        let mut launches = Vec::new();
         for l in deck.layers.iter().filter(|l| !l.target_driven) {
             let next = l.clip(column).map(|c| c.slot);
             self.forget(l.node);
             if l.target != next {
-                edits.push(set_target(l.node, next));
+                launches.push(go(l.node, next));
             }
         }
-        edits
+        launches
     }
 
     /// Whether the launcher acts on the clock without input: a one-shot
@@ -560,14 +979,27 @@ impl Launcher {
         !self.returns.is_empty() || self.autopilot.is_some()
     }
 
-    fn forget(&mut self, layer: NodeId) {
+    /// What `layer` returns to while a held flash or a one-shot plays on
+    /// it (`Some(None)`: back to stopped), else `None`. Save stores this
+    /// rather than the passing clip.
+    pub fn resting(&self, layer: NodeId) -> Option<Option<usize>> {
+        self.returns
+            .iter()
+            .find(|r| r.layer == layer)
+            .map(|r| r.back_to)
+    }
+
+    /// Drops `layer`'s pending return (a held flash, a one-shot): something
+    /// else now decides what it plays.
+    pub fn forget(&mut self, layer: NodeId) {
         self.returns.retain(|r| r.layer != layer);
     }
 
     /// One frame at beat position `now`: one-shots whose length has passed
     /// return, and the autopilot launches its next column when due.
-    pub fn tick(&mut self, deck: &Deck, now: f64) -> Vec<Edit> {
-        let mut edits = Vec::new();
+    pub fn tick(&mut self, deck: &Deck, now: f64) -> Vec<Launch> {
+        self.clock(now);
+        let mut launches = Vec::new();
         self.returns.retain(|r| {
             let Some(at) = r.at else { return true };
             if now < at {
@@ -578,15 +1010,15 @@ impl Launcher {
                 .layer(r.layer)
                 .is_some_and(|l| l.target == Some(r.slot))
             {
-                edits.push(set_target(r.layer, r.back_to));
+                launches.push(go(r.layer, r.back_to));
             }
             false
         });
-        edits.extend(self.autopilot_tick(deck, now));
-        edits
+        launches.extend(self.autopilot_tick(deck, now));
+        launches
     }
 
-    fn autopilot_tick(&mut self, deck: &Deck, now: f64) -> Vec<Edit> {
+    fn autopilot_tick(&mut self, deck: &Deck, now: f64) -> Vec<Launch> {
         let columns = deck.columns();
         if deck.autopilot.mode == AutopilotMode::Off || columns == 0 {
             self.autopilot = None;
@@ -654,9 +1086,50 @@ mod tests {
     use super::*;
     use lsr_core::graph::{Endpoint, Wire};
 
+    /// A number on `target` plays the slot the Layer rounds it to.
+    #[test]
+    fn a_number_on_target_plays_the_slot_it_rounds_to() {
+        for (v, slot) in [
+            (0.0, 0.0),
+            (0.4, 0.0),
+            (0.5, 1.0),
+            (2.6, 3.0),
+            (15.4, 15.0),
+            (15.5, -1.0),
+            (40.0, -1.0),
+            (-0.4, 0.0),
+            (-0.6, -1.0),
+            (-1.0, -1.0),
+        ] {
+            assert_eq!(played(v), slot, "{v}");
+            let value = json!(v);
+            let read = target_of(&value).unwrap().map_or(-1.0, |s| s as f64);
+            assert_eq!(read, slot, "as the Stage reads a live target: {v}");
+        }
+    }
+
+    /// The names by input are the Mixer's own parameters.
+    #[test]
+    fn the_mixers_parameters_by_input_exist() {
+        let f = Fixture::new();
+        let mixer = f.reg.get(MIXER).unwrap();
+        for names in [LEVELS, BLENDS, SIDES] {
+            for (i, name) in names.iter().enumerate() {
+                assert!(name.ends_with(&i.to_string()), "{name} is input {i}'s");
+                assert!(
+                    mixer.params.iter().any(|p| p.name == *name),
+                    "the Mixer has {name}"
+                );
+            }
+        }
+    }
+
+    /// A network and the live `target` values launches set on it (as the
+    /// app's engine holds them): launches never edit the network.
     struct Fixture {
         reg: Registry,
         net: Network,
+        live: BTreeMap<NodeId, Value>,
     }
 
     impl Fixture {
@@ -667,6 +1140,7 @@ mod tests {
             Self {
                 reg,
                 net: Network::default(),
+                live: BTreeMap::new(),
             }
         }
 
@@ -710,14 +1184,16 @@ mod tests {
                 .unwrap();
         }
 
-        fn apply(&mut self, edits: Vec<Edit>) {
-            for e in edits {
-                self.net.apply(&self.reg, e).unwrap();
+        fn apply(&mut self, launches: Vec<Launch>) {
+            for l in launches {
+                self.live.insert(l.layer, l.value());
             }
         }
 
         fn deck(&self) -> Deck {
-            Stage::read(&self.net, &self.reg).deck().unwrap().clone()
+            let mut stage = Stage::read(&self.net, &self.reg);
+            stage.follow_live(|n| self.live.get(&n).and_then(target_of));
+            stage.deck().unwrap().clone()
         }
     }
 
@@ -748,6 +1224,92 @@ mod tests {
             }
         }
         (f, [mixer, l0, l1])
+    }
+
+    /// A layer is found through effects that have more wired into them
+    /// than the picture (a second image, as the nodes inside a Pack have),
+    /// by two paths, and not when two layers meet before the mixer.
+    #[test]
+    fn a_layer_is_found_through_effects_with_several_inputs() {
+        let mut f = Fixture::new();
+        let mixer = f.node("img.mixer", "deck", &[]);
+        let layers: Vec<NodeId> = (0..3)
+            .map(|i| f.node("img.layer", &format!("layer{i}"), &[]))
+            .collect();
+        // Input 0: layer0 → level → a glow (the level and its blur, two
+        // paths to the one layer) → a texture laid over it (a generator,
+        // with no layer above).
+        let level = f.node("img.level", "fx", &[]);
+        let blur = f.node("img.blur", "soft", &[]);
+        let glow = f.node("img.composite", "glow", &[]);
+        let grain = f.node("img.noise", "grain", &[]);
+        let textured = f.node("img.composite", "textured", &[]);
+        f.wire(layers[0], level, "in");
+        f.wire(level, blur, "in");
+        f.wire(level, glow, "a");
+        f.wire(blur, glow, "b");
+        f.wire(glow, textured, "a");
+        f.wire(grain, textured, "b");
+        f.wire(textured, mixer, "layer0");
+        // Input 1: a blend of two layers is neither's.
+        let both = f.node("img.composite", "both", &[]);
+        f.wire(layers[1], both, "a");
+        f.wire(layers[2], both, "b");
+        f.wire(both, mixer, "layer1");
+        // Input 2: a generator, with no layer above it.
+        let lone = f.node("img.noise", "lone", &[]);
+        f.wire(lone, mixer, "layer2");
+        let stage = Stage::read(&f.net, &f.reg);
+        let deck = stage.deck().unwrap();
+        assert_eq!(
+            deck.layers
+                .iter()
+                .map(|l| (l.node, l.input))
+                .collect::<Vec<_>>(),
+            [(layers[0], 0)]
+        );
+    }
+
+    /// A cooked network, with the nodes of Packs in it (their IDs say
+    /// so): a layer inside a Pack on the way to one of the project's own
+    /// mixers is part of an effect, and the layer behind it is the deck's;
+    /// a mixer inside a Pack keeps its layer but is never the Stage's deck.
+    #[test]
+    fn layers_and_decks_inside_packs_are_not_the_stages() {
+        const INNER: u64 = 1 << 62;
+        let mut f = Fixture::new();
+        let mixer = f.node("img.mixer", "deck", &[]);
+        let layer = f.node("img.layer", "layer", &[]);
+        let add = |f: &mut Fixture, id: u64, ty: &str, name: &str| {
+            let node = Node::new(NodeId(INNER | id), ty, name);
+            f.net.apply(&f.reg, Edit::AddNode { node }).unwrap();
+            NodeId(INNER | id)
+        };
+        // An effect Pack that switches between its input and a texture.
+        let switch = add(&mut f, 1, "img.layer", "fx1__switch");
+        let grain = add(&mut f, 2, "img.noise", "fx1__grain");
+        f.wire(layer, switch, "clip0");
+        f.wire(grain, switch, "clip1");
+        f.wire(switch, mixer, "layer0");
+        // A Pack with a deck of its own, marked as the Stage's.
+        let inner_mixer = add(&mut f, 3, "img.mixer", "sub1__deck");
+        let inner_layer = add(&mut f, 4, "img.layer", "sub1__layer");
+        f.wire(inner_layer, inner_mixer, "layer0");
+        f.set(inner_mixer, "stage", json!(true));
+        let stage = Stage::read(&f.net, &f.reg);
+        assert_eq!(stage.decks.len(), 2);
+        let deck = stage.deck().unwrap();
+        assert_eq!(deck.mixer, mixer, "not the one inside the Pack");
+        assert_eq!(
+            deck.layers.iter().map(|l| l.node).collect::<Vec<_>>(),
+            [layer],
+            "through the Pack's own layer"
+        );
+        let sub = stage.decks.iter().find(|d| d.mixer == inner_mixer).unwrap();
+        assert_eq!(sub.layers[0].node, inner_layer);
+        // With no deck of the project's own there is none.
+        f.net.apply(&f.reg, Edit::RemoveNode { id: mixer }).unwrap();
+        assert!(Stage::read(&f.net, &f.reg).deck().is_none());
     }
 
     #[test]
@@ -816,12 +1378,295 @@ mod tests {
         assert_eq!(parse_slots(&text).0, slots);
     }
 
+    /// Rule 8: a clip's own transition round-trips; a line without one is
+    /// written as it was before there were any.
+    #[test]
+    fn a_clips_own_transition_round_trips() {
+        let own = |kind, length| Some(ClipTransition { kind, length });
+        let text = "0,trigger,0,Tunnel\n1,one_shot/cut,4,Hit\n2,trigger/fade/0.5,0,Clouds\n3,flash/wipe,0,\n";
+        let (slots, errors) = parse_slots(text);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(slots[&0].transition, None);
+        assert_eq!(slots[&1].transition, own(0, None));
+        assert_eq!(slots[&2].transition, own(1, Some(0.5)));
+        assert_eq!(slots[&3].transition, own(2, None));
+        assert_eq!(format_slots(&slots), text, "written as read");
+
+        // An edit of one clip's transition leaves the other lines alone.
+        let wipe = SlotSettings {
+            transition: own(2, Some(2.0)),
+            ..slots[&0].clone()
+        };
+        assert_eq!(
+            with_slot(text, 0, &wipe),
+            text.replace("0,trigger,0,Tunnel", "0,trigger/wipe/2,0,Tunnel")
+        );
+        let none = SlotSettings {
+            transition: None,
+            ..slots[&1].clone()
+        };
+        assert_eq!(
+            with_slot(text, 1, &none),
+            text.replace("1,one_shot/cut,4,Hit", "1,one_shot,4,Hit")
+        );
+
+        // What cannot be read is reported and sets nothing.
+        let (slots, errors) = parse_slots("1,trigger/dissolve,0,x\n2,trigger/fade/-1,0,y\n");
+        assert!(slots.is_empty(), "{slots:?}");
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    /// FR-S1, FR-S3: a mixer wired into a deck's layer input, here through
+    /// an effect, is a group. Its layers are the deck's, in composite
+    /// order; column launch and Stop all reach them; it is not the deck
+    /// the Stage shows unless it is marked.
+    #[test]
+    fn a_mixer_wired_into_a_deck_is_a_group_of_layers() {
+        let mut f = Fixture::new();
+        // Made first: the lower ID, and yet not the deck shown.
+        let group = f.node("img.mixer", "accents", &[("master", json!(0.5))]);
+        let deck = f.node("img.mixer", "deck", &[]);
+        let [backs, sparks, strobes, deep, titles] =
+            ["backs", "sparks", "strobes", "deep", "titles"].map(|n| f.node("img.layer", n, &[]));
+        for layer in [backs, sparks, strobes, deep, titles] {
+            for s in 0..2 {
+                let c = f.node("img.noise", &format!("n{}_{s}", layer.0), &[]);
+                f.wire(c, layer, &format!("clip{s}"));
+            }
+        }
+        let fx = f.node("img.level", "group_fx", &[]);
+        // A mixer inside a group is an effect of its layer: no group.
+        let inner = f.node("img.mixer", "inner", &[]);
+        f.wire(backs, deck, "layer0");
+        f.wire(sparks, group, "layer0");
+        f.wire(strobes, group, "layer3");
+        f.wire(deep, inner, "layer0");
+        f.wire(inner, group, "layer5");
+        f.wire(group, fx, "in");
+        f.wire(fx, deck, "layer1");
+        f.wire(titles, deck, "layer2");
+
+        let stage = Stage::read(&f.net, &f.reg);
+        let d = stage.deck().unwrap();
+        assert_eq!(d.mixer, deck, "a group is not the deck shown");
+        let order: Vec<_> = d
+            .layers
+            .iter()
+            .map(|l| (l.node, l.input, l.group))
+            .collect();
+        assert_eq!(
+            order,
+            [
+                (backs, 0, None),
+                (sparks, 1, Some(0)),
+                (strobes, 1, Some(0)),
+                (deep, 1, Some(0)),
+                (titles, 2, None)
+            ]
+        );
+        assert_eq!(
+            d.groups,
+            [Group {
+                mixer: group,
+                name: "accents".into(),
+                input: 1,
+                level: 0.5
+            }]
+        );
+        let grouped: Vec<_> = d.group_layers(0).map(|l| l.node).collect();
+        assert_eq!(grouped, [sparks, strobes, deep]);
+        let as_deck = stage.decks.iter().find(|d| d.mixer == group).unwrap();
+        assert!(as_deck.grouped && !d.grouped);
+        assert_eq!(as_deck.layers.len(), 3, "read as a deck too");
+        assert_eq!(
+            as_deck.groups.len(),
+            1,
+            "shown as a deck, the mixer inside it is its group"
+        );
+        // Every own deck, the groups among them: what a take reads.
+        let mut own: Vec<_> = stage.own_decks().map(|d| d.mixer).collect();
+        own.sort();
+        let mut all = [deck, group, inner];
+        all.sort();
+        assert_eq!(own, all);
+
+        // Marked, it is shown as a deck of its own.
+        f.set(group, "stage", json!(true));
+        assert_eq!(Stage::read(&f.net, &f.reg).deck().unwrap().mixer, group);
+        f.set(group, "stage", json!(false));
+
+        // A column and Stop all reach the grouped layers.
+        let mut launch = Launcher::default();
+        let launches = launch.column(&f.deck(), 1, 0.0);
+        assert_eq!(launches.len(), 5, "{launches:?}");
+        f.apply(launches);
+        assert!(f.deck().layers.iter().all(|l| l.target == Some(1)));
+        let stops = launch.stop_all(&f.deck());
+        assert_eq!(stops.len(), 5, "{stops:?}");
+        f.apply(stops);
+        assert!(f.deck().layers.iter().all(|l| l.target.is_none()));
+
+        // A layer blended with a mixer before the deck is that input's
+        // layer, as it was before there were groups; two mixers are none.
+        let mut f = Fixture::new();
+        let deck = f.node("img.mixer", "deck", &[]);
+        let [a, b] = ["a", "b"].map(|n| f.node("img.mixer", n, &[]));
+        let layer = f.node("img.layer", "layer", &[]);
+        let [over, both] = ["over", "both"].map(|n| f.node("img.composite", n, &[]));
+        f.wire(layer, over, "a");
+        f.wire(a, over, "b");
+        f.wire(over, deck, "layer0");
+        f.wire(a, both, "a");
+        f.wire(b, both, "b");
+        f.wire(both, deck, "layer1");
+        let stage = Stage::read(&f.net, &f.reg);
+        let d = stage.decks.iter().find(|d| d.mixer == deck).unwrap();
+        let layers: Vec<_> = d
+            .layers
+            .iter()
+            .map(|l| (l.node, l.input, l.group))
+            .collect();
+        assert_eq!(layers, [(layer, 0, None)]);
+        assert!(d.groups.is_empty(), "{:?}", d.groups);
+
+        // A deck that reaches itself through a feedback is no group of
+        // itself.
+        let mut f = Fixture::new();
+        let deck = f.node("img.mixer", "deck", &[]);
+        let fx = f.node("img.level", "fx", &[]);
+        f.wire(deck, fx, "in");
+        let looped = f.net.apply(
+            &f.reg,
+            Edit::Connect {
+                wire: Wire::new(Endpoint::new(fx, "out"), Endpoint::new(deck, "layer0")),
+            },
+        );
+        if looped.is_ok() {
+            let stage = Stage::read(&f.net, &f.reg);
+            let d = stage.deck().unwrap();
+            assert!(d.groups.is_empty() && d.layers.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_slot_line_may_name_the_clips_own_transition() {
+        let read = |line| slot_line(line).map(|l| l.map(|l| (l.slot, l.mode, l.transition)));
+        let own = |kind, length| Some(ClipTransition { kind, length });
+        let (trigger, one_shot) = (LaunchMode::Trigger, LaunchMode::OneShot);
+        assert_eq!(
+            read("2,one_shot,4,Strobe hit"),
+            Some(Ok((2, one_shot, None)))
+        );
+        assert_eq!(
+            read("2,one_shot/cut,4,Hit"),
+            Some(Ok((2, one_shot, own(0, None))))
+        );
+        assert_eq!(
+            read("3, trigger / fade / 0.5 ,0,Clouds"),
+            Some(Ok((3, trigger, own(1, Some(0.5)))))
+        );
+        assert_eq!(read("4,/wipe/2"), Some(Ok((4, trigger, own(2, Some(2.0))))));
+        assert_eq!(
+            read("5,flash/fade/"),
+            Some(Ok((5, LaunchMode::Flash, own(1, None))))
+        );
+        assert_eq!(
+            read("6,trigger/fade/0"),
+            Some(Ok((6, trigger, own(1, None)))),
+            "0 is the layer's length"
+        );
+        // The label is the rest of the line, slashes and commas included.
+        let line = slot_line("1,toggle,8,A/B, mixed").unwrap().unwrap();
+        assert_eq!(
+            (line.beats, line.label, line.transition),
+            (8.0, "A/B, mixed", None)
+        );
+        assert_eq!(read(""), None);
+        assert_eq!(read("# 1,trigger"), None);
+        for bad in [
+            "16,trigger",
+            "x,trigger",
+            "1,loop",
+            "1,trigger/dissolve",
+            "1,trigger/fade/-1",
+            "1,trigger/fade/long",
+            "1,trigger/fade/1/2",
+            "1,trigger,-4",
+        ] {
+            assert_eq!(read(bad), Some(Err(())), "{bad}");
+        }
+    }
+
+    #[test]
+    fn slot_edits_rewrite_one_line_and_round_trip() {
+        let text = "# backs\n0,trigger,0,Tunnel\n1,spin,0,bad\n2,flash,0,Strobe\n";
+        let hit = SlotSettings {
+            mode: LaunchMode::OneShot,
+            transition: None,
+            beats: 2.5,
+            label: " Hit, big ".into(),
+        };
+        let out = with_slot(text, 2, &hit);
+        assert_eq!(
+            out, "# backs\n0,trigger,0,Tunnel\n1,spin,0,bad\n2,one_shot,2.5,Hit, big\n",
+            "the slot's line in place; the comment and the unreadable line kept"
+        );
+        let (slots, errors) = parse_slots(&out);
+        assert_eq!(errors.len(), 1, "the line it could not read is still there");
+        assert_eq!(
+            slots[&2],
+            SlotSettings {
+                label: "Hit, big".into(),
+                ..hit.clone()
+            }
+        );
+        // A slot without a line gets one; a later duplicate is the one read
+        // and rewritten.
+        let out = with_slot("3,toggle,0,a\n3,trigger,0,b\n", 3, &SlotSettings::default());
+        assert_eq!(out, "3,toggle,0,a\n3,trigger,0,\n");
+        let out = with_slot("", 5, &hit);
+        assert_eq!(parse_slots(&out).0[&5].mode, LaunchMode::OneShot);
+        // Every edit reads back as written through format_slots.
+        let (slots, _) = parse_slots(&with_slot(text, 7, &hit));
+        assert_eq!(parse_slots(&format_slots(&slots)).0, slots);
+    }
+
+    #[test]
+    fn launches_are_live_targets_over_the_stored_one() {
+        let (mut f, [_, l0, l1]) = two_layers();
+        let before = f.net.clone();
+        let mut launch = Launcher::default();
+        let deck = f.deck();
+        let launches = launch.press(&deck.layers[0], 0, 0.0);
+        assert_eq!(
+            launches,
+            [Launch {
+                layer: l0,
+                target: Some(0)
+            }]
+        );
+        f.apply(launches);
+        assert_eq!(f.net, before, "a launch is no edit");
+        let deck = f.deck();
+        let backs = deck.layer(l0).unwrap();
+        assert_eq!((backs.target, backs.stored), (Some(0), None));
+        // Stop is a live -1 over a stored 1.
+        f.apply(launch.stop(deck.layer(l1).unwrap()));
+        let fronts = f.deck().layer(l1).unwrap().clone();
+        assert_eq!((fronts.target, fronts.stored), (None, Some(1)));
+        assert_eq!(f.live[&l1], json!(-1));
+        assert_eq!(target_of(&json!(3.0)), Some(Some(3)));
+        assert_eq!(target_of(&json!(99)), Some(None));
+        assert_eq!(target_of(&json!("x")), None);
+    }
+
     #[test]
     fn status_lines_parse() {
         assert_eq!(
             LayerStatus::parse("playing 2"),
             Some(LayerStatus {
                 playing: Some(2),
+                from: None,
                 queued: None
             })
         );
@@ -829,7 +1674,16 @@ mod tests {
             LayerStatus::parse("playing none · queued 3"),
             Some(LayerStatus {
                 playing: None,
+                from: None,
                 queued: Some(Some(3))
+            })
+        );
+        assert_eq!(
+            LayerStatus::parse("playing 2 · from 0 · queued 0"),
+            Some(LayerStatus {
+                playing: Some(2),
+                from: Some(0),
+                queued: Some(Some(0))
             })
         );
         assert_eq!(
@@ -876,6 +1730,7 @@ mod tests {
         let deck = f.deck();
         f.apply(launch.press(&deck.layers[0], 2, 1.0));
         assert_eq!(f.deck().layer(l0).unwrap().target, Some(2));
+        assert_eq!(launch.resting(l0), Some(Some(0)), "returns to clip 0");
         assert!(launch.tick(&f.deck(), 50.0).is_empty(), "held: no return");
         let deck = f.deck();
         f.apply(launch.release(&deck.layers[0], 2));
@@ -894,6 +1749,7 @@ mod tests {
         f.apply(edits);
         assert_eq!(f.deck().layer(l0).unwrap().target, Some(0));
         assert!(!launch.busy());
+        assert_eq!(launch.resting(l0), None, "nothing pending");
         assert!(launch.tick(&f.deck(), 13.0).is_empty(), "returned once");
 
         // A launch meanwhile wins over the return.
@@ -905,8 +1761,50 @@ mod tests {
         assert!(launch.tick(&f.deck(), 30.0).is_empty());
     }
 
+    /// A clock that jumps back (audit R10) does not make a one-shot or
+    /// the autopilot wait until it has caught up: they wait the beats they
+    /// had left.
     #[test]
-    fn column_launch_is_one_step_for_every_layer() {
+    fn a_clock_that_jumps_back_does_not_stall_returns_or_the_autopilot() {
+        let (mut f, [mixer, l0, _]) = two_layers();
+        let mut launch = Launcher::default();
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 0, 99.0));
+        // One-shot (slot 1, 2 beats) at beat 100; a beat later the clock
+        // is reset.
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 1, 100.0));
+        assert!(launch.tick(&f.deck(), 101.0).is_empty());
+        assert!(launch.tick(&f.deck(), 0.25).is_empty(), "a beat is left");
+        assert!(launch.tick(&f.deck(), 1.0).is_empty());
+        let edits = launch.tick(&f.deck(), 1.25);
+        f.apply(edits);
+        assert_eq!(f.deck().layer(l0).unwrap().target, Some(0));
+        assert!(!launch.busy());
+
+        // The autopilot, every four beats: two have passed at the reset.
+        f.set(mixer, "autopilot", json!("next"));
+        f.set(mixer, "autopilot_beats", json!(4));
+        let column = f.deck().current_column();
+        assert!(launch.tick(&f.deck(), 200.0).is_empty(), "starts counting");
+        assert!(launch.tick(&f.deck(), 202.0).is_empty());
+        assert!(launch.tick(&f.deck(), 1.0).is_empty());
+        assert!(launch.tick(&f.deck(), 2.9).is_empty());
+        let edits = launch.tick(&f.deck(), 3.0);
+        assert!(!edits.is_empty(), "two beats after the reset");
+        f.apply(edits);
+        assert_ne!(f.deck().current_column(), column);
+        // A press with the clock already back counts from the new clock.
+        f.set(mixer, "autopilot", json!("off"));
+        launch.tick(&f.deck(), 300.0);
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 1, 10.0));
+        assert!(launch.tick(&f.deck(), 11.9).is_empty());
+        assert!(!launch.tick(&f.deck(), 12.0).is_empty());
+    }
+
+    #[test]
+    fn column_launch_moves_every_layer() {
         let (mut f, [_, l0, l1]) = two_layers();
         let mut launch = Launcher::default();
         let deck = f.deck();

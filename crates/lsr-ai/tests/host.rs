@@ -4,10 +4,14 @@
 
 mod support;
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+use lsr_ai::hmac;
 use lsr_ai::protocol::{FrameSubmit, codes};
 use lsr_ai::{ClientError, FramePath, HostClient, HostCommand, PROTOCOL_VERSION, RingLayout};
+use serde_json::{Value, json};
 use support::{fill, inverted, listen};
 
 const LAYOUT: RingLayout = RingLayout {
@@ -86,6 +90,117 @@ fn reference_host_frames_through_both_transports() {
 #[test]
 fn python_host_frames_through_both_transports() {
     frames_through_both_transports(&support::python_host());
+}
+
+/// A hand-driven handshake on a raw socket, as an attacker would run it.
+struct Raw {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+    next_id: u64,
+}
+
+impl Raw {
+    fn connect(addr: &str) -> Self {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        Self {
+            stream,
+            reader,
+            next_id: 1,
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let msg = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params});
+        self.next_id += 1;
+        self.stream
+            .write_all(format!("{msg}\n").as_bytes())
+            .unwrap();
+        let mut line = String::new();
+        self.reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// `session.hello` with `cn`; the host's nonce and proof.
+    fn hello(&mut self, cn: &[u8; hmac::NONCE_LEN]) -> ([u8; hmac::NONCE_LEN], String) {
+        let r = self.call(
+            "session.hello",
+            json!({"protocol_version": PROTOCOL_VERSION, "client_nonce": hmac::to_hex(cn)}),
+        );
+        let hn = hmac::from_hex(r["result"]["host_nonce"].as_str().unwrap()).unwrap();
+        (hn, r["result"]["host_proof"].as_str().unwrap().to_owned())
+    }
+
+    fn open(&mut self, proof: &str) -> Value {
+        self.call(
+            "session.open",
+            json!({"protocol_version": PROTOCOL_VERSION, "client": "raw",
+                   "transport": {"kind": "inline", "codecs": ["rgba8"]}, "client_proof": proof}),
+        )
+    }
+
+    /// Whether the host hung up.
+    fn closed(&mut self) -> bool {
+        let mut rest = String::new();
+        self.reader.read_line(&mut rest).is_ok_and(|n| n == 0)
+    }
+}
+
+/// The host proves the token, refuses a wrong proof and hangs up, and a
+/// recorded proof does not open a session with a fresh host nonce. The
+/// token reaches the host through `LSR_AI_HOST_TOKEN`.
+fn the_host_checks_the_engines_proof(mut cmd: HostCommand) {
+    let token = "env-t0k";
+    cmd.env.push(("LSR_AI_HOST_TOKEN".into(), token.into()));
+    let host = listen(&cmd, &[]);
+    let cn = hmac::nonce().unwrap();
+    // A wrong token.
+    let mut raw = Raw::connect(&host.addr);
+    let (hn, host_proof) = raw.hello(&cn);
+    let want = hmac::proof(token, hmac::HOST_LABEL, &cn, &hn);
+    assert_eq!(host_proof, hmac::to_hex(&want), "the host proves the token");
+    let wrong = hmac::proof("wrong", hmac::CLIENT_LABEL, &cn, &hn);
+    let r = raw.open(&hmac::to_hex(&wrong));
+    assert_eq!(r["error"]["code"], codes::UNAUTHORIZED, "{r}");
+    assert!(raw.closed(), "the host hangs up after a wrong proof");
+    // The host's own proof reflected back.
+    let mut raw = Raw::connect(&host.addr);
+    let (hn, _) = raw.hello(&cn);
+    let reflected = hmac::proof(token, hmac::HOST_LABEL, &cn, &hn);
+    let r = raw.open(&hmac::to_hex(&reflected));
+    assert_eq!(r["error"]["code"], codes::UNAUTHORIZED, "{r}");
+    // A good proof, recorded...
+    let mut raw = Raw::connect(&host.addr);
+    let (hn, _) = raw.hello(&cn);
+    let recorded = hmac::to_hex(&hmac::proof(token, hmac::CLIENT_LABEL, &cn, &hn));
+    let r = raw.open(&recorded);
+    assert_eq!(r["result"]["protocol_version"], PROTOCOL_VERSION, "{r}");
+    // ...and replayed with the same client nonce: the host's nonce is new.
+    let mut raw = Raw::connect(&host.addr);
+    let (hn2, _) = raw.hello(&cn);
+    assert_ne!(hn, hn2);
+    let r = raw.open(&recorded);
+    assert_eq!(r["error"]["code"], codes::UNAUTHORIZED, "{r}");
+    // Nothing but the handshake before it.
+    let mut raw = Raw::connect(&host.addr);
+    let r = raw.call("host.capabilities", Value::Null);
+    assert_eq!(r["error"]["code"], codes::UNAUTHORIZED, "{r}");
+    // The engine connects with the token from the same environment.
+    let client = HostClient::connect(&host.addr, Some(token), FramePath::Inline).unwrap();
+    client.capabilities().unwrap();
+}
+
+#[test]
+fn reference_host_checks_the_engines_proof() {
+    the_host_checks_the_engines_proof(support::ref_host());
+}
+
+#[test]
+fn python_host_checks_the_engines_proof() {
+    the_host_checks_the_engines_proof(support::python_host());
 }
 
 /// Health is answered while frames are in flight; several frames pipeline.

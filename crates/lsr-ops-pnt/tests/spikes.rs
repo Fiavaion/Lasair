@@ -466,6 +466,7 @@ fn s3_cpu_round_trip() {
             cook_budget_us: 500,
             time_dependent: true,
             sink: false,
+            grows: false,
         })
         .unwrap();
         l.add_geo("pnt.round_trip", move |_| {

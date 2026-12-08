@@ -1,0 +1,39 @@
+# cargo-about configuration (PRD A68, audit 2026-11-14 B3): the licence
+# notices for every Rust crate linked into the shipped binaries, generated at
+# package time into THIRD-PARTY-NOTICES.txt by packaging/third-party-notices.sh
+# (macOS and Linux) and packaging/windows/build-msi.ps1: cargo-about writes
+# JSON, packaging/third-party-notices.py renders it with the copyright
+# notices in packaging/notices-copyright.toml for crates that publish none.
+# The pinned cargo-about version is in packaging/tools.env.
+#
+# `accepted` mirrors `[licenses] allow` in deny.toml, in the order of
+# preference for a crate offered under several licences (Apache-2.0 first:
+# cargo-about takes the first accepted licence of an OR, and Apache-2.0's
+# text needs no per-crate copyright line, where MIT's does): a crate whose
+# licence is not on this list fails the packaging step. Keep the two lists
+# in step.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
+# Build scripts, proc-macro helpers that only run at build time, and test
+# dependencies are not in the binaries.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The workspace's own crates (publish = false) are Lasair itself, whose
+# licence files ship beside these notices.
+private = { ignore = true }
+# Crates whose licence files need help to identify (see cargo-about's
+# workarounds list).
+workarounds = ["ring", "rustls", "chrono", "clap", "rustix", "linux-raw-sys", "unicode-ident"]
+
+# Fonts bundled by egui, as in deny.toml's exception.
+[epaint_default_fonts]
+accepted = ["OFL-1.1", "Ubuntu-font-1.0"]

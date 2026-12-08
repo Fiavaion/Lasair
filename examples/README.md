@@ -15,7 +15,9 @@ every IMG and SIG operator (CLAUDE.md rule 7); each operator's page in
 |---|---|
 | [audio-reactive-feedback](audio-reactive-feedback.lasair/) | The M1 AC1 patch: a feedback loop following a drum loop's spectrum |
 | [beat-switcher](beat-switcher.lasair/) | A BPM clock switching generators per beat, with triggers and counters |
-| [stage-deck](stage-deck.lasair/) | A Stage deck: three layers by four columns, quantised launch, fades and wipes, launch modes and a crossfader (M3); play it in the Stage tab |
+| [stage-deck](stage-deck.lasair/) | A Stage deck: four layers by four columns, two of them in a group, quantised launch, fades and wipes, clips with a transition of their own, launch modes and a crossfader (M3); play it in the Stage tab |
+| [movie-deck](movie-deck.lasair/) | Movie clips on the Stage: a launched movie restarts on its beat or keeps its place, and a Legato layer whose clips take over the place in time of the clip before; its timeline holds a recorded set (Record Stage) (M3) |
+| [perform-panel](perform-panel.lasair/) | An interface for a patch (FR-P6): a Panel with an XY Pad, Sliders, a Field, Buttons, a List and a readout, whose channels the patch's parameters follow. View > Perform Mode shows it alone on the screen ([`docs/perform.md`](../docs/perform.md)) |
 | [soak-show](soak-show.lasair/) | The PT-10 soak patch: the Stage deck plus a 400,000-particle system and an image feedback loop as a fifth column (M6); `lasair soak` runs it for hours |
 | [ai-live](ai-live.lasair/) | Every AI operator (M4): Diffusion with Prompt Blend and a Control Prep edge map, the built-in Invert model, the ONNX vision nodes and Video Model, governed at the project frame rate |
 | [speech-chat](speech-chat.lasair/) | Speech to Text (Whisper) feeding LLM Chat (Ollama) over a DAT wire, both on this machine, so Sovereign mode stays on (FR-A13) |
@@ -55,6 +57,7 @@ every IMG and SIG operator (CLAUDE.md rule 7); each operator's page in
 | [mesh-construction](mesh-construction.lasair/) | Text 3D → UV Unwrap, Fracture, Carve → Revolve and Convex Hull (M6) |
 | [mesh-vat](mesh-vat.lasair/) | VAT In playing a soft-body ripple (16-bit PNG) and rigid cubes (EXR position and rotation) in the Houdini VAT 3.0 layout (M6, [`docs/design/vat-in.md`](../docs/design/vat-in.md)) |
 | [timeline-show](timeline-show.lasair/) | A 32-second show on the timeline: keyframe tracks (linear, Bezier, step), markers, timed, conditional and manual cues (M3) |
+| [test-set](test-set.lasair/) | The M3 test set that `lasair show-test` plays: 8 layers of 8 clips, beat-synced effects, two mapped windows, Art-Net DMX, OSC mappings and a looping timeline (M3) |
 | [pnt-fountain](pnt-fountain.lasair/) | Emitter, Gravity, Vortex, Turbulence, Wind, Drag and Collide in a particle loop (M2) |
 | [pnt-deformers](pnt-deformers.lasair/) | Twist, Taper, Bend and Wave on a column; Copy to Points with random sizes and colours (M2) |
 | [pnt-constellation](pnt-constellation.lasair/) | Smooth, Normals, Sort and Connect on the GPU grid hash; lines in Render Points (M2) |

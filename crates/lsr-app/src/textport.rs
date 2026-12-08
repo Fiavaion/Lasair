@@ -9,15 +9,14 @@
 use std::path::Path;
 use std::time::Duration;
 
-use egui::{Color32, Key, KeyboardShortcut, Modifiers, RichText, Ui};
-use lsr_gpu::engine::Engine;
+use crate::session::Session;
+use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use lsr_py::textport::{Event, Stream, Textport};
 
 /// Lines kept in the output; older ones are dropped.
 const MAX_LINES: usize = 5000;
 /// Entries kept in the input history.
 const MAX_HISTORY: usize = 500;
-const ERROR: Color32 = Color32::from_rgb(230, 80, 80);
 
 /// What a line of output is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +157,7 @@ impl TextportPanel {
     /// whether an entry is running (keep frames coming).
     pub fn frame(
         &mut self,
-        engine: &mut Engine,
+        engine: &mut Session,
         time: f64,
         opened: u64,
         dir: Option<&Path>,
@@ -206,7 +205,7 @@ impl TextportPanel {
         host.is_busy()
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, engine: Option<&Engine>) {
+    pub fn ui(&mut self, ui: &mut Ui, engine: Option<&Session>) {
         if self.host.is_none() && self.failed.is_none() {
             match Textport::start() {
                 Ok(h) => {
@@ -222,7 +221,10 @@ impl TextportPanel {
         }
         let Some(host) = &mut self.host else {
             let msg = self.failed.as_deref().unwrap_or_default();
-            ui.colored_label(ERROR, format!("The Python console could not start: {msg}"));
+            ui.colored_label(
+                crate::theme::Theme::of(ui).error_text,
+                format!("The Python console could not start: {msg}"),
+            );
             return;
         };
         let busy = host.is_busy();
@@ -279,7 +281,7 @@ impl TextportPanel {
                     let text = RichText::new(text).monospace();
                     ui.label(match kind {
                         Kind::Input | Kind::Out => text,
-                        Kind::Err => text.color(ERROR),
+                        Kind::Err => text.color(crate::theme::Theme::of(ui).error_text),
                         Kind::Result => text.color(ui.visuals().hyperlink_color),
                         Kind::Note => text.weak().italics(),
                     });

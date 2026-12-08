@@ -9,8 +9,10 @@ leave out of order; every response is written whole under one lock.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
+import secrets
 import socket
 import threading
 import time
@@ -44,6 +46,37 @@ from .ring import FrameRing
 log = logging.getLogger("lsr_ai_host.session")
 
 
+# Until its session is open, a connection may send only `session.hello` and
+# `session.open`, on lines of at most PRE_OPEN_LINE bytes with no payload,
+# within HANDSHAKE_S seconds. At most MAX_UNOPENED such connections are held:
+# a new one evicts the one that has waited longest, so silent connections
+# cannot lock the engine out (the engine opens within one round trip).
+PRE_OPEN_LINE = 4096
+HANDSHAKE_S = 10.0
+MAX_UNOPENED = 16
+NONCE_BYTES = 16
+HOST_LABEL = b"lsr-host"
+CLIENT_LABEL = b"lsr-client"
+
+
+def proof(token: str, label: bytes, client_nonce: bytes, host_nonce: bytes) -> str:
+    """A handshake proof: HMAC-SHA-256(token, label || client nonce || host nonce), in hex (PRD A81)."""
+    return hmac.new(token.encode(), label + client_nonce + host_nonce, hashlib.sha256).hexdigest()
+
+
+def _keepalive(sock: socket.socket) -> None:
+    """TCP keepalive, so a session whose engine vanished without closing ends in minutes."""
+    options = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
+    for name, value in (("TCP_KEEPIDLE", 60), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 6)):
+        if hasattr(socket, name):
+            options.append((socket.IPPROTO_TCP, getattr(socket, name), value))
+    for level, option, value in options:
+        try:
+            sock.setsockopt(level, option, value)
+        except OSError:
+            pass
+
+
 class HostContext:
     """State shared by every session of one host process."""
 
@@ -52,6 +85,26 @@ class HostContext:
         self.started = time.monotonic()
         self._lock = threading.Lock()
         self.sessions: set[Session] = set()
+        self._unopened: dict[Session, None] = {}  # oldest first
+
+    def admit(self, session: Session) -> Session | None:
+        """Holds `session` until it opens; returns the oldest waiting one to drop when the cap is reached."""
+        with self._lock:
+            evicted = None
+            if len(self._unopened) >= MAX_UNOPENED:
+                evicted = next(iter(self._unopened))
+                del self._unopened[evicted]
+            self._unopened[session] = None
+            return evicted
+
+    def admitted_done(self, session: Session) -> None:
+        with self._lock:
+            self._unopened.pop(session, None)
+
+    @property
+    def unopened(self) -> int:
+        with self._lock:
+            return len(self._unopened)
 
     def add(self, session: Session) -> None:
         with self._lock:
@@ -105,8 +158,11 @@ def _uint(p: dict, name: str, required: bool = True) -> int | None:
 class Session:
     def __init__(self, sock: socket.socket, ctx: HostContext) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        _keepalive(sock)
         self.sock = sock
         self.ctx = ctx
+        self._nonces: tuple[bytes, bytes] | None = None  # client's, host's: set by session.hello
+        self._deadline: threading.Timer | None = None
         self.session_id = uuid.uuid4().hex
         self._reader = sock.makefile("rb")
         self._wlock = threading.Lock()
@@ -143,9 +199,15 @@ class Session:
 
     def run(self) -> None:
         self.ctx.add(self)
+        self._deadline = threading.Timer(HANDSHAKE_S, self._handshake_expired)
+        self._deadline.daemon = True
+        self._deadline.start()
         try:
             while not self.closing:
-                msg = read_message(self._reader)
+                if self.opened:
+                    msg = read_message(self._reader)
+                else:
+                    msg = read_message(self._reader, PRE_OPEN_LINE, payloads=False)
                 if msg is None:
                     break
                 self.dispatch(*msg)
@@ -155,6 +217,8 @@ class Session:
         except OSError:
             pass
         finally:
+            self._deadline.cancel()
+            self._leave_unopened()
             self.teardown()
             self.ctx.remove(self)
             try:
@@ -162,6 +226,23 @@ class Session:
                 self.sock.close()
             except OSError:
                 pass
+
+    def _handshake_expired(self) -> None:
+        self.drop_unopened(f"no session.open within {HANDSHAKE_S} s")
+
+    def drop_unopened(self, why: str) -> None:
+        """Closes the connection if its session is not open yet. Logged below
+        WARNING, so a peer cannot flood open sessions with `host.log`."""
+        if not self.opened:
+            log.info("dropping session %s: %s", self.session_id, why)
+            self.closing = True
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)  # wakes the reader
+            except OSError:
+                pass
+
+    def _leave_unopened(self) -> None:
+        self.ctx.admitted_done(self)
 
     def dispatch(self, msg: dict, payload: bytes | None) -> None:
         request_id = msg.get("id")
@@ -175,7 +256,7 @@ class Session:
         try:
             if not isinstance(params, dict):
                 raise RpcError(INVALID_PARAMS, "params must be an object")
-            if not self.opened and method != "session.open":
+            if not self.opened and method not in ("session.hello", "session.open"):
                 code = UNAUTHORIZED if self.ctx.token else INVALID_REQUEST
                 raise RpcError(code, "open a session first")
             if payload is not None and method not in ("frame.submit", "audio.transcribe"):
@@ -203,15 +284,41 @@ class Session:
 
     # ---- methods ----------------------------------------------------------
 
+    def session_hello(self, p: dict) -> dict:
+        """The first message: the engine's nonce in, this host's nonce and proof out."""
+        if self.opened or self._nonces is not None:
+            raise RpcError(INVALID_REQUEST, "session.hello was already sent")
+        if p.get("protocol_version") != PROTOCOL_VERSION:
+            raise RpcError(VERSION_MISMATCH, f"host speaks {PROTOCOL_VERSION}, client sent {p.get('protocol_version')}")
+        nonce = p.get("client_nonce")
+        try:
+            client_nonce = bytes.fromhex(nonce) if isinstance(nonce, str) else b""
+        except ValueError:
+            client_nonce = b""
+        if len(client_nonce) != NONCE_BYTES:
+            raise RpcError(INVALID_PARAMS, f"client_nonce must be {2 * NONCE_BYTES} hex digits")
+        host_nonce = secrets.token_bytes(NONCE_BYTES)
+        self._nonces = (client_nonce, host_nonce)
+        token = self.ctx.token
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "host_nonce": host_nonce.hex(),
+            "auth": token is not None,
+            "host_proof": None if token is None else proof(token, HOST_LABEL, client_nonce, host_nonce),
+        }
+
     def session_open(self, p: dict) -> dict:
         if self.opened:
             raise RpcError(INVALID_REQUEST, "session already open")
+        if self._nonces is None:
+            raise RpcError(UNAUTHORIZED if self.ctx.token else INVALID_REQUEST, "send session.hello first")
+        if self.ctx.token is not None:
+            got = p.get("client_proof")
+            want = proof(self.ctx.token, CLIENT_LABEL, *self._nonces)
+            if not isinstance(got, str) or not got.isascii() or not hmac.compare_digest(got.lower(), want):
+                raise RpcError(UNAUTHORIZED, "the token proof does not match")
         if p.get("protocol_version") != PROTOCOL_VERSION:
             raise RpcError(VERSION_MISMATCH, f"host speaks {PROTOCOL_VERSION}, client sent {p.get('protocol_version')}")
-        if self.ctx.token is not None:
-            token = p.get("token")
-            if not isinstance(token, str) or not hmac.compare_digest(token.encode(), self.ctx.token.encode()):
-                raise RpcError(UNAUTHORIZED, "missing or wrong token")
         transport = p.get("transport")
         if not isinstance(transport, dict):
             raise RpcError(INVALID_PARAMS, "transport must be an object")
@@ -235,6 +342,9 @@ class Session:
             raise RpcError(UNSUPPORTED, f"transport {kind!r} is not available on this host")
         self.transport = kind
         self.opened = True
+        if self._deadline is not None:
+            self._deadline.cancel()
+        self._leave_unopened()
         return {
             "session_id": self.session_id,
             "protocol_version": PROTOCOL_VERSION,
@@ -328,6 +438,7 @@ class Session:
         self.closing = True
 
     _handlers: ClassVar[dict] = {
+        "session.hello": session_hello,
         "session.open": session_open,
         "host.capabilities": host_capabilities,
         "host.health": host_health,

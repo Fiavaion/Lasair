@@ -515,11 +515,12 @@ pub fn fuse_params() -> Vec<ParamSchema> {
 
 /// Merges points closer than `dist` and removes primitives that become
 /// degenerate. Deterministic: points are visited in order and each joins
-/// the earliest kept point within range.
+/// the earliest kept point within range. Points that are not finite are
+/// never merged (as Boolean refuses them, nothing here gives them a place).
 pub fn fused(m: &Mesh, dist: f64, job: &Job) -> Result<Mesh, String> {
     let n = m.points();
     let mut target = vec![0u32; n];
-    if dist <= 0.0 {
+    if dist.is_nan() || dist <= 0.0 {
         // Exact duplicates only.
         let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
         for (i, p) in m.p.iter().enumerate() {
@@ -529,16 +530,27 @@ pub fn fused(m: &Mesh, dist: f64, job: &Job) -> Result<Mesh, String> {
         }
     } else {
         let cell = dist;
+        // Saturates for huge coordinates (neighbours are found by
+        // saturating adds below, and every match is checked by distance).
         let key = |p: [f32; 3]| p.map(|x| (f64::from(x) / cell).floor() as i64);
         let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
         for (i, &p) in m.p.iter().enumerate() {
             job.every(i)?;
+            if !p.iter().all(|x| x.is_finite()) {
+                target[i] = i as u32;
+                continue;
+            }
             let k = key(p);
             let mut best: Option<u32> = None;
             for dx in -1..=1 {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
-                        let Some(list) = grid.get(&[k[0] + dx, k[1] + dy, k[2] + dz]) else {
+                        let near = [
+                            k[0].saturating_add(dx),
+                            k[1].saturating_add(dy),
+                            k[2].saturating_add(dz),
+                        ];
+                        let Some(list) = grid.get(&near) else {
                             continue;
                         };
                         for &j in list {
@@ -604,4 +616,37 @@ pub fn fuse(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String
 pub fn group_count(m: &Mesh, class: AttrClass, name: &str) -> usize {
     m.group_members(class, name)
         .map_or(0, |v| v.iter().filter(|&&b| b).count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fusing_extreme_points_never_overflows() {
+        let mut m = Mesh::new();
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.001, 0.0, 0.0],
+            [f32::MAX, f32::MAX, f32::MAX],
+            [f32::MAX, f32::MAX, f32::MAX],
+            [-f32::MAX, 0.0, f32::MAX],
+            [f32::INFINITY, 0.0, 0.0],
+            [f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0],
+            [f32::NAN, 0.0, 0.0],
+            [1e-38, -1e-38, 0.0],
+        ];
+        let ids: Vec<u32> = pts.iter().map(|&p| m.add_point(p)).collect();
+        m.add_prim(&ids, false);
+        for dist in [0.01, 1e-300, 1e300, f64::INFINITY, f64::NAN, 0.0] {
+            fused(&m, dist, &Job::new()).unwrap();
+        }
+        // The two close points merge; the two at f32::MAX too.
+        let f = fused(&m, 0.01, &Job::new()).unwrap();
+        assert_eq!(f.points(), pts.len() - 3, "{:?}", f.p);
+        assert!(
+            f.p.iter().any(|p| p[0].is_nan()),
+            "non-finite points are kept as they are"
+        );
+    }
 }

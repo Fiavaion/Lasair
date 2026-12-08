@@ -77,7 +77,16 @@ fn be_u16(b: &[u8], at: usize) -> Result<u16, MovError> {
         .ok_or_else(|| MovError::Format("truncated atom".into()))
 }
 
-/// Iterates the child atoms of `data` as `(type, body)`.
+/// Where an atom of `size` bytes (header included) starting at `at` ends:
+/// past its header and within `len`. Sizes come from the file, so the sum
+/// is checked; an atom always moves the cursor forward.
+fn atom_end(at: u64, size: u64, header: u64, len: u64) -> Option<u64> {
+    at.checked_add(size)
+        .filter(|&end| size >= header && end <= len)
+}
+
+/// Iterates the child atoms of `data` as `(type, body)`. Stops after the
+/// first error.
 fn atoms(data: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), MovError>> {
     let mut at = 0usize;
     std::iter::from_fn(move || {
@@ -89,18 +98,22 @@ fn atoms(data: &[u8]) -> impl Iterator<Item = Result<([u8; 4], &[u8]), MovError>
         let (header, size) = match size {
             1 => match data.get(at + 8..at + 16) {
                 Some(s) => (16, u64::from_be_bytes(s.try_into().expect("8"))),
-                None => return Some(Err(MovError::Format("truncated atom".into()))),
+                None => {
+                    at = data.len();
+                    return Some(Err(MovError::Format("truncated atom".into())));
+                }
             },
             0 => (8, (data.len() - at) as u64),
             n => (8, n),
         };
-        let end = at as u64 + size;
-        if size < header as u64 || end > data.len() as u64 {
+        let Some(end) = atom_end(at as u64, size, header as u64, data.len() as u64) else {
+            at = data.len();
             return Some(Err(MovError::Format(format!(
                 "atom {} overruns its parent",
                 String::from_utf8_lossy(&kind)
             ))));
-        }
+        };
+        // `end` is at most `data.len()`, so it fits a usize.
         let body = &data[at + header..end as usize];
         at = end as usize;
         Some(Ok((kind, body)))
@@ -134,15 +147,15 @@ fn read_moov(file: &mut File) -> Result<Vec<u8>, MovError> {
         } else if size == 0 {
             size = len - at;
         }
-        if size < header || at + size > len {
+        let Some(end) = atom_end(at, size, header, len) else {
             return Err(MovError::Format("top-level atom overruns the file".into()));
-        }
+        };
         if &head[4..8] == b"moov" {
             let mut body = vec![0u8; (size - header) as usize];
             file.read_exact(&mut body)?;
             return Ok(body);
         }
-        at += size;
+        at = end;
     }
     Err(MovError::Format("no moov atom".into()))
 }
@@ -266,13 +279,18 @@ fn parse_track(mdia: &[u8], file_len: u64) -> Result<Track, MovError> {
 
     let mut samples = Vec::with_capacity(count);
     let mut sample = 0usize;
+    // Runs before `next` start at or before this chunk (the run in force is
+    // the last of them); both cursors only move forward, so this is linear.
+    let mut next = 0usize;
     for (c, &chunk_offset) in chunks.iter().enumerate() {
+        if sample == sizes.len() {
+            break;
+        }
         let chunk_no = c as u32 + 1;
-        let per_chunk = runs
-            .iter()
-            .take_while(|(first, _)| *first <= chunk_no)
-            .last()
-            .map_or(1, |(_, n)| *n);
+        while runs.get(next).is_some_and(|(first, _)| *first <= chunk_no) {
+            next += 1;
+        }
+        let per_chunk = next.checked_sub(1).map_or(1, |i| runs[i].1);
         let mut offset = chunk_offset;
         for _ in 0..per_chunk {
             let Some(&size) = sizes.get(sample) else {

@@ -147,6 +147,43 @@ pub fn live_value(
     component: Option<usize>,
     y: f64,
 ) -> Option<Value> {
+    live_value_in(kind, current, component, y, &mut Spare::default())
+}
+
+/// The lists and strings of last frame's values, taken again for this
+/// frame's: a moved control allocates nothing once each has been written
+/// (CLAUDE.md rule 2).
+#[derive(Debug, Default)]
+struct Spare {
+    lists: Vec<Vec<Value>>,
+    texts: Vec<String>,
+}
+
+impl Spare {
+    fn keep(&mut self, value: Value) {
+        match value {
+            Value::Array(a) => self.lists.push(a),
+            Value::String(s) => self.texts.push(s),
+            _ => {}
+        }
+    }
+
+    /// An empty list, of a value written before if there is one.
+    fn list(&mut self) -> Vec<Value> {
+        let mut a = self.lists.pop().unwrap_or_default();
+        a.clear();
+        a
+    }
+}
+
+/// [`live_value`], building a list or a string in one of `spare`.
+fn live_value_in(
+    kind: &ParamKind,
+    current: &Value,
+    component: Option<usize>,
+    y: f64,
+    spare: &mut Spare,
+) -> Option<Value> {
     if !y.is_finite() {
         return None;
     }
@@ -156,18 +193,22 @@ pub fn live_value(
         ParamKind::Toggle | ParamKind::Pulse => Value::Bool(y >= 0.5),
         ParamKind::Menu { options } => {
             let last = options.len().checked_sub(1)?;
-            Value::String(options[(y.round().max(0.0) as usize).min(last)].clone())
+            let mut s = spare.texts.pop().unwrap_or_default();
+            s.clear();
+            s.push_str(&options[(y.round().max(0.0) as usize).min(last)]);
+            Value::String(s)
         }
         ParamKind::Colour | ParamKind::Vec { .. } => {
             let n = components(kind);
-            let mut a = match current {
-                Value::Array(a) => a.clone(),
-                _ => Vec::new(),
-            };
+            let mut a = spare.list();
+            a.extend(current.as_array().into_iter().flatten().cloned());
             a.resize(n.max(a.len()), Value::from(0.0));
             match component {
                 Some(c) if c < a.len() => a[c] = Value::from(y),
-                Some(_) => return None,
+                Some(_) => {
+                    spare.lists.push(a);
+                    return None;
+                }
                 None => a.iter_mut().for_each(|v| *v = Value::from(y)),
             }
             Value::Array(a)
@@ -403,9 +444,69 @@ impl ControlHub {
         }
     }
 
+    /// The waker set with [`Self::set_waker`].
+    pub fn waker(&self) -> Option<Waker> {
+        self.waker.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// Messages received since start.
     pub fn received(&self) -> u64 {
         self.lock().received
+    }
+
+    /// Arms `target`: the next control that arrives becomes its mapping
+    /// (collect it with [`Self::take_learned`]).
+    pub fn arm(&self, target: Target) {
+        let mut st = self.lock();
+        st.armed = Some(target);
+        st.learned = None;
+    }
+
+    pub fn cancel_learn(&self) {
+        self.lock().armed = None;
+    }
+
+    /// The parameter waiting for a control.
+    pub fn armed(&self) -> Option<Target> {
+        self.lock().armed.clone()
+    }
+
+    /// Whether a parameter waits for a control (allocates nothing).
+    pub fn learning(&self) -> bool {
+        self.lock().armed.is_some()
+    }
+
+    /// A learned (target, source), once.
+    pub fn take_learned(&self) -> Option<(Target, Source)> {
+        self.lock().learned.take()
+    }
+
+    /// Learns into `maps` if a control arrived: adds a mapping with an
+    /// output range and mode fitting the parameter (`kind`, from the
+    /// caller's registry) and returns its ID.
+    pub fn learn_into(
+        &self,
+        maps: &mut Mappings,
+        kind: impl FnOnce(&Target) -> Option<ParamKind>,
+    ) -> Option<u64> {
+        let (target, source) = self.take_learned()?;
+        let kind = kind(&target)?;
+        let id = maps.add(source, target, output_range(&kind));
+        let m = maps.mappings.last_mut().expect("just added");
+        match kind {
+            ParamKind::Toggle => m.mode = Mode::Toggle,
+            ParamKind::Pulse => m.mode = Mode::Momentary,
+            ParamKind::Menu { options } if options.len() >= 2 => {
+                m.curve = Curve::Step(options.len() as u32);
+            }
+            _ => {}
+        }
+        Some(id)
+    }
+
+    /// The last messages, oldest first.
+    pub fn monitor(&self) -> Vec<MonitorEntry> {
+        self.lock().monitor.iter().cloned().collect()
     }
 }
 
@@ -607,6 +708,7 @@ pub struct MappingRuntime {
     routes: Vec<Route>,
     route_snap: Vec<RouteSlot>,
     out: Vec<Write>,
+    spare: Spare,
     /// Per mapped (node, parameter): the whole live value mappings last
     /// set on it.
     held: Vec<(NodeId, String, Value)>,
@@ -640,6 +742,16 @@ impl MappingRuntime {
     /// [`Self::open_midi`], or push messages through [`Self::hub`].
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A runtime fed through `hub`, which the caller shares: whoever holds
+    /// a clone can arm a learn, collect it and read the monitor from
+    /// another thread than the one that runs [`Self::update`].
+    pub fn with_hub(hub: ControlHub) -> Self {
+        Self {
+            hub,
+            ..Self::default()
+        }
     }
 
     pub fn hub(&self) -> &ControlHub {
@@ -693,54 +805,44 @@ impl MappingRuntime {
             .collect()
     }
 
-    /// Arms `target`: the next control that arrives becomes its mapping
-    /// (collect it with [`Self::take_learned`]).
+    /// Each open MIDI input and its error, without allocating.
+    pub fn each_midi_input(&self, mut f: impl FnMut(&str, Option<&str>)) {
+        for m in &self.midi {
+            f(&m.name, m.error.get().map(String::as_str));
+        }
+    }
+
+    /// See [`ControlHub::arm`].
     pub fn arm(&self, target: Target) {
-        let mut st = self.hub.lock();
-        st.armed = Some(target);
-        st.learned = None;
+        self.hub.arm(target);
     }
 
     pub fn cancel_learn(&self) {
-        self.hub.lock().armed = None;
+        self.hub.cancel_learn();
     }
 
     /// The parameter waiting for a control.
     pub fn armed(&self) -> Option<Target> {
-        self.hub.lock().armed.clone()
+        self.hub.armed()
     }
 
     /// A learned (target, source), once.
     pub fn take_learned(&self) -> Option<(Target, Source)> {
-        self.hub.lock().learned.take()
+        self.hub.take_learned()
     }
 
-    /// Learns into `maps` if a control arrived: adds a mapping with an
-    /// output range and mode fitting the parameter (`kind`, from the
-    /// caller's registry) and returns its ID.
+    /// See [`ControlHub::learn_into`].
     pub fn learn_into(
         &self,
         maps: &mut Mappings,
         kind: impl FnOnce(&Target) -> Option<ParamKind>,
     ) -> Option<u64> {
-        let (target, source) = self.take_learned()?;
-        let kind = kind(&target)?;
-        let id = maps.add(source, target, output_range(&kind));
-        let m = maps.mappings.last_mut().expect("just added");
-        match kind {
-            ParamKind::Toggle => m.mode = Mode::Toggle,
-            ParamKind::Pulse => m.mode = Mode::Momentary,
-            ParamKind::Menu { options } if options.len() >= 2 => {
-                m.curve = Curve::Step(options.len() as u32);
-            }
-            _ => {}
-        }
-        Some(id)
+        self.hub.learn_into(maps, kind)
     }
 
     /// The last messages, oldest first.
     pub fn monitor(&self) -> Vec<MonitorEntry> {
-        self.hub.lock().monitor.iter().cloned().collect()
+        self.hub.monitor()
     }
 
     /// Sets the OSCQuery routes: OSC to these addresses sets the parameter
@@ -863,7 +965,9 @@ impl MappingRuntime {
         self.refreshed.clear();
         self.route_refreshed.clear();
         self.sync(maps);
-        self.out.clear();
+        for w in self.out.drain(..) {
+            self.spare.keep(w.value);
+        }
         {
             let mut st = self.hub.lock();
             self.snap.clear();
@@ -902,7 +1006,8 @@ impl MappingRuntime {
             let Some(y) = step(m, &mut self.state[i], slot, cur) else {
                 continue;
             };
-            let Some(mut value) = live_value(kind, current, t.component, y) else {
+            let Some(mut value) = live_value_in(kind, current, t.component, y, &mut self.spare)
+            else {
                 continue;
             };
             self.state[i].written = as_number(kind, &value, t.component);
@@ -916,7 +1021,10 @@ impl MappingRuntime {
                 &driven,
             );
             match pending {
-                Some(p) => self.out[p].value = value,
+                Some(p) => {
+                    let old = std::mem::replace(&mut self.out[p].value, value);
+                    self.spare.keep(old);
+                }
                 None => self.out.push(Write {
                     node: t.node,
                     from: Origin::Mapping(i),
@@ -942,7 +1050,8 @@ impl MappingRuntime {
             };
             let value = match &route.kind {
                 ParamKind::Colour | ParamKind::Vec { .. } => {
-                    let mut a = current.as_array().cloned().unwrap_or_default();
+                    let mut a = self.spare.list();
+                    a.extend(current.as_array().into_iter().flatten().cloned());
                     a.resize(components(&route.kind).max(a.len()), Value::from(0.0));
                     for (v, x) in a.iter_mut().zip(&slot.args[..usize::from(slot.n)]) {
                         *v = Value::from(*x);
@@ -958,7 +1067,7 @@ impl MappingRuntime {
                     );
                     Some(a)
                 }
-                kind => live_value(kind, current, None, slot.args[0]),
+                kind => live_value_in(kind, current, None, slot.args[0], &mut self.spare),
             };
             if let Some(value) = value {
                 if value.is_array() {
@@ -1071,6 +1180,28 @@ impl MappingRuntime {
         self.refreshed.clear();
         self.route_held.clear();
         self.route_refreshed.clear();
+    }
+
+    /// A cue took `param` of `node` (PRD A107): its stored value is the
+    /// cue's and its live value is gone. The mappings and routes on it
+    /// forget what they set, so nothing refreshes it and a save stores
+    /// nothing for it ([`Self::written`]), until a control moves again: the
+    /// next message writes as before, a pick-up mapping once its control
+    /// reaches the new value. Pick-up starts again from nothing: where the
+    /// control was when it last engaged says nothing about having passed
+    /// the cue's value.
+    pub fn let_go(&mut self, node: NodeId, param: &str) {
+        for (m, st) in self.synced.iter().zip(&mut self.state) {
+            if m.target.node == node && m.target.param == param {
+                *st = MapState {
+                    on: st.on,
+                    ..MapState::default()
+                };
+            }
+        }
+        self.held.retain(|(n, p, _)| !(*n == node && p == param));
+        self.route_held
+            .retain(|h| !(h.node == node && h.param == param));
     }
 
     fn param(&self, from: Origin) -> &str {

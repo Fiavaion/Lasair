@@ -48,6 +48,13 @@ struct Move {
     before: Option<usize>,
 }
 
+/// The left, right and bottom panels' sizes before the user resizes them.
+pub const DEFAULT_SIZES: [f32; 3] = [260.0, 300.0, 220.0];
+/// The panel sizes a saved layout may set. The user can drag a panel
+/// smaller than is useful; a saved size outside the range is brought into
+/// it, not treated as damage.
+const SIZE_RANGE: std::ops::RangeInclusive<f32> = 20.0..=4000.0;
+
 /// Tabs per area plus the active tab of each area.
 #[derive(Debug, Clone)]
 pub struct DockState<Tab> {
@@ -57,6 +64,10 @@ pub struct DockState<Tab> {
     tab_ids: [Option<Id>; 4],
     /// The area F6 moved focus to last.
     key_area: usize,
+    /// The left, right and bottom panels' outer sizes, as last drawn.
+    sizes: [f32; 3],
+    /// Counts changes to the tabs or the active ones (to save the layout).
+    revision: u64,
 }
 
 impl<Tab> DockState<Tab> {
@@ -66,7 +77,72 @@ impl<Tab> DockState<Tab> {
             active: [0; 4],
             tab_ids: [None; 4],
             key_area: Area::Center.index(),
+            sizes: DEFAULT_SIZES,
+            revision: 0,
         }
+    }
+
+    /// Goes up whenever a tab moves, opens or closes, or another becomes
+    /// active.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The left, right and bottom panels' sizes, in points.
+    pub fn sizes(&self) -> [f32; 3] {
+        self.sizes
+    }
+
+    /// The layout as tab ids, for the user settings.
+    pub fn layout(&self, id: impl Fn(&Tab) -> &'static str) -> crate::settings::DockLayout {
+        crate::settings::DockLayout {
+            areas: self
+                .areas
+                .each_ref()
+                .map(|tabs| tabs.iter().map(|t| id(t).to_owned()).collect()),
+            active: self.active,
+            sizes: self.sizes.map(f32::round),
+        }
+    }
+
+    /// A saved layout, if it is whole: every id is a tab (`parse`), no tab
+    /// is there twice, every tab in `required` is there, and the panel
+    /// sizes are sane. Anything else is `None` (use the default layout).
+    pub fn from_layout(
+        layout: &crate::settings::DockLayout,
+        parse: impl Fn(&str) -> Option<Tab>,
+        required: &[Tab],
+    ) -> Option<Self>
+    where
+        Tab: PartialEq,
+    {
+        let mut areas: [Vec<Tab>; 4] = Default::default();
+        for (tabs, ids) in areas.iter_mut().zip(&layout.areas) {
+            for id in ids {
+                let tab = parse(id)?;
+                if tabs.contains(&tab) {
+                    return None;
+                }
+                tabs.push(tab);
+            }
+        }
+        let count = |t: &Tab| areas.iter().flatten().filter(|x| *x == t).count();
+        if areas.iter().flatten().any(|t| count(t) > 1) || required.iter().any(|t| count(t) != 1) {
+            return None;
+        }
+        if !layout.sizes.iter().all(|s| s.is_finite()) {
+            return None;
+        }
+        let active =
+            std::array::from_fn(|i| layout.active[i].min(areas[i].len().saturating_sub(1)));
+        Some(Self {
+            areas,
+            active,
+            sizes: layout
+                .sizes
+                .map(|s| s.clamp(*SIZE_RANGE.start(), *SIZE_RANGE.end())),
+            ..Self::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        })
     }
 
     #[cfg(test)]
@@ -83,7 +159,10 @@ impl<Tab> DockState<Tab> {
     pub fn focus(&mut self, mut pred: impl FnMut(&Tab) -> bool) -> bool {
         for area in Area::ALL {
             if let Some(i) = self.areas[area.index()].iter().position(&mut pred) {
-                self.active[area.index()] = i;
+                if self.active[area.index()] != i {
+                    self.active[area.index()] = i;
+                    self.revision += 1;
+                }
                 return true;
             }
         }
@@ -101,6 +180,7 @@ impl<Tab> DockState<Tab> {
         }
         self.areas[area.index()].push(tab);
         self.active[area.index()] = self.areas[area.index()].len() - 1;
+        self.revision += 1;
     }
 
     /// Removes the first tab matching `pred`, keeping its area's active
@@ -115,6 +195,7 @@ impl<Tab> DockState<Tab> {
                     *active -= 1;
                 }
                 *active = (*active).min(tabs.len().saturating_sub(1));
+                self.revision += 1;
                 return true;
             }
         }
@@ -128,6 +209,7 @@ impl<Tab> DockState<Tab> {
         if mv.from.index >= self.areas[from].len() {
             return;
         }
+        self.revision += 1;
         let tab = self.areas[from].remove(mv.from.index);
         let mut before = mv.before.unwrap_or(self.areas[to].len());
         if from == to && mv.from.index < before {
@@ -173,33 +255,42 @@ impl<Tab> DockState<Tab> {
             if empty && !dragging && area != Area::Center {
                 continue;
             }
+            let sizes = self.sizes;
             let mut contents = |ui: &mut Ui| {
                 if let Some(mv) = self.area_ui(ui, area, viewer) {
                     pending = Some(mv);
                 }
             };
-            match area {
-                Area::Left => {
-                    egui::Panel::left("dock_left")
-                        .resizable(true)
-                        .default_size(260.0)
-                        .show(ui, &mut contents);
-                }
-                Area::Right => {
-                    egui::Panel::right("dock_right")
-                        .resizable(true)
-                        .default_size(300.0)
-                        .show(ui, &mut contents);
-                }
-                Area::Bottom => {
-                    egui::Panel::bottom("dock_bottom")
-                        .resizable(true)
-                        .default_size(220.0)
-                        .show(ui, &mut contents);
-                }
+            let drawn = match area {
+                Area::Left => egui::Panel::left("dock_left")
+                    .resizable(true)
+                    .default_size(sizes[0])
+                    .show(ui, &mut contents)
+                    .response
+                    .rect
+                    .width(),
+                Area::Right => egui::Panel::right("dock_right")
+                    .resizable(true)
+                    .default_size(sizes[1])
+                    .show(ui, &mut contents)
+                    .response
+                    .rect
+                    .width(),
+                Area::Bottom => egui::Panel::bottom("dock_bottom")
+                    .resizable(true)
+                    .default_size(sizes[2])
+                    .show(ui, &mut contents)
+                    .response
+                    .rect
+                    .height(),
                 Area::Center => {
                     egui::CentralPanel::default().show(ui, &mut contents);
+                    continue;
                 }
+            };
+            // An empty area shown only as a drop target keeps its size.
+            if !empty && drawn > 0.0 {
+                self.sizes[area.index()] = drawn;
             }
         }
 
@@ -231,8 +322,9 @@ impl<Tab> DockState<Tab> {
                 if response.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
-                if response.clicked() {
+                if response.clicked() && !selected {
                     self.active[area.index()] = index;
+                    self.revision += 1;
                 }
                 if selected {
                     self.tab_ids[area.index()] = Some(response.id);
@@ -350,6 +442,67 @@ mod tests {
         assert!(s.close(|t| *t == "c"));
         assert_eq!(s.active(Area::Right), None);
         assert!(!s.close(|t| *t == "zzz"));
+    }
+
+    fn parse(id: &str) -> Option<&'static str> {
+        ["a", "b", "c", "d", "e", "f", "t"]
+            .into_iter()
+            .find(|t| *t == id)
+    }
+
+    #[test]
+    fn a_layout_round_trips_and_counts_changes() {
+        let mut s = state();
+        let r = s.revision();
+        s.apply(mv(Area::Left, 1, Area::Bottom, None));
+        s.open(Area::Right, "t");
+        assert!(s.revision() > r);
+        let layout = s.layout(|t| t);
+        let back = DockState::from_layout(&layout, parse, &["a", "d"]).unwrap();
+        for area in Area::ALL {
+            assert_eq!(back.tabs(area), s.tabs(area));
+            assert_eq!(back.active(area), s.active(area));
+        }
+        assert_eq!(back.sizes(), DEFAULT_SIZES);
+        // Focusing the tab that is already active is no change.
+        let r = s.revision();
+        s.focus(|t| *t == "t");
+        assert_eq!(s.revision(), r);
+    }
+
+    /// A malformed or unknown layout is not used: the caller keeps the default.
+    #[test]
+    fn a_bad_layout_is_refused() {
+        let good = state().layout(|t| t);
+        let with = |f: &dyn Fn(&mut crate::settings::DockLayout)| {
+            let mut l = good.clone();
+            f(&mut l);
+            DockState::from_layout(&l, parse, &["a", "d"]).is_some()
+        };
+        assert!(with(&|_| {}));
+        assert!(!with(&|l| l.areas[0].push("zzz".into())), "an unknown tab");
+        assert!(!with(&|l| l.areas[2].push("a".into())), "a tab twice");
+        assert!(
+            !with(&|l| l.areas[3].retain(|t| t != "d")),
+            "a required tab missing"
+        );
+        assert!(
+            !with(&|l| l.sizes[1] = f32::NAN),
+            "a size that is no number"
+        );
+        assert!(
+            with(&|l| l.areas[0].retain(|t| t != "b")),
+            "an optional tab may go"
+        );
+        // An active index past the end is pulled back, not refused, and so
+        // is a panel dragged smaller than is useful (the user can do that).
+        let mut l = good.clone();
+        l.active = [9, 9, 9, 9];
+        l.sizes = [5.0, 300.0, 90_000.0];
+        let s = DockState::from_layout(&l, parse, &[]).unwrap();
+        assert_eq!(s.sizes(), [20.0, 300.0, 4000.0]);
+        assert_eq!(s.active(Area::Center), Some(&"f"));
+        assert_eq!(s.active(Area::Bottom), None);
     }
 
     #[test]

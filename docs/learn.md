@@ -126,9 +126,7 @@ and fill it in `LearnPanel::frame`.
 
 ## Notes and limits
 
-- A project that uses Packs opens expanded in the app and cannot be saved yet
-  (`PACKS_READ_ONLY`), so the Packs quest explores a shipped example. Instances are recognised
-  from the expanded node names (`flash1__clock`) and the Packs the project carries
+- The Packs quest explores a shipped example. A Pack instance is one node whose type is a Pack the project carries
   (`learn::pack_instances`).
 - The ComfyUI quest works without a server: the node's status says it cannot reach one, which
   is not a node error.

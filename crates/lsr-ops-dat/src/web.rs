@@ -1,13 +1,17 @@
 //! Web Client (HTTP requests through the egress gate) and Web Server (a
 //! small HTTP server, on this machine by default). Requests run and
 //! connections are served on worker threads; the cook hands work over and
-//! picks results up without waiting (CLAUDE.md rule 1).
+//! picks results up without waiting (CLAUDE.md rule 1). The server binds
+//! its port on its own thread, serves each connection on another (at most
+//! [`MAX_CONNECTIONS`]), and gives each one [`REQUEST_DEADLINE`] in all, so
+//! a slow client delays nobody else.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lsr_ai::models::{DownloadOptions, gated_agent};
@@ -23,6 +27,11 @@ const MAX_RESPONSE: u64 = 16 * 1024 * 1024;
 /// Longest request (headers, then body) Web Server reads.
 const MAX_HEADERS: usize = 64 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
+/// How long Web Server gives one connection in all (reading the request,
+/// writing the answer), however slowly the client sends or reads.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+/// Connections Web Server serves at once; more are answered 503.
+const MAX_CONNECTIONS: usize = 16;
 
 pub fn client_schema() -> OperatorSchema {
     let mut s = op_schema(
@@ -62,7 +71,7 @@ pub fn server_schema() -> OperatorSchema {
     let mut s = op_schema(
         "web_server",
         "Web Server",
-        "Serves its `content` input over HTTP on a port of this machine (`http://127.0.0.1:<port>/`, any path), and outputs the requests it received as a table (`method`, `path`, `body`; newest last), so a phone or another program can send text into the show with a POST. Listens on loopback only unless LAN is on. Connections are handled on a worker thread; requests over 1 MB are refused.",
+        "Serves its `content` input over HTTP on a port of this machine (`http://127.0.0.1:<port>/`, any path), and outputs the requests it received as a table (`method`, `path`, `body`; newest last), so a phone or another program can send text into the show with a POST. Listens on loopback only unless LAN is on. Each connection is handled on its own worker thread (at most 16 at once, 5 seconds each, so a slow client delays no other); requests over 1 MB are refused.",
         vec![
             ParamSchema::int("port", "Port", 9980, Some(1), Some(65535))
                 .help("The TCP port to listen on."),
@@ -336,23 +345,131 @@ struct ServerState {
     keep: usize,
     /// Bumped with every request.
     seq: u64,
+    /// `None` while binding; then the address, or why it could not.
+    listening: Option<Result<SocketAddr, String>>,
 }
 
 struct Server {
     state: Arc<Mutex<ServerState>>,
     stop: Arc<AtomicBool>,
-    addr: SocketAddr,
+    /// The accept thread; a server started on the port after this one
+    /// waits for it to let go of the port.
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Server {
+    /// Never waits: the accept loop stops within 10 ms, and connections
+    /// being served end by their deadline.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
     }
 }
 
+/// The connections being served: at most [`MAX_CONNECTIONS`], and shut
+/// down when the server stops, so the port is free at once.
+#[derive(Default)]
+struct Conns {
+    open: Mutex<Vec<(u64, TcpStream)>>,
+    next: AtomicU64,
+}
+
+impl Conns {
+    /// A slot for `stream`, or `None` when all are taken.
+    fn admit(conns: &Arc<Self>, stream: &TcpStream) -> Option<Slot> {
+        let mut open = lock(&conns.open);
+        if open.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let id = conns.next.fetch_add(1, Ordering::Relaxed);
+        open.push((id, stream.try_clone().ok()?));
+        Some(Slot {
+            conns: conns.clone(),
+            id,
+        })
+    }
+
+    fn shut_all(&self) {
+        for (_, s) in lock(&self.open).iter() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// One open connection, counted until dropped (also when its thread
+/// panics: the drop runs while unwinding).
+struct Slot {
+    conns: Arc<Conns>,
+    id: u64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        lock(&self.conns.open).retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Answers 503 to a connection over the limit, from the accept thread:
+/// one write that never waits (a client not reading misses the answer),
+/// then close.
+fn turn_away(stream: &TcpStream) {
+    if stream.set_nonblocking(true).is_ok() {
+        let busy = b"too many connections";
+        respond(stream, "503 Service Unavailable", "text/plain", busy, false);
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// A connection with one deadline for all of it: every read and write
+/// waits at most until then, so a client that trickles bytes cannot hold
+/// its thread longer.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl<'a> Timed<'a> {
+    fn new(stream: &'a TcpStream, limit: Duration) -> Self {
+        Self {
+            stream,
+            until: Instant::now() + limit,
+        }
+    }
+
+    fn left(&self) -> std::io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline",
+            ));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        let mut s = self.stream;
+        s.read(buf)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        let mut s = self.stream;
+        s.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Reads one request: method, path, body.
-fn read_request(stream: &TcpStream) -> Result<(String, String, String), String> {
-    let mut reader = BufReader::new(stream.take((MAX_HEADERS + MAX_BODY) as u64));
+fn read_request(conn: impl Read) -> Result<(String, String, String), String> {
+    let mut reader = BufReader::new(conn.take((MAX_HEADERS + MAX_BODY) as u64));
     let mut line = String::new();
     reader.read_line(&mut line).map_err(|e| e.to_string())?;
     let mut parts = line.split_whitespace();
@@ -384,25 +501,24 @@ fn read_request(stream: &TcpStream) -> Result<(String, String, String), String> 
     Ok((method, path, String::from_utf8_lossy(&body).into_owned()))
 }
 
-fn respond(mut stream: &TcpStream, status: &str, content_type: &str, body: &[u8], head: bool) {
+fn respond(mut out: impl Write, status: &str, content_type: &str, body: &[u8], head: bool) {
     let header = format!(
         "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(header.as_bytes());
+    let _ = out.write_all(header.as_bytes());
     if !head {
-        let _ = stream.write_all(body);
+        let _ = out.write_all(body);
     }
 }
 
 fn serve_one(stream: &TcpStream, state: &Mutex<ServerState>) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let (method, path, body) = match read_request(stream) {
+    let mut conn = Timed::new(stream, REQUEST_DEADLINE);
+    let (method, path, body) = match read_request(&mut conn) {
         Ok(r) => r,
         Err(e) => {
-            respond(stream, "400 Bad Request", "text/plain", e.as_bytes(), false);
+            respond(conn, "400 Bad Request", "text/plain", e.as_bytes(), false);
             return;
         }
     };
@@ -428,39 +544,101 @@ fn serve_one(stream: &TcpStream, state: &Mutex<ServerState>) {
         _ if content.is_text() => "text/plain; charset=utf-8",
         _ => "text/tab-separated-values; charset=utf-8",
     };
-    respond(stream, "200 OK", mime, &bytes, method == "HEAD");
+    respond(conn, "200 OK", mime, &bytes, method == "HEAD");
+}
+
+/// Accepts until `stop`, serving each connection on its own thread.
+fn accept_loop(listener: &TcpListener, state: &Arc<Mutex<ServerState>>, stop: &AtomicBool) {
+    let conns = Arc::new(Conns::default());
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let Some(slot) = Conns::admit(&conns, &stream) else {
+                    turn_away(&stream);
+                    continue;
+                };
+                let s = state.clone();
+                // Without a thread the connection is closed unanswered.
+                let _ = std::thread::Builder::new()
+                    .name("lsr-web-server-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        serve_one(&stream, &s);
+                    });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    // Stopped: close the connections still being served, so the port is
+    // free at once (not at their deadline).
+    conns.shut_all();
 }
 
 impl Server {
-    fn start(port: u16, lan: bool) -> Result<Self, String> {
+    /// Binds and serves on a worker thread, once `previous` (the accept
+    /// thread of the server this one replaces) has let go of its port; the
+    /// cook never waits for either. See `ServerState::listening`.
+    fn start(port: u16, lan: bool, previous: Option<JoinHandle<()>>) -> Self {
         let ip = if lan {
             Ipv4Addr::UNSPECIFIED
         } else {
             Ipv4Addr::LOCALHOST
         };
-        // Binding is a quick system call, not a wait.
-        let listener = TcpListener::bind((ip, port))
-            .map_err(|e| format!("cannot listen on {ip}:{port}: {e}"))?;
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let state = Arc::new(Mutex::new(ServerState::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st) = (state.clone(), stop.clone());
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("lsr-web-server".into())
             .spawn(move || {
-                while !st.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _)) => serve_one(&stream, &s),
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                    }
+                if let Some(t) = previous {
+                    let _ = t.join();
                 }
-            })
-            .expect("spawning a thread");
-        Ok(Self { state, stop, addr })
+                let bind = || {
+                    TcpListener::bind((ip, port))
+                        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+                        .and_then(|l| l.local_addr().map(|a| (l, a)))
+                };
+                // A server just deleted (another node, a reopened project)
+                // lets go of the port within a poll: wait a moment for it.
+                let until = Instant::now() + Duration::from_secs(1);
+                let mut listener = bind();
+                while listener
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                    && Instant::now() < until
+                    && !st.load(Ordering::Acquire)
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                    listener = bind();
+                }
+                let listener = match listener {
+                    Ok((l, addr)) => {
+                        lock(&s).listening = Some(Ok(addr));
+                        l
+                    }
+                    Err(e) => {
+                        lock(&s).listening =
+                            Some(Err(format!("cannot listen on {ip}:{port}: {e}")));
+                        return;
+                    }
+                };
+                accept_loop(&listener, &s, &st);
+            });
+        let thread = match spawned {
+            Ok(t) => Some(t),
+            Err(e) => {
+                lock(&state).listening = Some(Err(format!("cannot start the server thread: {e}")));
+                None
+            }
+        };
+        Self {
+            state,
+            stop,
+            thread,
+        }
     }
 }
 
@@ -469,6 +647,8 @@ struct ServerOp {
     server: Option<Server>,
     /// Port and LAN the server was started with (or failed to start with).
     bound: Option<(i64, bool)>,
+    /// Where it listens, once its thread has bound the port.
+    addr: Option<SocketAddr>,
     error: Option<String>,
     content: Option<Dat>,
     content_type: String,
@@ -496,22 +676,19 @@ impl DatOp for ServerOp {
         let want = (p.i64("port").clamp(1, 65535), p.bool("lan"));
         if self.bound != Some(want) {
             self.bound = Some(want);
-            self.server = None;
+            // Its accept thread lets go of the port before the new one binds.
+            let previous = self.server.take().and_then(|mut s| s.thread.take());
             self.content = None;
             self.content_type.clear();
             self.keep = 0;
             self.seen = None;
-            match Server::start(want.0 as u16, want.1) {
-                Ok(s) => {
-                    self.status = format!("listening on http://{}/", s.addr);
-                    self.error = None;
-                    self.server = Some(s);
-                }
-                Err(e) => self.error = Some(e),
-            }
+            self.addr = None;
+            self.error = None;
+            self.status = format!("starting on port {}…", want.0);
+            self.server = Some(Server::start(want.0 as u16, want.1, previous));
         }
         let Some(server) = &self.server else {
-            return Err(self.error.clone().unwrap_or_default());
+            return Ok(());
         };
         let content = ctx.inputs.get(0).cloned().unwrap_or_default();
         let content_changed = self
@@ -532,19 +709,37 @@ impl DatOp for ServerOp {
             self.content_type.push_str(ty);
             self.keep = keep;
         }
-        if let Ok(s) = server.state.try_lock()
-            && self.seen != Some(s.seq)
-        {
-            self.seen = Some(s.seq);
-            let mut t = Table::new(3);
-            t.push_row(["method", "path", "body"]);
-            for r in &s.requests {
-                t.push_row(r.iter().cloned());
+        if let Ok(s) = server.state.try_lock() {
+            if self.addr.is_none() && self.error.is_none() {
+                match &s.listening {
+                    Some(Ok(a)) => {
+                        self.addr = Some(*a);
+                        self.status = format!("listening on http://{a}/");
+                    }
+                    Some(Err(e)) => {
+                        self.status.clear();
+                        self.error = Some(e.clone());
+                    }
+                    None => {}
+                }
             }
-            ctx.output.replace(Dat::table(t));
-            self.status = format!("listening on http://{}/ · {} requests", server.addr, s.seq);
+            if self.seen != Some(s.seq) {
+                self.seen = Some(s.seq);
+                let mut t = Table::new(3);
+                t.push_row(["method", "path", "body"]);
+                for r in &s.requests {
+                    t.push_row(r.iter().cloned());
+                }
+                ctx.output.replace(Dat::table(t));
+                if let Some(a) = self.addr {
+                    self.status = format!("listening on http://{a}/ · {} requests", s.seq);
+                }
+            }
         }
-        Ok(())
+        match &self.error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
     }
 
     fn status(&self) -> Option<&str> {
@@ -594,11 +789,159 @@ pub(crate) mod tests {
     }
 
     fn get(port: u16, path: &str) -> String {
+        get_within(port, path, Duration::from_secs(10))
+    }
+
+    /// A GET that gives up after `limit` (rather than hang the test).
+    fn get_within(port: u16, path: &str, limit: Duration) -> String {
         let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        s.set_read_timeout(Some(limit)).unwrap();
         write!(s, "GET {path} HTTP/1.1\r\nhost: x\r\n\r\n").unwrap();
         let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
+        s.read_to_string(&mut out)
+            .expect("answered within the limit");
         out
+    }
+
+    /// Cooks until the server has bound its port (on its thread) or failed.
+    fn started(h: &mut Harness, op: &mut dyn DatOp) -> Result<bool, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = h.cook(op);
+            if r.is_err() || op.status().is_some_and(|s| s.starts_with("listening")) {
+                return r;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never started: {:?}",
+                op.status()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// A client that sends one byte of a request head every 200 ms and
+    /// never finishes it. Returns how long the server kept the connection
+    /// open, or `None` if it was still open after 30 s.
+    fn trickle(port: u16) -> std::thread::JoinHandle<Option<Duration>> {
+        let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            s.set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut b = [0u8; 256];
+            while start.elapsed() < Duration::from_secs(30) {
+                if s.write_all(b"G").is_err() {
+                    return Some(start.elapsed());
+                }
+                match s.read(&mut b) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    _ => return Some(start.elapsed()),
+                }
+            }
+            None
+        })
+    }
+
+    /// A client trickling a request that never ends delays no other
+    /// client; deleting the node returns at once and frees the port for a
+    /// new server while that client is still connected; the deadline closes
+    /// it. Generous bounds: they prove "not stuck".
+    #[test]
+    fn a_slow_client_delays_nobody_and_frees_the_port() {
+        let port = free_port();
+        let mut h = Harness::new(server_schema());
+        let mut op = create_server();
+        h.set("port", json!(port)).input(0, Some(Dat::text("hi")));
+        started(&mut h, op.as_mut()).unwrap();
+        let slow = trickle(port);
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        let page = get_within(port, "/", Duration::from_secs(3));
+        assert!(
+            page.starts_with("HTTP/1.1 200 OK") && page.ends_with("hi"),
+            "{page}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let start = Instant::now();
+        drop(op);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "dropping does not wait"
+        );
+        let mut again = create_server();
+        let mut h2 = Harness::new(server_schema());
+        h2.set("port", json!(port));
+        started(&mut h2, again.as_mut()).expect("the port is free again");
+
+        // Deleting the node shut it down, well before its deadline.
+        let kept = slow.join().unwrap().expect("closed");
+        assert!(kept < REQUEST_DEADLINE - Duration::from_secs(1), "{kept:?}");
+    }
+
+    /// A Web Server on a free loopback port, started.
+    fn running() -> (u16, Harness, Box<dyn DatOp>) {
+        let port = free_port();
+        let mut h = Harness::new(server_schema());
+        let mut op = create_server();
+        h.set("port", json!(port)).input(0, Some(Dat::text("hi")));
+        started(&mut h, op.as_mut()).unwrap();
+        (port, h, op)
+    }
+
+    /// The trickling client alone: the request deadline closes it.
+    #[test]
+    fn the_deadline_closes_a_slow_client() {
+        let (port, _h, _op) = running();
+        let kept = trickle(port)
+            .join()
+            .unwrap()
+            .expect("the deadline closes it");
+        assert!(kept < REQUEST_DEADLINE + Duration::from_secs(5), "{kept:?}");
+    }
+
+    /// Answers within 3 s, or panics.
+    fn status_line(mut s: TcpStream) -> String {
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut text = String::new();
+        s.read_to_string(&mut text).expect("answered");
+        text.lines().next().unwrap_or("").to_owned()
+    }
+
+    /// [`MAX_CONNECTIONS`] silent clients hold every slot: the next is
+    /// turned away with 503 at once. Closing one frees its slot; the
+    /// deadline frees the rest.
+    #[test]
+    fn connections_are_capped_and_slots_come_back() {
+        let (port, _h, _op) = running();
+        let connect = || TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let mut held: Vec<TcpStream> = (0..MAX_CONNECTIONS).map(|_| connect()).collect();
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        assert_eq!(status_line(connect()), "HTTP/1.1 503 Service Unavailable");
+        assert!(start.elapsed() < Duration::from_secs(2), "at once");
+
+        // A client that closes frees its slot.
+        drop(held.pop());
+        let freed = (0..40).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            get_within(port, "/", Duration::from_secs(3)).starts_with("HTTP/1.1 200")
+        });
+        assert!(freed, "a closed connection frees its slot");
+        held.push(connect());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_line(connect()), "HTTP/1.1 503 Service Unavailable");
+
+        // Still silent: the deadline closes them and frees every slot.
+        std::thread::sleep(REQUEST_DEADLINE + Duration::from_millis(500));
+        let page = get_within(port, "/", Duration::from_secs(3));
+        assert!(page.starts_with("HTTP/1.1 200 OK"), "{page}");
+        drop(held);
     }
 
     #[test]
@@ -622,7 +965,7 @@ pub(crate) mod tests {
             0,
             Some(Dat::table(Table::from_rows([["a", "b"], ["c", "d"]]))),
         );
-        h.cook(op.as_mut()).unwrap();
+        started(&mut h, op.as_mut()).unwrap();
         assert!(op.status().unwrap().contains(&format!("127.0.0.1:{port}")));
         assert_eq!(h.out.rows(), 1, "a header row and no requests");
         let page = get(port, "/anything");
@@ -652,7 +995,7 @@ pub(crate) mod tests {
         let mut h2 = Harness::new(server_schema());
         h2.set("port", json!(busy.local_addr().unwrap().port()));
         assert!(
-            h2.cook(other.as_mut())
+            started(&mut h2, other.as_mut())
                 .unwrap_err()
                 .contains("cannot listen")
         );
@@ -666,7 +1009,7 @@ pub(crate) mod tests {
         hs.set("port", json!(port))
             .set("content_type", json!("json"))
             .input(0, Some(Dat::text("{\"cue\": 7}")));
-        hs.cook(server.as_mut()).unwrap();
+        started(&mut hs, server.as_mut()).unwrap();
 
         let mut h = Harness::new(client_schema());
         let mut op = create_client();

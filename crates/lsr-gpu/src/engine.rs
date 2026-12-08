@@ -45,11 +45,12 @@ use lsr_core::history::History;
 use lsr_core::registry::{Registry, WireType};
 use serde_json::Value;
 
-use crate::expr::ExprTable;
+use crate::expr::{ExprTable, ExprValues};
 
 use crate::geo::{AttrType, Attribute, BufferPool, Geometry};
 use crate::mat::Material;
 use crate::pool::{TexKey, TexturePool};
+use crate::report::Report;
 
 /// Usage of every engine texture: render target, sampled, copyable.
 pub const ENGINE_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -342,6 +343,25 @@ impl LiveValues {
         self.nodes.drain().map(|(n, _)| n).collect()
     }
 
+    /// Makes this a copy of `other`. Allocates only when the set of
+    /// parameters with a value changed (or a value changed shape).
+    pub fn copy_from(&mut self, other: &LiveValues) {
+        self.nodes.retain(|id, _| other.nodes.contains_key(id));
+        for (id, src) in &other.nodes {
+            let dst = self.nodes.entry(*id).or_default();
+            let same = dst.len() == src.len() && dst.iter().zip(src).all(|((a, _), (b, _))| a == b);
+            if same {
+                for ((_, a), (_, b)) in dst.iter_mut().zip(src) {
+                    if a != b {
+                        assign_value(a, b);
+                    }
+                }
+            } else {
+                dst.clone_from(src);
+            }
+        }
+    }
+
     /// Every (node, parameter, value), in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &str, &Value)> {
         self.nodes
@@ -362,7 +382,7 @@ pub struct Params<'a> {
     /// Project folder that relative paths are relative to.
     project_dir: Option<&'a Path>,
     /// Expression values this frame (FR-P2).
-    exprs: Option<&'a ExprTable>,
+    exprs: Option<&'a dyn ExprValues>,
     /// Live values (MIDI/OSC mappings, timeline), above everything else.
     live: Option<&'a LiveValues>,
     mode: CookMode,
@@ -395,6 +415,12 @@ impl<'a> Params<'a> {
         self
     }
 
+    /// The same parameters reading expression values from `exprs`.
+    pub fn with_exprs(mut self, exprs: &'a dyn ExprValues) -> Self {
+        self.exprs = Some(exprs);
+        self
+    }
+
     /// The parameter's live value, if one is set (see [`LiveValues`]).
     pub fn live(&self, name: &str) -> Option<&'a Value> {
         self.live?.get(self.node, name)
@@ -420,6 +446,12 @@ impl<'a> Params<'a> {
     /// The node these are the parameters of.
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// The project folder, if the project has one. Operators that write a
+    /// file hand it to [`lsr_core::writes::check`] (PRD A75).
+    pub fn project_dir(&self) -> Option<&'a Path> {
+        self.project_dir
     }
 
     /// A path parameter's text as a file path: absolute paths as they are,
@@ -678,6 +710,9 @@ pub struct CookCtx<'a> {
     pub geo_inputs: GeoInputs<'a>,
     /// MAT inputs by input index, for operators that render geometry.
     pub mat_inputs: MatInputs<'a>,
+    /// DAT inputs by input index, for operators that take a text (a
+    /// prompt) by wire.
+    pub dat_inputs: DatInputs<'a>,
     /// The engine's attribute buffer pool (for uploading CPU-only inputs).
     pub buffers: &'a BufferPool,
     /// A 1×1 transparent black texture, for unconnected inputs.
@@ -1065,8 +1100,10 @@ pub trait GeoOp: Send {
     }
 }
 
-/// Creates a GEO operator instance.
-pub type GeoFactory = Box<dyn Fn(&wgpu::Device) -> Box<dyn GeoOp> + Send + Sync>;
+/// Creates a GEO operator instance. Shared, and called on a worker thread
+/// when the engine makes its operators in the background
+/// ([`Engine::set_background_builds`]).
+pub type GeoFactory = OnDevice<dyn GeoOp>;
 
 /// DAT inputs of a node, by input index. Does not allocate.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1216,11 +1253,15 @@ pub trait GpuToSigOp: Send {
 }
 
 /// Creates a GPU→SIG operator instance (IMG or GEO inputs, SIG outputs).
-pub type GpuToSigFactory = Box<dyn Fn(&wgpu::Device) -> Box<dyn GpuToSigOp> + Send + Sync>;
+/// Shared, and called on a worker thread when the engine makes its
+/// operators in the background ([`Engine::set_background_builds`]).
+pub type GpuToSigFactory = OnDevice<dyn GpuToSigOp>;
 
-/// Creates an IMG operator instance for the engine's device and output format.
+/// Creates an IMG operator instance for the engine's device and output
+/// format. Shared, and called on a worker thread when the engine makes its
+/// operators in the background ([`Engine::set_background_builds`]).
 pub type OpFactory =
-    Box<dyn Fn(&wgpu::Device, wgpu::TextureFormat) -> Box<dyn GpuOp> + Send + Sync>;
+    std::sync::Arc<dyn Fn(&wgpu::Device, wgpu::TextureFormat) -> Box<dyn GpuOp> + Send + Sync>;
 
 /// Creates a SIG operator instance.
 pub type SigFactory = Box<dyn Fn() -> Box<dyn SigOp> + Send + Sync>;
@@ -1254,13 +1295,41 @@ impl std::fmt::Debug for OpLibrary {
 }
 
 impl OpLibrary {
+    /// Whether no implementation is registered.
+    pub fn is_empty(&self) -> bool {
+        self.factories.is_empty()
+            && self.sig_factories.is_empty()
+            && self.analysis_factories.is_empty()
+            && self.geo_factories.is_empty()
+            && self.mat_factories.is_empty()
+            && self.dat_factories.is_empty()
+            && self.fuser.is_none()
+    }
+
+    /// Takes every implementation of `other`, replacing its own of the
+    /// same type: how implementations registered away from the engine
+    /// reach it (the app registers a project's operators on its editor
+    /// thread, PRD A78).
+    pub fn absorb(&mut self, other: OpLibrary) {
+        self.factories.extend(other.factories);
+        self.sig_factories.extend(other.sig_factories);
+        self.analysis_factories.extend(other.analysis_factories);
+        self.geo_factories.extend(other.geo_factories);
+        self.mat_factories.extend(other.mat_factories);
+        self.dat_factories.extend(other.dat_factories);
+        if other.fuser.is_some() {
+            self.fuser = other.fuser;
+        }
+    }
+
     /// Registers an IMG (GPU) operator implementation.
     pub fn add(
         &mut self,
         type_id: impl Into<String>,
         factory: impl Fn(&wgpu::Device, wgpu::TextureFormat) -> Box<dyn GpuOp> + Send + Sync + 'static,
     ) {
-        self.factories.insert(type_id.into(), Box::new(factory));
+        self.factories
+            .insert(type_id.into(), std::sync::Arc::new(factory));
     }
 
     /// Registers a SIG (CPU channel) operator implementation.
@@ -1280,7 +1349,7 @@ impl OpLibrary {
         factory: impl Fn(&wgpu::Device) -> Box<dyn GpuToSigOp> + Send + Sync + 'static,
     ) {
         self.analysis_factories
-            .insert(type_id.into(), Box::new(factory));
+            .insert(type_id.into(), std::sync::Arc::new(factory));
     }
 
     /// Sets the implementation that fuses runs of per-point stages
@@ -1299,7 +1368,8 @@ impl OpLibrary {
         type_id: impl Into<String>,
         factory: impl Fn(&wgpu::Device) -> Box<dyn GeoOp> + Send + Sync + 'static,
     ) {
-        self.geo_factories.insert(type_id.into(), Box::new(factory));
+        self.geo_factories
+            .insert(type_id.into(), std::sync::Arc::new(factory));
     }
 
     /// Registers a MAT operator implementation (an operator whose first
@@ -1356,6 +1426,11 @@ pub enum EngineError {
     Graph(#[from] GraphError),
     #[error(transparent)]
     Plan(#[from] PlanError),
+    /// A network with Pack instances that cannot be expanded for the
+    /// cook. The engine cooks no Packs itself; whoever expands a network
+    /// before giving it to the engine reports with this.
+    #[error(transparent)]
+    Pack(#[from] lsr_core::pack::PackError),
 }
 
 pub struct Engine {
@@ -1414,12 +1489,17 @@ pub struct Engine {
     released: Vec<wgpu::Texture>,
     /// Folder of the open project: relative paths are relative to it.
     project_dir: Option<PathBuf>,
+    /// [`lsr_core::writes::generation`] at the last cook: when it moves,
+    /// nodes whose write was refused cook again (PRD A75).
+    approvals: u64,
     /// Compiled parameter expressions (FR-P2, A22).
     exprs: ExprTable,
     /// Live parameter values (see [`LiveValues`]).
     live: LiveValues,
     /// Bumped by every change to the network (see [`Engine::revision`]).
     revision: u64,
+    /// Bumped by every [`Engine::load`].
+    generation: u64,
     /// The Python worker for expressions outside the native subset.
     python: Option<Box<dyn PythonHost>>,
     /// The allow-list generation the expressions were last checked against
@@ -1428,6 +1508,19 @@ pub struct Engine {
     py_jobs: Vec<PyJob>,
     py_results: Vec<(u64, Result<ExprValue, String>)>,
     mode: CookMode,
+    /// See [`Engine::set_background_builds`].
+    background: bool,
+    /// The IMG operators being made on worker threads.
+    builds: crate::build::Builds<Box<dyn GpuOp>>,
+    /// The GEO operators being made on worker threads.
+    geo_builds: crate::build::Builds<Box<dyn GeoOp>>,
+    /// The GPU→SIG operators being made on worker threads.
+    analysis_builds: crate::build::Builds<Box<dyn GpuToSigOp>>,
+    /// Per-frame scratch: the planned nodes whose operator is being made,
+    /// and every planned node fed by one of them (`build.rs`). Filled
+    /// before the frame's first cook; empty unless operators are being
+    /// made.
+    waiting: HashSet<NodeId>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -1510,14 +1603,119 @@ impl Engine {
             again: Vec::new(),
             released: Vec::new(),
             project_dir: None,
+            approvals: lsr_core::writes::generation(),
             exprs: ExprTable::default(),
             live: LiveValues::default(),
             revision: 0,
+            generation: 0,
             python: None,
             py_checked: None,
             py_jobs: Vec::new(),
             py_results: Vec::new(),
             mode: CookMode::Live,
+            background: false,
+            builds: crate::build::Builds::default(),
+            geo_builds: crate::build::Builds::default(),
+            analysis_builds: crate::build::Builds::default(),
+            waiting: HashSet::new(),
+        }
+    }
+
+    /// Makes the operators that work on the GPU (IMG, GEO and GPU→SIG) on
+    /// worker threads instead of in the cook (off by default; audit R7).
+    /// Such an operator compiles its shaders and pipelines when it is
+    /// made, which in the cook holds the frame for as long. With this on,
+    /// a node's operator is asked for as soon as the node exists (so a
+    /// Stage clip shown for the first time is ready), and a node that
+    /// cooks before its operator is there cooks again the next frame
+    /// ([`Self::pending`] is true meanwhile). Until then an IMG node shows
+    /// its image input if it has exactly one and nothing otherwise, a
+    /// GPU→SIG node keeps its channels, and a GEO node keeps its result,
+    /// as does every GEO node fed by a node that waits (see `build.rs`).
+    /// Offline renders make every operator in the cook whatever this says.
+    pub fn set_background_builds(&mut self, on: bool) {
+        self.background = on;
+        if on {
+            self.prebuild(None);
+        }
+    }
+
+    /// How many operators are being made on worker threads.
+    pub fn building(&self) -> usize {
+        self.builds.len() + self.geo_builds.len() + self.analysis_builds.len()
+    }
+
+    /// Waits until every operator asked for is made, at most `timeout`:
+    /// for a check or a test, where the first frame should be the real
+    /// one. Never for a show (rule 1). `false` if some were not made.
+    pub fn finish_builds(&mut self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let net = &self.net;
+        let img = self.builds.wait(deadline, keep(net, &mut self.gpu_ops));
+        let geo = self.geo_builds.wait(deadline, keep(net, &mut self.geo_ops));
+        let analysis = self
+            .analysis_builds
+            .wait(deadline, keep(net, &mut self.analysis_ops));
+        img && geo && analysis
+    }
+
+    /// Asks the workers for the operators of `nodes` (`None`: of every
+    /// node) that have none yet.
+    fn prebuild(&mut self, nodes: Option<&[NodeId]>) {
+        if !self.background || self.mode.is_offline() {
+            return;
+        }
+        let Self {
+            net,
+            registry,
+            library,
+            gpu_ops,
+            geo_ops,
+            analysis_ops,
+            builds,
+            geo_builds,
+            analysis_builds,
+            device,
+            config,
+            ..
+        } = self;
+        // By the kind of the first output, as the cook picks the operator.
+        let mut ask = |node: &lsr_core::graph::Node| {
+            let (id, ty) = (node.id, &node.type_id);
+            let Some(schema) = registry.get(ty) else {
+                return;
+            };
+            match schema.outputs.first().map(|o| o.wire) {
+                Some(WireType::Geo) => {
+                    if let Some(f) = library.geo_factories.get(ty)
+                        && !geo_ops.contains_key(&id)
+                    {
+                        geo_builds.request(id, make_on(f, device));
+                    }
+                }
+                Some(WireType::Sig) => {
+                    if let Some(f) = library.analysis_factories.get(ty)
+                        && !analysis_ops.contains_key(&id)
+                    {
+                        analysis_builds.request(id, make_on(f, device));
+                    }
+                }
+                Some(WireType::Mat | WireType::Dat) => {}
+                _ => {
+                    if let Some(f) = library.factories.get(ty)
+                        && !gpu_ops.contains_key(&id)
+                    {
+                        builds.request(id, make_img(f, device, config.format));
+                    }
+                }
+            }
+        };
+        match nodes {
+            Some(nodes) => nodes
+                .iter()
+                .filter_map(|id| net.node(*id))
+                .for_each(&mut ask),
+            None => net.nodes().for_each(&mut ask),
         }
     }
 
@@ -1525,6 +1723,8 @@ impl Engine {
     /// (FR-H1). Set it before the first cook: operators keep state.
     pub fn set_mode(&mut self, mode: CookMode) {
         self.mode = mode;
+        // Back from offline: the operators not made meanwhile.
+        self.prebuild(None);
     }
 
     pub fn mode(&self) -> CookMode {
@@ -1700,6 +1900,16 @@ impl Engine {
         f(&mut self.registry, &mut self.library)
     }
 
+    /// Moves [`Self::revision`] after [`Self::extend`] changed operator
+    /// types (a hot reload), so views that cache something derived from
+    /// the operator list read it again. `extend` itself does not: the app
+    /// calls it every frame to poll for reloads.
+    pub fn operators_changed(&mut self) {
+        self.revision += 1;
+        // A node whose type has an implementation only now.
+        self.prebuild(None);
+    }
+
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
@@ -1752,6 +1962,15 @@ impl Engine {
         Ok(())
     }
 
+    /// Applies `edits` with no undo step: the network here follows a
+    /// document that keeps the history (the app, PRD A78). All or nothing,
+    /// like [`Self::edit`].
+    pub fn apply(&mut self, edits: impl IntoIterator<Item = Edit>) -> Result<(), EngineError> {
+        let (_, dirty) = lsr_core::history::transact(&mut self.net, &self.registry, edits)?;
+        self.after_change(dirty);
+        Ok(())
+    }
+
     /// Applies `edits`, merging with the previous step while `key` repeats
     /// and the history is not sealed (one undo step per gesture).
     pub fn edit_coalesced(
@@ -1788,11 +2007,24 @@ impl Engine {
         Ok(true)
     }
 
+    /// Drops the redo steps: a new step in another history (the app's
+    /// timeline and mappings) discards them.
+    pub fn clear_redo(&mut self) {
+        self.history.clear_redo();
+    }
+
     /// A counter bumped by every change to the network: each applied
     /// edit, undo, redo and load. Views that derive a model from the
     /// network (the Stage) re-read it only when this moves.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// A counter bumped by every load: node IDs, the undo history and the
+    /// live values start again, so anything a view remembered about the
+    /// network before it belongs to another network.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     fn after_change(&mut self, dirty: Vec<NodeId>) {
@@ -1842,6 +2074,14 @@ impl Engine {
             .into_iter()
             .filter(|id| self.net.node(*id).is_some())
             .collect();
+        if self.background {
+            let net = &self.net;
+            self.builds.retain(|id| net.node(id).is_some());
+            self.geo_builds.retain(|id| net.node(id).is_some());
+            self.analysis_builds.retain(|id| net.node(id).is_some());
+            // A new node is among the dirty ones.
+            self.prebuild(Some(&dirty));
+        }
         dirty.extend(self.rebuild_exprs());
         self.scheduler.mark_dirty(&self.net, dirty);
         count_consumers(&self.net, &mut self.consumers);
@@ -1851,6 +2091,14 @@ impl Engine {
     /// Returns how many node-cooks it made (0 when everything was cached; a
     /// node in a loop that makes several passes counts once per pass).
     pub fn cook(&mut self, requested: &[NodeId], time: f64) -> Result<usize, EngineError> {
+        if self.building() > 0 {
+            // A node that waited for its operator is dirty again (it, or
+            // the node that feeds it, is in `again`) and cooks with it now.
+            let net = &self.net;
+            self.builds.take(keep(net, &mut self.gpu_ops));
+            self.geo_builds.take(keep(net, &mut self.geo_ops));
+            self.analysis_builds.take(keep(net, &mut self.analysis_ops));
+        }
         if !self.again.is_empty() {
             let net = &self.net;
             let again = self
@@ -1860,6 +2108,18 @@ impl Engine {
                 .filter(|id| net.node(*id).is_some());
             self.scheduler.mark_dirty(net, again);
             self.again.clear();
+        }
+        // The user approved (or a project opened): nodes whose file write
+        // was refused cook again, and the write goes out if it may now.
+        let approvals = lsr_core::writes::generation();
+        if approvals != self.approvals {
+            self.approvals = approvals;
+            let refused = self
+                .errors
+                .iter()
+                .filter(|(_, e)| e.starts_with(lsr_core::writes::NEEDS_APPROVAL))
+                .map(|(id, _)| *id);
+            self.scheduler.mark_dirty(&self.net, refused);
         }
         let Self {
             device,
@@ -1912,9 +2172,16 @@ impl Engine {
             py_jobs,
             py_results,
             mode,
+            background,
+            builds,
+            geo_builds,
+            analysis_builds,
+            waiting,
             ..
         } = self;
+        waiting.clear();
         let mode = *mode;
+        let background = *background && !mode.is_offline();
         // The allow-list: each Python expression is offered to the worker
         // only while its exact content is allowed. Checked when the table or
         // the list changed, never per frame.
@@ -1950,7 +2217,41 @@ impl Engine {
             let idle = op.needed_inputs(&params).map_or(0, |needed| !needed);
             scheduler.set_idle_inputs(id, idle);
         }
+        // A node whose operator is being made and that shows nothing
+        // meanwhile reads no input: a Stage layer's hidden clips stay
+        // paused until the layer can say which it shows.
+        for id in builds.waiting() {
+            let through = net
+                .node(id)
+                .and_then(|n| registry.get(&n.type_id))
+                .is_some_and(shows_input_meanwhile);
+            scheduler.set_idle_inputs(id, if through { 0 } else { !0 });
+        }
         scheduler.plan(net, registry, requested, plan)?;
+        // Which nodes wait this frame, known before any of them cooks: a
+        // node may move a value out of another only if that one cooks
+        // again this frame (the GEO hand-over through a feedback input).
+        // The builds in flight do not change during the cook, and an
+        // operator neither made nor in flight is made in the cook.
+        if background && builds.len() + geo_builds.len() + analysis_builds.len() > 0 {
+            for &id in plan.iter() {
+                let made = builds.has(id) || geo_builds.has(id) || analysis_builds.has(id);
+                // Fed, through a wire that is not a feedback, by a node
+                // that waits. The plan is in dependency order.
+                let fed = || {
+                    let schema = net.node(id).and_then(|n| registry.get(&n.type_id));
+                    net.inputs_of(id).any(|(input, src)| {
+                        waiting.contains(&src.node)
+                            && !schema.is_some_and(|s| {
+                                s.inputs.iter().any(|i| i.feedback && i.name == input)
+                            })
+                    })
+                };
+                if made || (!waiting.is_empty() && fed()) {
+                    waiting.insert(id);
+                }
+            }
+        }
         // Offline every frame is exactly one step long, the first included.
         let dt = mode
             .step()
@@ -1979,6 +2280,7 @@ impl Engine {
             },
             device,
             geo_ops,
+            background.then_some(&*geo_builds),
             steps,
             loop_after,
             loop_body,
@@ -2077,7 +2379,7 @@ impl Engine {
                     dat_sources.push(src.filter(|_| socket.wire == WireType::Dat));
                     sig_sources.push(src.filter(|_| socket.wire == WireType::Sig));
                     others_cooked |=
-                        socket.wire != WireType::Dat && src.is_some_and(|s| plan.contains(&s));
+                        socket.wire != WireType::Dat && src.is_some_and(|s| scheduler.planned(s));
                 }
                 let seen = dat_seen.entry(id).or_default();
                 let inputs_changed = !dat.contains_key(&id)
@@ -2096,7 +2398,7 @@ impl Engine {
                     && !schema.time_dependent
                     && !scheduler.is_dirty(id)
                     && !exprs.has(id)
-                    && !net.bindings_of(id).any(|b| plan.contains(&b.node));
+                    && !net.bindings_of(id).any(|b| scheduler.planned(b.node));
                 if unchanged {
                     continue;
                 }
@@ -2210,8 +2512,12 @@ impl Engine {
             }
 
             if is_geo {
+                let mut building = false;
                 if let std::collections::hash_map::Entry::Vacant(slot) = geo_ops.entry(id) {
                     match library.geo_factories.get(&node.type_id) {
+                        Some(_) if background && geo_builds.has(id) => {
+                            building = true;
+                        }
                         Some(f) => {
                             slot.insert(f(device));
                         }
@@ -2226,6 +2532,22 @@ impl Engine {
                         }
                     }
                 }
+                if waiting.contains(&id) {
+                    // It keeps the result it had and does not cook: its
+                    // operator, or what it would read, is not there yet,
+                    // and a simulation must not start from that
+                    // (`build.rs`). A node that only waits for what it
+                    // reads cooks when that does: it is downstream of it.
+                    if building {
+                        settle(errors, exprs, id);
+                        // Once a frame, whatever passes its loop makes.
+                        if !again.contains(&id) {
+                            again.push(id);
+                        }
+                    }
+                    scheduler.record(id, start.elapsed());
+                    continue;
+                }
                 let sources = GeoSources {
                     net,
                     plan,
@@ -2233,6 +2555,7 @@ impl Engine {
                     consumers,
                     scheduler,
                     results,
+                    waiting,
                 };
                 // A straight run of per-point stages from here: one pass.
                 if *fusion
@@ -2251,6 +2574,10 @@ impl Engine {
                         mode,
                     };
                     let mut last = at - 1;
+                    // The run reaches a node whose operator is being
+                    // made: it is not fused short this frame (that would
+                    // build a pipeline used for a frame or two).
+                    let mut cut = false;
                     if let Some(first) = geo_ops[&id].point_stage(&params(id), dt) {
                         stages.push(first);
                         while stages.len() < MAX_FUSED {
@@ -2272,6 +2599,10 @@ impl Engine {
                                 let Some(f) = library.geo_factories.get(&bn.type_id) else {
                                     break;
                                 };
+                                if background && geo_builds.has(b) {
+                                    cut = true;
+                                    break;
+                                }
                                 slot.insert(f(device));
                             }
                             if !exprs.is_empty() {
@@ -2294,7 +2625,7 @@ impl Engine {
                             last += 1;
                         }
                     }
-                    if stages.len() >= 2 {
+                    if stages.len() >= 2 && !cut {
                         let end = steps[last].node;
                         sources.fill(schema, id, inputs, sig_sources, geo_sources, handover);
                         let fuser = fusers.entry(end).or_insert_with(|| make(device));
@@ -2399,7 +2730,17 @@ impl Engine {
             }
 
             if is_sig && let Some(factory) = library.analysis_factories.get(&node.type_id) {
-                let op = analysis_ops.entry(id).or_insert_with(|| factory(device));
+                if let std::collections::hash_map::Entry::Vacant(slot) = analysis_ops.entry(id) {
+                    if background && analysis_builds.has(id) {
+                        // It keeps the channels it had.
+                        settle(errors, exprs, id);
+                        again.push(id);
+                        scheduler.record(id, start.elapsed());
+                        continue;
+                    }
+                    slot.insert(factory(device));
+                }
+                let op = analysis_ops.get_mut(&id).expect("instance created above");
                 inputs.clear();
                 geo_sources.clear();
                 let mut inputs_cooked = false;
@@ -2410,7 +2751,7 @@ impl Engine {
                         .map(|(_, src)| src.node)
                         .filter(|_| matches!(socket.wire, WireType::Img | WireType::Geo));
                     // The plan is in dependency order: sources come first.
-                    inputs_cooked |= src.is_some_and(|s| plan.contains(&s));
+                    inputs_cooked |= src.is_some_and(|s| scheduler.planned(s));
                     let img = src.filter(|_| socket.wire == WireType::Img);
                     inputs.push(img.and_then(|s| results.get(&s)).cloned());
                     geo_sources.push(src.filter(|_| socket.wire == WireType::Geo));
@@ -2528,8 +2869,13 @@ impl Engine {
                 continue;
             }
 
+            // Its operator is being made on a worker (`build.rs`).
+            let mut building = false;
             if let std::collections::hash_map::Entry::Vacant(slot) = gpu_ops.entry(id) {
                 match library.factories.get(&node.type_id) {
+                    Some(_) if background && builds.has(id) => {
+                        building = true;
+                    }
                     Some(f) => {
                         slot.insert(f(device, config.format));
                     }
@@ -2548,9 +2894,11 @@ impl Engine {
             sig_sources.clear();
             geo_sources.clear();
             mat_sources.clear();
+            dat_sources.clear();
             // Size of the first connected IMG input (feedback inputs carry
-            // last frame's image and do not set the size).
+            // last frame's image and do not set the size), and which it is.
             let mut input_size = None;
+            let mut first_image = None;
             let mut inputs_cooked = false;
             for socket in &schema.inputs {
                 let src = net
@@ -2558,7 +2906,7 @@ impl Engine {
                     .find(|(name, _)| *name == socket.name)
                     .map(|(_, src)| src.node);
                 // The plan is in dependency order: sources come first.
-                inputs_cooked |= !socket.feedback && src.is_some_and(|s| plan.contains(&s));
+                inputs_cooked |= !socket.feedback && src.is_some_and(|s| scheduler.planned(s));
                 let tex = src.and_then(|s| results.get(&s)).cloned();
                 if input_size.is_none()
                     && socket.wire == WireType::Img
@@ -2566,11 +2914,13 @@ impl Engine {
                     && let Some(t) = &tex
                 {
                     input_size = Some((t.width(), t.height()));
+                    first_image = Some(inputs.len());
                 }
                 inputs.push(tex);
                 sig_sources.push(src.filter(|_| socket.wire == WireType::Sig));
                 geo_sources.push(src.filter(|_| socket.wire == WireType::Geo));
                 mat_sources.push(src.filter(|_| socket.wire == WireType::Mat));
+                dat_sources.push(src.filter(|_| socket.wire == WireType::Dat));
             }
 
             let project = (config.width, config.height);
@@ -2600,6 +2950,30 @@ impl Engine {
                 height: wanted.1.clamp(1, max),
                 ..key
             });
+            if building {
+                // Until its operator is there an effect on one picture
+                // shows that picture (not yet applied); any other node
+                // shows nothing.
+                let through = first_image
+                    .filter(|_| shows_input_meanwhile(schema))
+                    .and_then(|i| inputs[i].as_ref())
+                    .filter(|t| t.size() == output.size());
+                match through {
+                    Some(image) => encoder.copy_texture_to_texture(
+                        image.as_image_copy(),
+                        output.as_image_copy(),
+                        output.size(),
+                    ),
+                    None => clear_texture(&mut encoder, &output),
+                }
+                settle(errors, exprs, id);
+                if let Some(old) = results.insert(id, output) {
+                    released.push(old);
+                }
+                again.push(id);
+                scheduler.record(id, start.elapsed());
+                continue;
+            }
             if mode.is_offline() {
                 // A pooled texture holds whatever it last held. Operators
                 // overwrite their whole output, and offline this guarantees
@@ -2624,6 +2998,10 @@ impl Engine {
                     sources: mat_sources,
                     mat,
                     images: results,
+                },
+                dat_inputs: DatInputs {
+                    sources: dat_sources,
+                    dat: Some(dat),
                 },
                 buffers,
                 black,
@@ -2709,6 +3087,7 @@ impl Engine {
         let net = net.validated(&self.registry)?;
         self.net = net;
         self.revision += 1;
+        self.generation += 1;
         self.history = History::default();
         self.scheduler = Scheduler::default();
         self.gpu_ops.clear();
@@ -2717,6 +3096,9 @@ impl Engine {
         self.geo_ops.clear();
         self.mat_ops.clear();
         self.dat_ops.clear();
+        // Node IDs start again in the new network: a fuser kept from the
+        // old one would be reused by whatever node gets its ID.
+        self.fusers.clear();
         self.sig.clear();
         self.mat.clear();
         self.dat.clear();
@@ -2733,6 +3115,10 @@ impl Engine {
         self.released.extend(self.results.drain().map(|(_, t)| t));
         self.exprs = ExprTable::default();
         self.rebuild_exprs();
+        self.builds.clear();
+        self.geo_builds.clear();
+        self.analysis_builds.clear();
+        self.prebuild(None);
         Ok(())
     }
 
@@ -2825,6 +3211,61 @@ impl Engine {
         self.scheduler.stat(node)
     }
 
+    /// Copies what an editor shows of the last cook into `out`
+    /// ([`Report`]). Once `out` has been filled for this network it is
+    /// refilled in place: a frame that changes values but not their shape
+    /// allocates nothing.
+    pub fn report(&self, out: &mut Report) {
+        out.frame = self.frame;
+        out.config = self.config;
+        if out.revision != Some(self.revision) {
+            // Nodes come and go only with the revision.
+            out.revision = Some(self.revision);
+            let net = &self.net;
+            out.errors.retain(|id, _| net.node(*id).is_some());
+            out.status.retain(|id, _| net.node(*id).is_some());
+            // By the scheduler's own list, not by ID: after a load the
+            // new network's nodes share IDs with the old one's.
+            out.stats.retain(|id, _| self.scheduler.stat(*id).is_some());
+            out.sig.retain(|id, _| self.sig.contains_key(id));
+            out.dat.retain(|id, _| self.dat.contains_key(id));
+        }
+        for (set, _) in out.errors.values_mut().chain(out.status.values_mut()) {
+            *set = false;
+        }
+        for (id, e) in &self.errors {
+            let (set, text) = out.errors.entry(*id).or_default();
+            *set = true;
+            text.clear();
+            text.push_str(e);
+        }
+        for n in self.net.nodes() {
+            if let Some(s) = self.status(n.id) {
+                let (set, text) = out.status.entry(n.id).or_default();
+                *set = true;
+                text.clear();
+                text.push_str(s);
+            }
+            if let Some(s) = self.scheduler.stat(n.id) {
+                out.stats.insert(n.id, *s);
+            }
+        }
+        for (id, ch) in &self.sig {
+            out.sig.entry(*id).or_default().copy_from(ch);
+        }
+        for (id, dat) in &self.dat {
+            match out.dat.get_mut(id) {
+                Some(old) if Dat::ptr_eq(old, dat) => {}
+                Some(old) => *old = dat.clone(),
+                None => {
+                    out.dat.insert(*id, dat.clone());
+                }
+            }
+        }
+        self.exprs.copy_values(&mut out.exprs);
+        out.live.copy_from(&self.live);
+    }
+
     pub fn frame(&self) -> u64 {
         self.frame
     }
@@ -2838,6 +3279,8 @@ struct GeoSources<'a> {
     consumers: &'a HashMap<NodeId, u32>,
     scheduler: &'a Scheduler,
     results: &'a HashMap<NodeId, wgpu::Texture>,
+    /// The nodes that do not cook this frame (see `Engine::waiting`).
+    waiting: &'a HashSet<NodeId>,
 }
 
 impl GeoSources<'_> {
@@ -2846,7 +3289,7 @@ impl GeoSources<'_> {
     /// will next frame, and nobody asked to see it.
     fn can_hand_over(&self, a: NodeId) -> bool {
         self.consumers.get(&a) == Some(&1)
-            && self.plan.contains(&a)
+            && self.scheduler.planned(a)
             && !self.requested.contains(&a)
             && self.scheduler.continuous(a)
     }
@@ -2883,7 +3326,9 @@ impl GeoSources<'_> {
     /// sources, and whether each GEO value is handed over (moved, no copy on
     /// write) because nothing else can read it. Through a feedback input
     /// (the previous frame's value): this is its only wire and the source
-    /// cooks again later this frame.
+    /// cooks again later this frame, which a source that waits for an
+    /// operator does not (its value would be lost, and a simulation with
+    /// it).
     fn fill(
         &self,
         schema: &lsr_core::registry::OperatorSchema,
@@ -2908,7 +3353,9 @@ impl GeoSources<'_> {
             handover.push(from_geo.is_some_and(|a| {
                 a != id
                     && if socket.feedback {
-                        self.consumers.get(&a) == Some(&1) && pos(a) > pos(id)
+                        self.consumers.get(&a) == Some(&1)
+                            && pos(a) > pos(id)
+                            && !self.waiting.contains(&a)
                     } else {
                         self.can_hand_over(a)
                     }
@@ -2973,6 +3420,7 @@ impl Unroll<'_> {
         i: usize,
         device: &wgpu::Device,
         geo_ops: &mut HashMap<NodeId, Box<dyn GeoOp>>,
+        builds: Option<&crate::build::Builds<Box<dyn GeoOp>>>,
     ) -> Option<(usize, Repeat)> {
         let head = self.plan[i];
         let node = self.net.node(head)?;
@@ -2997,6 +3445,11 @@ impl Unroll<'_> {
         let end = i + self.plan[i..].iter().position(|&n| n == end)?;
         if let std::collections::hash_map::Entry::Vacant(slot) = geo_ops.entry(head) {
             let factory = self.library.geo_factories.get(&node.type_id)?;
+            // Being made on a worker: the head waits in the cook, and
+            // nothing says yet how many passes the loop makes.
+            if builds.is_some_and(|b| b.has(head)) {
+                return None;
+            }
             slot.insert(factory(device));
         }
         if !self.exprs.is_empty() {
@@ -3042,6 +3495,7 @@ fn unroll_loops(
     u: &Unroll<'_>,
     device: &wgpu::Device,
     geo_ops: &mut HashMap<NodeId, Box<dyn GeoOp>>,
+    builds: Option<&crate::build::Builds<Box<dyn GeoOp>>>,
     steps: &mut Vec<Step>,
     after: &mut HashSet<NodeId>,
     body: &mut HashSet<NodeId>,
@@ -3050,7 +3504,7 @@ fn unroll_loops(
     let plan = u.plan;
     let mut i = 0;
     while i < plan.len() {
-        let Some((end, repeat)) = u.loop_at(i, device, geo_ops) else {
+        let Some((end, repeat)) = u.loop_at(i, device, geo_ops, builds) else {
             steps.push(Step::once(plan[i]));
             i += 1;
             continue;
@@ -3145,6 +3599,49 @@ fn reads_from(u: &Unroll<'_>, consumer: NodeId, source: NodeId) -> bool {
         || net.bindings_of(consumer).any(|b| b.node == source)
 }
 
+/// What a worker runs to make an IMG operator.
+fn make_img(
+    factory: &OpFactory,
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> impl FnOnce() -> Box<dyn GpuOp> + Send + 'static {
+    let (factory, device) = (std::sync::Arc::clone(factory), device.clone());
+    move || factory(&device, format)
+}
+
+/// A shared factory of operators that need only the device.
+type OnDevice<T> = std::sync::Arc<dyn Fn(&wgpu::Device) -> Box<T> + Send + Sync>;
+
+/// What a worker runs to make a GEO or GPU→SIG operator.
+fn make_on<T: ?Sized + 'static>(
+    factory: &OnDevice<T>,
+    device: &wgpu::Device,
+) -> impl FnOnce() -> Box<T> + Send + 'static {
+    let (factory, device) = (std::sync::Arc::clone(factory), device.clone());
+    move || factory(&device)
+}
+
+/// Gives an operator made on a worker to its node, if the node is still
+/// there and has none.
+fn keep<'a, T>(net: &'a Network, ops: &'a mut HashMap<NodeId, T>) -> impl FnMut(NodeId, T) + 'a {
+    move |id, op| {
+        if net.node(id).is_some() {
+            ops.entry(id).or_insert(op);
+        }
+    }
+}
+
+/// Whether a node of `schema` shows its image input while its operator is
+/// being made (`build.rs`): only an effect on one picture does. With
+/// several image inputs, which one shows is for the operator to say.
+fn shows_input_meanwhile(schema: &lsr_core::registry::OperatorSchema) -> bool {
+    let images = schema
+        .inputs
+        .iter()
+        .filter(|i| i.wire == WireType::Img && !i.feedback);
+    images.count() == 1
+}
+
 /// Counts the wires leaving each node (on edits, not per frame).
 fn count_consumers(net: &Network, out: &mut HashMap<NodeId, u32>) {
     out.clear();
@@ -3189,6 +3686,12 @@ fn settle(errors: &mut HashMap<NodeId, String>, exprs: &ExprTable, id: NodeId) {
         }
     }
 }
+
+// The app runs the engine on its own thread (PRD A78): it must stay `Send`.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<Engine>();
+};
 
 #[cfg(test)]
 mod tests {

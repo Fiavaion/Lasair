@@ -18,6 +18,13 @@ type V = [f64; 3];
 /// Most pieces.
 pub const MAX_PIECES: usize = 512;
 
+/// Random points tried per piece when looking for seed points inside.
+const TRIES: u64 = 10_000;
+
+/// Triangle tests after which a search that has found nothing in one
+/// piece's tries gives up (seconds of a worker).
+const FRUITLESS: u64 = 1 << 30;
+
 pub fn params() -> Vec<ParamSchema> {
     vec![
         ParamSchema::int("count", "Pieces", 12, Some(1), Some(MAX_PIECES as i64)).help(
@@ -146,6 +153,7 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
     let Some(src) = inputs.first().and_then(Option::as_ref) else {
         return Ok(Mesh::new());
     };
+    src.finite("in")?;
     let Some((lo, hi)) = src.bounds() else {
         return Ok(Mesh::new());
     };
@@ -160,6 +168,16 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
             [0, 1, 2].map(|k| v3::of(tri.p[p[k] as usize]))
         })
         .collect();
+    // Every piece is a Boolean with the whole mesh: say so here, by this
+    // operator's input name, not once per piece by the Boolean's.
+    if tris.len() > crate::boolean::MAX_TRIANGLES {
+        return Err(format!(
+            "input `in` has {} triangles; Fracture takes at most {} (PolyReduce makes a mesh \
+             smaller)",
+            tris.len(),
+            crate::boolean::MAX_TRIANGLES
+        ));
+    }
     // Seed points: the `points` input, else random points inside.
     let seeds: Vec<V> = match inputs.get(1).and_then(Option::as_ref) {
         Some(pts) if pts.points() > 0 => {
@@ -169,6 +187,7 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
                     pts.points()
                 ));
             }
+            pts.finite("points")?;
             pts.p.iter().map(|&p| v3::of(p)).collect()
         }
         _ => {
@@ -176,13 +195,37 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
             let seed = s.i64("seed").max(0) as u64;
             let mut out = Vec::with_capacity(count);
             let mut i = 0u64;
-            while out.len() < count && i < 10_000 * count as u64 {
-                job.every(i as usize)?;
+            // Each try tests every triangle, so a cancel is looked for by
+            // triangles tested, not by tries.
+            let mut tested = 0usize;
+            let mut spent = 0u64;
+            while out.len() < count && i < TRIES * count as u64 {
+                // Nothing found in the tries one piece is allowed, on a mesh
+                // dense enough for them to have cost seconds: most likely it
+                // has no inside to find (every face doubled, say), and the
+                // other pieces' tries would hold a worker for minutes or
+                // hours. A small mesh gets every try, as a thin solid needs.
+                if out.is_empty() && i >= TRIES && spent >= FRUITLESS {
+                    break;
+                }
+                spent += tris.len() as u64;
+                tested += tris.len();
+                if tested >= 1 << 22 {
+                    tested = 0;
+                    job.check()?;
+                }
                 let q = [0, 1, 2].map(|k| lo[k] + (hi[k] - lo[k]) * unit(seed, i, k as u64));
                 i += 1;
                 if inside(&tris, q) {
                     out.push(q);
                 }
+            }
+            if out.is_empty() {
+                return Err(
+                    "found no point inside input `in`: Fracture breaks a closed mesh; or wire \
+                     seed points into `points`"
+                        .into(),
+                );
             }
             out
         }
@@ -230,10 +273,12 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
             let ids: Vec<u32> = poly.iter().map(|&p| cm.add_point(v3::f32(p))).collect();
             cm.add_polygon(&ids);
         }
-        let mut piece = crate::run(
+        // With this cook's job, so a cancel reaches the Boolean of a piece.
+        let mut piece = crate::run_with(
             "msh.boolean",
             &[("operation", json!("intersect"))],
             &[Some(src.clone()), Some(cm)],
+            job,
         )?;
         if piece.prims() == 0 {
             continue;

@@ -22,9 +22,17 @@ fn cross(a: V3, b: V3) -> V3 {
     ]
 }
 
+/// `a` at unit length; `None` when it is (nearly) zero or not finite.
+/// Scaled by its largest component first, so a long vector's squared
+/// length cannot overflow.
 fn normalize(a: V3) -> Option<V3> {
-    let l = dot(a, a).sqrt();
-    (l > 1e-12 && l.is_finite()).then(|| [a[0] / l, a[1] / l, a[2] / l])
+    let m = a.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    if !(m.is_finite() && m > 0.0) {
+        return None;
+    }
+    let b = a.map(|v| v / m);
+    let l = dot(b, b).sqrt();
+    (l * m > 1e-12).then(|| b.map(|v| v / l))
 }
 
 /// The unit direction at `azimuth` degrees around +Y (0 looks from +Z,
@@ -75,28 +83,49 @@ fn to_f32(m: &[[f64; 4]; 4]) -> Mat4 {
     m.map(|c| c.map(|v| v as f32))
 }
 
+/// The farthest a camera or its target may be from the origin: further,
+/// the view translation overflows an `f32`. Nothing renders sensibly there
+/// anyway (an `f32` position has no precision left).
+pub const MAX_COORD: f64 = 1e18;
+/// The farthest near plane: further, `near · far / (near − far)` overflows
+/// an `f32`.
+pub const MAX_NEAR: f64 = 1e30;
+
 impl Camera {
     /// Clamps the parameters to a usable camera: near above zero, far
     /// beyond near, field of view between 1° and 179°, a camera not on its
-    /// target. Non-finite values fall back to the defaults.
+    /// target. Non-finite values fall back to the defaults. Positions are
+    /// clamped to ±[`MAX_COORD`], the near plane to [`MAX_NEAR`] and the far
+    /// one to the `f32` range, so
+    /// every element of [`Self::matrices`] is a finite `f32`.
     pub fn sanitised(mut self) -> Self {
         let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
-        self.eye = self.eye.map(|v| finite(v, 0.0));
-        self.target = self.target.map(|v| finite(v, 0.0));
+        self.eye = self
+            .eye
+            .map(|v| finite(v, 0.0).clamp(-MAX_COORD, MAX_COORD));
+        self.target = self
+            .target
+            .map(|v| finite(v, 0.0).clamp(-MAX_COORD, MAX_COORD));
         self.fov = finite(self.fov, 45.0).clamp(1.0, 179.0);
         self.ortho_height = finite(self.ortho_height, 3.0).max(1e-6);
-        self.near = finite(self.near, 0.05).max(1e-6);
-        self.far = finite(self.far, 100.0).max(self.near * 1.001);
+        self.near = finite(self.near, 0.05).clamp(1e-6, MAX_NEAR);
+        self.far = finite(self.far, 100.0)
+            .min(f64::from(f32::MAX))
+            .max(self.near * 1.001);
         self.aspect = finite(self.aspect, 1.0).max(1e-6);
         if normalize(sub(self.target, self.eye)).is_none() {
-            self.eye[2] += 1.0;
+            // A step the eye's magnitude cannot round away (`+= 1.0` is lost
+            // past 2^53).
+            self.eye[2] = self.target[2] + 1f64.max(self.target[2].abs() * 1e-6);
         }
         self
     }
 
     pub fn matrices(&self) -> Matrices {
         let c = self.sanitised();
-        let f = normalize(sub(c.target, c.eye)).expect("sanitised");
+        // `sanitised` leaves a direction; look down −Z rather than panic
+        // if it ever does not.
+        let f = normalize(sub(c.target, c.eye)).unwrap_or([0.0, 0.0, -1.0]);
         // Up is +Y unless the camera looks straight up or down.
         let up = if f[1].abs() > 0.999_999 {
             [0.0, 0.0, -f[1].signum()]
@@ -210,5 +239,90 @@ mod tests {
         }
         let d = direction(90.0, 0.0);
         assert!((d[0] - 1.0).abs() < 1e-12 && d[1].abs() < 1e-12);
+    }
+
+    fn all_finite(m: &Matrices) -> bool {
+        m.view
+            .iter()
+            .chain(&m.view_proj)
+            .flatten()
+            .all(|v| v.is_finite())
+            && m.scale.iter().chain(&m.forward).all(|v| v.is_finite())
+    }
+
+    /// An orbit camera at distance 0 sits on its target. Far from the
+    /// origin (any target past 2^53, which an `f32` parameter reaches)
+    /// the old one-unit step rounded away and `matrices` panicked.
+    #[test]
+    fn a_camera_on_its_target_far_from_the_origin_does_not_panic() {
+        for at in [1e17, -1e17, 3.4e38, 1e300, f64::MAX] {
+            let c = Camera {
+                eye: [0.0, 0.0, at],
+                target: [0.0, 0.0, at],
+                ..cam(true)
+            };
+            let s = c.sanitised();
+            assert!(normalize(sub(s.target, s.eye)).is_some(), "{at}: {s:?}");
+            for perspective in [true, false] {
+                let m = Camera { perspective, ..c }.matrices();
+                assert!(all_finite(&m), "{at}: {m:?}");
+            }
+        }
+    }
+
+    /// Whatever the parameters (every one an `f32`, as a node's are, and
+    /// past that range too), every matrix element is finite: positions are
+    /// clamped to ±`MAX_COORD`, the near plane to `MAX_NEAR`, the far plane
+    /// to the `f32` range.
+    #[test]
+    fn every_matrix_element_is_finite_for_any_parameters() {
+        let values = [
+            0.0,
+            -0.0,
+            1e-30,
+            0.5,
+            1.0,
+            -1.0,
+            179.0,
+            1e6,
+            -1e17,
+            1e18,
+            3.4e38,
+            -3.4e38,
+            1e300,
+            -f64::MAX,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut pick = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            values[(state % values.len() as u64) as usize]
+        };
+        for _ in 0..20_000 {
+            let c = Camera {
+                eye: [pick(), pick(), pick()],
+                target: [pick(), pick(), pick()],
+                fov: pick(),
+                ortho_height: pick(),
+                near: pick(),
+                far: pick(),
+                perspective: pick() > 0.0,
+                aspect: pick(),
+            };
+            let m = c.matrices();
+            assert!(all_finite(&m), "{c:?}: {m:?}");
+        }
+        // Eye and target as far apart as f64 allows: clamped, so the
+        // direction is still the true one.
+        let m = Camera {
+            eye: [f64::MAX, 0.0, 0.0],
+            target: [-f64::MAX, 0.0, 0.0],
+            ..cam(true)
+        }
+        .matrices();
+        assert_eq!(m.forward, [-1.0, 0.0, 0.0]);
     }
 }

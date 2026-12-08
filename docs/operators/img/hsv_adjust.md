@@ -32,8 +32,10 @@ All platforms.
 
 - [Beat clock](../../../examples/beat-clock.lasair/) — `colour`
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `colour`
+- [Movie deck](../../../examples/movie-deck.lasair/) — `hue`, `hue_b`
 - [Pack: Audio Pulse](../../../examples/pack-audio-pulse.lasair/) — `colour`
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `hue`
 - [Soak show](../../../examples/soak-show.lasair/) — `glow`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `glow`
+- [Test set](../../../examples/test-set.lasair/) — `backs_glow_1`, `backs_horizon_1`, `backs_aurora_1`, `shapes_diamond_1`, `lines_wire_2`, `motion_pulse_2`, `heavy_fluid_1`, `titles_live_1`, `titles_finale_1`, `accents_sparks_2`, `motion_fx`, `master_hue`, `master_grade`
 - [Texture sharing](../../../examples/texture-sharing.lasair/) — `tint`

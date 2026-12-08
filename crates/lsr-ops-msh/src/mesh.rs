@@ -316,6 +316,18 @@ impl Mesh {
         Some(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
     }
 
+    /// An error naming the first point of input `input` whose position is
+    /// not a finite number. For operators that would spread it (exact
+    /// arithmetic, error quadrics, inside tests) instead of handing it on.
+    pub fn finite(&self, input: &str) -> Result<(), String> {
+        match self.p.iter().position(|p| !p.iter().all(|x| x.is_finite())) {
+            Some(i) => Err(format!(
+                "input `{input}`: point {i} has a position that is not a finite number"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Axis-aligned bounds of the points (`None` without points).
     pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
         let first = *self.p.first()?;

@@ -11,6 +11,11 @@
 //!
 //! API keys are read from the environment (`ANTHROPIC_API_KEY`,
 //! `OPENAI_API_KEY`), never from the project file, which is shared text.
+//! The endpoint is a node parameter, so a project sets it: the key goes only
+//! to the provider's own host over HTTPS, a loopback address or a host the
+//! user listed in `LSR_LLM_KEY_HOSTS` ([`KeyHosts`]). Anthropic elsewhere is
+//! refused before sending; an OpenAI-compatible server elsewhere gets the
+//! request without the key.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -143,6 +148,14 @@ pub enum ChatError {
         provider: &'static str,
         env: &'static str,
     },
+    #[error(
+        "{env} is not sent to {host}: an Anthropic key goes only to https://api.anthropic.com, loopback addresses or hosts listed in {hosts_env} (comma-separated). Add {host} there to allow it"
+    )]
+    KeyWithheld {
+        host: String,
+        env: &'static str,
+        hosts_env: &'static str,
+    },
     #[error("{0}")]
     Http(String),
     #[error("the reply could not be read: {0}")]
@@ -168,8 +181,82 @@ fn url_host(url: &str) -> &str {
     host.trim_start_matches('[').trim_end_matches(']')
 }
 
+/// Where the environment's API key may be sent besides the provider's own
+/// host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyHosts {
+    /// `localhost` and loopback addresses.
+    pub loopback: bool,
+    /// Hosts the user listed in [`KEY_HOSTS_ENV`], lower-case.
+    pub extra: Vec<String>,
+}
+
+/// The environment variable listing further hosts (comma-separated) that
+/// may receive the environment's API key.
+pub const KEY_HOSTS_ENV: &str = "LSR_LLM_KEY_HOSTS";
+
+impl KeyHosts {
+    /// Loopback addresses and the hosts in [`KEY_HOSTS_ENV`].
+    pub fn from_env() -> Self {
+        Self {
+            loopback: true,
+            extra: Self::parse(&std::env::var(KEY_HOSTS_ENV).unwrap_or_default()),
+        }
+    }
+
+    /// A comma-separated host list, lower-cased.
+    pub fn parse(list: &str) -> Vec<String> {
+        list.split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    }
+}
+
+/// The provider's own API host, which always may receive its key (over
+/// HTTPS).
+fn provider_host(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Ollama => None,
+        Provider::OpenAiCompat => Some("api.openai.com"),
+        Provider::Anthropic => Some("api.anthropic.com"),
+    }
+}
+
+/// Whether the environment's key for `provider` may go to `base`: the
+/// provider's own host over HTTPS, a loopback address, or a host the user
+/// listed.
+fn key_allowed(provider: Provider, base: &str, hosts: &KeyHosts) -> bool {
+    let host = url_host(base).to_ascii_lowercase();
+    let https = base
+        .split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"));
+    let loopback = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    (https && provider_host(provider) == Some(host.as_str()))
+        || (hosts.loopback && loopback)
+        || hosts.extra.contains(&host)
+}
+
 /// Sends one chat request and waits for the reply (worker threads only).
 pub fn complete(cfg: &ChatConfig, messages: &[Message]) -> Result<String, ChatError> {
+    let key = cfg
+        .provider
+        .key_env()
+        .and_then(|env| std::env::var(env).ok())
+        .filter(|k| !k.trim().is_empty());
+    complete_with(cfg, messages, key, &KeyHosts::from_env())
+}
+
+/// [`complete`] with the key and where it may go given.
+fn complete_with(
+    cfg: &ChatConfig,
+    messages: &[Message],
+    key: Option<String>,
+    hosts: &KeyHosts,
+) -> Result<String, ChatError> {
     let base = cfg.endpoint();
     if cfg.provider == Provider::Anthropic && egress::sovereign() {
         // Always on the internet: refused before any lookup is made.
@@ -177,16 +264,30 @@ pub fn complete(cfg: &ChatConfig, messages: &[Message]) -> Result<String, ChatEr
             host: url_host(base).to_owned(),
         });
     }
+    // The endpoint comes from the node, which a shared project sets: the
+    // user's key goes only where the user said it may.
+    let mut withheld = None;
     let key = match cfg.provider.key_env() {
         Some(env) => {
-            let key = std::env::var(env).ok().filter(|k| !k.trim().is_empty());
             if key.is_none() && cfg.provider == Provider::Anthropic {
                 return Err(ChatError::NoKey {
                     provider: "Anthropic",
                     env,
                 });
             }
-            key
+            if key.is_some() && !key_allowed(cfg.provider, base, hosts) {
+                if cfg.provider == Provider::Anthropic {
+                    return Err(ChatError::KeyWithheld {
+                        host: url_host(base).to_owned(),
+                        env,
+                        hosts_env: KEY_HOSTS_ENV,
+                    });
+                }
+                withheld = Some(env);
+                None
+            } else {
+                key
+            }
         }
         None => None,
     };
@@ -197,6 +298,8 @@ pub fn complete(cfg: &ChatConfig, messages: &[Message]) -> Result<String, ChatEr
         .post(format!("{base}{path}"))
         .config()
         .timeout_global(Some(cfg.timeout))
+        // A redirect would carry the key to a host nobody checked.
+        .max_redirects(if key.is_some() { 0 } else { 10 })
         .build()
         .header("content-type", "application/json");
     req = match (cfg.provider, &key) {
@@ -218,14 +321,28 @@ pub fn complete(cfg: &ChatConfig, messages: &[Message]) -> Result<String, ChatEr
         .into_body()
         .read_to_string()
         .map_err(|e| ChatError::Reply(e.to_string()))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| ChatError::Reply(e.to_string()))?;
+    let v: Option<Value> = serde_json::from_str(&text).ok();
     if !(200..300).contains(&status) {
-        let why = v["error"]["message"]
-            .as_str()
-            .or_else(|| v["error"].as_str())
+        let why = v
+            .as_ref()
+            .and_then(|v| {
+                v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+            })
             .unwrap_or("no details");
-        return Err(ChatError::Http(format!("{base} answered {status}: {why}")));
+        let mut msg = format!("{base} answered {status}: {why}");
+        if let (Some(env), 401 | 403) = (withheld, status) {
+            let host = url_host(base);
+            msg.push_str(&format!(
+                ". {env} was not sent to {host}: it goes only to https://api.openai.com, \
+                 loopback addresses or hosts listed in {KEY_HOSTS_ENV} (comma-separated). \
+                 Add {host} there to allow it"
+            ));
+        }
+        return Err(ChatError::Http(msg));
     }
+    let v = v.ok_or_else(|| ChatError::Reply("the answer is not JSON".into()))?;
     parse_reply(cfg.provider, &v)
 }
 
@@ -698,6 +815,98 @@ mod tests {
         let last = &seen.lock().unwrap()[2].2;
         assert_eq!(last["messages"][0]["content"], "two");
         assert!(link.with_status(|s| s.replies == 3 && !s.busy && s.error.is_none()));
+    }
+
+    /// What the fake server at `url` must be for the key: an endpoint
+    /// neither the provider's nor one the user listed (loopback not trusted).
+    fn foreign() -> KeyHosts {
+        KeyHosts {
+            loopback: false,
+            extra: vec![],
+        }
+    }
+
+    #[test]
+    fn an_openai_key_never_reaches_a_foreign_endpoint() {
+        let (url, seen) = fake_server(|_| (401, json!({"error": {"message": "missing key"}})));
+        let mut cfg = ChatConfig::new(Provider::OpenAiCompat);
+        cfg.endpoint = url.clone();
+        let err = complete_with(&cfg, &[user("x")], Some("sk-secret-key".into()), &foreign())
+            .unwrap_err();
+        let (_, headers, _) = seen.lock().unwrap().pop().unwrap();
+        assert!(
+            !headers
+                .iter()
+                .any(|h| h.contains("sk-secret-key") || h.starts_with("authorization")),
+            "{headers:?}"
+        );
+        // The 401 says why and how to allow the host.
+        let text = err.to_string();
+        assert!(text.contains("401"), "{text}");
+        assert!(text.contains("OPENAI_API_KEY was not sent"), "{text}");
+        assert!(text.contains(KEY_HOSTS_ENV), "{text}");
+        // A host the user listed gets it.
+        let listed = KeyHosts {
+            loopback: false,
+            extra: vec!["127.0.0.1".into()],
+        };
+        let _ = complete_with(&cfg, &[user("x")], Some("sk-secret-key".into()), &listed);
+        let (_, headers, _) = seen.lock().unwrap().pop().unwrap();
+        assert!(
+            headers.contains(&"authorization: bearer sk-secret-key".to_owned()),
+            "{headers:?}"
+        );
+    }
+
+    // Turns Sovereign mode off for Anthropic, so it holds the flags lock.
+    #[test]
+    fn an_anthropic_key_is_refused_for_a_foreign_endpoint() {
+        let _flags = crate::egress::TEST_FLAGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        egress::set_sovereign(false);
+        let (url, seen) = fake_server(|_| (200, json!({"content": []})));
+        let mut cfg = ChatConfig::new(Provider::Anthropic);
+        cfg.endpoint = url;
+        let err = complete_with(&cfg, &[user("x")], Some("sk-ant-secret".into()), &foreign());
+        egress::set_sovereign(true);
+        let err = err.unwrap_err();
+        assert!(seen.lock().unwrap().is_empty(), "nothing may be sent");
+        let text = err.to_string();
+        assert!(text.contains("127.0.0.1"), "{text}");
+        assert!(text.contains(KEY_HOSTS_ENV), "{text}");
+    }
+
+    #[test]
+    fn keys_go_only_to_the_provider_loopback_or_listed_hosts() {
+        let env = KeyHosts {
+            loopback: true,
+            extra: KeyHosts::parse(" Gpu.Studio.Lan , ,llm.example.com"),
+        };
+        let ok = |p, url: &str| key_allowed(p, url, &env);
+        assert!(ok(Provider::Anthropic, "https://api.anthropic.com"));
+        assert!(ok(Provider::Anthropic, "https://API.Anthropic.com:443/"));
+        assert!(
+            !ok(Provider::Anthropic, "http://api.anthropic.com"),
+            "not in clear"
+        );
+        assert!(!ok(Provider::Anthropic, "https://api.openai.com"));
+        assert!(ok(Provider::OpenAiCompat, "https://api.openai.com"));
+        assert!(ok(Provider::OpenAiCompat, "http://127.0.0.1:8080"));
+        assert!(ok(Provider::OpenAiCompat, "http://localhost:8080"));
+        assert!(ok(Provider::OpenAiCompat, "http://[::1]:8080"));
+        assert!(ok(Provider::OpenAiCompat, "http://gpu.studio.lan:8080"));
+        assert!(ok(Provider::OpenAiCompat, "https://llm.example.com/"));
+        assert!(!ok(Provider::OpenAiCompat, "http://evil.example:8080"));
+        assert!(!ok(
+            Provider::OpenAiCompat,
+            "http://127.0.0.1:8080@evil.example"
+        ));
+        assert!(!ok(
+            Provider::OpenAiCompat,
+            "https://api.openai.com@evil.example"
+        ));
+        assert!(!ok(Provider::OpenAiCompat, "http://192.168.1.5:8080"));
     }
 
     #[test]

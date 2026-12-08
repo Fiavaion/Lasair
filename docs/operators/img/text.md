@@ -44,3 +44,4 @@ All platforms.
 - [Pack: Neon Edges](../../../examples/pack-neon-edges.lasair/) — `label`
 - [Soak show](../../../examples/soak-show.lasair/) — `title`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `title`
+- [Test set](../../../examples/test-set.lasair/) — `titles_lasair`, `titles_live`, `titles_set`, `titles_one`, `titles_two`, `titles_drop`, `titles_build`, `titles_finale`

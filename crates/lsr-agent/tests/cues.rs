@@ -3,7 +3,7 @@
 //! Moves fire on the next beat / bar / drop / phrase, one undo step each.
 
 use lsr_agent::assistant::Llm;
-use lsr_agent::cues::{CueContext, Move, Quantum};
+use lsr_agent::cues::{CueContext, Move, Quantum, held_at};
 use lsr_agent::lock::{Allow, Scope};
 use lsr_agent::{Agent, NetworkWorkspace, Output, ShowLock, Workspace};
 use lsr_core::Registry;
@@ -133,7 +133,7 @@ fn no_cue_moves_anything_outside_the_whitelist_or_its_range() {
         let mut ws = show();
         let before = ws.network().clone();
         let mut agent = Agent::new(Scope::defaults(), lock(engaged));
-        let ctx = CueContext::capture(ws.network(), ws.registry(), &agent.lock);
+        let ctx = CueContext::capture(&ws, &agent.lock);
         assert_eq!(ctx.controls.len(), ALLOWED.len(), "{:?}", ctx.controls);
         for text in ADVERSARIAL {
             let plan = ctx.plan(text, 5.3, None);
@@ -180,7 +180,7 @@ fn no_cue_moves_anything_outside_the_whitelist_or_its_range() {
 #[test]
 fn cues_plan_the_moves_the_words_ask_for() {
     let ws = show();
-    let ctx = CueContext::capture(ws.network(), ws.registry(), &lock(true));
+    let ctx = CueContext::capture(&ws, &lock(true));
     let plan = ctx.plan("darker, slower on the next drop", 5.3, None);
     assert_eq!(plan.quantum, Quantum::Drop);
     assert_eq!(plan.fire_at_beat, 16.0);
@@ -230,7 +230,7 @@ fn cues_plan_the_moves_the_words_ask_for() {
     let plan = ctx.plan("noise1 bigger and faster", 0.0, None);
     assert!(plan.moves.iter().all(|m| m.node == "noise1"), "{plan:?}");
     // An empty whitelist moves nothing.
-    let none = CueContext::capture(ws.network(), ws.registry(), &ShowLock::default());
+    let none = CueContext::capture(&ws, &ShowLock::default());
     let plan = none.plan("darker", 0.0, None);
     assert!(plan.moves.is_empty());
     assert!(plan.notes[0].contains("agent.toml"));
@@ -238,6 +238,24 @@ fn cues_plan_the_moves_the_words_ask_for() {
 
 /// A model that answers with whatever it was given.
 struct Scripted(Result<Value, String>);
+
+/// A model that keeps what it was told and proposes one move.
+struct Told(String);
+
+impl Llm for Told {
+    fn chat(&mut self, messages: &[Value], _tools: &[Value]) -> Result<Value, String> {
+        self.0 = messages[0]["content"].as_str().unwrap().to_owned();
+        Ok(
+            json!({"tool_calls": [{"name": "propose_moves", "arguments": {"moves": [
+                {"node": "level1", "param": "brightness", "target": 0.3}
+            ]}}]}),
+        )
+    }
+
+    fn name(&self) -> String {
+        "told".into()
+    }
+}
 
 impl Llm for Scripted {
     fn chat(&mut self, messages: &[Value], tools: &[Value]) -> Result<Value, String> {
@@ -255,7 +273,7 @@ impl Llm for Scripted {
 #[test]
 fn a_model_cannot_step_outside_the_whitelist() {
     let ws = show();
-    let ctx = CueContext::capture(ws.network(), ws.registry(), &lock(true));
+    let ctx = CueContext::capture(&ws, &lock(true));
     let hostile = json!({"content": "", "tool_calls": [
         {"name": "propose_moves", "arguments": {"moves": [
             {"node": "level1", "param": "contrast", "target": 5.0},
@@ -299,7 +317,7 @@ fn planning_with_a_model_runs_off_thread() {
     let mut ws = show();
     let mut agent = Agent::new(Scope::defaults(), lock(true));
     // Capture on the thread that owns the show; plan on a worker.
-    let ctx = CueContext::capture(ws.network(), ws.registry(), &agent.lock);
+    let ctx = CueContext::capture(&ws, &agent.lock);
     let answer = json!({"tool_calls": [{"name": "propose_moves", "arguments": {"moves": [
         {"node": "level1", "param": "brightness", "target": 0.5}
     ]}}]});
@@ -366,4 +384,143 @@ fn the_cue_tool_needs_the_stage_scope_and_a_clock() {
         no_stage.call(&mut ws, "cue", &json!({"text": "darker", "beat": 0.0})),
         Output::Error(_)
     ));
+}
+
+/// A cue plans from what plays, and takes the parameter (PRD A107). With a
+/// controller holding a fader a relative move starts from the live value,
+/// the plan says the cue takes the parameter, and firing leaves the cue's
+/// value playing. The timeline is the one holder a cue leaves alone: the
+/// plan and the model are told the parameter is held, and firing sets only
+/// the stored value.
+#[test]
+fn a_cue_plans_from_what_plays_and_takes_the_parameter() {
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let mut ws = show();
+    let level = ws.network().node_by_name("level1").unwrap().id;
+    let stored = |ws: &NetworkWorkspace| {
+        ws.network().node(level).unwrap().params["brightness"]
+            .value
+            .as_f64()
+            .unwrap()
+    };
+    // Nothing held: from the stored 1.0, a tenth of the range 0.2..1.0.
+    let free = CueContext::capture(&ws, &lock(true));
+    assert!(free.controls.iter().all(|c| !c.held && !c.taken));
+    let plan = free.plan("a bit darker", 0.0, None);
+    assert!(near(plan.moves[0].target, 0.92), "{plan:?}");
+    assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+
+    // A fader holds the brightness at 0.5.
+    ws.live.push((level, "brightness".into(), json!(0.5)));
+    let ctx = CueContext::capture(&ws, &lock(true));
+    let taken: Vec<_> = ctx.controls.iter().filter(|c| c.taken).collect();
+    assert_eq!(taken.len(), 1, "{:?}", ctx.controls);
+    assert_eq!(
+        (taken[0].param.as_str(), taken[0].current, taken[0].held),
+        ("brightness", 0.5, false)
+    );
+    let plan = ctx.plan("a bit darker, slower", 0.0, None);
+    let get = |p: &str| plan.moves.iter().find(|m| m.param == p).unwrap().target;
+    assert!(near(get("brightness"), 0.42), "{plan:?}");
+    assert!(get("frequency") < 1.0);
+    assert_eq!(plan.notes.len(), 1, "only the held one: {:?}", plan.notes);
+    let note = &plan.notes[0];
+    assert!(
+        note.contains("level1.brightness is held at 0.5")
+            && note.contains("the cue takes it and sets 0.42"),
+        "{note}"
+    );
+    // A model that plans the cue gets what plays; nothing is in its way.
+    let mut model = Told(String::new());
+    let plan = ctx.plan_with("like dusk", 0.0, None, &mut model);
+    assert!(model.0.contains(r#""current":0.5,"#), "{}", model.0);
+    assert!(!model.0.contains(r#""held":true"#), "{}", model.0);
+    assert!(!model.0.contains("taken"), "{}", model.0);
+    assert!(
+        plan.notes.iter().any(|n| n.contains("the cue takes it")),
+        "{:?}",
+        plan.notes
+    );
+    // The tool answers with the note; the move sets the stored value and
+    // takes the parameter, so it plays.
+    let mut agent = Agent::new(Scope::defaults(), lock(true));
+    let out = ok(agent.call(
+        &mut ws,
+        "cue",
+        &json!({"text": "a bit darker", "beat": 0.0}),
+    ));
+    assert!(
+        out["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("the cue takes it"),
+        "{out}"
+    );
+    let fired = agent.fire_cues(&mut ws, 4.0);
+    assert!(near(*fired[0].1.as_ref().unwrap(), 0.42), "{fired:?}");
+    assert!(near(stored(&ws), 0.42));
+    assert_eq!(ws.live(level, "brightness"), None, "taken from the fader");
+    assert_eq!(held_at(&ws, "level1", "brightness"), None);
+
+    // The timeline holds it at 0.5: a cue leaves it there.
+    // A controller has set 0.9 over the timeline's value: that goes when
+    // a cue fires, so the cue reads the timeline's.
+    ws.live.push((level, "brightness".into(), json!(0.9)));
+    ws.tracks.push((level, "brightness".into(), json!(0.5)));
+    let ctx = CueContext::capture(&ws, &lock(true));
+    let held: Vec<_> = ctx.controls.iter().filter(|c| c.held).collect();
+    assert_eq!(held.len(), 1, "{:?}", ctx.controls);
+    assert!(ctx.controls.iter().all(|c| !c.taken));
+    let plan = ctx.plan("a bit brighter", 0.0, None);
+    assert!(near(plan.moves[0].target, 0.58), "{plan:?}");
+    let note = &plan.notes[0];
+    assert!(
+        note.contains("level1.brightness is held at 0.5 by the timeline")
+            && note.contains("the stored value to 0.58"),
+        "{note}"
+    );
+    let mut model = Told(String::new());
+    ctx.plan_with("like dusk", 0.0, None, &mut model);
+    assert!(
+        model.0.contains(r#""current":0.5,"held":true"#),
+        "{}",
+        model.0
+    );
+    assert_eq!(model.0.matches(r#""held""#).count(), 1, "{}", model.0);
+    ok(agent.call(
+        &mut ws,
+        "cue",
+        &json!({"text": "a bit brighter", "beat": 4.0}),
+    ));
+    let fired = agent.fire_cues(&mut ws, 8.0);
+    assert!(near(*fired[0].1.as_ref().unwrap(), 0.58), "{fired:?}");
+    assert!(near(stored(&ws), 0.58));
+    assert_eq!(held_at(&ws, "level1", "brightness"), Some(json!(0.5)));
+    assert_eq!(
+        ws.live(level, "brightness"),
+        Some(json!(0.5)),
+        "the controller's 0.9 went; the timeline's value plays"
+    );
+    assert_eq!(held_at(&ws, "level1", "contrast"), None);
+}
+
+/// What plays may be outside the whitelist's range (a controller's own
+/// range): a step starts from inside it and never ends on the other side.
+#[test]
+fn a_step_from_outside_the_range_does_not_go_the_other_way() {
+    let mut ws = show();
+    let level = ws.network().node_by_name("level1").unwrap().id;
+    ws.live.push((level, "brightness".into(), json!(0.05)));
+    let ctx = CueContext::capture(&ws, &lock(true));
+    // Below the floor of 0.2: darker has nowhere to go, and does not set 0.2.
+    let plan = ctx.plan("darker", 0.0, None);
+    assert!(plan.moves.is_empty(), "{plan:?}");
+    assert!(
+        plan.notes
+            .iter()
+            .any(|n| n.contains("already at its limit"))
+    );
+    // Brighter starts from the floor.
+    let plan = ctx.plan("a bit brighter", 0.0, None);
+    assert!((plan.moves[0].target - 0.28).abs() < 1e-9, "{plan:?}");
 }

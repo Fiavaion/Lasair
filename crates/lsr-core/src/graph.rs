@@ -91,13 +91,14 @@ impl Param {
 }
 
 /// Makes `dst` equal to `src`, reusing `dst`'s storage where the shapes
-/// match: numbers and booleans are overwritten, arrays of the same length
-/// element by element. So updating a live number or colour every frame
+/// match: numbers, booleans and strings are overwritten, arrays of the same length
+/// element by element. So updating a live number, colour or menu every frame
 /// allocates nothing; other changes clone.
 pub fn assign_value(dst: &mut Value, src: &Value) {
     match (&mut *dst, src) {
         (Value::Number(d), Value::Number(s)) => d.clone_from(s),
         (Value::Bool(d), Value::Bool(s)) => *d = *s,
+        (Value::String(d), Value::String(s)) => d.clone_from(s),
         (Value::Array(d), Value::Array(s)) if d.len() == s.len() => {
             for (d, s) in d.iter_mut().zip(s) {
                 assign_value(d, s);
@@ -210,6 +211,20 @@ pub enum GraphError {
     InvalidBinding(String),
 }
 
+/// Node and comment IDs stay below this, the largest integer a TOML
+/// project file can hold, so the ID counter can never wrap round.
+pub const MAX_ID: u64 = i64::MAX as u64;
+
+/// An ID a network can hold (below [`MAX_ID`]).
+fn check_id(id: u64) -> Result<(), GraphError> {
+    if id >= MAX_ID {
+        return Err(GraphError::InvalidValue(format!(
+            "ID {id} is past the largest ID {MAX_ID}"
+        )));
+    }
+    Ok(())
+}
+
 /// A single, invertible change to a network.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "edit", rename_all = "snake_case")]
@@ -290,6 +305,41 @@ pub struct Network {
     inputs: BTreeMap<Endpoint, Endpoint>,
     comments: BTreeMap<CommentId, Comment>,
     next_id: u64,
+    stamp: Stamp,
+}
+
+/// Names one state of one network: every new network and every edit gets
+/// a number no other has had, and a clone keeps its original's until it is
+/// edited. Something derived from a network (the scheduler's list of who
+/// reads whom) is still right while the stamp is the one it was made for.
+/// It is not part of what a network is: networks compare equal whatever
+/// their stamps.
+#[derive(Debug, Clone, Copy)]
+pub struct Stamp(u64);
+
+impl Stamp {
+    fn fresh() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Whether `other` names the same state.
+    pub fn is(self, other: Stamp) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Default for Stamp {
+    fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl PartialEq for Stamp {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Serialised form: nodes, wires and comments as sorted lists, which read
@@ -321,6 +371,12 @@ impl TryFrom<NetworkRepr> for Network {
 
     /// Structural checks only; schema checks need a [`Registry`].
     fn try_from(repr: NetworkRepr) -> Result<Self, String> {
+        if repr.next_id > MAX_ID {
+            return Err(format!(
+                "next_id {} is past the largest ID {MAX_ID}",
+                repr.next_id
+            ));
+        }
         let mut net = Network {
             next_id: repr.next_id,
             ..Default::default()
@@ -420,10 +476,19 @@ impl Network {
         self.comments.values()
     }
 
+    /// The ID [`Self::alloc_id`] would give now. A node added with an ID
+    /// at or past it moves the counter on.
+    pub fn peek_id(&self) -> NodeId {
+        NodeId(self.next_id)
+    }
+
     /// Reserves a fresh node ID. IDs are never reused, even after removal.
+    /// Past [`MAX_ID`] the counter stops and the edit that uses the ID fails
+    /// (an ID is never wrapped round).
     pub fn alloc_id(&mut self) -> NodeId {
         let id = NodeId(self.next_id);
-        self.next_id += 1;
+        // `next_id <= MAX_ID < u64::MAX`: the add cannot overflow.
+        self.next_id = (self.next_id + 1).min(MAX_ID);
         id
     }
 
@@ -678,8 +743,15 @@ impl Network {
         Ok(())
     }
 
+    /// The state this network is in ([`Stamp`]).
+    pub fn stamp(&self) -> Stamp {
+        self.stamp
+    }
+
     /// Validates and applies one edit, returning its inverse.
     pub fn apply(&mut self, registry: &Registry, edit: Edit) -> Result<Applied, GraphError> {
+        // Every change to the nodes and wires is made here.
+        self.stamp = Stamp::fresh();
         match edit {
             Edit::AddNode { node } => {
                 if self.nodes.contains_key(&node.id)
@@ -687,6 +759,7 @@ impl Network {
                 {
                     return Err(GraphError::DuplicateId(node.id));
                 }
+                check_id(node.id.0)?;
                 self.validate_node(registry, &node)?;
                 let id = node.id;
                 self.next_id = self.next_id.max(id.0 + 1);
@@ -748,6 +821,7 @@ impl Network {
                 if self.nodes.contains_key(&node.id) {
                     return Err(GraphError::DuplicateId(node.id));
                 }
+                check_id(node.id.0)?;
                 self.validate_node(registry, &node)?;
                 let id = node.id;
                 self.next_id = self.next_id.max(id.0 + 1);
@@ -889,6 +963,7 @@ impl Network {
                 if self.comments.contains_key(&id) || self.nodes.contains_key(&NodeId(id.0)) {
                     return Err(GraphError::CommentIdInUse(id));
                 }
+                check_id(id.0)?;
                 self.next_id = self.next_id.max(id.0 + 1);
                 self.comments.insert(id, comment);
                 Ok(Applied {
@@ -1062,6 +1137,7 @@ pub(crate) mod tests {
             cook_budget_us: 100,
             time_dependent: false,
             sink: false,
+            grows: false,
         }
     }
 
@@ -1918,6 +1994,39 @@ pub(crate) mod tests {
             loaded > 0 && rejected > 0,
             "{loaded} loaded, {rejected} rejected"
         );
+    }
+
+    #[test]
+    fn ids_near_the_top_are_errors_never_a_wrap() {
+        let reg = test_registry();
+        for next in [u64::MAX, MAX_ID + 1] {
+            let json = format!(r#"{{"next_id":{next},"nodes":[],"wires":[]}}"#);
+            let e = serde_json::from_str::<Network>(&json).unwrap_err();
+            assert!(e.to_string().contains("largest ID"), "{e}");
+        }
+        // At the top: the counter stops, the edit fails.
+        let json = format!(
+            r#"{{"next_id":{MAX_ID},"nodes":[{{"id":{},"type_id":"img.gen","name":"a","pos":[0,0]}}],"wires":[]}}"#,
+            MAX_ID - 1
+        );
+        let mut net = serde_json::from_str::<Network>(&json)
+            .unwrap()
+            .validated(&reg)
+            .unwrap();
+        for _ in 0..2 {
+            let id = net.alloc_id();
+            assert_eq!(id, NodeId(MAX_ID));
+            let node = Node::new(id, "img.gen", "b");
+            assert!(net.apply(&reg, Edit::AddNode { node }).is_err());
+            assert!(net.alloc_comment_id().0 == MAX_ID);
+        }
+        // An edit from outside with an ID at the very top.
+        for id in [MAX_ID, u64::MAX] {
+            let mut net = Network::default();
+            let node = Node::new(NodeId(id), "img.gen", "c");
+            let e = net.apply(&reg, Edit::AddNode { node }).unwrap_err();
+            assert!(e.to_string().contains("largest ID"), "{e}");
+        }
     }
 
     #[test]

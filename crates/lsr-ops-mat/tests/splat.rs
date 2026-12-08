@@ -80,6 +80,7 @@ fn engine(size: u32, shapes: &Shapes) -> Option<Engine> {
         cook_budget_us: 10,
         time_dependent: false,
         sink: false,
+        grows: false,
     })
     .unwrap();
     let mut lib = OpLibrary::default();
@@ -134,6 +135,20 @@ impl<'a> Build<'a> {
 
     fn done(self) {
         self.e.edit("build", self.edits).unwrap();
+    }
+}
+
+/// Cooks `nodes` until nothing asks to cook again: live, the render makes
+/// its splat drawing on a worker thread and draws without it meanwhile.
+fn cook(e: &mut Engine, nodes: &[NodeId]) {
+    let start = std::time::Instant::now();
+    loop {
+        e.cook(nodes, 0.0).unwrap();
+        if !e.pending() {
+            return;
+        }
+        assert!(start.elapsed().as_secs() < 20, "the splats never drew");
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -210,7 +225,7 @@ fn a_splat_falls_off_as_a_gaussian_and_is_culled_off_screen() {
     b.wire(off, r_off, "geo");
     b.wire(mat, r_off, "mat");
     b.done();
-    e.cook(&[r, r_off], 0.0).unwrap();
+    cook(&mut e, &[r, r_off]);
     assert_eq!(e.material(mat).unwrap().model, lsr_gpu::mat::Model::Splat);
     let px = pixels(&e, r);
     // 16 px per unit: σ = 3.2 px. Pixel centres sit half a pixel off.
@@ -268,7 +283,7 @@ fn splats_blend_far_to_near_whatever_their_order_and_opaque_geometry_hides_them(
     b.wire(wall, walled, "geo2");
     b.wire(white, walled, "mat2");
     b.done();
-    e.cook(&[front, front2, back, walled], 0.0).unwrap();
+    cook(&mut e, &[front, front2, back, walled]);
     let f = pixels(&e, front);
     assert_eq!(f, pixels(&e, front2), "the input order does not matter");
     let c = f[16 * 32 + 16];
@@ -329,7 +344,7 @@ fn spherical_harmonics_colour_the_splat_by_view() {
     }
     b.done();
     let ids: Vec<NodeId> = renders.iter().map(|r| r.1).collect();
-    e.cook(&ids, 0.0).unwrap();
+    cook(&mut e, &ids);
     let red = |r: NodeId| pixels(&e, r)[16 * 32 + 16][0];
     let (from_px, from_nx, base) = (red(ids[0]), red(ids[1]), red(ids[2]));
     // 0.5 ± C1 (0.4886), times 0.99 coverage.

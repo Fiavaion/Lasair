@@ -1,3 +1,4 @@
+use super::download::download_with;
 use super::*;
 
 fn temp_store(name: &str) -> Store {
@@ -291,5 +292,212 @@ fn missing_models_and_the_commercial_safe_filter() {
     let mut lying = project.clone();
     lying.get_mut("sd-turbo").unwrap().licence_class = LicenceClass::CommercialSafe;
     assert_eq!(blocked(cat, true, &lying), vec!["sd-turbo"]);
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+/// Where [`fake_server`] stops answering, holding the connection open.
+#[derive(Clone, Copy, PartialEq)]
+enum Stall {
+    No,
+    /// After the headers.
+    Body,
+    /// Before the headers (accepted, never answered).
+    Headers,
+}
+
+/// An HTTP server on 127.0.0.1 serving `files` under the catalogue's URL
+/// layout, stalling as `stall` says. Returns the base URL and the paths
+/// requested.
+fn fake_server(
+    files: &'static [(&'static str, &'static [u8])],
+    stall: Stall,
+) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let target = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(target.clone());
+                if stall == Stall::Headers {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                    return;
+                }
+                let body = files
+                    .iter()
+                    .find(|(p, _)| target.ends_with(&format!("/{p}")))
+                    .map_or(&b""[..], |(_, b)| *b);
+                let mut conn = conn;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = conn.flush();
+                if stall == Stall::Body {
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                } else {
+                    let _ = conn.write_all(body);
+                }
+            });
+        }
+    });
+    (base, seen)
+}
+
+fn accepted_store(name: &str, m: &Model) -> Store {
+    let store = temp_store(name);
+    let mut a = Acceptances::load(store.accepted_path()).unwrap();
+    a.accept(m, "2026-11-14");
+    a.save(store.accepted_path()).unwrap();
+    store
+}
+
+const TINY_FILES: &[(&str, &[u8])] = &[("a.txt", b"hello"), ("w/b.bin", b"world!")];
+
+#[test]
+fn a_file_in_place_is_trusted_only_with_the_pinned_hash() {
+    let m = tiny();
+    let store = accepted_store("inplace", &m);
+    let (base, seen) = fake_server(TINY_FILES, Stall::No);
+    write(&store, "tiny", "a.txt", b"hello");
+    // Same size as the catalogue's, other bytes.
+    write(&store, "tiny", "w/b.bin", b"WORLD!");
+    let opts = DownloadOptions {
+        allow_internet_once: false,
+        base_url: base,
+    };
+    download(&store, &m, &opts, &Progress::default()).unwrap();
+    assert_eq!(
+        std::fs::read(store.file("tiny", "w/b.bin")).unwrap(),
+        b"world!"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "only the wrong file is fetched: {seen:?}");
+    assert!(seen[0].ends_with("/w/b.bin"), "{seen:?}");
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_stalled_body_ends_in_an_error_and_cancel_returns_promptly() {
+    let m = tiny();
+    let store = accepted_store("stall", &m);
+    let (base, _) = fake_server(TINY_FILES, Stall::Body);
+    let opts = DownloadOptions {
+        allow_internet_once: false,
+        base_url: base,
+    };
+    let t0 = std::time::Instant::now();
+    let err = download_with(
+        &store,
+        &m,
+        &opts,
+        &Progress::default(),
+        std::time::Duration::from_millis(300),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("stopped sending"), "{err}");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t0.elapsed()
+    );
+
+    // With the real read timeout, Cancel still ends the stalled read at once.
+    let (s, o) = (store.clone(), opts.clone());
+    let job = Job::spawn("test-download", move |p| download(&s, &m, &o, p));
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let t0 = std::time::Instant::now();
+    job.cancel();
+    let result = job.wait().unwrap();
+    assert!(
+        matches!(result, Err(DownloadError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        t0.elapsed()
+    );
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+/// Cancel ends a download within about a second while it waits for a
+/// server that accepted and never answers.
+#[test]
+fn cancel_returns_promptly_while_connecting() {
+    let m = tiny();
+    let store = accepted_store("connect", &m);
+    let (base, seen) = fake_server(TINY_FILES, Stall::Headers);
+    let opts = DownloadOptions {
+        allow_internet_once: false,
+        base_url: base,
+    };
+    let (s, o) = (store.clone(), opts);
+    let job = Job::spawn("test-download", move |p| download(&s, &m, &o, p));
+    let t0 = std::time::Instant::now();
+    while seen.lock().unwrap().is_empty() {
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "no request"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let t0 = std::time::Instant::now();
+    job.cancel();
+    let result = job.wait().unwrap();
+    assert!(
+        matches!(result, Err(DownloadError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        t0.elapsed()
+    );
+    std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
+}
+
+/// Hashing a file in place and hashing a part file both stop at Cancel,
+/// before any request is sent.
+#[test]
+fn cancel_stops_the_hash_of_files_in_place_and_part_files() {
+    let m = tiny();
+    let store = accepted_store("hashcancel", &m);
+    let (base, seen) = fake_server(TINY_FILES, Stall::No);
+    let opts = DownloadOptions {
+        allow_internet_once: false,
+        base_url: base,
+    };
+    let cancelled = Progress::default();
+    cancelled.cancel();
+    // A complete file in place.
+    write(&store, "tiny", "a.txt", b"hello");
+    let r = download(&store, &m, &opts, &cancelled);
+    assert!(matches!(r, Err(DownloadError::Cancelled)), "{r:?}");
+    // A part file to resume (the first file missing, so it is fetched
+    // from its part).
+    std::fs::remove_file(store.file("tiny", "a.txt")).unwrap();
+    std::fs::write(store.part("tiny", "a.txt"), b"hel").unwrap();
+    let r = download(&store, &m, &opts, &cancelled);
+    assert!(matches!(r, Err(DownloadError::Cancelled)), "{r:?}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "no request after Cancel: {:?}",
+        seen.lock().unwrap()
+    );
     std::fs::remove_dir_all(store.root().parent().unwrap()).unwrap();
 }

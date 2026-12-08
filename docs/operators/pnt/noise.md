@@ -40,3 +40,4 @@ All platforms.
 - [PNT Fields](../../../examples/pnt-fields.lasair/) — `wander`, `swirl`
 - [Points](../../../examples/points.lasair/) — `swirl`, `ripple`
 - [Soak show](../../../examples/soak-show.lasair/) — `flow`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_particles_1`

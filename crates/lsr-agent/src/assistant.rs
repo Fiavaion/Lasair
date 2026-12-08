@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use lsr_ai::models::DownloadOptions;
-use lsr_core::registry::ParamKind;
+use lsr_core::registry::{ParamKind, grown};
 
 use crate::assist::{
     Assist, Assistance, BARE_RULES, FULL_ROUNDS, Hits, REVIEW_ROUNDS, REVIEW_RULES,
@@ -71,6 +71,15 @@ pub(crate) fn post_json(
 ) -> Result<Value, String> {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let hostport = rest.split('/').next().unwrap_or_default();
+    // A user name or password in the address would be repeated in every
+    // error and log line that names it.
+    if hostport.contains('@') {
+        return Err(
+            "the server address may not hold a user name or password; a key goes in the \
+             provider's environment variable"
+                .into(),
+        );
+    }
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) => (h, p.parse().unwrap_or(80)),
         None => (hostport, if url.starts_with("https") { 443 } else { 80 }),
@@ -86,6 +95,8 @@ pub(crate) fn post_json(
         .config()
         .timeout_global(Some(REPLY_TIMEOUT))
         .timeout_recv_response(Some(REPLY_TIMEOUT))
+        // A key is sent to the address it was meant for and no further.
+        .max_redirects(if headers.is_empty() { 10 } else { 0 })
         .build()
         .header("content-type", "application/json");
     for (k, v) in headers {
@@ -98,6 +109,19 @@ pub(crate) fn post_json(
         }
     })?;
     let status = resp.status().as_u16();
+    // A redirect not followed (a key was sent): say where to, so the
+    // address can be set to it.
+    if (300..400).contains(&status) {
+        let to = resp
+            .headers()
+            .get("location")
+            .and_then(|l| l.to_str().ok())
+            .unwrap_or("another address");
+        return Err(format!(
+            "{url} answered {status}: the server has moved to {}; set that address",
+            to.get(..300).unwrap_or(to)
+        ));
+    }
     let text = resp
         .body_mut()
         .read_to_string()
@@ -168,10 +192,20 @@ impl Llm for Ollama {
 }
 
 /// Anthropic's Messages API (opt-in per project; `ANTHROPIC_API_KEY`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Anthropic {
     pub key: String,
     pub model: String,
+}
+
+// Hand-written so the key can never reach a log or panic message.
+impl std::fmt::Debug for Anthropic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Anthropic")
+            .field("key", &"…")
+            .field("model", &self.model)
+            .finish()
+    }
 }
 
 impl Llm for Anthropic {
@@ -688,7 +722,11 @@ pub(crate) fn ops_block(ops: &[&lsr_core::registry::OperatorSchema], cap: bool) 
             out,
             "{}: {} -> {}; {} — {}",
             op.type_id,
-            sockets(&op.inputs),
+            if op.grows {
+                grown(&op.inputs)
+            } else {
+                sockets(&op.inputs)
+            },
             sockets(&op.outputs),
             params.join(", "),
             op.summary.trim()
@@ -1226,7 +1264,7 @@ fn build_tools(
                 eprintln!("[{}] text: {}", run.steps, run.final_text);
             }
             // Built but never accepted: ask once to accept and check.
-            if !bare && !agent.staged().is_empty() && !nudged {
+            if !bare && agent.has_staged() && !nudged {
                 nudged = true;
                 messages.push(json!({"role": "user", "content": "Call accept_changes now, then fix any errors it reports."}));
                 continue;
@@ -1260,7 +1298,7 @@ fn build_tools(
             let out = agent.call(ws, name, &args);
             if trace {
                 let mut o = output_text(&out);
-                o.truncate(160);
+                o.truncate(o.floor_char_boundary(160));
                 eprintln!("[{}] {name} {args} -> {o}", run.steps);
             }
             run.tool_calls += 1;
@@ -1287,7 +1325,8 @@ fn build_tools(
             }
             let mut text = output_text(&out);
             if text.len() > 6000 {
-                text.truncate(6000);
+                // Node names and error text may hold any character.
+                text.truncate(text.floor_char_boundary(6000));
                 text.push_str("\n… (truncated)");
             }
             messages.push(
@@ -1311,7 +1350,7 @@ fn build_tools(
     }
     // Whatever is still staged is applied for the record (the eval judges
     // the network the model left).
-    if !agent.staged().is_empty() && agent.scopes.contains(&crate::lock::Scope::Accept) {
+    if agent.has_staged() && agent.scopes.contains(&crate::lock::Scope::Accept) {
         match agent.accept(ws, "Assistant") {
             Ok(errors) => {
                 run.accepted = true;
@@ -1540,6 +1579,52 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A server that moves the request elsewhere does not get the key
+    /// carried along: the answer is reported as it came.
+    #[test]
+    fn a_request_with_a_key_does_not_follow_a_redirect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        let there = elsewhere.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut s, &mut buf);
+            let _ = std::io::Write::write_all(
+                &mut s,
+                format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{there}/\r\n\
+                     Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            // Read what is left of the request before closing: Windows
+            // resets a connection closed with unread data, and the client
+            // then gets the reset instead of the answer.
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            while matches!(std::io::Read::read(&mut s, &mut buf), Ok(n) if n > 0) {}
+        });
+        let err = post_json(
+            &format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            &[("authorization", "Bearer secret")],
+            &json!({}),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("answered 307"), "{err}");
+        assert!(err.contains(&format!("127.0.0.1:{there}")), "{err}");
+        assert!(elsewhere.accept().is_err(), "the redirect was followed");
+    }
+
+    #[test]
+    fn an_address_with_a_password_is_refused_without_repeating_it() {
+        let err = post_json("http://me:hunter2@127.0.0.1:1/v1", &[], &json!({})).unwrap_err();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+
     /// A scripted model: replays tool calls, then stops.
     struct Script(Vec<Value>);
 
@@ -1743,6 +1828,28 @@ mod tests {
             (p.value.clone(), p.expr.clone()),
             (json!([0.25, 0.75]), None)
         );
+    }
+
+    /// A long tool answer is cut for the model wherever the cut falls, also
+    /// inside a character of a name the project or the model chose.
+    #[test]
+    fn a_long_tool_answer_is_cut_between_characters() {
+        let mut reg = lsr_core::Registry::default();
+        lsr_ops_img::register(&mut reg);
+        let mut ws = NetworkWorkspace::new(reg);
+        let mut agent = Agent::new(Scope::defaults().into_iter().collect(), ShowLock::default());
+        // Three paddings, so the cut falls inside a three-byte character
+        // for at least two of them.
+        let calls = ["", "x", "xx"]
+            .map(|pad| {
+                let kind = format!("{pad}{}", "…".repeat(3000));
+                json!({"content": "", "tool_calls": [
+                    {"name": "create_node", "arguments": {"type": kind}}
+                ]})
+            })
+            .to_vec();
+        let run = build(&mut Script(calls), &mut agent, &mut ws, "anything", 20);
+        assert_eq!(run.tool_errors, 3);
     }
 
     #[test]
@@ -2291,5 +2398,17 @@ mod tests {
             run.tool_calls, 3,
             "two validations and one staging: {run:?}"
         );
+    }
+
+    #[test]
+    fn a_growing_input_list_is_one_range_in_the_prompt() {
+        let mut reg = lsr_core::registry::Registry::default();
+        lsr_ops_cmp::register(&mut reg);
+        let panel = reg.get(crate::tools::PANEL).unwrap();
+        let block = ops_block(&[panel], true);
+        assert!(block.contains("in1..in64:Sig?"), "{block}");
+        assert!(!block.contains("in2:"), "{block}");
+        let chunk = crate::assist::op_chunk(panel);
+        assert!(chunk.contains("Inputs: in1..in64:Sig?"), "{chunk}");
     }
 }

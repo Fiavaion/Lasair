@@ -73,6 +73,28 @@ fn common(route: &str, size: i64) -> Vec<ParamSchema> {
     ]
 }
 
+/// The text input of the operators that take prompts: a text wired there
+/// is Prompt 1.
+fn prompt_input() -> SocketSchema {
+    SocketSchema {
+        name: "prompt".into(),
+        wire: WireType::Dat,
+        optional: true,
+        feedback: false,
+    }
+}
+
+/// Where [`prompt_input`] is among the operator's inputs.
+pub fn prompt_input_index(kind: Kind) -> Option<usize> {
+    match kind {
+        // After `image` and `control`.
+        Kind::Diffusion => Some(2),
+        // After `image`.
+        Kind::Video => Some(1),
+        Kind::Model | Kind::Vision(_) => None,
+    }
+}
+
 fn prompt_params() -> Vec<ParamSchema> {
     let mut v = vec![ParamSchema::string("prompts_from", "Prompts From", "").help(
         "The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). Empty: the prompts below.",
@@ -83,7 +105,11 @@ fn prompt_params() -> Vec<ParamSchema> {
         v.push(
             ParamSchema::string(&format!("prompt{n}"), &format!("Prompt {n}"), default)
                 .multiline()
-                .help("A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings."),
+                .help(if i == 0 {
+                    "A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not empty."
+                } else {
+                    "A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings."
+                }),
         );
         v.push(
             ParamSchema::float(
@@ -112,7 +138,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             params = common("local", 512);
             params.extend([
                 ParamSchema::string("model", "Model", "sd-turbo").help(
-                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder. The project's commercial-safe filter applies.",
+                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder with safetensors weights (pickle-format checkpoints are refused). The project's commercial-safe filter reports a model that is not commercial-safe in the Models panel; the node still runs it.",
                 ),
             ]);
             params.extend(prompt_params());
@@ -129,6 +155,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 ParamSchema::float("lora_weight", "LoRA Weight", 1.0, Some(0.0), Some(2.0)).help("Strength of the LoRA."),
             ]);
             inputs.push(img("control", true));
+            inputs.push(prompt_input());
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),
                 fallback: Fallback::RouteRemote {
@@ -141,7 +168,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             params = common("local", 512);
             params.extend([
                 ParamSchema::menu("adapter", "Adapter", &["builtin", "onnx", "diffusion.sd", "video.v2v"], "builtin").help("The host adapter that runs the model."),
-                ParamSchema::string("model", "Model", "builtin.invert").help("Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path."),
+                ParamSchema::string("model", "Model", "builtin.invert").help("Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path to a `.safetensors` or `.onnx` file or a model folder (pickle-format weights are refused)."),
                 ParamSchema::string("task", "Task", "").help("Adapter-specific task (for `onnx`: generic, depth, segment, pose, flow, background, upscale)."),
             ]);
             ("Runs any model an AI Host offers on the input, by adapter and model id or path, asynchronously; the Output Governor keeps the output at the project frame rate.".into(), 300)
@@ -204,6 +231,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 "Streaming video model (a cloud provider's model name, or a local model id).",
             ));
             params.extend(prompt_params());
+            inputs.push(prompt_input());
             params.push(ParamSchema::int("seed", "Seed", 1, Some(0), None).help("Noise seed."));
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),
@@ -227,5 +255,6 @@ pub fn schema(type_id: &str) -> OperatorSchema {
         cook_budget_us: budget,
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }

@@ -1,3 +1,7 @@
+# Outside the core licence policy (Ableton Link is GPL-2.0-or-later; CLAUDE.md rule 3,
+# PRD A14): not a default member, excluded from the core `cargo deny` graph
+# (deny.toml), and no core crate may depend on it (the test in src/lib.rs).
+# When this crate gains dependencies, check its licences on its own.
 [package]
 name = "lsr-plugin-link"
 description = "Lasair: Optional Ableton Link plugin"

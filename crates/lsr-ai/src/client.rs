@@ -23,13 +23,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::egress;
 use crate::protocol::{
-    AudioTranscribe, Capabilities, FrameCancel, FrameResult, FrameSubmit, Health, Incoming,
-    ModelInfo, ModelLoad, ModelRef, PROTOCOL_VERSION, Request, RpcError, SessionInfo, SessionOpen,
-    Transport,
+    AudioTranscribe, Capabilities, FrameCancel, FrameResult, FrameSubmit, Health, HelloInfo,
+    Incoming, ModelInfo, ModelLoad, ModelRef, PROTOCOL_VERSION, Request, RpcError, SessionHello,
+    SessionInfo, SessionOpen, Transport, codes,
 };
 use crate::ring::{FrameRing, RingLayout, default_ring_path};
+use crate::{egress, hmac};
 
 /// Per-call timeout; a hung host surfaces as an error instead of a stall.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +39,12 @@ pub const LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const TRANSCRIBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Notifications kept for the UI.
 const NOTES: usize = 32;
+/// The longest control line, newline included (as `MAX_LINE` in the host's
+/// `framing.py`).
+pub const MAX_LINE: usize = 1 << 20;
+/// The largest binary payload (as `MAX_PAYLOAD` in the host's `framing.py`):
+/// an 8K RGBA8 frame is 132 MB.
+pub const MAX_PAYLOAD: u64 = 256 << 20;
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ClientError {
@@ -85,8 +91,8 @@ impl ClientError {
     }
 }
 
-/// How to launch a local host process (the supervisor appends the listen,
-/// token and parent arguments).
+/// How to launch a local host process (the supervisor appends the listen
+/// and parent arguments, and passes the token in the environment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostCommand {
     pub program: OsString,
@@ -182,19 +188,20 @@ impl HostClient {
                 .name("lsr-ai-reader".into())
                 .spawn(move || read_loop(stream, &shared))?
         };
-        let ring = match path {
-            FramePath::Shm(layout) => Some(FrameRing::create(default_ring_path(), layout)?),
-            FramePath::Inline => None,
-        };
         let mut client = Self {
             writer: Mutex::new(stream),
             shared,
             next_id: AtomicU64::new(1),
             reader: Some(reader),
-            ring,
+            ring: None,
             session: SessionInfo::default(),
             peer: addr.to_owned(),
         };
+        let client_proof = client.hello(token)?;
+        // Only a host that passed the handshake learns where the ring is.
+        if let FramePath::Shm(layout) = path {
+            client.ring = Some(FrameRing::create(default_ring_path(), layout)?);
+        }
         let transport = match &client.ring {
             Some(ring) => Transport::Shm {
                 ring_path: ring.path().to_string_lossy().into_owned(),
@@ -207,7 +214,7 @@ impl HostClient {
             protocol_version: PROTOCOL_VERSION.into(),
             client: format!("lasair {}", env!("CARGO_PKG_VERSION")),
             transport,
-            token: token.map(str::to_owned),
+            client_proof,
         };
         client.session = client.call("session.open", &open)?;
         if client.session.protocol_version != PROTOCOL_VERSION {
@@ -217,6 +224,53 @@ impl HostClient {
             )));
         }
         Ok(client)
+    }
+
+    /// `session.hello` (PRD A81): checks the host's proof that it knows
+    /// `token` and returns this engine's proof for `session.open`. The token
+    /// itself never goes on the wire. With a token, a host that does not
+    /// prove it (a wrong one, or one that asks for none) is refused before
+    /// anything else is sent to it.
+    fn hello(&self, token: Option<&str>) -> Result<Option<String>, ClientError> {
+        let client_nonce = hmac::nonce()?;
+        let hello: HelloInfo = self.call(
+            "session.hello",
+            &SessionHello {
+                protocol_version: PROTOCOL_VERSION.into(),
+                client_nonce: hmac::to_hex(&client_nonce),
+            },
+        )?;
+        if hello.protocol_version != PROTOCOL_VERSION {
+            return Err(ClientError::Protocol(format!(
+                "host speaks {}, this engine {PROTOCOL_VERSION}",
+                hello.protocol_version
+            )));
+        }
+        let host_nonce = hmac::from_hex::<{ hmac::NONCE_LEN }>(&hello.host_nonce)
+            .ok_or_else(|| ClientError::Protocol("the host sent a malformed nonce".into()))?;
+        let peer = &self.peer;
+        match (token, hello.auth) {
+            (None, false) => Ok(None),
+            (None, true) => Err(unauthorized(format!("the AI host at {peer} needs a token"))),
+            (Some(_), false) => Err(unauthorized(format!(
+                "the AI host at {peer} asks for no token, so it cannot prove it is the host this token is for"
+            ))),
+            (Some(token), true) => {
+                let want = hmac::proof(token, hmac::HOST_LABEL, &client_nonce, &host_nonce);
+                let got = hello
+                    .host_proof
+                    .as_deref()
+                    .and_then(hmac::from_hex::<32>)
+                    .unwrap_or_default();
+                if !hmac::ct_eq(&got, &want) {
+                    return Err(unauthorized(format!(
+                        "the AI host at {peer} did not prove it knows the token"
+                    )));
+                }
+                let mine = hmac::proof(token, hmac::CLIENT_LABEL, &client_nonce, &host_nonce);
+                Ok(Some(hmac::to_hex(&mine)))
+            }
+        }
     }
 
     pub fn session(&self) -> &SessionInfo {
@@ -404,21 +458,38 @@ impl Drop for HostClient {
 }
 
 /// Reads responses and notifications until the connection closes, then
-/// fails every request still waiting.
+/// fails every request still waiting. A line over [`MAX_LINE`] or a payload
+/// over [`MAX_PAYLOAD`] closes the connection before anything of that size
+/// is read or allocated.
 fn read_loop(stream: TcpStream, shared: &Shared) {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let Ok(msg) = serde_json::from_str::<Incoming>(&line) else {
+        if line.len() > MAX_LINE || line.last() != Some(&b'\n') {
+            if line.len() > MAX_LINE {
+                log::warn!("AI host sent a control line over {MAX_LINE} bytes: closing");
+                let _ = reader.get_ref().shutdown(Shutdown::Both);
+            }
+            break;
+        }
+        let Ok(msg) = serde_json::from_slice::<Incoming>(&line) else {
             log::warn!("AI host sent a malformed line");
             break;
         };
         let payload = match msg.payload {
+            Some(n) if n > MAX_PAYLOAD => {
+                log::warn!("AI host announced a {n}-byte payload (limit {MAX_PAYLOAD}): closing");
+                let _ = reader.get_ref().shutdown(Shutdown::Both);
+                break;
+            }
             Some(n) => {
                 let mut buf = vec![0; n as usize];
                 if reader.read_exact(&mut buf).is_err() {
@@ -470,6 +541,13 @@ fn proto(e: serde_json::Error) -> ClientError {
     ClientError::Protocol(e.to_string())
 }
 
+fn unauthorized(message: String) -> ClientError {
+    ClientError::Rpc(RpcError {
+        code: codes::UNAUTHORIZED,
+        message,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +562,167 @@ mod tests {
         );
         assert!(split_addr("nohost").is_err());
         assert!(split_addr(":80").is_err());
+    }
+
+    /// A fake host answering `session.open` with `reply`; returns its
+    /// address and, once the client closed, the bytes it read after the
+    /// request line (0 when the client closed the connection).
+    fn fake_host(reply: Vec<u8>) -> (String, JoinHandle<usize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut conn = conn;
+            // The client may close while this is being written.
+            let _ = conn.write_all(&reply);
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).map_or(usize::MAX, |n| n)
+        });
+        (addr, server)
+    }
+
+    /// How a fake host answers `session.hello`.
+    #[derive(Clone, Copy)]
+    enum Fake {
+        /// Knows the token.
+        Honest,
+        /// Claims a token but proves it with another one.
+        WrongProof,
+        /// Asks for no token.
+        NoAuth,
+    }
+
+    /// A fake host that runs the handshake for `token` as `mode` says and
+    /// answers `session.open` if the engine's proof checks out. Returns its
+    /// address and, once the client closed, every byte it received and
+    /// whether a valid engine proof arrived.
+    fn handshake_host(token: &'static str, mode: Fake) -> (String, JoinHandle<(Vec<u8>, bool)>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(conn.try_clone().unwrap());
+            let mut conn = conn;
+            let mut seen = Vec::new();
+            let mut line = Vec::new();
+            reader.read_until(b'\n', &mut line).unwrap();
+            seen.extend_from_slice(&line);
+            let hello: Value = serde_json::from_slice(&line).unwrap();
+            let cn: [u8; hmac::NONCE_LEN] =
+                hmac::from_hex(hello["params"]["client_nonce"].as_str().unwrap()).unwrap();
+            let hn = hmac::nonce().unwrap();
+            let host_proof = match mode {
+                Fake::Honest => Some(hmac::proof(token, hmac::HOST_LABEL, &cn, &hn)),
+                Fake::WrongProof => Some(hmac::proof("guess", hmac::HOST_LABEL, &cn, &hn)),
+                Fake::NoAuth => None,
+            };
+            let reply = serde_json::json!({"jsonrpc": "2.0", "id": hello["id"], "result": {
+                "protocol_version": PROTOCOL_VERSION,
+                "host_nonce": hmac::to_hex(&hn),
+                "auth": host_proof.is_some(),
+                "host_proof": host_proof.map(|p| hmac::to_hex(&p)),
+            }});
+            conn.write_all(format!("{reply}\n").as_bytes()).unwrap();
+            line.clear();
+            let _ = reader.read_until(b'\n', &mut line);
+            seen.extend_from_slice(&line);
+            let mut proved = false;
+            if let Ok(open) = serde_json::from_slice::<Value>(&line) {
+                let want = hmac::to_hex(&hmac::proof(token, hmac::CLIENT_LABEL, &cn, &hn));
+                proved = open["params"]["client_proof"] == want.as_str();
+                let reply = serde_json::json!({"jsonrpc": "2.0", "id": open["id"], "result": {
+                    "session_id": "fake", "protocol_version": PROTOCOL_VERSION,
+                    "host_name": "fake", "host_version": "0", "transport": "inline",
+                }});
+                let _ = conn.write_all(format!("{reply}\n").as_bytes());
+            }
+            let _ = reader.read_to_end(&mut seen);
+            (seen, proved)
+        });
+        (addr, server)
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn the_token_never_crosses_the_wire() {
+        let token = "tok-5f1d9c-never-on-the-wire";
+        let (addr, server) = handshake_host(token, Fake::Honest);
+        let client = HostClient::connect(&addr, Some(token), FramePath::Inline).unwrap();
+        drop(client);
+        let (seen, proved) = server.join().unwrap();
+        assert!(proved, "the engine proved it knows the token");
+        assert!(contains(&seen, b"session.open"));
+        assert!(!contains(&seen, token.as_bytes()), "the token was sent");
+        assert!(!contains(&seen, b"\"token\""));
+    }
+
+    #[test]
+    fn a_host_that_does_not_know_the_token_is_refused() {
+        for mode in [Fake::WrongProof, Fake::NoAuth] {
+            let (addr, server) = handshake_host("the-real-token", mode);
+            let err =
+                HostClient::connect(&addr, Some("the-real-token"), FramePath::Inline).unwrap_err();
+            assert_eq!(err.code(), Some(codes::UNAUTHORIZED), "{err}");
+            let (seen, proved) = server.join().unwrap();
+            assert!(!proved);
+            assert!(
+                !contains(&seen, b"session.open"),
+                "nothing after the hello reached an impostor"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_that_needs_a_token_is_refused_without_one() {
+        let (addr, server) = handshake_host("t", Fake::Honest);
+        let err = HostClient::connect(&addr, None, FramePath::Inline).unwrap_err();
+        assert_eq!(err.code(), Some(codes::UNAUTHORIZED), "{err}");
+        assert!(!contains(&server.join().unwrap().0, b"session.open"));
+    }
+
+    #[test]
+    fn an_oversized_payload_closes_the_connection_unallocated() {
+        // Allocating this would abort the test process.
+        let reply = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}},\"payload\":{}}}\n",
+            u64::MAX / 2
+        );
+        let (addr, server) = fake_host(reply.into_bytes());
+        let started = std::time::Instant::now();
+        let err = HostClient::connect(&addr, None, FramePath::Inline).unwrap_err();
+        assert!(matches!(err, ClientError::Disconnected), "{err}");
+        assert!(started.elapsed() < CALL_TIMEOUT, "it waited for a timeout");
+        assert_eq!(
+            server.join().unwrap(),
+            0,
+            "the client closed the connection"
+        );
+    }
+
+    #[test]
+    fn an_over_long_line_closes_the_connection() {
+        // A line one byte over the limit, still going: the client stops
+        // reading at the limit.
+        let reply = vec![b' '; MAX_LINE + 1];
+        let (addr, server) = fake_host(reply);
+        let started = std::time::Instant::now();
+        let err = HostClient::connect(&addr, None, FramePath::Inline).unwrap_err();
+        assert!(matches!(err, ClientError::Disconnected), "{err}");
+        assert!(started.elapsed() < CALL_TIMEOUT, "it waited for a timeout");
+        assert_eq!(
+            server.join().unwrap(),
+            0,
+            "the client closed the connection"
+        );
     }
 }

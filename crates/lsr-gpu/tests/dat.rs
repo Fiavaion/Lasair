@@ -39,6 +39,7 @@ fn schema(
         cook_budget_us: 100,
         time_dependent,
         sink: false,
+        grows: false,
     }
 }
 
@@ -206,6 +207,12 @@ macro_rules! rig_or_skip {
         match rig() {
             Some(r) => r,
             None => {
+                let required =
+                    std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+                assert!(
+                    !required,
+                    "LSR_REQUIRE_GPU is set but there is no GPU adapter"
+                );
                 eprintln!("skipping: no GPU adapter");
                 return;
             }

@@ -59,6 +59,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 80,
         time_dependent: false,
         sink: true,
+        grows: false,
     }
 }
 
@@ -332,7 +333,14 @@ impl Senders {
                 && us.iter().zip(universes).all(|(a, (b, _))| a == b)
         });
         if same {
-            return Ok(());
+            // Senders resolve and bind on their own threads; show why one
+            // is not sending (no allocation while all are).
+            let failed = self
+                .senders
+                .iter()
+                .zip(universes)
+                .find_map(|(s, (u, _))| s.error().map(|e| format!("{op}, universe {u}: {e}")));
+            return failed.map_or(Ok(()), Err);
         }
         self.senders.clear();
         self.config = Some((
@@ -348,10 +356,7 @@ impl Senders {
         };
         let port = (port > 0).then_some(port as u16);
         for &(u, _) in universes {
-            self.senders.push(
-                DmxSender::new(protocol, host, port, u)
-                    .map_err(|e| format!("{op}, universe {u}: {e}"))?,
-            );
+            self.senders.push(DmxSender::new(protocol, host, port, u));
         }
         Ok(())
     }
@@ -465,7 +470,14 @@ impl GpuToSigOp for PixelMap {
         let _ = ctx.device.poll(poll);
         let mut fresh = false;
         for slot in &mut patch.slots {
-            if slot.state.load(Ordering::Acquire) != READY {
+            let state = slot.state.load(Ordering::Acquire);
+            if state == MAPPING && slot.since.elapsed() > lsr_gpu::MAP_LOST {
+                // The map's callback was lost (see `MAP_LOST`): the slot
+                // is taken back, and the next sample uses it.
+                slot.buffer.unmap();
+                slot.state.store(IDLE, Ordering::Release);
+            }
+            if state != READY {
                 continue;
             }
             if patch.measured.is_none_or(|m| slot.frame >= m)

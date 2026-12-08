@@ -23,10 +23,10 @@
 //!     slot 1 ...
 //! ```
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use memmap2::MmapMut;
 
@@ -62,43 +62,65 @@ impl RingLayout {
     }
 }
 
-/// A mapped frame ring. The creator owns the backing file and deletes it on drop.
+/// A mapped frame ring. The creator owns the backing file (owner-only on
+/// Unix) and deletes it on drop.
 #[derive(Debug)]
 pub struct FrameRing {
-    map: MmapMut,
+    /// Dropped by hand before the file is removed (Windows will not
+    /// delete a mapped file).
+    map: ManuallyDrop<MmapMut>,
     layout: RingLayout,
     path: PathBuf,
     owner: bool,
 }
 
-/// A fresh path for a ring file: `/dev/shm` on Linux (RAM-backed), the
-/// temp directory elsewhere.
+/// A fresh path for a ring file that nobody can predict (128 random bits):
+/// `/dev/shm` on Linux (RAM-backed), the temp directory elsewhere (on
+/// Windows that is the user's own).
 pub fn default_ring_path() -> PathBuf {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
     let dir = if cfg!(target_os = "linux") && Path::new("/dev/shm").is_dir() {
         PathBuf::from("/dev/shm")
     } else {
         std::env::temp_dir()
     };
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!("lasair-ring-{}-{n}", std::process::id()))
+    let suffix = crate::hmac::nonce().expect("the operating system's random source failed");
+    dir.join(format!("lasair-ring-{}", crate::hmac::to_hex(&suffix)))
+}
+
+/// Opens a new file at `path` for reading and writing: fails if anything
+/// exists there, a link included (it is never followed), and on Unix only
+/// the owner may read or write it from the start.
+fn create_new(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
 }
 
 impl FrameRing {
-    /// Creates (or truncates) the ring file and writes its header.
+    /// Creates the ring file and writes its header. The file must not exist
+    /// yet (see [`default_ring_path`]); it is removed on drop.
     pub fn create(path: impl Into<PathBuf>, layout: RingLayout) -> io::Result<Self> {
         let path = path.into();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
-        file.set_len(layout.file_len() as u64)?;
-        // SAFETY: the file was just created at the right size. Other processes
-        // may map it concurrently; slot ownership is coordinated by the control
-        // protocol, so no byte is written by one side while the other reads it.
-        let mut map = unsafe { MmapMut::map_mut(&file)? };
+        let file = create_new(&path)?;
+        let mapped = file.set_len(layout.file_len() as u64).and_then(|()| {
+            // SAFETY: the file was just created at the right size. Other
+            // processes may map it concurrently; slot ownership is coordinated
+            // by the control protocol, so no byte is written by one side while
+            // the other reads it.
+            unsafe { MmapMut::map_mut(&file) }
+        });
+        let mut map = match mapped {
+            Ok(map) => map,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+        };
         map[0..8].copy_from_slice(MAGIC);
         map[8..12].copy_from_slice(&VERSION.to_le_bytes());
         map[12..16].copy_from_slice(&layout.slot_count.to_le_bytes());
@@ -107,7 +129,7 @@ impl FrameRing {
         map[28..32].copy_from_slice(&layout.height.to_le_bytes());
         map[32..36].copy_from_slice(&FORMAT_RGBA8.to_le_bytes());
         Ok(Self {
-            map,
+            map: ManuallyDrop::new(map),
             layout,
             path,
             owner: true,
@@ -142,7 +164,7 @@ impl FrameRing {
             return Err(bad("file shorter than its header declares"));
         }
         Ok(Self {
-            map,
+            map: ManuallyDrop::new(map),
             layout,
             path,
             owner: false,
@@ -192,6 +214,8 @@ impl FrameRing {
 
 impl Drop for FrameRing {
     fn drop(&mut self) {
+        // SAFETY: `map` is not used again; this is the only place it is dropped.
+        unsafe { ManuallyDrop::drop(&mut self.map) };
         if self.owner {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -243,6 +267,52 @@ mod tests {
         let err = FrameRing::open(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn ring_paths_are_unpredictable() {
+        let (a, b) = (default_ring_path(), default_ring_path());
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_str().unwrap();
+        let suffix = name.strip_prefix("lasair-ring-").unwrap();
+        assert_eq!(suffix.len(), 32, "{name}");
+        assert!(suffix.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+    }
+
+    #[test]
+    fn create_refuses_an_existing_file_and_leaves_it_alone() {
+        let path = default_ring_path();
+        std::fs::write(&path, b"someone else's").unwrap();
+        let err = FrameRing::create(&path, LAYOUT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"someone else's");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_never_follows_a_link() {
+        let target = default_ring_path();
+        std::fs::write(&target, b"target").unwrap();
+        let link = default_ring_path();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = FrameRing::create(&link, LAYOUT).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"target");
+        // A dangling link is refused too, and nothing appears at its target.
+        std::fs::remove_file(&target).unwrap();
+        assert!(FrameRing::create(&link, LAYOUT).is_err());
+        assert!(!target.exists());
+        std::fs::remove_file(&link).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_may_read_the_ring() {
+        use std::os::unix::fs::PermissionsExt;
+        let ring = FrameRing::create(default_ring_path(), LAYOUT).unwrap();
+        let mode = std::fs::metadata(ring.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "mode {mode:o}");
     }
 
     #[test]

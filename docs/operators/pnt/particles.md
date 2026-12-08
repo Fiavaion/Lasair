@@ -53,3 +53,4 @@ All platforms.
 - [Particles](../../../examples/particles.lasair/) — `system`
 - [PNT Fountain](../../../examples/pnt-fountain.lasair/) — `system`
 - [Soak show](../../../examples/soak-show.lasair/) — `system`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_particles`

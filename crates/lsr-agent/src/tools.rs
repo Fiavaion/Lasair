@@ -7,11 +7,15 @@
 //! agent itself only when the session has the `accept` scope (headless
 //! `serve --auto-accept`). Under Show Lock (FR-G3) graph edits are refused
 //! and only whitelisted parameters move, within their ranges, at once.
-//! There is no arbitrary code execution: `python_exec` exists only when
-//! the session has the `python.exec` scope (CLAUDE.md rule 9).
+//! There is no code-execution tool. The `python.exec` scope only lets a
+//! session write Python into the network (Python-tier expressions, Script
+//! code), which runs once it is allowed (CLAUDE.md rule 9, PRD A67).
+//! Kernel files are staged like graph changes and written on accept.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Endpoint, Network, Node, NodeId, Param, Wire};
@@ -25,6 +29,166 @@ use crate::workspace::Workspace;
 
 /// The Script DAT (`lsr_py::script::TYPE_ID`): its `code` is Python.
 const SCRIPT_TYPE: &str = "dat.script";
+
+/// The project folder `write_kernel` writes into.
+const KERNELS_DIR: &str = "kernels";
+
+/// The longest kernel source `write_kernel` takes, in bytes.
+pub const MAX_KERNEL_BYTES: usize = 64 * 1024;
+
+/// A kernel file `write_kernel` staged: written into the project's
+/// `kernels/` folder when the staged changes are accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedKernel {
+    /// The operator's name (`kernel.<name>`).
+    pub name: String,
+    /// `<name>.atk` or `<name>.pixels.atk`.
+    pub file: String,
+    pub source: String,
+    /// The file's text on disk when it was staged (`None`: a new file).
+    pub replaces: Option<String>,
+}
+
+impl StagedKernel {
+    fn note(&self) -> String {
+        let lines = |t: &str| t.lines().count();
+        match &self.replaces {
+            None => format!(
+                "write {KERNELS_DIR}/{} (new, {} lines) → kernel.{}",
+                self.file,
+                lines(&self.source),
+                self.name
+            ),
+            Some(old) => format!(
+                "write {KERNELS_DIR}/{} (replaces {} lines with {}) → kernel.{}",
+                self.file,
+                lines(old),
+                lines(&self.source),
+                self.name
+            ),
+        }
+    }
+}
+
+/// Why `write_kernel` is refused where accepted changes stay in memory.
+const NO_FILES: &str = "this session keeps changes in memory (`--no-save`), and kernels are \
+                        files in the project folder: run with saving on to write kernels";
+
+/// Where kernel `file` lands, judged as an operator's write is (PRD A75,
+/// [`lsr_core::writes::check`]): the file with every link and `..`
+/// followed, which must be inside the project's real folder and, if it
+/// exists, a regular file. Makes file system calls.
+fn kernel_target(ws: &dyn Workspace, file: &str) -> Result<PathBuf, String> {
+    let project = ws
+        .project_dir()
+        .ok_or("there is no project folder to write kernels into")?;
+    let named = project.join(KERNELS_DIR).join(file);
+    lsr_core::writes::check(Some(project), &named)?;
+    let target = lsr_core::writes::resolve(&named)
+        .ok_or_else(|| format!("{KERNELS_DIR}/{file}: its links never end"))?;
+    // Even where writes elsewhere are allowed, a kernel stays in the project.
+    let inside =
+        lsr_core::writes::resolve(project).is_some_and(|d| target != d && target.starts_with(&d));
+    if !inside {
+        return Err(format!(
+            "{KERNELS_DIR}/{file} leads outside the project folder (to {}); kernel files must be \
+             inside it",
+            target.display()
+        ));
+    }
+    match std::fs::symlink_metadata(&target) {
+        Ok(m) if !m.is_file() => Err(format!(
+            "{KERNELS_DIR}/{file} is not a regular file ({})",
+            target.display()
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{KERNELS_DIR}/{file}: {e}"))
+        }
+        _ => Ok(target),
+    }
+}
+
+/// The text of the kernel file at `target` (from [`kernel_target`]), read
+/// at most [`MAX_KERNEL_BYTES`] + 1 bytes; a note when it is longer.
+fn current_text(target: &Path) -> Result<Option<String>, String> {
+    let file = match std::fs::File::open(target) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", target.display())),
+    };
+    let mut text = Vec::new();
+    file.take(MAX_KERNEL_BYTES as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
+    if text.len() > MAX_KERNEL_BYTES {
+        return Ok(Some(format!(
+            "(the file on disk is over {} KiB; not shown)",
+            MAX_KERNEL_BYTES / 1024
+        )));
+    }
+    Ok(Some(String::from_utf8_lossy(&text).into_owned()))
+}
+
+/// Whether `tmp`, a file just made in a folder that [`kernel_target`] found
+/// free of links, is no longer where its path says: another program put a
+/// link in the way between the check and the write (audit, Phase D). This
+/// narrows that gap and does not close it; closing it takes opening each
+/// folder of the path by handle, which the standard library does not offer.
+/// What a program that wins it gains is one `.atk` file, of the kernel's
+/// text, in a folder of its choosing that the user may write to.
+fn moved_since_checked(tmp: &Path) -> bool {
+    lsr_core::writes::resolve(tmp).as_deref() != Some(tmp)
+}
+
+/// Writes every kernel or none of them: each to a new temporary file
+/// beside its target, then all renamed into place. A failure before the
+/// renames removes the temporaries and leaves the kernel files as they were.
+fn write_kernels(ws: &dyn Workspace, kernels: &[StagedKernel]) -> Result<(), String> {
+    let mut temps: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut prepare = || -> Result<(), String> {
+        for k in kernels {
+            let target = kernel_target(ws, &k.file)?;
+            let dir = target
+                .parent()
+                .ok_or_else(|| format!("{}: no folder", target.display()))?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let tmp = dir.join(format!(".{}.{}.tmp", k.file, std::process::id()));
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+            let moved = moved_since_checked(&tmp);
+            temps.push((tmp, target));
+            if moved {
+                return Err(format!(
+                    "{KERNELS_DIR}/{}: its folder changed while the kernel was being written",
+                    k.file
+                ));
+            }
+            f.write_all(k.source.as_bytes())
+                .and_then(|()| f.sync_all())
+                .map_err(|e| format!("{KERNELS_DIR}/{}: {e}", k.file))?;
+        }
+        Ok(())
+    };
+    let prepared = prepare();
+    if let Err(e) = prepared {
+        for (tmp, _) in &temps {
+            std::fs::remove_file(tmp).ok();
+        }
+        return Err(e);
+    }
+    for (i, (tmp, target)) in temps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp, target) {
+            for (tmp, _) in &temps[i..] {
+                std::fs::remove_file(tmp).ok();
+            }
+            return Err(format!("{}: {e}", target.display()));
+        }
+    }
+    Ok(())
+}
 
 /// A tool as offered to a model: name, description, argument schema.
 #[derive(Debug, Clone)]
@@ -69,7 +233,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "get_network",
-            description: "The current network as the agent sees it (including staged, not yet accepted changes): each node's name, id, type, parameters that differ from their defaults (with expressions and channel bindings), and what is wired into each input; plus node errors from the last cook.",
+            description: "The current network as the agent sees it (including staged, not yet accepted changes): each node's name, id, type, parameters that differ from their defaults (with expressions and channel bindings), and what is wired into each input; plus node errors from the last cook. A node's `live` gives the parameters on which a controller, the timeline, a Stage launch or a hand holds another value over the stored one right now: the show uses that value until it is let go.",
             schema: obj(json!({}), &[]),
             scope: None,
         },
@@ -225,7 +389,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_kernel",
-            description: "Writes a Kernel DSL file into the project's `kernels/` folder (`<name>.atk` for points, `<name>.pixels.atk` for pixels); it becomes operator `kernel.<name>`. Returns compile errors, if any. See the Kernel DSL reference.",
+            description: "Stages a Kernel DSL file for the project's `kernels/` folder (`<name>.atk` for points, `<name>.pixels.atk` for pixels; source at most 64 KiB). It is written when the staged changes are accepted and then becomes operator `kernel.<name>`, so create nodes of a new kernel after accepting. Returns compile errors, if any. See the Kernel DSL reference.",
             schema: obj(
                 json!({
                     "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
@@ -238,7 +402,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "stage_list",
-            description: "The Stage decks: layers, their clips by slot, what each layer plays, the crossfader.",
+            description: "The Stage decks: layers, their clips by slot, what each layer plays, the crossfader, the master and the levels as stored in the project. Where a controller, the timeline or a hand holds another value over a stored one right now, `live` gives it by name: that is what the show uses.",
             schema: obj(json!({}), &[]),
             scope: None,
         },
@@ -255,14 +419,53 @@ pub fn specs() -> Vec<ToolSpec> {
             name: "stage_crossfader",
             description: "Moves a deck's crossfader (0 = side A, 1 = side B).",
             schema: obj(
-                json!({"mixer": node, "value": {"type": "number", "minimum": 0, "maximum": 1}}),
+                json!({"mixer": node.clone(), "value": {"type": "number", "minimum": 0, "maximum": 1}}),
                 &["mixer", "value"],
             ),
             scope: Some(Scope::Stage),
         },
         ToolSpec {
+            name: "stage_column",
+            description: "Launches a column of a Stage deck: every layer with a clip in that slot plays it and the other layers stop, in one undo step.",
+            schema: obj(
+                json!({"mixer": node.clone(), "column": {"type": "integer", "minimum": 0, "maximum": 15}}),
+                &["mixer", "column"],
+            ),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "stage_stop",
+            description: "Stops every layer of a Stage deck, in one undo step (one layer: `stage_launch` with slot -1).",
+            schema: obj(json!({"mixer": node.clone()}), &["mixer"]),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "stage_level",
+            description: "Sets a level of the Stage between 0 and 1: of a layer (pass the layer: its opacity in the Mixer it is wired into), of a group (pass the group's Mixer) or of a whole deck (pass the deck's Mixer: its Master). A level that follows a channel or an expression cannot be set.",
+            schema: obj(
+                json!({"node": node.clone(), "value": {"type": "number", "minimum": 0, "maximum": 1}}),
+                &["node", "value"],
+            ),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
+            name: "panel_list",
+            description: "The project's Panels (`cmp.panel`) and what is wired into each, in the order drawn: widgets with their kind, label, value and range or items, Panels inside as groups, other channel sources as read-only readouts. `value` is the stored one; `live` gives the value a hand, a controller or the timeline holds over it right now.",
+            schema: obj(json!({}), &[]),
+            scope: None,
+        },
+        ToolSpec {
+            name: "panel_set",
+            description: "Sets a Panel widget at once: true or false for a Button (it stays as set, also a momentary one: set it false again to let go), a number for a Slider (kept within its range), [x, y] from 0 to 1 for an XY Pad, text for a Field, an item's index (from 0) or its text for a List. One undo step. A widget that follows a channel or an expression cannot be set.",
+            schema: obj(
+                json!({"widget": node, "value": {"description": "The value, of the type the widget takes."}}),
+                &["widget", "value"],
+            ),
+            scope: Some(Scope::Stage),
+        },
+        ToolSpec {
             name: "cue",
-            description: "An in-show cue: words such as `darker, slower on the next drop` or `set brightness to 0.4 now` become moves of whitelisted parameters (Show Lock `allow` entries), within their ranges, fired on the clock: `now` on the next beat, by default on the next bar, `next drop` on the next 16-beat boundary, `next phrase` on the next 32. Returns the planned moves and queues them; never edits the graph.",
+            description: "An in-show cue: words such as `darker, slower on the next drop` or `set brightness to 0.4 now` become moves of whitelisted parameters (Show Lock `allow` entries), within their ranges, fired on the clock: `now` on the next beat, by default on the next bar, `next drop` on the next 16-beat boundary, `next phrase` on the next 32. A relative word starts from what plays (a live value where one is held). A move sets the stored value and takes the parameter from a controller, a launch or a hand in a Panel that holds it, so it shows; the timeline keeps a parameter it plays. Returns the planned moves and queues them, with `notes` on what did nothing, on a parameter the cue takes and on a move that will not show yet because the timeline holds the parameter; never edits the graph.",
             schema: obj(
                 json!({
                     "text": {"type": "string", "description": "The cue, as the performer said it."},
@@ -273,12 +476,6 @@ pub fn specs() -> Vec<ToolSpec> {
                 &["text"],
             ),
             scope: Some(Scope::Stage),
-        },
-        ToolSpec {
-            name: "python_exec",
-            description: "Runs Python in the project's interpreter and returns what it printed. Only in sessions the user granted `python.exec`.",
-            schema: obj(json!({"code": {"type": "string"}}), &["code"]),
-            scope: Some(Scope::PythonExec),
         },
     ]
 }
@@ -297,6 +494,8 @@ pub struct Agent {
     staged: Vec<Edit>,
     /// What each staged edit is, for review.
     notes: Vec<String>,
+    /// Kernel files to write on accept (`write_kernel`), one per operator.
+    staged_kernels: Vec<StagedKernel>,
     /// Cue moves waiting for their beat (FR-G5); [`Self::fire_cues`] applies them.
     pub cues: CueQueue,
 }
@@ -311,6 +510,7 @@ impl Agent {
             staged_packs: Vec::new(),
             staged: Vec::new(),
             notes: Vec::new(),
+            staged_kernels: Vec::new(),
             cues: CueQueue::default(),
         }
     }
@@ -332,19 +532,32 @@ impl Agent {
         &self.staged_packs
     }
 
+    /// Kernel files staged by `write_kernel`, written by [`Self::accept`].
+    pub fn staged_kernels(&self) -> &[StagedKernel] {
+        &self.staged_kernels
+    }
+
+    /// Whether anything is staged: graph edits or kernel files.
+    pub fn has_staged(&self) -> bool {
+        !self.staged.is_empty() || !self.staged_kernels.is_empty()
+    }
+
     /// The staged changes, taken (for a person accepting them in the app).
-    /// Staged Packs are dropped; use [`Self::take_staged_with_packs`] when
-    /// any may be staged.
+    /// Staged Packs and kernel files are dropped; use
+    /// [`Self::take_staged_with_packs`] when Packs may be staged, and
+    /// [`Self::accept`] when kernels may be.
     pub fn take_staged(&mut self) -> (Vec<Edit>, Vec<String>) {
         let (_, edits, notes) = self.take_staged_with_packs();
         (edits, notes)
     }
 
     /// The staged changes and the new Packs they use, taken: apply them with
-    /// [`Workspace::apply_with_packs`] as one undo step.
+    /// [`Workspace::apply_with_packs`] as one undo step. Staged kernel files
+    /// are dropped (only [`Self::accept`] writes them).
     pub fn take_staged_with_packs(&mut self) -> (Vec<PackDef>, Vec<Edit>, Vec<String>) {
         self.preview = None;
         self.preview_registry = None;
+        self.staged_kernels.clear();
         (
             std::mem::take(&mut self.staged_packs),
             std::mem::take(&mut self.staged),
@@ -525,10 +738,27 @@ impl Agent {
             }
             "set_param" => self.set_param(ws, a),
             "create_pack" => self.create_pack(ws, a),
-            "review_changes" => Ok(Output::Json(json!({
-                "staged": self.notes,
-                "count": self.staged.len(),
-            }))),
+            "review_changes" => {
+                let mut notes = self.notes.clone();
+                notes.extend(self.staged_kernels.iter().map(StagedKernel::note));
+                let kernels: Vec<Value> = self
+                    .staged_kernels
+                    .iter()
+                    .map(|k| {
+                        json!({
+                            "file": format!("{KERNELS_DIR}/{}", k.file),
+                            "operator": format!("kernel.{}", k.name),
+                            "replaces": k.replaces,
+                            "source": k.source,
+                        })
+                    })
+                    .collect();
+                Ok(Output::Json(json!({
+                    "staged": notes,
+                    "count": self.staged.len() + self.staged_kernels.len(),
+                    "kernels": kernels,
+                })))
+            }
             "accept_changes" => {
                 let label = s("label").unwrap_or("Agent changes").to_owned();
                 let errors = self.accept(ws, &label)?;
@@ -537,7 +767,7 @@ impl Agent {
                 ))
             }
             "discard_changes" => {
-                let n = self.staged.len();
+                let n = self.staged.len() + self.staged_kernels.len();
                 self.take_staged();
                 Ok(Output::Json(json!({"discarded": n})))
             }
@@ -585,6 +815,13 @@ impl Agent {
                 }
                 let pixels = need("target")? == "pixels";
                 let source = need("source")?;
+                if source.len() > MAX_KERNEL_BYTES {
+                    return Err(format!(
+                        "the kernel source is {} bytes; the limit is {} KiB",
+                        source.len(),
+                        MAX_KERNEL_BYTES / 1024
+                    ));
+                }
                 let target = if pixels {
                     lsr_kernel::Target::Pixels
                 } else {
@@ -594,23 +831,34 @@ impl Agent {
                     lsr_kernel::compile(source, &lsr_kernel::CompileOptions::new(target))
                 {
                     let list: Vec<String> = errs.iter().map(ToString::to_string).collect();
-                    return Ok(Output::Json(json!({"written": false, "errors": list})));
+                    return Ok(Output::Json(json!({"staged": false, "errors": list})));
                 }
-                let dir = ws
-                    .project_dir()
-                    .ok_or("there is no project folder to write kernels into")?
-                    .join("kernels");
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let file = dir.join(if pixels {
+                if !ws.can_write_files() {
+                    return Err(NO_FILES.into());
+                }
+                let file = if pixels {
                     format!("{kname}.pixels.atk")
                 } else {
                     format!("{kname}.atk")
-                });
-                std::fs::write(&file, source).map_err(|e| e.to_string())?;
-                ws.files_changed()?;
-                Ok(Output::Json(
-                    json!({"written": true, "operator": format!("kernel.{kname}")}),
-                ))
+                };
+                // Links are followed before anything is read: only a regular
+                // file inside the project is shown as the text replaced.
+                let replaces = current_text(&kernel_target(&*ws, &file)?)?;
+                // One staged file per operator: a later call replaces it.
+                self.staged_kernels.retain(|k| k.name != kname);
+                let kernel = StagedKernel {
+                    name: kname.to_owned(),
+                    file,
+                    source: source.to_owned(),
+                    replaces,
+                };
+                let note = kernel.note();
+                self.staged_kernels.push(kernel);
+                Ok(Output::Json(json!({
+                    "staged": true,
+                    "operator": format!("kernel.{kname}"),
+                    "change": note,
+                })))
             }
             "stage_list" => Ok(Output::Json(stage_json(ws))),
             "stage_launch" => {
@@ -621,6 +869,7 @@ impl Agent {
                     .and_then(Value::as_i64)
                     .ok_or("missing argument `slot`")?;
                 let target = usize::try_from(slot).ok();
+                refuse_driven(ws.network(), layer, "target")?;
                 ws.apply("Agent: launch", vec![lsr_stage::set_target(layer, target)])?;
                 Ok(Output::Json(json!({"launched": slot})))
             }
@@ -630,16 +879,131 @@ impl Agent {
                 let v = a
                     .get("value")
                     .and_then(Value::as_f64)
-                    .ok_or("missing argument `value`")?;
+                    .filter(|v| v.is_finite())
+                    .ok_or("`value` is a number from 0 to 1")?
+                    .clamp(0.0, 1.0);
+                let edit = self.fader_edit(ws.network(), mixer, "crossfader", v)?;
+                ws.apply("Agent: crossfader", vec![edit])?;
+                Ok(Output::Json(json!({"crossfader": v})))
+            }
+            "stage_column" | "stage_stop" => {
+                self.lock.check_stage().map_err(|e| e.to_string())?;
+                let r = need("mixer")?;
+                let mixer = find(ws.network(), r)?;
+                let column = match name {
+                    "stage_stop" => None,
+                    _ => Some(
+                        a.get("column")
+                            .and_then(Value::as_u64)
+                            .and_then(|c| usize::try_from(c).ok())
+                            .filter(|c| *c < lsr_stage::SLOTS)
+                            .ok_or("`column` is a slot from 0 to 15")?,
+                    ),
+                };
+                let stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+                let deck = stage
+                    .decks
+                    .iter()
+                    .find(|d| d.mixer == mixer)
+                    .ok_or_else(|| format!("`{r}` is not a Stage deck (a Mixer)"))?;
+                // As the Stage's own column does: a layer whose Target
+                // follows a channel is not launched.
+                let layers = || deck.layers.iter().filter(|l| !l.target_driven);
+                let slot = |l: &lsr_stage::Layer| column.and_then(|c| l.clip(c)).map(|c| c.slot);
+                let names = |playing: bool| -> Vec<&str> {
+                    layers()
+                        .filter(|l| slot(l).is_some() == playing)
+                        .map(|l| l.name.as_str())
+                        .collect()
+                };
+                let mut out = json!({"playing": names(true), "stopped": names(false)});
+                let left: Vec<&str> = deck
+                    .layers
+                    .iter()
+                    .filter(|l| l.target_driven)
+                    .map(|l| l.name.as_str())
+                    .collect();
+                if !left.is_empty() {
+                    out["left_alone"] = json!(left);
+                }
+                let edits: Vec<Edit> = layers()
+                    .map(|l| lsr_stage::set_target(l.node, slot(l)))
+                    .collect();
+                if edits.is_empty() {
+                    return Err(format!(
+                        "`{r}` has no layers to launch (a layer whose Target follows a channel \
+                         or an expression is left alone)"
+                    ));
+                }
+                let label = if column.is_some() {
+                    "Agent: column"
+                } else {
+                    "Agent: stop"
+                };
+                ws.apply(label, edits)?;
+                Ok(Output::Json(out))
+            }
+            "stage_level" => {
+                self.lock.check_stage().map_err(|e| e.to_string())?;
+                let r = need("node")?;
+                let node = find(ws.network(), r)?;
+                let v = a
+                    .get("value")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .ok_or("`value` is a number from 0 to 1")?
+                    .clamp(0.0, 1.0);
+                let stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+                let layer = stage
+                    .decks
+                    .iter()
+                    .flat_map(|d| &d.layers)
+                    .find(|l| l.node == node);
+                let (mixer, param, of) = if let Some(l) = layer {
+                    (l.mixer, lsr_stage::LEVELS[l.mixer_input], "layer")
+                } else if let Some(d) = stage.decks.iter().find(|d| d.mixer == node) {
+                    (node, "master", if d.grouped { "group" } else { "deck" })
+                } else {
+                    return Err(format!(
+                        "`{r}` is not a Stage layer, a group's Mixer or a deck's Mixer"
+                    ));
+                };
+                let edit = self.fader_edit(ws.network(), mixer, param, v)?;
+                ws.apply("Agent: level", vec![edit])?;
+                Ok(Output::Json(json!({"level": v, "of": of})))
+            }
+            "panel_list" => Ok(Output::Json(panels_json(ws))),
+            "panel_set" => {
+                let r = need("widget")?;
+                let id = find(ws.network(), r)?;
+                let value = a.get("value").ok_or("missing argument `value`")?;
+                let (net, reg) = (ws.network(), ws.registry());
+                let node = net.node(id).expect("found");
+                let value = widget_value(net, reg, node, value)?;
+                // Under Show Lock a widget is a parameter like any other:
+                // its `value` has to be on the show's whitelist, and every
+                // number of it (both parts of an XY Pad) within the range
+                // given there. A Field's text has no range.
+                let numbers: Vec<Option<f64>> = match &value {
+                    Value::Bool(b) => vec![Some(f64::from(u8::from(*b)))],
+                    Value::Array(parts) => parts.iter().map(Value::as_f64).collect(),
+                    v => vec![v.as_f64()],
+                };
+                for number in numbers {
+                    self.lock
+                        .check_param(&node.name, None, WIDGET_VALUE, number)
+                        .map_err(|e| e.to_string())?;
+                }
+                let out = json!({"widget": node.name, "value": value});
                 ws.apply(
-                    "Agent: crossfader",
+                    &format!("Agent: set {}", node.name),
                     vec![Edit::SetParam {
-                        node: mixer,
-                        param: "crossfader".into(),
-                        value: Some(Param::constant(json!(v.clamp(0.0, 1.0)))),
+                        node: id,
+                        param: WIDGET_VALUE.into(),
+                        value: Some(Param::constant(value)),
                     }],
                 )?;
-                Ok(Output::Json(json!({"crossfader": v.clamp(0.0, 1.0)})))
+                Ok(Output::Json(out))
             }
             "cue" => {
                 let text = need("text")?;
@@ -653,8 +1017,7 @@ impl Agent {
                     None => None,
                 };
                 // Cues move the live show, not the staged preview.
-                let plan = CueContext::capture(ws.network(), ws.registry(), &self.lock)
-                    .plan(text, now, quantum);
+                let plan = CueContext::capture(&*ws, &self.lock).plan(text, now, quantum);
                 let queue = a.get("queue").and_then(Value::as_bool).unwrap_or(true);
                 if queue {
                     self.cues.push(plan.moves.iter().cloned());
@@ -662,10 +1025,6 @@ impl Agent {
                 let mut out = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
                 out["queued"] = json!(queue && !plan.moves.is_empty());
                 Ok(Output::Json(out))
-            }
-            "python_exec" => {
-                let out = ws.python_exec(need("code")?)?;
-                Ok(Output::Json(json!({"output": out})))
             }
             other => Err(format!("unknown tool `{other}`")),
         }
@@ -757,6 +1116,9 @@ impl Agent {
                 .check_param(&node.name, pack, param, p.value.as_f64())
                 .map_err(|e| e.to_string())?;
             ws.apply(&format!("Agent: {note}"), vec![edit])?;
+            // An explicit move wins over a controller, as a cue's does
+            // (PRD A109).
+            ws.take(id, param);
             return Ok(Output::Json(json!({"applied": true})));
         }
         if !self.scopes.contains(&Scope::Edit) {
@@ -764,6 +1126,26 @@ impl Agent {
         }
         self.stage(ws, net, vec![edit], note)?;
         Ok(Output::Json(json!({"staged": true})))
+    }
+
+    /// A fader of the Stage set at once: `node.param` to `v`. Refused when
+    /// the parameter follows a channel or an expression, and, under Show
+    /// Lock, when the show's whitelist names the parameter and `v` is
+    /// outside the range given there (`stage = true` lets the Stage be
+    /// played; a range written for a fader still holds).
+    fn fader_edit(&self, net: &Network, node: NodeId, param: &str, v: f64) -> Result<Edit, String> {
+        refuse_driven(net, node, param)?;
+        let name = net.node(node).map_or("", |n| n.name.as_str());
+        if self.lock.engaged && self.lock.rule(name, None, param).is_some() {
+            self.lock
+                .check_param(name, None, param, Some(v))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(Edit::SetParam {
+            node,
+            param: param.to_owned(),
+            value: Some(Param::constant(json!(v))),
+        })
     }
 
     /// Rule 9: an expression outside the native subset is Python (PRD A22),
@@ -1024,24 +1406,83 @@ impl Agent {
             .collect()
     }
 
-    /// Applies the staged changes as one undo step and cooks.
+    /// Writes the staged kernel files (all or none), then applies the
+    /// staged changes as one undo step, and cooks. If writing a kernel
+    /// fails, everything stays staged.
     pub fn accept(
         &mut self,
         ws: &mut dyn Workspace,
         label: &str,
     ) -> Result<Vec<(NodeId, String)>, String> {
         self.lock.check_graph_edit().map_err(|e| e.to_string())?;
+        if !self.staged_kernels.is_empty() {
+            if !ws.can_write_files() {
+                return Err(NO_FILES.into());
+            }
+            // Judged again: a link may have changed since staging.
+            write_kernels(&*ws, &self.staged_kernels)?;
+            ws.files_changed()?;
+            self.staged_kernels.clear();
+        }
         if self.staged.is_empty() {
             return Ok(ws.cook_errors());
         }
         let (packs, edits, _) = self.take_staged_with_packs();
+        let before = ws.network().clone();
+        let set = edits.clone();
         if packs.is_empty() {
             ws.apply(label, edits)?;
         } else {
             ws.apply_with_packs(label, packs, edits)?;
         }
+        for (node, param) in changed_params(ws.registry(), &before, ws.network(), &set) {
+            ws.take(node, &param);
+        }
         Ok(ws.cook_errors())
     }
+}
+
+/// The parameters `edits` set whose value differs between `before` and
+/// `after` (the network before and after they were applied), in order,
+/// each once: what an accepted change takes from a controller holding it
+/// (PRD A109). The value is the stored one or, with none stored, the
+/// default, and numbers compare as numbers, so a parameter set again to
+/// the value it had (`1` for a default of `1.0` included) or set and set
+/// back is not taken: a whole network stated again leaves the controllers
+/// be.
+pub fn changed_params(
+    reg: &Registry,
+    before: &Network,
+    after: &Network,
+    edits: &[Edit],
+) -> Vec<(NodeId, String)> {
+    let same = |node: NodeId, param: &str| {
+        let how = |net: &Network| {
+            net.node(node)
+                .and_then(|n| n.params.get(param))
+                .map(|p| (p.expr.clone(), p.bind.clone()))
+                .unwrap_or_default()
+        };
+        let (x, y) = (
+            before.param_value(reg, node, param),
+            after.param_value(reg, node, param),
+        );
+        let values = match (x.and_then(Value::as_f64), y.and_then(Value::as_f64)) {
+            (Some(x), Some(y)) => x == y,
+            _ => x == y,
+        };
+        values && how(before) == how(after)
+    };
+    let mut out: Vec<(NodeId, String)> = Vec::new();
+    for e in edits {
+        let Edit::SetParam { node, param, .. } = e else {
+            continue;
+        };
+        if !out.iter().any(|(n, p)| n == node && p == param) && !same(*node, param) {
+            out.push((*node, param.clone()));
+        }
+    }
+    out
 }
 
 impl Agent {
@@ -1423,10 +1864,31 @@ fn network_json(net: &Network, ws: &dyn Workspace, errors: &[(NodeId, String)]) 
             if let Some(s) = ws.status(n.id) {
                 v["status"] = json!(s);
             }
+            if let Some(op) = ws.registry().get(&n.type_id) {
+                let held: Vec<(&str, NodeId, &str)> = op
+                    .params
+                    .iter()
+                    .map(|p| (p.name.as_str(), n.id, p.name.as_str()))
+                    .collect();
+                put_live(&mut v, ws, &held);
+            }
             v
         })
         .collect();
     json!({"nodes": nodes})
+}
+
+/// Gives `item` a `live` object with the values held over stored ones
+/// right now ([`Workspace::live`]): `fields` are the name in the list,
+/// the node and the parameter. Nothing is added where nothing is held.
+fn put_live(item: &mut Value, ws: &dyn Workspace, fields: &[(&str, NodeId, &str)]) {
+    let live: Map<String, Value> = fields
+        .iter()
+        .filter_map(|(name, node, param)| Some(((*name).to_owned(), ws.live(*node, param)?)))
+        .collect();
+    if !live.is_empty() {
+        item["live"] = Value::Object(live);
+    }
 }
 
 fn errors_json(ws: &dyn Workspace, errors: &[(NodeId, String)]) -> Value {
@@ -1440,7 +1902,13 @@ fn errors_json(ws: &dyn Workspace, errors: &[(NodeId, String)]) -> Value {
 }
 
 fn stage_json(ws: &dyn Workspace) -> Value {
-    let stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+    let mut stage = lsr_stage::Stage::read(ws.network(), ws.registry());
+    // A launch is a live value of the layer's target (A80).
+    stage.follow_live(|layer| {
+        ws.live(layer, "target")
+            .as_ref()
+            .and_then(lsr_stage::target_of)
+    });
     let decks: Vec<Value> = stage
         .decks
         .iter()
@@ -1452,15 +1920,250 @@ fn stage_json(ws: &dyn Workspace) -> Value {
                     let clips: Vec<Value> = l
                         .clips
                         .iter()
-                        .map(|c| json!({"slot": c.slot, "clip": c.label}))
+                        .map(|c| json!({"slot": c.slot, "clip": c.label, "mode": c.mode.name()}))
                         .collect();
-                    json!({"layer": l.name, "playing": l.target, "clips": clips})
+                    // What plays, as the layer's cook reports it; where no
+                    // cook does, the live target, else the stored one.
+                    let playing = ws
+                        .status(l.node)
+                        .as_deref()
+                        .and_then(lsr_stage::LayerStatus::parse)
+                        .map_or(l.target, |s| s.playing);
+                    let mut layer = json!({
+                        "layer": l.name, "playing": playing, "level": l.level, "clips": clips,
+                    });
+                    if let Some(g) = l.group.and_then(|g| d.groups.get(g)) {
+                        layer["group"] = json!(g.name);
+                    }
+                    let level = lsr_stage::LEVELS[l.mixer_input];
+                    put_live(&mut layer, ws, &[("level", l.mixer, level)]);
+                    layer
                 })
                 .collect();
-            json!({"mixer": d.name, "crossfader": d.crossfader, "layers": layers})
+            let groups: Vec<Value> = d
+                .groups
+                .iter()
+                .map(|g| {
+                    let mut group = json!({"mixer": g.name, "level": g.level});
+                    put_live(&mut group, ws, &[("level", g.mixer, "master")]);
+                    group
+                })
+                .collect();
+            let mut deck = json!({
+                "mixer": d.name, "crossfader": d.crossfader, "master": d.master, "layers": layers,
+            });
+            if !groups.is_empty() {
+                deck["groups"] = json!(groups);
+            }
+            let faders = [
+                ("crossfader", d.mixer, "crossfader"),
+                ("master", d.mixer, "master"),
+            ];
+            put_live(&mut deck, ws, &faders);
+            deck
         })
         .collect();
     json!({"decks": decks})
+}
+
+/// The Panel and its widgets (`lsr-ops-cmp`, which this crate does not
+/// build on: `tests/stage_tools.rs` holds these names against it).
+pub const PANEL: &str = "cmp.panel";
+pub const PANEL_INPUTS: usize = 64;
+pub const WIDGET_BUTTON: &str = "cmp.button";
+pub const WIDGET_SLIDER: &str = "cmp.slider";
+pub const WIDGET_XY: &str = "cmp.xy";
+pub const WIDGET_FIELD: &str = "cmp.field";
+pub const WIDGET_LIST: &str = "cmp.list";
+pub const WIDGETS: [&str; 5] = [
+    WIDGET_BUTTON,
+    WIDGET_SLIDER,
+    WIDGET_XY,
+    WIDGET_FIELD,
+    WIDGET_LIST,
+];
+pub const WIDGET_VALUE: &str = "value";
+
+/// Whether `node.param` follows a channel or an expression.
+fn driven(net: &Network, node: NodeId, param: &str) -> bool {
+    net.node(node)
+        .and_then(|n| n.params.get(param))
+        .is_some_and(|p| p.bind.is_some() || p.expr.is_some())
+}
+
+/// A tool that plays the show sets a constant, which would take a binding
+/// or an expression off the parameter: an edit of the graph, not a move.
+/// So a parameter that follows something is refused.
+fn refuse_driven(net: &Network, node: NodeId, param: &str) -> Result<(), String> {
+    if !driven(net, node, param) {
+        return Ok(());
+    }
+    let name = net.node(node).map_or("", |n| n.name.as_str());
+    Err(format!(
+        "{name}.{param} follows a channel or an expression: nothing can set it"
+    ))
+}
+
+/// A List's items: the lines of its `items` with something in them.
+fn list_items(net: &Network, reg: &Registry, node: NodeId) -> Vec<String> {
+    net.param_value(reg, node, "items")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A Slider's ends, lowest first.
+fn slider_ends(net: &Network, reg: &Registry, node: NodeId) -> (f64, f64) {
+    let end = |name: &str| {
+        net.param_value(reg, node, name)
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+    };
+    let (a, b) = (end("min"), end("max"));
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// What `value` sets the widget `node` to, of the type its `value` takes.
+fn widget_value(
+    net: &Network,
+    reg: &Registry,
+    node: &Node,
+    value: &Value,
+) -> Result<Value, String> {
+    let name = &node.name;
+    if driven(net, node.id, WIDGET_VALUE) {
+        return Err(format!(
+            "`{name}` follows a channel or an expression: nothing can set it"
+        ));
+    }
+    match node.type_id.as_str() {
+        WIDGET_BUTTON => match value {
+            Value::Bool(b) => Ok(json!(b)),
+            v => Err(format!("a Button takes true or false, not {v}")),
+        },
+        WIDGET_SLIDER => {
+            let v = value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| format!("a Slider takes a number, not {value}"))?;
+            let (lo, hi) = slider_ends(net, reg, node.id);
+            Ok(json!(v.clamp(lo, hi)))
+        }
+        WIDGET_XY => {
+            let part = |i: usize| {
+                value
+                    .get(i)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+            };
+            match (part(0), part(1), value.as_array().map(Vec::len)) {
+                (Some(x), Some(y), Some(2)) => Ok(json!([x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)])),
+                _ => Err(format!("an XY Pad takes [x, y], not {value}")),
+            }
+        }
+        WIDGET_FIELD => match value {
+            Value::String(s) => Ok(json!(s)),
+            Value::Number(n) => Ok(json!(n.to_string())),
+            v => Err(format!("a Field takes text, not {v}")),
+        },
+        WIDGET_LIST => {
+            let items = list_items(net, reg, node.id);
+            let at = match value {
+                Value::String(s) => items.iter().position(|i| i == s),
+                v => v
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .filter(|i| *i < items.len()),
+            };
+            at.map(|i| json!(i)).ok_or_else(|| {
+                format!(
+                    "`{name}` has the items {items:?}: pass one of them, or its index from 0, not {value}"
+                )
+            })
+        }
+        _ => Err(format!(
+            "`{name}` is not a Panel widget (a Button, Slider, XY Pad, Field or List)"
+        )),
+    }
+}
+
+/// One thing wired into a Panel. `depth` ends a loop of Panels.
+fn panel_item(ws: &dyn Workspace, node: &Node, depth: usize) -> Value {
+    let (net, reg) = (ws.network(), ws.registry());
+    let text = |name: &str| {
+        net.param_value(reg, node.id, name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    let value = || net.param_value(reg, node.id, WIDGET_VALUE).cloned();
+    let label = || match text("label") {
+        "" => node.name.as_str(),
+        l => l,
+    };
+    let mut item = match node.type_id.as_str() {
+        PANEL => {
+            let mut group = json!({"panel": node.name, "kind": "group", "title": text("title")});
+            if depth > 0 {
+                group["items"] = json!(panel_items(ws, node, depth - 1));
+            }
+            return group;
+        }
+        WIDGET_BUTTON => json!({"kind": "button", "mode": text("mode"), "value": value()}),
+        WIDGET_SLIDER => {
+            let (lo, hi) = slider_ends(net, reg, node.id);
+            json!({"kind": "slider", "min": lo, "max": hi, "value": value()})
+        }
+        WIDGET_XY => json!({"kind": "xy", "value": value()}),
+        WIDGET_FIELD => json!({"kind": "field", "value": value()}),
+        WIDGET_LIST => {
+            json!({"kind": "list", "items": list_items(net, reg, node.id), "value": value()})
+        }
+        _ => return json!({"node": node.name, "kind": "readout"}),
+    };
+    item["widget"] = json!(node.name);
+    item["label"] = json!(label());
+    if driven(net, node.id, WIDGET_VALUE) {
+        // Its stored value is not what it shows, and it cannot be set.
+        item["driven"] = json!(true);
+    }
+    put_live(&mut item, ws, &[("value", node.id, WIDGET_VALUE)]);
+    item
+}
+
+/// What is wired into `panel`, in input order.
+fn panel_items(ws: &dyn Workspace, panel: &Node, depth: usize) -> Vec<Value> {
+    let net = ws.network();
+    (1..=PANEL_INPUTS)
+        .filter_map(|i| {
+            let input = format!("in{i}");
+            let (_, from) = net.inputs_of(panel.id).find(|(name, _)| *name == input)?;
+            Some(panel_item(ws, net.node(from.node)?, depth))
+        })
+        .collect()
+}
+
+/// Every Panel of the project, by node ID.
+fn panels_json(ws: &dyn Workspace) -> Value {
+    let (net, reg) = (ws.network(), ws.registry());
+    let panels: Vec<Value> = net
+        .nodes()
+        .filter(|n| n.type_id == PANEL)
+        .map(|n| {
+            let get = |name: &str| net.param_value(reg, n.id, name).cloned();
+            json!({
+                "panel": n.name,
+                "title": get("title"),
+                "layout": get("layout"),
+                "perform": get("perform"),
+                "items": panel_items(ws, n, 4),
+            })
+        })
+        .collect();
+    json!({"panels": panels})
 }
 
 /// A short text form of a tool's output (for logs and plain transports).
@@ -1473,5 +2176,26 @@ pub fn output_text(o: &Output) -> String {
             s
         }
         Output::Error(e) => format!("error: {e}"),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A temporary kernel file is where its path says only while no folder
+    /// of that path is a link.
+    #[test]
+    fn a_file_reached_through_a_link_has_moved() {
+        let base = std::env::temp_dir().join(format!("lsr-kernel-moved-{}", std::process::id()));
+        let base = lsr_core::writes::resolve(&base).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/.a.tmp"), "").unwrap();
+        assert!(!moved_since_checked(&base.join("real/.a.tmp")));
+
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        assert!(moved_since_checked(&base.join("link/.a.tmp")));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

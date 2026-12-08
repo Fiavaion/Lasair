@@ -23,6 +23,8 @@ __pycache__/
 # Installer output (packaging/)
 /dist/
 
+# Files set aside rather than deleted (never committed)
+_archive/
 # Local secrets (API keys); see .env.example
 .env
 

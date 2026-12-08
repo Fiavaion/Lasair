@@ -18,6 +18,14 @@ from .server import connect, is_loopback, listen, split_addr, watch_parent
 from .session import HostContext, HostLogHandler
 
 
+# Anyone who reaches the port sees the host's proof of the token and can test
+# guesses offline at GPU speed, so a LAN token must be long and random. 16
+# characters of a random token are 64 bits even as hex (96 as base64): out of
+# reach offline. The engine's own tokens are 32 hex characters.
+MIN_TOKEN = 16
+MAKE_TOKEN = 'Make one with: python -c "import secrets; print(secrets.token_urlsafe(24))"'
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["bench"]:
@@ -42,7 +50,9 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.DEBUG if args.dev or args.verbose else logging.INFO, stream=sys.stderr)
     capabilities.FAKE_VENDOR = args.fake_vendor
-    token = args.token or os.environ.get("LSR_AI_HOST_TOKEN") or None
+    # Taken out of the environment so no subprocess inherits it.
+    env_token = os.environ.pop("LSR_AI_HOST_TOKEN", None)
+    token = args.token or env_token or None
     if args.parent_pid is not None:
         watch_parent(args.parent_pid)
 
@@ -58,7 +68,12 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             parser.error(str(e))
         if not is_loopback(host) and not token:
-            parser.error(f"refusing to listen on {host} without --token (or LSR_AI_HOST_TOKEN)")
+            parser.error(f"refusing to listen on {host} without --token (or LSR_AI_HOST_TOKEN). {MAKE_TOKEN}")
+        if not is_loopback(host) and len(token) < MIN_TOKEN:
+            parser.error(
+                f"refusing to listen on {host} with a {len(token)}-character token: use at least"
+                f" {MIN_TOKEN} random characters. {MAKE_TOKEN}"
+            )
         ctx = HostContext(token)
         logging.getLogger("lsr_ai_host").addHandler(HostLogHandler(ctx))
         try:

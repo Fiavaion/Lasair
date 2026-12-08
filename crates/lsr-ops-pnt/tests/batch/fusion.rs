@@ -200,6 +200,44 @@ fn live_fusion_waits_for_its_pipeline() {
     assert_eq!(count(&e, c), 4);
 }
 
+/// With operators made on worker threads (audit R7) the real operators
+/// still end up fused as one run, and a shorter run is never fused on the
+/// way. How long an operator takes to make is not held back here; the test
+/// that holds one back is in `lsr-gpu` (`tests/geo.rs`, `background`).
+#[test]
+fn a_run_is_fused_whole_once_its_operators_are_made() {
+    let _g = serial();
+    let Some(mut e) = engine(8) else { return };
+    e.set_mode(lsr_gpu::engine::CookMode::Live);
+    e.set_background_builds(true);
+    let mut b = Build::new(&mut e);
+    let src = grid4(&mut b);
+    let a = b.after(src, "pnt.twist", &[]);
+    let c = b.after(a, "pnt.bend", &[]);
+    let d = b.after(c, "pnt.taper", &[]);
+    b.done();
+    let mut b = Build::new(&mut e);
+    animate(&mut b, src, "seed", "frame");
+    b.done();
+    let mut fused = false;
+    for f in 0..2000 {
+        cook(&mut e, &[d], f);
+        match e.fused_last_frame() {
+            3 => {
+                fused = true;
+                break;
+            }
+            0 => assert!(e.pending(), "unfused only while something is made"),
+            n => panic!("a run of {n} was fused"),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(fused, "the run was fused");
+    assert!(!e.pending());
+    assert_eq!(e.building(), 0);
+    assert_eq!(count(&e, d), 4);
+}
+
 /// A node another one reads, or a viewed node, ends a run; so does a node
 /// that is not a stage (Delete).
 #[test]

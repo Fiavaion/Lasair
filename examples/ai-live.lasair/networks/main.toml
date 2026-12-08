@@ -1,6 +1,6 @@
 # Lasair network. Node IDs are stable: inputs and bindings refer to them.
 format = 1
-next_id = 12
+next_id = 14
 
 [[node]]
 id = 0
@@ -22,6 +22,7 @@ type = "ai.diffusion"
 pos = [440.0, 0.0]
 inputs.control = { node = 1, output = "out" }
 inputs.image = { node = 0, output = "out" }
+inputs.prompt = { node = 12, output = "text" }
 params.prompt1 = "a watercolour painting of a stormy sea"
 params.prompt2 = "a neon city at night, rain"
 params.route = "local → lan:studio"
@@ -92,3 +93,19 @@ name = "video1"
 type = "ai.video_model"
 pos = [1100.0, 480.0]
 inputs.image = { node = 0, output = "out" }
+
+[[node]]
+id = 12
+name = "typed"
+type = "cmp.field"
+pos = [220.0, -160.0]
+params.label = "Prompt"
+
+[[node]]
+id = 13
+name = "prompt_panel"
+type = "cmp.panel"
+pos = [440.0, -160.0]
+inputs.in1 = { node = 12, output = "out" }
+params.perform = true
+params.title = "Live AI"

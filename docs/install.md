@@ -10,6 +10,63 @@ Each installs the app (`lasair-app`), the headless CLI (`lasair`) beside it, the
 projects, the licences and its own Python (below). The scripts write to `dist/` (not committed)
 and never install anything or need administrator rights to build.
 
+## Licences and third-party notices
+
+Every installer carries Lasair's own licence files (`LICENSE-MIT`, `LICENSE-APACHE`) and one
+`THIRD-PARTY-NOTICES.txt`: each Rust crate linked into the programs for that platform with the
+full text of the licence it is used under, then CPython, Syphon (macOS) and FFmpeg (where
+bundled, below), each with its licence. It is in `Lasair.app/Contents/Resources` (macOS), the
+install folder beside `lasair.exe` (Windows) and `usr/share/lasair` (AppImage).
+
+The file is generated when the installer is built, by [cargo-about](https://github.com/EmbarkStudios/cargo-about)
+at the version pinned in `packaging/tools.env` and `about.toml`, rendered by
+`packaging/third-party-notices.py`
+(`packaging/third-party-notices.sh`; `build-msi.ps1` does the same in PowerShell), for that
+installer's target only. A crate offered under several licences is listed under Apache-2.0
+when that is one of them (its text needs no per-crate copyright line). Crates that publish no
+licence file of their own, whose text would be the bare template, get their copyright notice
+from `packaging/notices-copyright.toml`, which records where each was taken from. The build
+stops if a crate's licence is not one `about.toml` accepts (that list mirrors `[licenses] allow`
+in `deny.toml`), or if a crate's notice would still be a template (`<year>`, `<copyright
+holders>`): add the crate to `notices-copyright.toml`. Install the tool once with
+`cargo install cargo-about --locked --features cli --version <the pinned version>`.
+
+## Video: FFmpeg (PRD A23)
+
+HAP movies and still images play without FFmpeg. Every other codec (H.264, HEVC, ProRes, VP8,
+VP9, AV1 through the hardware, MPEG-4 Part 2, MPEG-2, MJPEG, DNxHD, QuickTime Animation, raw, GIF
+in `.mov`, `.mp4`, `.m4v`, `.mkv`, `.webm`, `.avi` and `.gif`) and recording to `.mov`/`.mp4`
+(`lasair render --out clip.mov`, the app's Record) go through FFmpeg.
+
+| Installer | FFmpeg |
+|---|---|
+| macOS DMG | Bundled (default): `Lasair.app/Contents/Frameworks/libavcodec.63.dylib`, `libavformat.63.dylib`, `libavutil.61.dylib`, `libswscale.10.dylib` |
+| Windows | Only when built with `LSR_BUNDLE_FFMPEG=1` (off until a dry run is checked): `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swscale-10.dll` beside `lasair.exe` |
+| Linux AppImage | Only when built with `LSR_BUNDLE_FFMPEG=1`: `usr/lib/lasair/ffmpeg/libavcodec.so.63`, ... |
+
+The bundled FFmpeg is an **LGPL build** (LGPL 2.1 or later): configured without `--enable-gpl`,
+`--enable-nonfree` or `--enable-version3`, shared libraries only, with only the demuxers,
+decoders, encoders and hardware paths Lasair uses (VideoToolbox on macOS; D3D11VA, DXVA2, NVENC
+and Media Foundation on Windows; NVENC on Linux). No GPL encoder (libx264, libx265) is in it.
+`packaging/ffmpeg/build-ffmpeg.sh` builds it from FFmpeg's own source release, pinned with its
+SHA-256 in `packaging/ffmpeg/ffmpeg.env`; the script lists each enabled component and why, and the
+exact configure line is in the notices file and in the libraries
+(`strings libavcodec.63.dylib | grep -- --prefix=`).
+
+**Replacing FFmpeg.** The programs link these four libraries dynamically by name, so you may
+replace them with your own build of the same major versions (libavcodec 63, libavformat 63,
+libavutil 61, libswscale 10; FFmpeg 9.0.x), for example one with more codecs. On macOS build it
+with `--install-name-dir=@rpath --enable-shared` and copy the four `.dylib` files over the ones
+in `Contents/Frameworks`, then re-sign the bundle ad hoc (`codesign --force --deep --sign -
+/Applications/Lasair.app`; this drops the Developer ID signature, so Gatekeeper asks once). On
+Windows replace the four DLLs in the install folder; on Linux extract the AppImage
+(`--appimage-extract`), replace the files in `usr/lib/lasair/ffmpeg` and run `AppRun`. A build
+you add GPL or non-free parts to is yours to license accordingly.
+
+**Source.** FFmpeg's source for the shipped libraries is the unmodified release named in
+`packaging/ffmpeg/ffmpeg.env` (https://ffmpeg.org/releases/), built by the script above; the
+notices file carries the same link and a written offer.
+
 ## Prerequisites on the target machine
 
 Only a GPU with Metal (macOS 13+), DX12 (Windows 10/11) or Vulkan (Linux). Nothing else needs
@@ -136,7 +193,8 @@ by Gatekeeper; Control-click the app > Open, or `xattr -dr com.apple.quarantine
 /Applications/Lasair.app`. Signed and notarised builds open normally.
 
 The CLI is inside the bundle: `/Applications/Lasair.app/Contents/MacOS/lasair` (link it onto
-your `PATH` if you use it often). Syphon is bundled in `Contents/Frameworks`.
+your `PATH` if you use it often). Syphon and FFmpeg's four libraries are bundled in
+`Contents/Frameworks`; the licences and `THIRD-PARTY-NOTICES.txt` are in `Contents/Resources`.
 
 ### Building the DMG
 
@@ -154,6 +212,12 @@ Signing and notarisation are switched on by environment variables:
 | `LSR_NOTARY_APPLE_ID`, `LSR_NOTARY_TEAM_ID`, `LSR_NOTARY_PASSWORD` | The same without a keychain profile (CI): Apple ID, team ID and an app-specific password. |
 | `LSR_BUNDLE_ID` | Bundle identifier (default `org.lasair.Lasair`). |
 | `LSR_VERSION` | Version (default: the workspace version). |
+| `LSR_BUNDLE_FFMPEG` | `1` (default) builds the LGPL FFmpeg (about a minute, cached in `target/ffmpeg`), builds the programs with the `ffmpeg` feature against it and bundles it; `0` builds without FFmpeg (HAP and stills only). |
+
+Building needs Xcode's command line tools and cargo-about (`packaging/tools.env`); FFmpeg needs
+nothing from Homebrew (its x86 assembler, nasm, is not used on Apple silicon). The script stops
+if a program links an FFmpeg library that is not one of the four bundled ones, or has an rpath
+outside the bundle, so a Homebrew FFmpeg (a GPL build) can never be linked or loaded.
 
 With an identity and notary credentials, the script submits the DMG, waits, staples the ticket
 and validates it. The script signs the bundled Python's libraries and program first (inside out).
@@ -193,11 +257,12 @@ entitlements, which enforces library validation the same way. The release workfl
 building the DMG.
 
 The script builds the app against the bundled Python (`PYO3_CONFIG_FILE` from
-`packaging/fetch-python.sh`), precompiles its standard library and the AI Host
+`packaging/fetch-python.sh`) and FFmpeg (`FFMPEG_DIR` from `packaging/ffmpeg/build-ffmpeg.sh`),
+precompiles its standard library and the AI Host
 (`packaging/stage-ai-host.sh`, shared with the AppImage; the MSI script does the same) so nothing
-is written into the signed bundle, signs every Mach-O file in the runtime and the host folder
-(the host is source only, and the staging script refuses binaries or weights), and stops if a
-binary links a Python outside the bundle. `LSR_SKIP_BUILD=1` needs
+is written into the signed bundle, signs every Mach-O file in the runtime, the FFmpeg libraries
+and the host folder (the host is source only, and the staging script refuses binaries or
+weights), and stops if a binary links a Python outside the bundle. `LSR_SKIP_BUILD=1` needs
 binaries built the same way.
 
 ## Windows
@@ -277,6 +342,14 @@ executables, the MSI, the setup bundle's engine and the bundle when one of these
 
 Unsigned MSIs install, but SmartScreen warns on download.
 
+The script also needs cargo-about (`packaging/tools.env`) for `THIRD-PARTY-NOTICES.txt`, which
+the MSI installs beside the executables. With `LSR_BUNDLE_FFMPEG=1` it builds FFmpeg from source
+with the same script as macOS, in MSYS2's bash (`LSR_MSYS2`, default `C:\msys64`, with
+`pacman -S --needed make diffutils pkgconf nasm`) using Visual Studio's MSVC compiler, which it
+finds with vswhere; it then builds the programs with the `ffmpeg` feature, signs the four DLLs
+and installs them beside the executables. This path has not yet had a dry run, so it is off by
+default.
+
 ## Linux (best-effort)
 
 ```sh
@@ -288,12 +361,18 @@ chmod +x Lasair-*.AppImage
 The AppImage carries the app, the CLI, the examples, Python and the AI Host
 (`./Lasair-*.AppImage ai-host status`); the GPU driver (Vulkan), ALSA,
 X11 or Wayland come from the system. Build with `packaging/linux/build-appimage.sh`
-(it downloads `appimagetool` into `dist/tools` unless `APPIMAGETOOL` points at one).
+(it downloads a fixed `appimagetool` release into `dist/tools`, checked by SHA-256 before it is
+run, unless `APPIMAGETOOL` points at one; it needs cargo-about for the notices).
+`LSR_BUNDLE_FFMPEG=1` also builds the LGPL FFmpeg (needs a C compiler, make, nasm and
+pkg-config) and bundles it in `usr/lib/lasair/ffmpeg`; off by default until a dry run is
+checked. The Linux build has no hardware decode (VAAPI would make FFmpeg need libva on every
+machine); H.264/H.265 recording uses NVENC where an NVIDIA driver is present.
 
 ## Uninstalling
 
 Uninstalling removes everything Lasair installed for you (PRD A70): the AI Host packages,
-caches and logs, your settings (`ui.toml`, Learn progress, trusted Python operators), host tokens
+caches and logs, your settings (`ui.toml`, Learn progress, trusted Python operators, autosaved untitled
+projects), host tokens
 (`hosts.toml`) and cloud keys (`secrets.toml`). **Model files are the exception**: a reinstall,
 or other tools pointed at the model folder, may reuse them, so you choose whether to keep them in
 storage or remove them. Models that other tools manage themselves (Ollama's `~/.ollama`, the
@@ -355,7 +434,7 @@ What it removes, by platform:
 |---|---|---|---|
 | `packages` | `~/Library/Application Support/Lasair/ai-host` | `%LOCALAPPDATA%\Lasair\ai-host` | `~/.local/share/lasair/ai-host` |
 | `models` | `~/Library/Caches/Lasair/models`, `accepted.toml` | `%LOCALAPPDATA%\Lasair\models`, `accepted.toml` | `~/.cache/lasair/models`, `accepted.toml` |
-| `settings` | `hosts.toml`, `secrets.toml` beside `accepted.toml`; `ui.toml`, `learn.toml`, `allowed-python-ops.txt` in `~/Library/Application Support/Lasair` | the same beside `accepted.toml`; the rest in `%APPDATA%\Lasair` | the same beside `accepted.toml`; the rest in `~/.config/lasair` |
+| `settings` | `hosts.toml`, `ai-approvals.toml`, `secrets.toml` beside `accepted.toml`; `ui.toml`, `learn.toml`, `allowed-python-ops.txt`, `autosave/` in `~/Library/Application Support/Lasair` | the same beside `accepted.toml`; the rest in `%APPDATA%\Lasair` | the same beside `accepted.toml`; the rest in `~/.config/lasair` |
 | `cache` | `assistant-index/` beside `accepted.toml` (the assistant's retrieval index, only after `lasair agent --assist full`); logs go to the terminal; a project's caches stay in its `.cache/` | the same | the same |
 
 The folders around them are removed only when nothing else is left in them.

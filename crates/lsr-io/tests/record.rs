@@ -50,6 +50,31 @@ fn diff(a: &[u8], b: &[u8], alpha: bool) -> (f64, u8) {
 /// Encodes, decodes and compares; `None` when this machine has no
 /// encoder for the codec.
 fn round_trip(codec: Codec, file: &str) -> Option<(String, f64, u8)> {
+    round_trip_as(codec, file, false)
+}
+
+/// An `f32` as an IEEE 754 half (round to nearest; finite, normal range
+/// and zero only, which is all a test pattern needs).
+fn half(v: f32) -> u16 {
+    if v == 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mant = bits & 0x7f_ffff;
+    let rounded = (mant + 0x1000) >> 13;
+    let (exp, rounded) = if rounded == 0x400 {
+        (exp + 1, 0)
+    } else {
+        (exp, rounded)
+    };
+    sign | ((exp as u16) << 10) | rounded as u16
+}
+
+/// [`round_trip`], with `halves` the frames sent as RGBA 16-bit floats (a
+/// 16-bit project, PRD A112).
+fn round_trip_as(codec: Codec, file: &str, halves: bool) -> Option<(String, f64, u8)> {
     let encoder = match encoder_for(codec) {
         Ok(e) => e,
         Err(e) => {
@@ -65,6 +90,7 @@ fn round_trip(codec: Codec, file: &str) -> Option<(String, f64, u8)> {
         fps: (30, 1),
         codec,
         bitrate: Some(8_000_000),
+        half: halves,
     })
     .unwrap();
     if let Err(e) = rec.wait_open() {
@@ -73,7 +99,15 @@ fn round_trip(codec: Codec, file: &str) -> Option<(String, f64, u8)> {
         return None;
     }
     for i in 0..FRAMES {
-        rec.push_wait(&pattern(i)).unwrap();
+        if halves {
+            let frame: Vec<u8> = pattern(i)
+                .iter()
+                .flat_map(|&b| half(f32::from(b) / 255.0).to_le_bytes())
+                .collect();
+            rec.push_wait(&frame).unwrap();
+        } else {
+            rec.push_wait(&pattern(i)).unwrap();
+        }
     }
     let stats = rec.finish().unwrap();
     assert_eq!((stats.frames, stats.dropped), (u64::from(FRAMES), 0));
@@ -119,6 +153,79 @@ fn prores_round_trips_within_tolerance() {
     );
 }
 
+/// A 16-bit project's frames (PRD A112) go to the encoder as half floats
+/// and come back as the same picture.
+#[test]
+fn prores_takes_half_floats() {
+    assert_eq!(half(1.0), 0x3c00);
+    assert_eq!(half(0.5), 0x3800);
+    assert_eq!(half(-2.0), 0xc000);
+    let Some((_, mean, max)) = round_trip_as(Codec::ProRes422Hq, "prores16.mov", true) else {
+        return;
+    };
+    assert!(
+        mean < 2.5 && max <= 8,
+        "ProRes 422 HQ from halves: mean {mean}, max {max}"
+    );
+    let (_, mean, max) = round_trip_as(Codec::ProRes4444, "prores4444-16.mov", true).unwrap();
+    assert!(
+        mean < 2.5 && max <= 8,
+        "ProRes 4444 from halves: mean {mean}, max {max}"
+    );
+}
+
+/// White from a 16-bit project lands on legal white, as from an 8-bit one:
+/// FFmpeg 9's swscale converts 16-bit RGB with a gain of 256/255 (Y 943
+/// in 10 bits), which the recorder's measured gain takes out.
+#[test]
+fn half_float_white_is_legal_white() {
+    let gain = lsr_io::video::ffmpeg::half_gain("prores_ks", 3);
+    assert!((0.99..=1.0).contains(&gain), "gain {gain}");
+    eprintln!("half gain for prores_ks: {gain}");
+    for halves in [false, true] {
+        let path = out(if halves { "white16.mov" } else { "white8.mov" });
+        let mut rec = Recorder::start(Settings {
+            path: path.clone(),
+            width: W,
+            height: H,
+            fps: (30, 1),
+            codec: Codec::ProRes422Hq,
+            bitrate: None,
+            half: halves,
+        })
+        .unwrap();
+        rec.wait_open().unwrap();
+        let frame: Vec<u8> = if halves {
+            [0x00, 0x3c].repeat((W * H * 4) as usize)
+        } else {
+            vec![255; (W * H * 4) as usize]
+        };
+        rec.push_wait(&frame).unwrap();
+        rec.finish().unwrap();
+        // The luma FFmpeg's decoder reads, as 10-bit samples.
+        let y = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args([
+                "-frames:v",
+                "1",
+                "-pix_fmt",
+                "yuv422p10le",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output();
+        let _ = std::fs::remove_file(&path);
+        let Ok(y) = y else {
+            eprintln!("skipping the luma check: no ffmpeg command");
+            return;
+        };
+        let luma = u16::from_le_bytes([y.stdout[0], y.stdout[1]]);
+        assert_eq!(luma, 940, "white from {} bits", if halves { 16 } else { 8 });
+    }
+}
+
 #[test]
 fn hardware_h264_and_h265_round_trip_within_tolerance() {
     // VideoToolbox on macOS; NVENC or Media Foundation on Windows where
@@ -151,6 +258,7 @@ fn bad_settings_fail_with_messages() {
         fps: (30, 1),
         codec: Codec::ProRes422,
         bitrate: None,
+        half: false,
     })
     .unwrap_err();
     assert!(odd.contains("even width and height"), "{odd}");
@@ -162,6 +270,7 @@ fn bad_settings_fail_with_messages() {
         fps: (30, 1),
         codec: Codec::ProRes422,
         bitrate: None,
+        half: false,
     })
     .unwrap();
     let e = rec.wait_open().unwrap_err();
@@ -174,6 +283,7 @@ fn bad_settings_fail_with_messages() {
         fps: (30, 1),
         codec: Codec::ProRes422,
         bitrate: None,
+        half: false,
     })
     .unwrap();
     assert!(rec.wait_open().is_err());
@@ -209,6 +319,7 @@ fn a_recording_cut_short_still_plays() {
             fps: (30, 1),
             codec,
             bitrate: Some(8_000_000),
+            half: false,
         })
         .unwrap();
         if let Err(e) = rec.wait_open() {

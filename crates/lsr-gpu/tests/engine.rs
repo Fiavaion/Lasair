@@ -371,6 +371,20 @@ fn a_capture_of_half_floats_hands_over_eight_bits() {
         rows += 1;
     });
     assert_eq!(rows, 4);
+
+    // A half capture hands halves over, clamped to 0 to 1 and their RGB
+    // scaled (Record in a 16-bit project): 0.5 × 0.5, 1.0 × 0.5, 0, 1.0.
+    let mut half = lsr_gpu::capture::Capture::half(&device, &queue, 64, 4, 2, 0.5);
+    assert_eq!(half.texel(), 8);
+    half.copy(&device, &queue, &tex);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mut rows = 0;
+    half.poll(&device, |row, _| {
+        assert_eq!(row.len(), 64 * 8);
+        assert_eq!(&row[..8], &[0x00, 0x34, 0x00, 0x38, 0x00, 0x00, 0x00, 0x3c]);
+        rows += 1;
+    });
+    assert_eq!(rows, 4);
 }
 
 #[test]

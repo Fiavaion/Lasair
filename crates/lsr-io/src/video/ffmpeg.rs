@@ -176,7 +176,7 @@ impl Decoder {
         let len = self.width as usize * self.height as usize * 4;
         rgba.resize(len, 0);
         let mut err = [0 as c_char; 512];
-        // SAFETY: `rgba` holds width × height × 4 bytes, the size the shim
+        // SAFETY: `rgba` holds width × height × texel bytes, the size the shim
         // writes (it fixes the output size at open); `err` is writable.
         let r = unsafe {
             lsr_video_frame(
@@ -207,9 +207,11 @@ unsafe extern "C" {
         fps_den: c_int,
         profile: c_int,
         bitrate: i64,
+        half: c_int,
         err: *mut c_char,
         errlen: c_int,
     ) -> *mut RawEncoder;
+    fn lsr_encoder_half_gain(name: *const c_char, profile: c_int) -> f64;
     fn lsr_encoder_push(
         e: *mut RawEncoder,
         rgba: *const u8,
@@ -229,15 +231,32 @@ pub fn encoder_available(name: &str) -> bool {
     unsafe { lsr_encoder_available(c.as_ptr()) != 0 }
 }
 
+/// What a 16-bit float frame's RGB must be multiplied by so the FFmpeg
+/// encoder `encoder` (with ProRes `profile`) receives it at the levels of
+/// an 8-bit frame: measured through swscale, which in FFmpeg 9 converts
+/// 16-bit RGB with a gain of 256/255. 1 when there is nothing to correct
+/// or it cannot be measured.
+pub fn half_gain(encoder: &str, profile: i32) -> f64 {
+    let Ok(c) = std::ffi::CString::new(encoder) else {
+        return 1.0;
+    };
+    // SAFETY: a NUL-terminated name; the shim allocates and frees its own.
+    unsafe { lsr_encoder_half_gain(c.as_ptr(), profile) }
+}
+
 /// One video stream written to a file, on the calling thread. Dropping it
 /// without [`Encoder::finish`] leaves the file without its trailer.
 #[derive(Debug)]
 pub struct Encoder {
     raw: Option<NonNull<RawEncoder>>,
-    pub width: u32,
-    pub height: u32,
+    // Private: the length check before each push reads them, and the shim
+    // was opened with them.
+    width: u32,
+    height: u32,
     /// The FFmpeg encoder's name.
     pub encoder: String,
+    /// The frames are RGBA 16-bit floats, 8 bytes a pixel (else RGBA8).
+    half: bool,
 }
 
 // SAFETY: the handle is used from one thread at a time (`&mut self`),
@@ -258,6 +277,8 @@ impl Encoder {
     /// at `fps.0 / fps.1` frames per second with the FFmpeg encoder
     /// `encoder`. `profile` is the ProRes profile for `prores_ks` (2
     /// standard, 3 HQ, 4 4444); `bitrate` (bit/s) is for H.264 and H.265.
+    /// With `half` the frames are RGBA 16-bit floats (little-endian, 8
+    /// bytes a pixel; a 16-bit project, PRD A112), else RGBA8.
     pub fn open(
         path: &Path,
         encoder: &str,
@@ -265,6 +286,7 @@ impl Encoder {
         fps: (u32, u32),
         profile: i32,
         bitrate: u64,
+        half: bool,
     ) -> Result<Self, String> {
         let text = path
             .to_str()
@@ -286,6 +308,7 @@ impl Encoder {
                 int(fps.1)?,
                 profile,
                 i64::try_from(bitrate).unwrap_or(i64::MAX),
+                c_int::from(half),
                 err.as_mut_ptr(),
                 err.len() as c_int,
             )
@@ -296,12 +319,19 @@ impl Encoder {
             width,
             height,
             encoder: encoder.to_owned(),
+            half,
         })
     }
 
-    /// Encodes one tightly packed RGBA8 frame of the opened size.
+    /// The frame size it was opened for.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Encodes one tightly packed frame of the opened size and format.
     pub fn push(&mut self, rgba: &[u8]) -> Result<(), String> {
-        let len = self.width as usize * self.height as usize * 4;
+        let texel = if self.half { 8 } else { 4 };
+        let len = self.width as usize * self.height as usize * texel;
         if rgba.len() != len {
             return Err(format!("a frame of {} bytes, expected {len}", rgba.len()));
         }
@@ -398,6 +428,7 @@ mod tests {
                 (30, 1),
                 2,
                 0,
+                false,
             )
             .unwrap_err();
             assert!(e.contains("not a file"), "{url}: {e}");

@@ -188,6 +188,8 @@ impl RecordRun {
         if let State::Starting(path) = &self.state {
             let path = path.clone();
             let codec = Codec::for_path(&path).unwrap_or(Codec::ProRes422);
+            // A 16-bit image goes to the encoder as it is (PRD A112).
+            let half = texture.format() == wgpu::TextureFormat::Rgba16Float;
             match Recorder::start(Settings {
                 path: path.clone(),
                 width: texture.width(),
@@ -195,19 +197,33 @@ impl RecordRun {
                 fps: (FPS, 1),
                 codec,
                 bitrate: None,
+                half,
             }) {
                 Ok(recorder) => {
+                    let gain = recorder.half_gain();
                     self.state = State::Recording(Box::new(Live {
                         recorder,
-                        // A 16-bit image is recorded as 8 bits (PRD A112).
-                        capture: Capture::from_format(
-                            device,
-                            queue,
-                            texture.width(),
-                            texture.height(),
-                            SLOTS,
-                            texture.format(),
-                        ),
+                        // 8-bit RGBA, or a 16-bit image as half floats at
+                        // the encoder's gain.
+                        capture: if half {
+                            Capture::half(
+                                device,
+                                queue,
+                                texture.width(),
+                                texture.height(),
+                                SLOTS,
+                                gain,
+                            )
+                        } else {
+                            Capture::from_format(
+                                device,
+                                queue,
+                                texture.width(),
+                                texture.height(),
+                                SLOTS,
+                                texture.format(),
+                            )
+                        },
                         format: texture.format(),
                         path,
                         filling: None,
@@ -251,7 +267,7 @@ impl RecordRun {
             ..
         } = &mut **live;
         let (cw, ch) = capture.size();
-        let row = cw as usize * 4;
+        let row = cw as usize * capture.texel() as usize;
         let last = ch.saturating_sub(1);
         capture.poll(device, |pixels, y| {
             if y == 0 {

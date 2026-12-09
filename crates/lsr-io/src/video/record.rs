@@ -123,6 +123,17 @@ pub struct Settings {
     /// H.264/H.265 bit rate in bit/s; `None`: about 0.15 bit per pixel per
     /// frame (25 Mbit/s at 1080p60).
     pub bitrate: Option<u64>,
+    /// The frames are RGBA 16-bit floats, 8 bytes a pixel, from a 16-bit
+    /// project (PRD A112); else RGBA8. ProRes keeps their 10 bits;
+    /// H.264 and H.265 are 8 bits either way. Values are clamped to 0 to 1.
+    pub half: bool,
+}
+
+impl Settings {
+    /// Bytes a frame holds.
+    pub fn frame_len(&self) -> usize {
+        self.width as usize * self.height as usize * if self.half { 8 } else { 4 }
+    }
 }
 
 impl Settings {
@@ -181,6 +192,65 @@ fn not_built() -> String {
         .into()
 }
 
+#[cfg(feature = "ffmpeg")]
+fn measured_gain(encoder: &str, profile: i32) -> f32 {
+    super::ffmpeg::half_gain(encoder, profile) as f32
+}
+
+#[cfg(not(feature = "ffmpeg"))]
+fn measured_gain(_: &str, _: i32) -> f32 {
+    1.0
+}
+
+/// Multiplies the R, G and B of little-endian RGBA halves by `gain` and
+/// clamps them to 0 to 1 (NaN to 0); alpha is clamped only.
+pub fn scale_halves(pixels: &mut [u8], gain: f32) {
+    for (i, h) in pixels.chunks_exact_mut(2).enumerate() {
+        let v = half_to_f32(u16::from_le_bytes([h[0], h[1]]));
+        let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
+        let v = if i % 4 == 3 { v } else { v * gain };
+        h.copy_from_slice(&f32_to_half(v).to_le_bytes());
+    }
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = i32::from((h >> 10) & 0x1f);
+    let frac = f32::from(h & 0x3ff);
+    sign * match exp {
+        0 => frac * 2f32.powi(-24),
+        31 if frac == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+    }
+}
+
+/// A value in 0 to 1 as a half, rounded to the nearest (ties to even).
+fn f32_to_half(v: f32) -> u16 {
+    if v <= 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    if exp < -14 {
+        // Subnormal halves: steps of 2^-24.
+        let m = (v * 2f32.powi(24)).round_ties_even() as u16;
+        return m;
+    }
+    let mant = bits & 0x7f_ffff;
+    let mut half_mant = mant >> 13;
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && half_mant & 1 == 1) {
+        half_mant += 1;
+    }
+    let mut e = (exp + 15) as u32;
+    if half_mant == 0x400 {
+        half_mant = 0;
+        e += 1;
+    }
+    ((e << 10) | half_mant) as u16
+}
+
 /// Totals of a finished recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -200,6 +270,10 @@ pub struct Recorder {
     thread: Option<JoinHandle<Result<u64, String>>>,
     /// The encoder's name, once it opened.
     pub encoder: &'static str,
+    /// With [`Settings::half`], what the frames' RGB is multiplied by
+    /// before encoding ([`Self::half_gain`]).
+    half_gain: f32,
+    half: bool,
     pub width: u32,
     pub height: u32,
     dropped: u64,
@@ -222,7 +296,7 @@ impl Recorder {
                 settings.width, settings.height
             ));
         }
-        let len = settings.width as usize * settings.height as usize * 4;
+        let len = settings.frame_len();
         let (tx, rx) = sync_channel::<Vec<u8>>(POOL);
         let (free_tx, free) = sync_channel::<Vec<u8>>(POOL);
         for _ in 0..POOL {
@@ -230,6 +304,12 @@ impl Recorder {
                 .send(vec![0u8; len])
                 .map_err(|_| "recorder pool".to_owned())?;
         }
+        let half_gain = if settings.half {
+            measured_gain(encoder, settings.codec.profile())
+        } else {
+            1.0
+        };
+        let half = settings.half;
         let (opened_tx, opened) = sync_channel::<Result<(), String>>(1);
         let (width, height) = (settings.width, settings.height);
         let thread = std::thread::Builder::new()
@@ -242,6 +322,8 @@ impl Recorder {
             opened,
             thread: Some(thread),
             encoder,
+            half_gain,
+            half,
             width,
             height,
             dropped: 0,
@@ -267,7 +349,7 @@ impl Recorder {
         }
     }
 
-    /// A free frame buffer (width × height × 4 bytes) without waiting;
+    /// A free frame buffer ([`Settings::frame_len`] bytes) without waiting;
     /// `None` when the encoder is behind: the frame is counted as dropped.
     pub fn try_frame(&mut self) -> Option<Vec<u8>> {
         match self.free.try_recv() {
@@ -293,7 +375,19 @@ impl Recorder {
         }
     }
 
-    /// Encodes `rgba`, waiting for a free buffer: no frame is dropped.
+    /// What a 16-bit float frame's R, G and B must be multiplied by, and
+    /// clamped to 0 to 1, before [`Self::submit`]: FFmpeg 9's swscale
+    /// converts 16-bit RGB with a gain of 256/255, so white would land
+    /// above legal white. Measured when the recording starts (1 where
+    /// there is no offset, and for 8-bit frames). [`Self::push_wait`]
+    /// applies it; a caller filling [`Self::try_frame`]'s buffers applies
+    /// it itself (Record does on the GPU).
+    pub fn half_gain(&self) -> f32 {
+        self.half_gain
+    }
+
+    /// Encodes `rgba`, waiting for a free buffer: no frame is dropped. A
+    /// 16-bit float frame is scaled by [`Self::half_gain`] and clamped.
     pub fn push_wait(&mut self, rgba: &[u8]) -> Result<(), String> {
         let Ok(mut buf) = self.free.recv() else {
             return Err(self.take_error());
@@ -307,6 +401,9 @@ impl Recorder {
             ));
         }
         buf.copy_from_slice(rgba);
+        if self.half {
+            scale_halves(&mut buf, self.half_gain);
+        }
         self.submit(buf)
     }
 
@@ -355,6 +452,7 @@ fn encode_thread(
         s.fps,
         s.codec.profile(),
         s.bitrate(),
+        s.half,
     )
     .map_err(|e| format!("{}: {e}", s.path.display()));
     let _ = opened.send(open.as_ref().map(|_| ()).map_err(Clone::clone));
@@ -404,6 +502,34 @@ mod tests {
     }
 
     #[test]
+    fn halves_scale_and_clamp() {
+        for v in [
+            0.0f32,
+            0.25,
+            0.5,
+            0.75,
+            0.996_093_75,
+            1.0,
+            2f32.powi(-14),
+            3.0 * 2f32.powi(-24),
+        ] {
+            assert_eq!(half_to_f32(f32_to_half(v)), v, "{v}");
+        }
+        assert_eq!(f32_to_half(1.0), 0x3c00);
+        // 0.5, 2.0, -1.0 and NaN (as alpha): RGB × 0.5 after clamping.
+        let mut px: Vec<u8> = [0x3800u16, 0x4000, 0xbc00, 0x7e00]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        scale_halves(&mut px, 0.5);
+        let got: Vec<u16> = px
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(got, [0x3400, 0x3800, 0, 0]);
+    }
+
+    #[test]
     fn without_ffmpeg_start_explains() {
         if ENABLED {
             return;
@@ -415,6 +541,7 @@ mod tests {
             fps: (30, 1),
             codec: Codec::ProRes422,
             bitrate: None,
+            half: false,
         })
         .unwrap_err();
         assert!(e.contains("--features lsr-io/ffmpeg"), "{e}");

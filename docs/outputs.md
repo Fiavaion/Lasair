@@ -91,9 +91,13 @@ What 16 bits change elsewhere:
 
 - **Cost.** Each image takes twice the memory. PT-1's 20-node chain at 3840×2160 took 21.2
   ms a frame against 20.6 at 8 bits on an Apple M5 Pro (bench cases `pt1.img_chain_4k` and `img.chain_4k_16bit`).
-- **8-bit readers.** Record, `lasair render`, ComfyUI's inputs and Python IMG operators work
-  in 8 bits: the picture is converted, each channel clamped to 0 to 1. Sharing (Syphon,
-  Spout) sends 8 bits, as before.
+- **Recording and renders keep the depth.** Record and `lasair render` hand a movie encoder
+  the 16-bit floats: ProRes keeps 10 bits (a brightened dark gradient decoded with 411 levels
+  across a row against 109 from an 8-bit project); H.264 and H.265 are 8 bits. A PNG sequence
+  is 16 bits a channel. Values are clamped to 0 to 1 in all of them.
+- **8-bit readers.** ComfyUI's inputs, Python IMG operators and Batch Graph results work in 8
+  bits: the picture is converted, each channel clamped to 0 to 1. Sharing (Syphon, Spout)
+  sends 8 bits, as before.
 - **Opening another project** with a different depth makes the operators again: a feedback
   picture starts afresh.
 
@@ -108,8 +112,8 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 ## Limits
 
 - **HDR on Windows** waits for the port (PRD A89): the choice of surface is portable, but
-  it has been tried only on macOS (Metal). Recordings and renders are 8 bits; the editor's
-  viewer shows a 16-bit image clamped to 0 to 1.
+  it has been tried only on macOS (Metal). The editor's viewer shows a 16-bit image
+  clamped to 0 to 1, and recordings are SDR: values above 1 are clipped.
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).
 - **Frame rate.** The show cooks and presents on a thread of its own (PRD A78), so an

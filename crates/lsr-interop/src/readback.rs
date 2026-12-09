@@ -37,9 +37,28 @@ pub fn read_rgba8(
     queue: &wgpu::Queue,
     texture: &wgpu::Texture,
 ) -> Result<Vec<u8>, InteropError> {
+    let raw = read_raw(device, queue, texture)?;
+    Ok(if texture.format() == wgpu::TextureFormat::Rgba16Float {
+        halves_to_rgba8(&raw)
+    } else {
+        raw
+    })
+}
+
+/// Copies a texture to CPU memory as its texels are, tightly packed: 4
+/// bytes a pixel for 8-bit RGBA formats, 8 for `Rgba16Float`
+/// (little-endian halves). Blocks until the GPU is done.
+pub fn read_raw(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u8>, InteropError> {
     let size = texture.size();
-    let half = texture.format() == wgpu::TextureFormat::Rgba16Float;
-    let texel = if half { 8 } else { 4 };
+    let texel = if texture.format() == wgpu::TextureFormat::Rgba16Float {
+        8
+    } else {
+        4
+    };
     let padded = (size.width * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("lsr-readback"),
@@ -83,21 +102,37 @@ pub fn read_rgba8(
         .get_mapped_range()
         .map_err(|e| InteropError::Gpu(e.to_string()))?;
     let row = (size.width * texel) as usize;
-    let mut out = Vec::with_capacity(size.width as usize * 4 * size.height as usize);
+    let mut out = Vec::with_capacity(row * size.height as usize);
     for chunk in mapped.chunks(padded as usize).take(size.height as usize) {
-        if half {
-            out.extend(
-                chunk[..row]
-                    .chunks_exact(2)
-                    .map(|b| unit_to_u8(half_to_f32(u16::from_le_bytes([b[0], b[1]])))),
-            );
-        } else {
-            out.extend_from_slice(&chunk[..row]);
-        }
+        out.extend_from_slice(&chunk[..row]);
     }
     drop(mapped);
     buffer.unmap();
     Ok(out)
+}
+
+/// Little-endian RGBA halves as 8-bit RGBA, each channel clamped to 0 to 1.
+pub fn halves_to_rgba8(halves: &[u8]) -> Vec<u8> {
+    halves
+        .chunks_exact(2)
+        .map(|b| unit_to_u8(half_to_f32(u16::from_le_bytes([b[0], b[1]]))))
+        .collect()
+}
+
+/// Little-endian RGBA halves as 16-bit RGBA, each channel clamped to 0 to
+/// 1 and rounded to the nearest of 65,536 steps (a 16-bit PNG's samples).
+pub fn halves_to_rgba16(halves: &[u8]) -> Vec<u16> {
+    halves
+        .chunks_exact(2)
+        .map(|b| {
+            let v = half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+            if v.is_nan() {
+                0
+            } else {
+                (v.clamp(0.0, 1.0) * 65535.0).round() as u16
+            }
+        })
+        .collect()
 }
 
 /// An IEEE 754 half-precision value as `f32`.
@@ -161,6 +196,10 @@ mod tests {
         assert_eq!(unit_to_u8(2.0), 255);
         assert_eq!(unit_to_u8(-1.0), 0);
         assert_eq!(unit_to_u8(f32::NAN), 0);
+        // 1.0, 0.5, 2.0 and -1.0 as little-endian halves.
+        let halves = [0x00, 0x3c, 0x00, 0x38, 0x00, 0x40, 0x00, 0xbc];
+        assert_eq!(halves_to_rgba8(&halves), [255, 128, 255, 0]);
+        assert_eq!(halves_to_rgba16(&halves), [65535, 32768, 65535, 0]);
     }
 
     #[test]

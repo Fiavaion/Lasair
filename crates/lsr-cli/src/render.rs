@@ -141,6 +141,7 @@ pub fn run(project: &Path, out: &Path, opts: &RenderOptions, movie: &MovieOption
                             fps: Settings::fps_fraction(opts.fps),
                             codec: *codec,
                             bitrate: movie.bitrate,
+                            half: frame.half.is_some(),
                         })
                         .map_err(|e| anyhow::anyhow!("--out {}: {e}", path.display()))?;
                         rec.wait_open()
@@ -149,7 +150,7 @@ pub fn run(project: &Path, out: &Path, opts: &RenderOptions, movie: &MovieOption
                     }
                 };
                 // Offline every frame is encoded: wait for the encoder.
-                rec.push_wait(&frame.rgba)
+                rec.push_wait(frame.half.as_deref().unwrap_or(&frame.rgba))
                     .map_err(|e| anyhow::anyhow!("frame {i}: {e}"))?;
             }
         }
@@ -235,19 +236,35 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// In a 16-bit project (PRD A112) the image as the engine has it:
+    /// RGBA 16-bit floats, little-endian, 8 bytes a pixel. A PNG is then
+    /// written with 16 bits a channel and a movie gets these.
+    pub half: Option<Vec<u8>>,
 }
 
 impl Frame {
+    /// The frame as a PNG: 8 bits a channel, or 16 with [`Self::half`]
+    /// (clamped to 0 to 1).
     pub fn write_png(&self, path: &Path) -> Result<()> {
         let file = std::io::BufWriter::new(
             std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
         );
         let mut encoder = png::Encoder::new(file, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
+        let deep = self.half.as_deref().map(|h| {
+            lsr_interop::readback::halves_to_rgba16(h)
+                .iter()
+                .flat_map(|v| v.to_be_bytes())
+                .collect::<Vec<u8>>()
+        });
+        encoder.set_depth(if deep.is_some() {
+            png::BitDepth::Sixteen
+        } else {
+            png::BitDepth::Eight
+        });
         encoder
             .write_header()?
-            .write_image_data(&self.rgba)
+            .write_image_data(deep.as_deref().unwrap_or(&self.rgba))
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
@@ -589,13 +606,19 @@ impl Renderer {
                 self.output_name()
             )
         })?;
-        let rgba =
-            lsr_interop::readback::read_rgba8(self.engine.device(), self.engine.queue(), texture)
+        let raw =
+            lsr_interop::readback::read_raw(self.engine.device(), self.engine.queue(), texture)
                 .with_context(|| format!("frame {i}: reading the image back"))?;
+        let (rgba, half) = if texture.format() == wgpu::TextureFormat::Rgba16Float {
+            (lsr_interop::readback::halves_to_rgba8(&raw), Some(raw))
+        } else {
+            (raw, None)
+        };
         Ok(Frame {
             width: texture.width(),
             height: texture.height(),
             rgba,
+            half,
         })
     }
 
@@ -1067,6 +1090,34 @@ mod tests {
         );
         b.wire(level, shader, "in0");
         b.save("stateless")
+    }
+
+    /// A 16-bit project's frame (PRD A112) is a 16-bit PNG: 0.5, 2.0 and
+    /// -1.0 clamp to 32768, 65535 and 0.
+    #[test]
+    fn a_sixteen_bit_frame_writes_a_sixteen_bit_png() {
+        let half = [0x00, 0x38, 0x00, 0x40, 0x00, 0xbc, 0x00, 0x3c].repeat(2);
+        let frame = Frame {
+            width: 2,
+            height: 1,
+            rgba: lsr_interop::readback::halves_to_rgba8(&half),
+            half: Some(half),
+        };
+        let path = std::env::temp_dir().join(format!("lsr-png16-{}.png", std::process::id()));
+        frame.write_png(&path).unwrap();
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                .read_info()
+                .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let samples: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(samples[..4], [32768, 65535, 0, 65535]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -5,10 +5,11 @@
 //! sending frames to a host (FR-A1). Buffers are made once, so steady-state
 //! use allocates nothing (rule 2).
 //!
-//! The pixels handed over are always 8-bit RGBA. A texture of another
-//! format (a 16-bit project's images, PRD A112) is first drawn into an
-//! 8-bit texture of the capture's own on the GPU ([`Capture::from_format`]),
-//! clamped to 0 to 1.
+//! The pixels handed over are 8-bit RGBA unless asked otherwise. A texture of another format (a
+//! 16-bit project's images, PRD A112) is first drawn into an 8-bit texture
+//! of the capture's own on the GPU ([`Capture::from_format`]), clamped to
+//! 0 to 1, or into a 16-bit float texture with a gain ([`Capture::half`]:
+//! Record in a 16-bit project, whose encoder reads half floats).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -26,16 +27,57 @@ struct Slot {
     seq: u64,
 }
 
-/// Draws a texture of another format into an 8-bit one before the copy.
+/// Draws the texture into one of the capture's own before the copy:
+/// clamped to 0 to 1, its RGB multiplied by `gain`.
 struct Convert {
     pass: crate::fullscreen::FullscreenPass,
     target: wgpu::Texture,
+    gain: [f32; 4],
     device: wgpu::Device,
     queue: wgpu::Queue,
 }
 
-/// A full-screen copy; the sizes match.
-const COPY: &str = "return textureSample(in0, samp, uv);";
+/// A full-screen copy (the sizes match), clamped and scaled.
+const COPY: &str =
+    "return clamp(textureSample(in0, samp, uv), vec4f(0.0), vec4f(1.0)) * params.v[0];";
+
+impl Convert {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        (width, height): (u32, u32),
+        format: wgpu::TextureFormat,
+        gain: f32,
+    ) -> Self {
+        Self {
+            pass: crate::fullscreen::FullscreenPass::new(
+                device,
+                "lsr-capture",
+                format,
+                1,
+                "",
+                COPY,
+            ),
+            target: device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("lsr-capture"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            }),
+            gain: [gain, gain, gain, 1.0],
+            device: device.clone(),
+            queue: queue.clone(),
+        }
+    }
+}
 
 /// Formats copied as they are: 4 bytes a pixel, RGBA order.
 fn is_rgba8(format: wgpu::TextureFormat) -> bool {
@@ -46,10 +88,14 @@ fn is_rgba8(format: wgpu::TextureFormat) -> bool {
 }
 
 /// Copies a texture of a fixed size to the CPU asynchronously as 8-bit
-/// RGBA, a few frames in flight.
+/// RGBA (or as 16-bit floats, [`Capture::half`]), a few frames in flight.
 pub struct Capture {
     slots: Vec<Slot>,
     convert: Option<Convert>,
+    /// [`Capture::half`]: it takes `Rgba16Float` textures.
+    half: bool,
+    /// Bytes a pixel of the rows handed over.
+    texel: u32,
     width: u32,
     height: u32,
     padded: u32,
@@ -81,40 +127,53 @@ impl Capture {
     ) -> Self {
         let mut capture = Self::new(device, width, height, slots);
         if !is_rgba8(format) {
-            let target_format = wgpu::TextureFormat::Rgba8Unorm;
-            capture.convert = Some(Convert {
-                pass: crate::fullscreen::FullscreenPass::new(
-                    device,
-                    "lsr-capture-to-8",
-                    target_format,
-                    1,
-                    "",
-                    COPY,
-                ),
-                target: device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("lsr-capture-to-8"),
-                    size: wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: target_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                    view_formats: &[],
-                }),
-                device: device.clone(),
-                queue: queue.clone(),
-            });
+            capture.convert = Some(Convert::new(
+                device,
+                queue,
+                (width, height),
+                wgpu::TextureFormat::Rgba8Unorm,
+                1.0,
+            ));
         }
+        capture
+    }
+
+    /// A capture of `Rgba16Float` textures handed over as they are, rows
+    /// of 8 bytes a pixel (little-endian halves), but clamped to 0 to 1
+    /// and their RGB multiplied by `gain` on the GPU (Record in a 16-bit
+    /// project: the recorder's `half_gain`).
+    pub fn half(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        slots: usize,
+        gain: f32,
+    ) -> Self {
+        let mut capture = Self::sized(device, width, height, slots, 8);
+        capture.half = true;
+        capture.convert = Some(Convert::new(
+            device,
+            queue,
+            (width, height),
+            wgpu::TextureFormat::Rgba16Float,
+            gain,
+        ));
         capture
     }
 
     /// A capture of 8-bit RGBA textures ([`Self::from_format`] for others).
     pub fn new(device: &wgpu::Device, width: u32, height: u32, slots: usize) -> Self {
-        let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        Self::sized(device, width, height, slots, 4)
+    }
+
+    /// Bytes a pixel of the rows handed over.
+    pub fn texel(&self) -> u32 {
+        self.texel
+    }
+
+    fn sized(device: &wgpu::Device, width: u32, height: u32, slots: usize, texel: u32) -> Self {
+        let padded = (width * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let slots = (0..slots.max(1))
             .map(|_| Slot {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
@@ -130,6 +189,8 @@ impl Capture {
         Self {
             slots,
             convert: None,
+            half: false,
+            texel,
             width,
             height,
             padded,
@@ -146,11 +207,15 @@ impl Capture {
     /// skips the frame when none is free. Call [`Capture::after_submit`] once
     /// the encoder is submitted. Returns whether a copy was recorded.
     ///
-    /// `texture` has the format the capture was made for; a capture from
-    /// [`Self::new`] given another format, or one of [`Self::from_format`]
-    /// given an 8-bit texture, records nothing and returns false.
+    /// `texture` has the format the capture was made for: given another,
+    /// it records nothing and returns false.
     pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> bool {
-        if is_rgba8(texture.format()) == self.convert.is_some() {
+        let fits = if self.half {
+            texture.format() == wgpu::TextureFormat::Rgba16Float
+        } else {
+            is_rgba8(texture.format()) != self.convert.is_some()
+        };
+        if !fits {
             return false;
         }
         let Some(slot) = self
@@ -163,8 +228,14 @@ impl Capture {
         };
         let source = match &self.convert {
             Some(c) => {
-                c.pass
-                    .draw(&c.device, &c.queue, encoder, &[texture], &[], &c.target);
+                c.pass.draw(
+                    &c.device,
+                    &c.queue,
+                    encoder,
+                    &[texture],
+                    &[c.gain],
+                    &c.target,
+                );
                 &c.target
             }
             None => texture,
@@ -232,7 +303,7 @@ impl Capture {
                 .min_by_key(|s| s.seq);
             let Some(slot) = next else { break };
             if let Ok(data) = slot.buffer.slice(..).get_mapped_range() {
-                let row = self.width as usize * 4;
+                let row = self.width as usize * self.texel as usize;
                 for (y, chunk) in data
                     .chunks(self.padded as usize)
                     .take(self.height as usize)

@@ -22,7 +22,9 @@ lasair render examples/audio-reactive-feedback.lasair --out renders/arf --range 
 | `--fixed-step` | Has no effect: every render uses a fixed step (frame `i` at `i / fps`; there is no variable-step mode). Accepted so the PRD's command line and existing scripts keep working; a test checks that frames with and without it are byte-identical. |
 | `--node <name>` | The IMG node to render. Default: the node the app's viewer shows first (the last IMG node nothing reads from, else the last IMG node). An unknown name or a non-IMG node is an error that lists the IMG nodes. |
 
-The resolution is the project's. Frames are 8-bit RGBA, as the engine renders them.
+The resolution is the project's. Frames are 8-bit RGBA PNGs, as the engine renders them; in
+a project with `depth = 16` (PRD A112) they are 16-bit RGBA PNGs, each channel clamped to 0
+to 1.
 
 Other file extensions (`.png`, `.gif`, `.webm`, ...) are refused with a message: pass a folder
 for frames.
@@ -58,7 +60,11 @@ are configured without it (checked 2026-10-30: `ffmpeg -encoders` lists no `hap`
 HAP encoder (DXT1/DXT5 + Snappy, both already used for decoding in `lsr-io`) is the way to add
 it without depending on how FFmpeg was built; PRD A51 leaves it for later.
 
-**Colour.** Frames are 8-bit RGBA, full range, treated as BT.709 (sRGB primaries). They are
+**Colour.** Frames are 8-bit RGBA (16-bit floats in a project with `depth = 16`, which
+ProRes keeps at its 10 bits; H.264 and H.265 are 8 bits either way), full range, clamped to 0
+to 1, treated as BT.709 (sRGB primaries). FFmpeg 9 converts 16-bit RGB about 0.35% brighter
+than 8-bit RGB; the recorder measures that when it starts and takes it out, so white is legal
+white (940 in 10 bits) from either depth. They are
 converted to YUV with the BT.709 matrix at limited range, and the stream is tagged BT.709, so
 players and Lasair's Movie In convert back with the same matrix. Alpha is kept only by
 `prores4444`; the other codecs drop it (the colour is written as is, not over black).

@@ -11,8 +11,11 @@
 //!
 //! Only LGPL encoders are ever named (A23, A51, rule 3): ProRes through
 //! `prores_ks`, and H.264/H.265 through the platform's hardware encoder
-//! (VideoToolbox on macOS; NVENC or Media Foundation on Windows). Without
-//! the `ffmpeg` feature, [`Recorder::start`] says how to get one.
+//! (VideoToolbox on macOS; NVENC or Media Foundation on Windows). HAP is
+//! Lasair's own: the caller hands over 4×4 blocks compressed on the GPU
+//! (`lsr_gpu::bc_encode`), this thread makes the frames ([`super::hap`])
+//! and FFmpeg's muxer writes them. Without the `ffmpeg` feature,
+//! [`Recorder::start`] says how to get one.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel};
@@ -37,16 +40,25 @@ pub enum Codec {
     H264,
     /// H.265 (HEVC) on the platform's hardware encoder.
     H265,
+    /// HAP: RGB in BC1, the smallest and quickest to play.
+    Hap,
+    /// HAP Alpha: RGBA in BC3.
+    HapAlpha,
+    /// HAP Q: scaled YCoCg in BC3, closer to the picture than HAP.
+    HapQ,
 }
 
 impl Codec {
     /// Names accepted on the command line, with their codec.
-    pub const NAMES: [(&'static str, Codec); 5] = [
+    pub const NAMES: [(&'static str, Codec); 8] = [
         ("prores", Codec::ProRes422),
         ("prores-hq", Codec::ProRes422Hq),
         ("prores4444", Codec::ProRes4444),
         ("h264", Codec::H264),
         ("h265", Codec::H265),
+        ("hap", Codec::Hap),
+        ("hap-alpha", Codec::HapAlpha),
+        ("hap-q", Codec::HapQ),
     ];
 
     pub fn parse(name: &str) -> Option<Codec> {
@@ -74,10 +86,45 @@ impl Codec {
         }
     }
 
+    /// The HAP format of a HAP codec: the frames it takes are blocks of
+    /// this format.
+    pub fn hap(self) -> Option<super::hap::HapFormat> {
+        use super::hap::HapFormat;
+        match self {
+            Codec::Hap => Some(HapFormat::Bc1),
+            Codec::HapAlpha => Some(HapFormat::Bc3),
+            Codec::HapQ => Some(HapFormat::YCoCgBc3),
+            _ => None,
+        }
+    }
+
+    /// For people: `ProRes 422`, `HAP Q`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::ProRes422 => "ProRes 422",
+            Codec::ProRes422Hq => "ProRes 422 HQ",
+            Codec::ProRes4444 => "ProRes 4444",
+            Codec::H264 => "H.264",
+            Codec::H265 => "H.265",
+            Codec::Hap => "HAP",
+            Codec::HapAlpha => "HAP Alpha",
+            Codec::HapQ => "HAP Q",
+        }
+    }
+
+    /// The extension a file of this codec takes.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Codec::H264 | Codec::H265 => "mp4",
+            _ => "mov",
+        }
+    }
+
     /// The LGPL FFmpeg encoders for this codec on this platform, in order
-    /// of preference. Never libx264 or libx265 (GPL).
+    /// of preference. Never libx264 or libx265 (GPL). HAP needs none.
     pub fn encoders(self) -> &'static [&'static str] {
         match self {
+            Codec::Hap | Codec::HapAlpha | Codec::HapQ => &[],
             Codec::ProRes422 | Codec::ProRes422Hq | Codec::ProRes4444 => &["prores_ks"],
             Codec::H264 => {
                 if cfg!(target_os = "macos") {
@@ -106,7 +153,7 @@ impl Codec {
             Codec::ProRes422 => 2,
             Codec::ProRes422Hq => 3,
             Codec::ProRes4444 => 4,
-            Codec::H264 | Codec::H265 => 0,
+            _ => 0,
         }
     }
 }
@@ -130,8 +177,14 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Bytes a frame holds.
+    /// Bytes a frame holds: for HAP the 4×4 blocks of the image, else
+    /// RGBA pixels.
     pub fn frame_len(&self) -> usize {
+        if let Some(f) = self.codec.hap() {
+            return self.width.div_ceil(4) as usize
+                * self.height.div_ceil(4) as usize
+                * f.block_bytes();
+        }
         self.width as usize * self.height as usize * if self.half { 8 } else { 4 }
     }
 }
@@ -159,6 +212,10 @@ impl Settings {
 pub fn encoder_for(codec: Codec) -> Result<&'static str, String> {
     if !ENABLED {
         return Err(not_built());
+    }
+    if codec.hap().is_some() {
+        // Lasair's own; FFmpeg only writes the file.
+        return Ok("lasair-hap");
     }
     codec
         .encoders()
@@ -290,7 +347,7 @@ impl Recorder {
         if settings.width == 0 || settings.height == 0 {
             return Err("nothing to record: the image has no size".into());
         }
-        if settings.width % 2 == 1 || settings.height % 2 == 1 {
+        if settings.codec.hap().is_none() && (settings.width % 2 == 1 || settings.height % 2 == 1) {
             return Err(format!(
                 "{}x{}: movie encoders need an even width and height; change the resolution",
                 settings.width, settings.height
@@ -304,12 +361,13 @@ impl Recorder {
                 .send(vec![0u8; len])
                 .map_err(|_| "recorder pool".to_owned())?;
         }
-        let half_gain = if settings.half {
+        // HAP frames are blocks, whatever the image's depth.
+        let half = settings.half && settings.codec.hap().is_none();
+        let half_gain = if half {
             measured_gain(encoder, settings.codec.profile())
         } else {
             1.0
         };
-        let half = settings.half;
         let (opened_tx, opened) = sync_channel::<Result<(), String>>(1);
         let (width, height) = (settings.width, settings.height);
         let thread = std::thread::Builder::new()
@@ -445,6 +503,9 @@ fn encode_thread(
     rx: &Receiver<Vec<u8>>,
     free: &SyncSender<Vec<u8>>,
 ) -> Result<u64, String> {
+    if let Some(format) = s.codec.hap() {
+        return hap_thread(s, format, opened, rx, free);
+    }
     let open = super::ffmpeg::Encoder::open(
         &s.path,
         encoder,
@@ -465,6 +526,39 @@ fn encode_thread(
         let _ = free.send(frame);
     }
     enc.finish()
+        .map_err(|e| format!("{}: {e}", s.path.display()))?;
+    Ok(frames)
+}
+
+/// HAP: the frames are made here from the caller's blocks and written by
+/// FFmpeg's muxer.
+#[cfg(feature = "ffmpeg")]
+fn hap_thread(
+    s: &Settings,
+    format: super::hap::HapFormat,
+    opened: &SyncSender<Result<(), String>>,
+    rx: &Receiver<Vec<u8>>,
+    free: &SyncSender<Vec<u8>>,
+) -> Result<u64, String> {
+    let fourcc = format.fourcc().expect("HAP codecs have a fourcc");
+    let open = super::ffmpeg::PacketWriter::open(&s.path, fourcc, (s.width, s.height), s.fps)
+        .map_err(|e| format!("{}: {e}", s.path.display()));
+    let _ = opened.send(open.as_ref().map(|_| ()).map_err(Clone::clone));
+    let mut writer = open?;
+    let mut hap = super::hap::Encoder::default();
+    let mut frame = Vec::new();
+    let mut frames = 0u64;
+    while let Ok(blocks) = rx.recv() {
+        hap.encode(format, &blocks, &mut frame)
+            .map_err(|e| format!("{}: frame {frames}: {e}", s.path.display()))?;
+        writer
+            .write(&frame)
+            .map_err(|e| format!("{}: frame {frames}: {e}", s.path.display()))?;
+        frames += 1;
+        let _ = free.send(blocks);
+    }
+    writer
+        .finish()
         .map_err(|e| format!("{}: {e}", s.path.display()))?;
     Ok(frames)
 }

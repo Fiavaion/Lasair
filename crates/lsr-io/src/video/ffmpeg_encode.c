@@ -39,6 +39,8 @@ typedef struct lsr_encoder {
     AVPacket *pkt;
     struct SwsContext *sws;
     int64_t next_pts;
+    /* Packet streams: the frames' time base (one frame a tick). */
+    AVRational time_base;
     int width, height;
     /* Bytes a pixel of the caller's frames: 4 (RGBA8) or 8 (RGBA halves). */
     int texel;
@@ -422,9 +424,106 @@ int lsr_encoder_push(lsr_encoder *e, const uint8_t *rgba, char *err, int errlen)
     return drain(e, e->frame, err, errlen);
 }
 
+/* Opens `path` (.mov) for a stream of frames encoded by the caller: HAP,
+ * whose frames Lasair makes itself (`hap.rs`, from blocks compressed on
+ * the GPU), with the sample description `tag` (Hap1, Hap5, HapY). Every
+ * frame is a keyframe. The file is written in fragments like the others
+ * (`make_recoverable`). NULL with a message in `err` on failure. */
+lsr_encoder *lsr_packets_open(const char *path, uint32_t tag, int width, int height, int fps_num,
+                              int fps_den, char *err, int errlen) {
+    av_log_set_level(AV_LOG_FATAL);
+    if (width <= 0 || height <= 0 || fps_num <= 0 || fps_den <= 0) {
+        set_err(err, errlen, "a size and a frame rate are needed", 0);
+        return NULL;
+    }
+    lsr_encoder *e = calloc(1, sizeof *e);
+    if (!e) {
+        set_err(err, errlen, "out of memory", 0);
+        return NULL;
+    }
+    e->width = width;
+    e->height = height;
+    int r = avformat_alloc_output_context2(&e->fmt, NULL, NULL, path);
+    if (r < 0 || !e->fmt) {
+        set_err(err, errlen, "no container format for this file extension", r);
+        goto fail;
+    }
+    if (avformat_query_codec(e->fmt->oformat, AV_CODEC_ID_HAP, FF_COMPLIANCE_NORMAL) != 1) {
+        set_err(err, errlen, "this container cannot hold HAP (use .mov)", 0);
+        goto fail;
+    }
+    e->st = avformat_new_stream(e->fmt, NULL);
+    e->pkt = av_packet_alloc();
+    if (!e->st || !e->pkt) {
+        set_err(err, errlen, "out of memory", 0);
+        goto fail;
+    }
+    AVCodecParameters *par = e->st->codecpar;
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = AV_CODEC_ID_HAP;
+    par->codec_tag = tag;
+    par->width = width;
+    par->height = height;
+    par->sample_aspect_ratio = (AVRational){1, 1};
+    e->time_base = (AVRational){fps_den, fps_num};
+    e->st->time_base = e->time_base;
+    e->st->avg_frame_rate = (AVRational){fps_num, fps_den};
+    if (!(e->fmt->oformat->flags & AVFMT_NOFILE)) {
+        AVDictionary *io_opts = NULL;
+        r = av_dict_set(&io_opts, "protocol_whitelist", "file", 0);
+        if (r >= 0) r = avio_open2(&e->fmt->pb, path, AVIO_FLAG_WRITE, NULL, &io_opts);
+        av_dict_free(&io_opts);
+        if (r < 0) {
+            set_err(err, errlen, "creating the file", r);
+            goto fail;
+        }
+    }
+    make_recoverable(e->fmt);
+    r = avformat_write_header(e->fmt, NULL);
+    if (r < 0) {
+        set_err(err, errlen, "writing the file header", r);
+        goto fail;
+    }
+    e->header_written = 1;
+    return e;
+fail:
+    lsr_encoder_free(e);
+    return NULL;
+}
+
+/* Writes one frame of `len` bytes, made by the caller, as a keyframe. */
+int lsr_packets_write(lsr_encoder *e, const uint8_t *data, int len, char *err, int errlen) {
+    if (len <= 0) {
+        set_err(err, errlen, "an empty frame", 0);
+        return -1;
+    }
+    av_packet_unref(e->pkt);
+    int r = av_new_packet(e->pkt, len);
+    if (r < 0) {
+        set_err(err, errlen, "out of memory", r);
+        return -1;
+    }
+    memcpy(e->pkt->data, data, (size_t)len);
+    e->pkt->pts = e->pkt->dts = e->next_pts++;
+    e->pkt->duration = 1;
+    e->pkt->flags |= AV_PKT_FLAG_KEY;
+    e->pkt->stream_index = e->st->index;
+    av_packet_rescale_ts(e->pkt, e->time_base, e->st->time_base);
+    r = av_interleaved_write_frame(e->fmt, e->pkt);
+    if (r < 0) {
+        set_err(err, errlen, "writing", r);
+        return -1;
+    }
+    /* Each fragment closes at a keyframe (every frame here) at most once
+     * a second; flush so a crash keeps what was written. */
+    if (e->fmt->pb) avio_flush(e->fmt->pb);
+    return 0;
+}
+
 /* Flushes the encoder, writes the file trailer and frees the handle. */
 int lsr_encoder_finish(lsr_encoder *e, char *err, int errlen) {
-    int r = drain(e, NULL, err, errlen);
+    /* A packet stream (lsr_packets_open) has no encoder to drain. */
+    int r = e->enc ? drain(e, NULL, err, errlen) : 0;
     if (r == 0) {
         int t = av_write_trailer(e->fmt);
         if (t < 0) {

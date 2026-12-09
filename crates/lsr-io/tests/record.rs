@@ -361,3 +361,119 @@ fn a_recording_cut_short_still_plays() {
         let _ = std::fs::remove_file(&cut);
     }
 }
+
+/// HAP (PRD A51): blocks handed to the recorder come back from the file,
+/// through Movie In's own reader (the QuickTime index and the HAP frame),
+/// in order, one frame a tick; FFmpeg's decoder reads the file too.
+#[test]
+fn hap_files_hold_the_blocks_they_were_given() {
+    use lsr_io::video::{hap, mov};
+    for (codec, fourcc, format) in [
+        (Codec::Hap, "Hap1", hap::HapFormat::Bc1),
+        (Codec::HapAlpha, "Hap5", hap::HapFormat::Bc3),
+        (Codec::HapQ, "HapY", hap::HapFormat::YCoCgBc3),
+    ] {
+        let path = out(&format!("{}.mov", codec.name()));
+        let settings = Settings {
+            path: path.clone(),
+            width: W,
+            height: H,
+            fps: (30, 1),
+            codec,
+            bitrate: None,
+            half: false,
+        };
+        let len = settings.frame_len();
+        assert_eq!(len, ((W / 4) * (H / 4)) as usize * format.block_bytes());
+        let mut rec = Recorder::start(settings).unwrap();
+        rec.wait_open().unwrap();
+        let frames: Vec<Vec<u8>> = (0..FRAMES)
+            .map(|i| (0..len).map(|b| ((b / 8) as u32 * 7 + i) as u8).collect())
+            .collect();
+        for f in &frames {
+            rec.push_wait(f).unwrap();
+        }
+        let stats = rec.finish().unwrap();
+        assert_eq!(stats.frames, u64::from(FRAMES));
+
+        let track = mov::open(&path).unwrap();
+        assert_eq!(track.codec_str(), fourcc);
+        assert_eq!(track.samples.len(), FRAMES as usize);
+        let mut reader = mov::FrameReader::open(&path).unwrap();
+        let (mut buf, mut out) = (
+            Vec::new(),
+            hap::HapFrame {
+                format: hap::HapFormat::Bc1,
+                data: Vec::new(),
+            },
+        );
+        for (i, sample) in track.samples.iter().enumerate() {
+            reader.read(sample, &mut buf).unwrap();
+            hap::decode(&buf, W, H, &mut out).unwrap();
+            assert_eq!(out.format, format);
+            assert!(out.data == frames[i], "{fourcc} frame {i}");
+        }
+        assert!((track.duration_secs() - f64::from(FRAMES) / 30.0).abs() < 1e-3);
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-i"])
+            .arg(&path)
+            .args(["-f", "null", "-"])
+            .status();
+        if let Ok(status) = ok {
+            assert!(status.success(), "FFmpeg decodes {fourcc}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// A HAP recording cut short plays up to about its last second, as the
+/// other codecs' do (audit R13): FFmpeg reads the file as it is on disk
+/// mid-recording. (Movie In's own reader needs the finished file; the
+/// manual's `ffmpeg -c copy` turns a cut one into that.)
+#[test]
+fn a_hap_recording_cut_short_still_plays() {
+    const LONG: u32 = 120;
+    if lsr_io::video::ffmpeg::avcodec_version() < (61, 19, 0) {
+        eprintln!("skipping: FFmpeg before 7.1 cannot write a recoverable file");
+        return;
+    }
+    let path = out("cut-hap.mov");
+    let settings = Settings {
+        path: path.clone(),
+        width: W,
+        height: H,
+        fps: (30, 1),
+        codec: Codec::Hap,
+        bitrate: None,
+        half: false,
+    };
+    let len = settings.frame_len();
+    let mut rec = Recorder::start(settings).unwrap();
+    rec.wait_open().unwrap();
+    for i in 0..LONG {
+        rec.push_wait(&vec![i as u8; len]).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let cut = out("as-on-disk-cut-hap.mov");
+    std::fs::copy(&path, &cut).unwrap();
+    let probe = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-count_packets", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"])
+        .arg(&cut)
+        .output();
+    rec.finish().unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&cut);
+    let Ok(probe) = probe else {
+        eprintln!("skipping: no ffprobe command");
+        return;
+    };
+    let packets: u32 = String::from_utf8_lossy(&probe.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    assert!(
+        (60..=LONG).contains(&packets),
+        "{packets} frames in the cut HAP file"
+    );
+}

@@ -9,7 +9,8 @@
 //! 16-bit project's images, PRD A112) is first drawn into an 8-bit texture
 //! of the capture's own on the GPU ([`Capture::from_format`]), clamped to
 //! 0 to 1, or into a 16-bit float texture with a gain ([`Capture::half`]:
-//! Record in a 16-bit project, whose encoder reads half floats).
+//! Record in a 16-bit project, whose encoder reads half floats), or
+//! compressed into HAP's blocks first ([`Capture::blocks`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -94,10 +95,15 @@ pub struct Capture {
     convert: Option<Convert>,
     /// [`Capture::half`]: it takes `Rgba16Float` textures.
     half: bool,
-    /// Bytes a pixel of the rows handed over.
+    /// [`Capture::blocks`]: the compressor, and the device it records with.
+    compress: Option<(crate::bc_encode::BlockEncoder, wgpu::Device)>,
+    /// Bytes a pixel of the rows handed over (images).
     texel: u32,
     width: u32,
     height: u32,
+    /// Rows handed over, their bytes, and their stride in a slot.
+    rows: u32,
+    row: u32,
     padded: u32,
     seq: u64,
     /// Frames not captured because every buffer was in flight.
@@ -162,6 +168,49 @@ impl Capture {
         capture
     }
 
+    /// A capture of `width` × `height` images of any float format,
+    /// compressed on the GPU into `format`'s 4×4 blocks before the copy
+    /// (HAP recording). The rows handed over are rows of blocks, top to
+    /// bottom, as HAP stores them.
+    pub fn blocks(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        slots: usize,
+        format: crate::bc_encode::BlockFormat,
+    ) -> Self {
+        let compress = crate::bc_encode::BlockEncoder::new(device, queue, format, width, height);
+        let (bx, by) = compress.blocks();
+        let row = bx * format.block_bytes();
+        let slots = (0..slots.max(1))
+            .map(|_| Slot {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("lsr-capture-blocks"),
+                    size: u64::from(row) * u64::from(by),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                state: Arc::new(AtomicU8::new(IDLE)),
+                seq: 0,
+            })
+            .collect();
+        Self {
+            slots,
+            convert: None,
+            half: false,
+            compress: Some((compress, device.clone())),
+            texel: 4,
+            width,
+            height,
+            rows: by,
+            row,
+            padded: row,
+            seq: 0,
+            skipped: 0,
+        }
+    }
+
     /// A capture of 8-bit RGBA textures ([`Self::from_format`] for others).
     pub fn new(device: &wgpu::Device, width: u32, height: u32, slots: usize) -> Self {
         Self::sized(device, width, height, slots, 4)
@@ -190,9 +239,12 @@ impl Capture {
             slots,
             convert: None,
             half: false,
+            compress: None,
             texel,
             width,
             height,
+            rows: height,
+            row: width * texel,
             padded,
             seq: 0,
             skipped: 0,
@@ -203,17 +255,32 @@ impl Capture {
         (self.width, self.height)
     }
 
+    /// Rows a finished copy hands over: the image's height, or its rows of
+    /// blocks ([`Self::blocks`]).
+    pub fn rows(&self) -> u32 {
+        self.rows
+    }
+
     /// Records a copy of `texture` into `encoder` using a free buffer, or
     /// skips the frame when none is free. Call [`Capture::after_submit`] once
     /// the encoder is submitted. Returns whether a copy was recorded.
     ///
-    /// `texture` has the format the capture was made for: given another,
-    /// it records nothing and returns false.
+    /// `texture` has the format (and for [`Self::blocks`] the size) the
+    /// capture was made for, and can be sampled where the capture draws or
+    /// compresses it: otherwise nothing is recorded and it returns false.
     pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> bool {
-        let fits = if self.half {
-            texture.format() == wgpu::TextureFormat::Rgba16Float
+        // A pass that draws or compresses it samples it.
+        let sampled = texture
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING);
+        let fits = if self.compress.is_some() {
+            sampled && (texture.width(), texture.height()) == (self.width, self.height)
+        } else if self.half {
+            sampled && texture.format() == wgpu::TextureFormat::Rgba16Float
+        } else if self.convert.is_some() {
+            sampled && !is_rgba8(texture.format())
         } else {
-            is_rgba8(texture.format()) != self.convert.is_some()
+            is_rgba8(texture.format())
         };
         if !fits {
             return false;
@@ -226,6 +293,15 @@ impl Capture {
             self.skipped += 1;
             return false;
         };
+        if let Some((compress, device)) = &mut self.compress {
+            compress.record(device, encoder, texture);
+            let size = u64::from(self.row) * u64::from(self.rows);
+            encoder.copy_buffer_to_buffer(compress.output(), 0, &slot.buffer, 0, size);
+            slot.state.store(RECORDED, Ordering::Release);
+            slot.seq = self.seq;
+            self.seq += 1;
+            return true;
+        }
         let source = match &self.convert {
             Some(c) => {
                 c.pass.draw(
@@ -303,10 +379,10 @@ impl Capture {
                 .min_by_key(|s| s.seq);
             let Some(slot) = next else { break };
             if let Ok(data) = slot.buffer.slice(..).get_mapped_range() {
-                let row = self.width as usize * self.texel as usize;
+                let row = self.row as usize;
                 for (y, chunk) in data
                     .chunks(self.padded as usize)
-                    .take(self.height as usize)
+                    .take(self.rows as usize)
                     .enumerate()
                 {
                     sink(&chunk[..row], y as u32);

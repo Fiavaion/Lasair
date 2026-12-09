@@ -120,7 +120,9 @@ same is true of tempo sharing between programs over a network (`lsr-plugin-link`
 - [Movie In](../operators/img/movie_in.md) plays HAP, HAP Alpha, HAP Q and HAP R `.mov` files
   (decoded on the GPU) and PNG/JPEG stills. Other video needs a build with FFmpeg
   ([chapter 1](01-install.md)).
-- The Viewer has **Record**. Choose a `.mov` (ProRes) or `.mp4` (H.264) file and it records
+- The Viewer has **Record**. Pick a codec in the menu beside it: ProRes (422, 422 HQ, 4444
+  with alpha) for editing, HAP, HAP Alpha or HAP Q for playing back in Movie In or VJ
+  software, H.264 or H.265 for small files. Choose a file and it records
   what the Viewer shows at 60 frames a second until you press **Stop**. View the Mixer to
   record a whole composition. Needs a build with FFmpeg. If the computer cannot keep up, frames
   are dropped and counted in the status.

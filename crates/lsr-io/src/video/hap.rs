@@ -1,7 +1,12 @@
-//! HAP frame decoding (the open Vidvox codec): section headers, snappy and
+//! HAP frames (the open Vidvox codec): section headers, snappy and
 //! chunked ("complex") compression, down to block-compressed texture data
 //! ready for the GPU (BC1/BC3/BC4/BC7). No pixel work happens on the CPU
 //! unless the device lacks BC textures ([`super::bc`]).
+//!
+//! [`Encoder`] makes frames from blocks compressed elsewhere (on the GPU
+//! when recording, `lsr_gpu::bc_encode`): snappy, in chunks that a player
+//! can decompress on several threads, a chunk stored as it is where snappy
+//! does not make it smaller.
 
 /// Texture format of a HAP frame's data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +187,161 @@ fn decode_chunks(body: &[u8], out: &mut Vec<u8>, limit: usize) -> Result<(), Hap
     Ok(())
 }
 
+impl HapFormat {
+    /// The section type's low nibble for this format, if HAP can hold it.
+    fn type_code(self) -> Option<u8> {
+        Some(match self {
+            Self::Bc1 => 0xB,
+            Self::Bc3 => 0xE,
+            Self::YCoCgBc3 => 0xF,
+            Self::Bc7 => 0xC,
+            Self::Bc4 => 0x1,
+            Self::Rgba8 => return None,
+        })
+    }
+
+    /// The QuickTime sample description fourcc of a movie of this format.
+    pub fn fourcc(self) -> Option<[u8; 4]> {
+        Some(match self {
+            Self::Bc1 => *b"Hap1",
+            Self::Bc3 => *b"Hap5",
+            Self::YCoCgBc3 => *b"HapY",
+            Self::Bc7 => *b"Hap7",
+            Self::Bc4 => *b"HapA",
+            Self::Rgba8 => return None,
+        })
+    }
+}
+
+/// Frames of block data at least this large go in chunks.
+const CHUNK_FROM: usize = 1 << 20;
+/// Target bytes a chunk, and the most chunks a frame.
+const CHUNK_BYTES: usize = 256 << 10;
+const MAX_CHUNKS: usize = 64;
+
+/// Makes HAP frames; its buffers are reused from frame to frame.
+pub struct Encoder {
+    snappy: snap::raw::Encoder,
+    scratch: Vec<u8>,
+    compressed: Vec<u8>,
+}
+
+impl std::fmt::Debug for Encoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("hap::Encoder").finish_non_exhaustive()
+    }
+}
+
+/// Appends a section header for `size` bytes of `kind`.
+fn put_header(out: &mut Vec<u8>, size: usize, kind: u8) {
+    if size < 1 << 24 {
+        out.extend_from_slice(&(size as u32).to_le_bytes()[..3]);
+        out.push(kind);
+    } else {
+        out.extend_from_slice(&[0, 0, 0, kind]);
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+    }
+}
+
+/// The bytes a section header for `size` takes.
+fn header_len(size: usize) -> usize {
+    if size < 1 << 24 { 4 } else { 8 }
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self {
+            snappy: snap::raw::Encoder::new(),
+            scratch: Vec::new(),
+            compressed: Vec::new(),
+        }
+    }
+}
+
+impl Encoder {
+    /// Writes into `out` (cleared first) the frame holding `blocks`, the
+    /// whole image's blocks in `format`, rows of blocks top to bottom.
+    /// `blocks` must be a whole number of blocks.
+    pub fn encode(
+        &mut self,
+        format: HapFormat,
+        blocks: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), HapError> {
+        let code = format.type_code().ok_or(HapError::Unsupported(0))?;
+        let block = format.block_bytes();
+        if !blocks.len().is_multiple_of(block) || blocks.len() > u32::MAX as usize {
+            return Err(HapError::Truncated);
+        }
+        out.clear();
+        if blocks.len() < CHUNK_FROM {
+            let compressed = self.compress(blocks)?;
+            match compressed {
+                Some(c) => {
+                    put_header(out, c, 0xB0 | code);
+                    out.extend_from_slice(&self.compressed[..c]);
+                }
+                None => {
+                    put_header(out, blocks.len(), 0xA0 | code);
+                    out.extend_from_slice(blocks);
+                }
+            }
+            return Ok(());
+        }
+        // Chunks on block boundaries, about CHUNK_BYTES each.
+        let count = blocks.len().div_ceil(CHUNK_BYTES).clamp(1, MAX_CHUNKS);
+        let per = blocks.len().div_ceil(count).div_ceil(block) * block;
+        let mut compressors = [0u8; MAX_CHUNKS];
+        let mut sizes = [0u32; MAX_CHUNKS];
+        self.scratch.clear();
+        let mut n = 0;
+        for chunk in blocks.chunks(per) {
+            match self.compress(chunk)? {
+                Some(c) => {
+                    compressors[n] = 0x0B;
+                    sizes[n] = c as u32;
+                    self.scratch.extend_from_slice(&self.compressed[..c]);
+                }
+                None => {
+                    compressors[n] = 0x0A;
+                    sizes[n] = chunk.len() as u32;
+                    self.scratch.extend_from_slice(chunk);
+                }
+            }
+            n += 1;
+        }
+        // Decode instructions: the compressor table and the chunk sizes.
+        let table = header_len(n) + n;
+        let size_table = header_len(4 * n) + 4 * n;
+        let instructions = table + size_table;
+        let body = header_len(instructions) + instructions + self.scratch.len();
+        put_header(out, body, 0xC0 | code);
+        put_header(out, instructions, 0x01);
+        put_header(out, n, 0x02);
+        out.extend_from_slice(&compressors[..n]);
+        put_header(out, 4 * n, 0x03);
+        for s in &sizes[..n] {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out.extend_from_slice(&self.scratch);
+        Ok(())
+    }
+
+    /// Snappy into `self.compressed`: its length, or `None` where it is
+    /// not smaller.
+    fn compress(&mut self, data: &[u8]) -> Result<Option<usize>, HapError> {
+        let max = snap::raw::max_compress_len(data.len());
+        if self.compressed.len() < max {
+            self.compressed.resize(max, 0);
+        }
+        let n = self
+            .snappy
+            .compress(data, &mut self.compressed)
+            .map_err(|e| HapError::Snappy(e.to_string()))?;
+        Ok((n < data.len()).then_some(n))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +377,66 @@ mod tests {
             decode(&[1, 0, 0, 0x55, 0], 4, 4, &mut out),
             Err(HapError::Unsupported(0x55))
         );
+    }
+
+    /// Frames made by [`Encoder`] decode to the blocks they hold: small
+    /// (one snappy section), large (chunks), and data snappy cannot shrink.
+    #[test]
+    fn encoded_frames_decode_to_their_blocks() {
+        let mut enc = Encoder::default();
+        let mut frame = Vec::new();
+        let mut out = HapFrame {
+            format: HapFormat::Bc1,
+            data: Vec::new(),
+        };
+        // 64×32 of a repeating block, and 1920×1080 of a pattern.
+        let small: Vec<u8> = [1u8, 2, 3, 4, 5, 6, 7, 8].repeat(16 * 8);
+        enc.encode(HapFormat::Bc1, &small, &mut frame).unwrap();
+        assert_eq!(frame[3], 0xBB, "snappy, BC1");
+        decode(&frame, 64, 32, &mut out).unwrap();
+        assert_eq!(out.data, small);
+
+        let (w, h) = (1920u32, 1080u32);
+        let n = (w / 4 * h / 4 * 16) as usize;
+        let mut x = 1u32;
+        let big: Vec<u8> = (0..n)
+            .map(|i| {
+                if i % 64 < 32 {
+                    (i / 64) as u8
+                } else {
+                    x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    (x >> 24) as u8
+                }
+            })
+            .collect();
+        enc.encode(HapFormat::YCoCgBc3, &big, &mut frame).unwrap();
+        assert_eq!(frame[3] & 0xF0, 0xC0, "chunks");
+        decode(&frame, w, h, &mut out).unwrap();
+        assert_eq!(out.format, HapFormat::YCoCgBc3);
+        assert!(out.data == big, "chunked frame round trip");
+
+        // Noise snappy cannot shrink is stored as it is.
+        let noise: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        enc.encode(HapFormat::Bc3, &noise, &mut frame).unwrap();
+        decode(&frame, 64, 64, &mut out).unwrap();
+        assert_eq!(out.data, noise);
+        assert!(enc.encode(HapFormat::Bc1, &[0; 7], &mut frame).is_err());
+    }
+
+    /// A section of 2^24 bytes or more takes the 8-byte header, which
+    /// [`decode`] reads back.
+    #[test]
+    fn large_sections_take_the_long_header() {
+        let size = 1usize << 24;
+        let mut out = Vec::new();
+        put_header(&mut out, size, 0xAB);
+        assert_eq!(out, [0, 0, 0, 0xAB, 0, 0, 0, 1]);
+        assert_eq!(header_len(size), 8);
+        assert_eq!(header_len(size - 1), 4);
+        out.resize(8 + size, 7);
+        let (kind, body, rest) = section(&out).unwrap();
+        assert_eq!((kind, body.len(), rest.len()), (0xAB, size, 0));
     }
 }

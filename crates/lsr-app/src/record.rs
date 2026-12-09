@@ -29,8 +29,9 @@ const SLOTS: usize = 3;
 
 enum State {
     Idle,
-    /// A file is chosen; recording starts with the next frame (its size).
-    Starting(PathBuf),
+    /// A file and codec are chosen; recording starts with the next frame
+    /// (its size).
+    Starting(PathBuf, Codec),
     Recording(Box<Live>),
     /// The file is being closed on a worker thread.
     Closing(Receiver<Result<Stats, String>>, PathBuf),
@@ -48,8 +49,8 @@ struct Live {
 
 /// What the Record button asks of the show.
 pub enum RecordCommand {
-    /// Record to this file (`.mov`: ProRes 422, `.mp4`: H.264).
-    Start(PathBuf),
+    /// Record to this file with this codec.
+    Start(PathBuf, Codec),
     Stop,
 }
 
@@ -102,20 +103,21 @@ impl std::fmt::Debug for RecordRun {
 impl RecordRun {
     pub fn run(&mut self, command: RecordCommand) {
         match command {
-            RecordCommand::Start(path) => self.start(path),
+            RecordCommand::Start(path, codec) => self.start(path, codec),
             RecordCommand::Stop => self.stop(),
         }
     }
 
     pub fn is_recording(&self) -> bool {
-        matches!(self.state, State::Starting(_) | State::Recording(_))
+        matches!(self.state, State::Starting(..) | State::Recording(_))
     }
 
-    /// Starts recording to `path`, unless a recording is under way.
-    fn start(&mut self, path: PathBuf) {
+    /// Starts recording to `path` with `codec`, unless a recording is
+    /// under way.
+    fn start(&mut self, path: PathBuf, codec: Codec) {
         if matches!(self.state, State::Idle) {
             self.message = None;
-            self.state = State::Starting(path);
+            self.state = State::Starting(path, codec);
         }
     }
 
@@ -185,11 +187,15 @@ impl RecordRun {
     ) {
         self.poll_closing();
         let Some(texture) = texture else { return };
-        if let State::Starting(path) = &self.state {
-            let path = path.clone();
-            let codec = Codec::for_path(&path).unwrap_or(Codec::ProRes422);
+        if let State::Starting(path, codec) = &self.state {
+            let (path, codec) = (path.clone(), *codec);
+            // HAP: the image compressed into blocks on the GPU (PRD A51).
+            let blocks = codec
+                .hap()
+                .and_then(|f| f.fourcc())
+                .and_then(lsr_gpu::bc_encode::BlockFormat::from_fourcc);
             // A 16-bit image goes to the encoder as it is (PRD A112).
-            let half = texture.format() == wgpu::TextureFormat::Rgba16Float;
+            let half = texture.format() == wgpu::TextureFormat::Rgba16Float && blocks.is_none();
             match Recorder::start(Settings {
                 path: path.clone(),
                 width: texture.width(),
@@ -203,9 +209,18 @@ impl RecordRun {
                     let gain = recorder.half_gain();
                     self.state = State::Recording(Box::new(Live {
                         recorder,
-                        // 8-bit RGBA, or a 16-bit image as half floats at
-                        // the encoder's gain.
-                        capture: if half {
+                        // HAP blocks, 8-bit RGBA, or a 16-bit image as half
+                        // floats at the encoder's gain.
+                        capture: if let Some(format) = blocks {
+                            Capture::blocks(
+                                device,
+                                queue,
+                                texture.width(),
+                                texture.height(),
+                                SLOTS,
+                                format,
+                            )
+                        } else if half {
                             Capture::half(
                                 device,
                                 queue,
@@ -266,16 +281,15 @@ impl RecordRun {
             filling,
             ..
         } = &mut **live;
-        let (cw, ch) = capture.size();
-        let row = cw as usize * capture.texel() as usize;
-        let last = ch.saturating_sub(1);
-        capture.poll(device, |pixels, y| {
+        // Rows of pixels, or rows of HAP's blocks: all of one length.
+        let last = capture.rows().saturating_sub(1);
+        capture.poll(device, |row, y| {
             if y == 0 {
                 *filling = recorder.try_frame();
             }
             if let Some(frame) = filling {
-                let at = y as usize * row;
-                frame[at..at + row].copy_from_slice(pixels);
+                let at = y as usize * row.len();
+                frame[at..at + row.len()].copy_from_slice(row);
             }
             if y == last
                 && let Some(frame) = filling.take()
@@ -295,7 +309,7 @@ impl RecordRun {
     pub fn report(&self, out: &mut RecordReport) {
         out.status = match &self.state {
             State::Idle => RecordStatus::Idle,
-            State::Starting(_) => RecordStatus::Starting,
+            State::Starting(..) => RecordStatus::Starting,
             State::Recording(live) => RecordStatus::Recording {
                 frames: live.recorder.submitted(),
                 dropped: live.recorder.dropped() + live.capture.skipped,
@@ -308,13 +322,38 @@ impl RecordRun {
     }
 }
 
-/// The Record button: the file dialog, and what the show's recording
-/// says.
-#[derive(Default)]
+/// The Record button: the codec, the file dialog, and what the show's
+/// recording says.
 pub struct RecordPanel {
     /// The save dialog is open.
     picking: Option<Receiver<Option<PathBuf>>>,
+    /// The codec the next recording uses.
+    codec: Codec,
 }
+
+impl Default for RecordPanel {
+    fn default() -> Self {
+        Self {
+            picking: None,
+            codec: Codec::ProRes422,
+        }
+    }
+}
+
+/// What the Record menu offers, and a line on each.
+const CODECS: [(Codec, &str); 8] = [
+    (Codec::ProRes422, "10-bit, for editing"),
+    (Codec::ProRes422Hq, "10-bit, higher bit rate"),
+    (Codec::ProRes4444, "with alpha"),
+    (Codec::Hap, "plays back cheaply in VJ software and Movie In"),
+    (Codec::HapAlpha, "HAP with alpha"),
+    (
+        Codec::HapQ,
+        "HAP, closer to the picture, about three times the size",
+    ),
+    (Codec::H264, "small files, hardware encoder (.mp4)"),
+    (Codec::H265, "smaller files, hardware encoder (.mp4)"),
+];
 
 impl std::fmt::Debug for RecordPanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -340,10 +379,14 @@ impl RecordPanel {
         {
             self.picking = None;
             if let Some(mut path) = picked {
-                if Codec::for_path(&path).is_none() {
-                    path.set_extension("mov");
+                let ext = self.codec.extension();
+                if !path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                {
+                    path.set_extension(ext);
                 }
-                engine.record(RecordCommand::Start(path));
+                engine.record(RecordCommand::Start(path, self.codec));
             }
         }
         // The report is older than the last thing asked for: wait for it.
@@ -353,12 +396,26 @@ impl RecordPanel {
                 ui.add_enabled(false, egui::Button::new("Record"));
             }
             RecordStatus::Idle => {
+                ui.add_enabled_ui(ENABLED, |ui| {
+                    let label = ui.label("Codec");
+                    egui::ComboBox::from_id_salt("record-codec")
+                        .selected_text(self.codec.label())
+                        .show_ui(ui, |ui| {
+                            for (codec, about) in CODECS {
+                                ui.selectable_value(&mut self.codec, codec, codec.label())
+                                    .on_hover_text(about);
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id)
+                        .on_hover_text("The codec the next recording uses");
+                });
                 let button = ui.add_enabled(ENABLED, egui::Button::new("Record"));
                 let button = if ENABLED {
-                    button.on_hover_text(
-                        "Record the viewed image to a movie: .mov is ProRes 422, .mp4 is H.264 \
-                         (hardware encoder). 60 frames a second.",
-                    )
+                    button.on_hover_text(format!(
+                        "Record the viewed image to a {} movie, 60 frames a second",
+                        self.codec.label()
+                    ))
                 } else {
                     button.on_disabled_hover_text(
                         "This build has no FFmpeg: rebuild with `--features lsr-io/ffmpeg` to \
@@ -366,11 +423,11 @@ impl RecordPanel {
                     )
                 };
                 if button.clicked() {
+                    let ext = self.codec.extension();
                     let pick = rfd::AsyncFileDialog::new()
                         .set_title("Record to")
-                        .add_filter("ProRes (.mov)", &["mov"])
-                        .add_filter("H.264 (.mp4)", &["mp4"])
-                        .set_file_name("recording.mov")
+                        .add_filter(format!("{} (.{ext})", self.codec.label()), &[ext])
+                        .set_file_name(format!("recording.{ext}"))
                         .save_file();
                     let (tx, rx) = channel();
                     let spawned = std::thread::Builder::new()
@@ -447,7 +504,9 @@ mod tests {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
     }
@@ -459,7 +518,7 @@ mod tests {
         if !ENABLED {
             // The default build: the button is disabled, nothing to record.
             let mut run = RecordRun::default();
-            run.run(RecordCommand::Start("x.mov".into()));
+            run.run(RecordCommand::Start("x.mov".into(), Codec::ProRes422));
             assert!(run.is_recording());
             let mut report = RecordReport::default();
             run.report(&mut report);
@@ -473,39 +532,51 @@ mod tests {
         };
         let (w, h) = (64, 32);
         let tex = texture(&device, w, h);
-        let path = std::env::temp_dir().join(format!("lsr-app-record-{}.mov", std::process::id()));
-        let mut panel = RecordRun::default();
-        panel.run(RecordCommand::Start(path.clone()));
-        for seed in 0..40u8 {
-            lsr_interop::readback::write_rgba8(
-                &queue,
-                &tex,
-                &lsr_interop::readback::test_pattern(w, h, seed),
-            );
-            panel.frame(&device, &queue, Some(&tex));
-            // An app frame later.
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        // ProRes, and HAP Q through the GPU's block compression.
+        for codec in [Codec::ProRes422, Codec::HapQ] {
+            let path = std::env::temp_dir().join(format!(
+                "lsr-app-record-{}-{}.mov",
+                codec.name(),
+                std::process::id()
+            ));
+            let mut panel = RecordRun::default();
+            panel.run(RecordCommand::Start(path.clone(), codec));
+            for seed in 0..40u8 {
+                lsr_interop::readback::write_rgba8(
+                    &queue,
+                    &tex,
+                    &lsr_interop::readback::test_pattern(w, h, seed),
+                );
+                panel.frame(&device, &queue, Some(&tex));
+                // An app frame later.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panel.run(RecordCommand::Stop);
+            let start = std::time::Instant::now();
+            while panel.message.is_none() {
+                // Frames go on, with nothing viewed: the result still arrives.
+                panel.frame(&device, &queue, None);
+                assert!(start.elapsed().as_secs() < 30, "the file closes");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let (msg, error) = panel.message.clone().unwrap();
+            assert!(!error, "{msg}");
+            assert!(msg.starts_with("Recorded "), "{msg}");
+            let frames: u64 = msg["Recorded ".len()..]
+                .split(' ')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(frames >= 30, "most of 40 frames arrive: {msg}");
+            assert!(std::fs::metadata(&path).unwrap().len() > 0);
+            if codec == Codec::HapQ {
+                let track = lsr_io::video::mov::open(&path).unwrap();
+                assert_eq!(track.codec_str(), "HapY");
+                assert_eq!(track.samples.len() as u64, frames);
+            }
+            let _ = std::fs::remove_file(&path);
         }
-        panel.run(RecordCommand::Stop);
-        let start = std::time::Instant::now();
-        while panel.message.is_none() {
-            // Frames go on, with nothing viewed: the result still arrives.
-            panel.frame(&device, &queue, None);
-            assert!(start.elapsed().as_secs() < 30, "the file closes");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let (msg, error) = panel.message.clone().unwrap();
-        assert!(!error, "{msg}");
-        assert!(msg.starts_with("Recorded "), "{msg}");
-        let frames: u64 = msg["Recorded ".len()..]
-            .split(' ')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(frames >= 30, "most of 40 frames arrive: {msg}");
-        assert!(std::fs::metadata(&path).unwrap().len() > 0);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Frames come back in order, tightly packed, without the caller ever

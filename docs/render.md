@@ -15,7 +15,7 @@ lasair render examples/audio-reactive-feedback.lasair --out renders/arf --range 
 | `<project>` | Project folder (`*.lasair`). |
 | `--out <dir>` | Folder for the frames, created if missing: `frame_000000.png`, `frame_000001.png`, ... numbered by frame (a render of `10-20` writes `frame_000010.png` to `frame_000019.png`). Existing frames are overwritten. |
 | `--out <file.mov\|file.mp4>` | A movie file instead (FFmpeg builds only; see [Movie files](#movie-files-fr-s10)). |
-| `--codec <name>` | Movie codec: `prores` (ProRes 422, default for `.mov`), `prores-hq`, `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`. |
+| `--codec <name>` | Movie codec: `prores` (ProRes 422, default for `.mov`), `prores-hq`, `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`, `hap`, `hap-alpha` (with alpha), `hap-q` (`.mov`). |
 | `--bitrate <bit/s>` | H.264/H.265 bit rate; default about 0.15 bit per pixel per frame (25 Mbit/s at 1080p60). |
 | `--range A-B` | Frames `A` (inclusive) to `B` (exclusive). Default `0-60`. |
 | `--fps N` | Frame `i` is at `i / N` seconds. Default 60 (project files have no frame rate yet). |
@@ -46,6 +46,9 @@ lasair render examples/stage-deck.lasair --out renders/deck.mp4 --codec h265 --b
 | `prores4444` | `prores_ks`, profile 4444, 16-bit alpha | `.mov` | Keeps the image's alpha. |
 | `h264` | `h264_videotoolbox` (macOS); `h264_nvenc`, then `h264_mf` (Windows) | `.mp4`, `.mov` | Hardware. One keyframe a second, no B-frames. |
 | `h265` | `hevc_videotoolbox` (macOS); `hevc_nvenc`, then `hevc_mf` (Windows) | `.mp4`, `.mov` | Hardware. Tagged `hvc1` for Apple players. |
+| `hap` | Lasair's own (below) | `.mov` | BC1 (`Hap1`). Cheap to play back: Movie In and VJ software decode it on the GPU. |
+| `hap-alpha` | Lasair's own | `.mov` | BC3 (`Hap5`), with alpha. |
+| `hap-q` | Lasair's own | `.mov` | Scaled YCoCg in BC3 (`HapY`): closer to the picture, about three times HAP's size. |
 
 **Only LGPL encoders.** A23/A51 and CLAUDE.md rule 3: Lasair never asks FFmpeg for
 `libx264` or `libx265` (GPL), so an LGPL FFmpeg build (no `--enable-gpl`) is enough, and a GPL
@@ -54,20 +57,26 @@ encoder: VideoToolbox on every Mac; NVENC on NVIDIA, Media Foundation on other W
 The Windows encoder names are compiled in and tried in order; a machine without them gets a
 message naming them. Linux tries NVENC only (best effort, A19).
 
-**No HAP encoder.** HAP (A15) would need FFmpeg's `hap` encoder, which needs Snappy
-(`--enable-libsnappy`, BSD) at FFmpeg build time; Homebrew's FFmpeg and the usual LGPL builds
-are configured without it (checked 2026-10-30: `ffmpeg -encoders` lists no `hap`). A native
-HAP encoder (DXT1/DXT5 + Snappy, both already used for decoding in `lsr-io`) is the way to add
-it without depending on how FFmpeg was built; PRD A51 leaves it for later.
+**HAP is Lasair's own** (PRD A113). FFmpeg's `hap` encoder needs Snappy compiled into FFmpeg,
+which Homebrew's FFmpeg and the LGPL build Lasair ships do not have. So the image is compressed
+into 4×4 blocks on the GPU (`lsr_gpu::bc_encode`: BC1 for `hap`, BC3 for `hap-alpha`, scaled
+YCoCg in BC3 for `hap-q`), the frame is made on the recording thread (Snappy, in chunks of
+about 256 KB from 1 MB up so players can decompress them on several threads), and FFmpeg's
+`.mov` muxer only writes the file. HAP is 8 bits: a 16-bit project's image is clamped to 0 to
+1 and rounded. Odd sizes are fine. Measured on an Apple M5 Pro: 240 frames of
+`kaleidoscope-tunnel` at 1920×1080 rendered in 0.9 s (ProRes 422: 1.2 s), 0.30 MB a frame
+(HAP Q 0.87, ProRes 422 0.60). Against the PNG render, FFmpeg's decoder reads a 1280×720 frame
+at 44.1 dB PSNR (HAP and HAP Alpha) and 48.8 dB (HAP Q).
 
 **Colour.** Frames are 8-bit RGBA (16-bit floats in a project with `depth = 16`, which
 ProRes keeps at its 10 bits; H.264 and H.265 are 8 bits either way), full range, clamped to 0
 to 1, treated as BT.709 (sRGB primaries). FFmpeg 9 converts 16-bit RGB about 0.35% brighter
 than 8-bit RGB; the recorder measures that when it starts and takes it out, so white is legal
-white (940 in 10 bits) from either depth. They are
+white (940 in 10 bits) from either depth. For ProRes, H.264 and H.265 they are
 converted to YUV with the BT.709 matrix at limited range, and the stream is tagged BT.709, so
-players and Lasair's Movie In convert back with the same matrix. Alpha is kept only by
-`prores4444`; the other codecs drop it (the colour is written as is, not over black).
+players and Lasair's Movie In convert back with the same matrix. HAP stores RGB as it is (HAP Q
+in its own YCoCg, which its decoders undo). Alpha is kept by `prores4444` and `hap-alpha`; the
+other codecs drop it (the colour is written as is, not over black).
 
 **Determinism.** The PNG path is unchanged and byte-identical across runs (below). Movies are
 encoded from the same frames in order (the renderer waits for the encoder, so no frame is

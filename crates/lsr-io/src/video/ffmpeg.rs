@@ -220,6 +220,23 @@ unsafe extern "C" {
     ) -> c_int;
     fn lsr_encoder_finish(e: *mut RawEncoder, err: *mut c_char, errlen: c_int) -> c_int;
     fn lsr_encoder_free(e: *mut RawEncoder);
+    fn lsr_packets_open(
+        path: *const c_char,
+        tag: u32,
+        width: c_int,
+        height: c_int,
+        fps_num: c_int,
+        fps_den: c_int,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> *mut RawEncoder;
+    fn lsr_packets_write(
+        e: *mut RawEncoder,
+        data: *const u8,
+        len: c_int,
+        err: *mut c_char,
+        errlen: c_int,
+    ) -> c_int;
 }
 
 /// Whether the linked FFmpeg has an encoder called `name`.
@@ -353,6 +370,90 @@ impl Encoder {
     /// Flushes the encoder and writes the file's trailer.
     pub fn finish(mut self) -> Result<(), String> {
         let raw = self.raw.take().ok_or("the encoder is finished")?;
+        let mut err = [0 as c_char; 512];
+        // SAFETY: `raw` is open; the shim frees it whatever the result.
+        let r = unsafe { lsr_encoder_finish(raw.as_ptr(), err.as_mut_ptr(), err.len() as c_int) };
+        if r == 0 { Ok(()) } else { Err(message(&err)) }
+    }
+}
+
+/// A stream of frames encoded by the caller (HAP, PRD A51), written to a
+/// `.mov` by FFmpeg's muxer: in fragments, so a file cut short still
+/// plays, as the encoders' files do. Dropping it without
+/// [`PacketWriter::finish`] leaves the file without its trailer.
+#[derive(Debug)]
+pub struct PacketWriter {
+    raw: Option<NonNull<RawEncoder>>,
+}
+
+// SAFETY: as for `Encoder`, used from one thread at a time.
+unsafe impl Send for PacketWriter {}
+
+impl Drop for PacketWriter {
+    fn drop(&mut self) {
+        if let Some(raw) = self.raw.take() {
+            // SAFETY: `raw` came from `lsr_packets_open` and is freed once.
+            unsafe { lsr_encoder_free(raw.as_ptr()) };
+        }
+    }
+}
+
+impl PacketWriter {
+    /// Opens `path` for `width` × `height` frames whose sample
+    /// description is `fourcc` (`Hap1`, `Hap5`, `HapY`), at `fps.0 /
+    /// fps.1` frames a second.
+    pub fn open(
+        path: &Path,
+        fourcc: [u8; 4],
+        (width, height): (u32, u32),
+        fps: (u32, u32),
+    ) -> Result<Self, String> {
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("{}: the path is not valid UTF-8", path.display()))?;
+        file_only(text, "recordings are written to files only")?;
+        let c_path = std::ffi::CString::new(text).map_err(|_| "a NUL in the path".to_owned())?;
+        let int = |v: u32| c_int::try_from(v).map_err(|_| format!("{v} is too large"));
+        let mut err = [0 as c_char; 512];
+        // SAFETY: a valid NUL-terminated path; `err` is writable for its length.
+        let raw = unsafe {
+            lsr_packets_open(
+                c_path.as_ptr(),
+                u32::from_le_bytes(fourcc),
+                int(width)?,
+                int(height)?,
+                int(fps.0)?,
+                int(fps.1)?,
+                err.as_mut_ptr(),
+                err.len() as c_int,
+            )
+        };
+        let raw = NonNull::new(raw).ok_or_else(|| message(&err))?;
+        Ok(Self { raw: Some(raw) })
+    }
+
+    /// Writes one frame, a keyframe.
+    pub fn write(&mut self, frame: &[u8]) -> Result<(), String> {
+        let raw = self.raw.ok_or("the writer is finished")?;
+        let len = c_int::try_from(frame.len()).map_err(|_| "a frame over 2 GB".to_owned())?;
+        let mut err = [0 as c_char; 512];
+        // SAFETY: `frame` holds `len` bytes, which the shim copies; `err`
+        // is writable.
+        let r = unsafe {
+            lsr_packets_write(
+                raw.as_ptr(),
+                frame.as_ptr(),
+                len,
+                err.as_mut_ptr(),
+                err.len() as c_int,
+            )
+        };
+        if r == 0 { Ok(()) } else { Err(message(&err)) }
+    }
+
+    /// Writes the file's trailer.
+    pub fn finish(mut self) -> Result<(), String> {
+        let raw = self.raw.take().ok_or("the writer is finished")?;
         let mut err = [0 as c_char; 512];
         // SAFETY: `raw` is open; the shim frees it whatever the result.
         let r = unsafe { lsr_encoder_finish(raw.as_ptr(), err.as_mut_ptr(), err.len() as c_int) };

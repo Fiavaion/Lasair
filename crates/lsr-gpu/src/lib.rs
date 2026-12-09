@@ -7,6 +7,7 @@
 //! values, the attribute buffer pool and compute building blocks ([`geo`]);
 //! M3: output mapping for `cmp.window` ([`output`]).
 
+pub mod bc_encode;
 mod build;
 pub mod capture;
 pub mod engine;

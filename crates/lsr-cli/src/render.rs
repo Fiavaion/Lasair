@@ -122,7 +122,39 @@ pub fn run(project: &Path, out: &Path, opts: &RenderOptions, movie: &MovieOption
     let start = Instant::now();
     let mut size = (0, 0);
     let mut recorder: Option<Recorder> = None;
+    let mut blocks: Option<lsr_gpu::capture::Capture> = None;
     for i in opts.range.clone() {
+        // HAP: the image compressed on the GPU, as Record does.
+        if let Output::Movie(path, codec) = &output
+            && let Some(format) = block_format(*codec)
+        {
+            let (w, h, data) = r.frame_blocks(i, format, &mut blocks)?;
+            for w in r.take_warnings() {
+                eprintln!("warning: {w}");
+            }
+            size = (w, h);
+            let rec = match &mut recorder {
+                Some(rec) => rec,
+                None => {
+                    let mut rec = Recorder::start(Settings {
+                        path: path.clone(),
+                        width: w,
+                        height: h,
+                        fps: Settings::fps_fraction(opts.fps),
+                        codec: *codec,
+                        bitrate: None,
+                        half: false,
+                    })
+                    .map_err(|e| anyhow::anyhow!("--out {}: {e}", path.display()))?;
+                    rec.wait_open()
+                        .map_err(|e| anyhow::anyhow!("--out {}: {e}", path.display()))?;
+                    recorder.insert(rec)
+                }
+            };
+            rec.push_wait(&data)
+                .map_err(|e| anyhow::anyhow!("frame {i}: {e}"))?;
+            continue;
+        }
         let frame = r.frame(i)?;
         for w in r.take_warnings() {
             eprintln!("warning: {w}");
@@ -228,6 +260,11 @@ fn output(out: &Path, movie: &MovieOptions) -> Result<Output> {
         None => Codec::for_path(out).context("a movie extension has a default codec")?,
     };
     Ok(Output::Movie(out.to_owned(), codec))
+}
+
+/// The GPU block format of a HAP codec.
+pub fn block_format(codec: Codec) -> Option<lsr_gpu::bc_encode::BlockFormat> {
+    lsr_gpu::bc_encode::BlockFormat::from_fourcc(codec.hap()?.fourcc()?)
 }
 
 /// One rendered frame, tightly packed RGBA8.
@@ -620,6 +657,41 @@ impl Renderer {
             rgba,
             half,
         })
+    }
+
+    /// Cooks frame `i` and compresses the output into HAP's 4×4 blocks
+    /// of `format` on the GPU (`capture` is made for the image's size and
+    /// kept): the image's size and its blocks, rows of blocks top to bottom.
+    pub fn frame_blocks(
+        &mut self,
+        i: u64,
+        format: lsr_gpu::bc_encode::BlockFormat,
+        capture: &mut Option<lsr_gpu::capture::Capture>,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        self.cook(i)?;
+        let texture = self.engine.result(self.output).with_context(|| {
+            format!(
+                "frame {i}: {} has no image (is it an IMG node that cooked?)",
+                self.output_name()
+            )
+        })?;
+        let (w, h) = (texture.width(), texture.height());
+        let (device, queue) = (self.engine.device(), self.engine.queue());
+        let c = match capture {
+            Some(c) if c.size() == (w, h) => c,
+            _ => capture.insert(lsr_gpu::capture::Capture::blocks(
+                device, queue, w, h, 1, format,
+            )),
+        };
+        c.copy(device, queue, texture);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mut data = Vec::with_capacity(format.bytes(w, h) as usize);
+        c.poll(device, |row, _| data.extend_from_slice(row));
+        anyhow::ensure!(
+            data.len() as u64 == format.bytes(w, h),
+            "frame {i}: the compressed image did not come back"
+        );
+        Ok((w, h, data))
     }
 
     /// Warnings since the last call.
@@ -1223,6 +1295,49 @@ mod tests {
             .id;
         let level = a.engine.channels(spectrum).and_then(|c| c.value("level"));
         assert!(level.is_some_and(|l| l > 0.0), "{level:?}");
+    }
+
+    /// HAP (PRD A51): the GPU's blocks of a rendered frame decode, with the
+    /// decoder Movie In uses, to the frame within each format's loss; an
+    /// odd size (partial edge blocks) included.
+    #[test]
+    fn hap_blocks_decode_back_to_the_frame() {
+        use lsr_gpu::bc_encode::BlockFormat;
+        use lsr_io::video::hap::{HapFormat, HapFrame};
+        let Some(mut r) = renderer() else { return };
+        for size in [[160, 90], [101, 57]] {
+            let o = RenderOptions {
+                size: Some(size),
+                ..opts(0..40)
+            };
+            r.load(&example("kaleidoscope-tunnel"), &o).unwrap();
+            let frame = r.frame(30).unwrap();
+            for (format, hap, min_db) in [
+                (BlockFormat::Bc1, HapFormat::Bc1, 32.0),
+                (BlockFormat::Bc3, HapFormat::Bc3, 32.0),
+                (BlockFormat::YCoCgBc3, HapFormat::YCoCgBc3, 36.0),
+            ] {
+                let mut capture = None;
+                let (w, h, data) = r.frame_blocks(30, format, &mut capture).unwrap();
+                assert_eq!((w, h), (frame.width, frame.height));
+                assert_eq!(data.len() as u64, format.bytes(w, h));
+                let mut rgba = Vec::new();
+                lsr_io::video::bc::to_rgba(&HapFrame { format: hap, data }, w, h, &mut rgba)
+                    .unwrap();
+                let (mut se, mut n) = (0f64, 0f64);
+                for (a, b) in rgba.chunks(4).zip(frame.rgba.chunks(4)) {
+                    for c in 0..3 {
+                        se += (f64::from(a[c]) - f64::from(b[c])).powi(2);
+                        n += 1.0;
+                    }
+                    if hap == HapFormat::Bc3 {
+                        assert!(a[3].abs_diff(b[3]) <= 2, "alpha {} vs {}", a[3], b[3]);
+                    }
+                }
+                let psnr = 10.0 * (255.0f64.powi(2) / (se / n).max(1e-9)).log10();
+                assert!(psnr > min_db, "{hap:?} at {size:?}: {psnr:.1} dB");
+            }
+        }
     }
 
     /// M3 Stage: the deck example (layers switching on the clock's beats,

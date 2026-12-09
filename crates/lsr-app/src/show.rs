@@ -296,6 +296,8 @@ pub struct Show {
     paced: bool,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
+    /// The pad grid's presses this frame (keeps its capacity).
+    pad_commands: Vec<StageCommand>,
     /// See [`Self::animating`].
     animating: bool,
     /// See [`Command::FrameLog`].
@@ -424,6 +426,7 @@ impl Show {
             presenter: Presenter::default(),
             paced: false,
             extra: Vec::new(),
+            pad_commands: Vec::with_capacity(64),
             animating: true,
             log: None,
         }
@@ -617,6 +620,15 @@ impl Show {
         self.extra.extend(self.presenter.nodes());
         // What arrived on the controls first: the rest of the frame sees it.
         self.control.frame(&mut self.engine);
+        // The pad grid's presses go to the Stage as the tab's clicks do
+        // (PRD A114), on the deck as read last frame.
+        self.pad_commands.clear();
+        let pads = &mut self.pad_commands;
+        self.control
+            .pad_commands(self.stage.deck(), |c| pads.push(c));
+        for c in self.pad_commands.drain(..) {
+            self.stage.send(c);
+        }
         if let Some(p) = &mut self.player {
             let now = shape(self.engine.network());
             if now != self.bound {
@@ -690,6 +702,13 @@ impl Show {
         let before_ms = (((cook_began - began).as_secs_f64() * 1e3) as f32 - waited).max(0.0);
         let cooked = self.engine.cook_frame_with(viewed, &self.extra, time);
         let cook_ms = (cook_began.elapsed().as_secs_f64() * 1e3) as f32;
+        // The pads light what the layers play after this cook.
+        let engine = &self.engine;
+        self.control.pad_lights(self.stage.deck(), |l| {
+            engine
+                .status(l.node)
+                .and_then(lsr_stage::LayerStatus::parse)
+        });
         // A take reads what the layers play now: launches of this frame,
         // and what the channels a Target follows chose in this cook.
         if let Some(p) = &self.player {

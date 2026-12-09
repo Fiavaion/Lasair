@@ -393,6 +393,8 @@ impl Raw {
 #[derive(Debug)]
 struct OutShared {
     port: Mutex<Option<String>>,
+    /// Bumped each time the port connects or goes ([`MidiOut::connected`]).
+    connections: std::sync::atomic::AtomicU64,
     error: ErrorSlot,
     /// Detached outputs record what they would have sent, and when.
     sent: Mutex<Vec<(Raw, Instant)>>,
@@ -402,6 +404,7 @@ impl Default for OutShared {
     fn default() -> Self {
         Self {
             port: Mutex::default(),
+            connections: std::sync::atomic::AtomicU64::new(0),
             error: ErrorSlot::new("MIDI out"),
             sent: Mutex::default(),
         }
@@ -413,6 +416,8 @@ impl OutShared {
         if let Ok(mut p) = self.port.lock() {
             *p = name;
         }
+        self.connections
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -425,6 +430,16 @@ pub struct OutHandle {
 }
 
 impl OutHandle {
+    /// The open port's name; `None` while not connected.
+    pub fn port(&self) -> Option<String> {
+        self.shared.port.lock().ok().and_then(|p| p.clone())
+    }
+
+    /// Why nothing is sent, if so.
+    pub fn error(&self) -> Option<String> {
+        self.shared.error.get()
+    }
+
     /// Queues up to three bytes (a short message) for sending; never blocks.
     pub fn send_raw(&self, bytes: &[u8]) {
         let msg = Raw::new(bytes);
@@ -609,6 +624,25 @@ impl MidiOut {
             .lock()
             .map(|mut s| std::mem::take(&mut *s))
             .unwrap_or_default()
+    }
+
+    /// While connected, a number that changes each time the port connects
+    /// again (after an unplug); `None` while not connected. Allocates
+    /// nothing, unlike [`Self::port`]: for a frame's check.
+    pub fn connected(&self) -> Option<u64> {
+        let up = self
+            .handle
+            .shared
+            .port
+            .lock()
+            .ok()
+            .is_some_and(|p| p.is_some());
+        up.then(|| {
+            self.handle
+                .shared
+                .connections
+                .load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 
     /// The open port's name; `None` while not connected.

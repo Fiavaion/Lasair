@@ -92,8 +92,52 @@ pickup = true
 - `curve`: `"linear"`, `{ exp = <amount> }` or `{ step = <levels ≥ 2> }`.
 - Hand-written files may leave out `input` (the source's range), `output` (0–1), `curve` (linear), `mode` (absolute), `pickup` (false), `next_id` and `[osc]` (port 9000, OSCQuery off on 9001). Unknown keys are errors.
 
+## A pad grid for the Stage
+
+A controller with a grid of pads can play the Stage (PRD A114). Turn on **Pad grid (Stage)** in
+the Mappings window. Each row of pads is one of the Stage tab's layers, top first; each column a
+clip. A press is a click on the clip in the Stage tab: its launch mode (trigger, toggle, flash,
+one-shot) and the deck's quantise apply, and letting go of a held flash ends it.
+
+- **Device** is part of the controller's name. Its notes are heard on any input whose name
+  contains it, and its pads are lit through the output of that name. Leave it empty to hear
+  any input, with no lights. **Channel** 0 is any channel.
+- **Layers × clips** is the size of the grid (up to 16 × 16). **From layer** and **and clip** start
+  it further into the deck, for a deck larger than the grid.
+- The pad for layer *r* and clip *c* (counting from 0) sends note **first + r × next row + c**.
+  Press **Learn first pad**, then the pad for the top layer's first clip. Press **Learn next
+  row**, then the pad below it. A grid numbered from the bottom left, as many controllers are,
+  has a negative next row: 16 pads sending 36 to 51 are first 48, next row −4 (the default).
+- **Column notes** launch a column, one note per column. **Stop notes** stop a layer, one note per
+  layer. **Stop all** stops every layer. Each is optional.
+- **Lights** are the velocities sent for an empty slot, a clip, a queued launch and the clip
+  playing. Most controllers show a velocity as brightness; some pick a colour from a palette, so
+  set them to taste. Only changes are sent, and every pad is lit again when the controller is
+  plugged back in.
+
+In `mappings.toml`:
+
+```toml
+[pad_grid]
+device = "pads"
+channel = 10
+rows = 4
+columns = 4
+first = 48
+row_step = -4
+layer_offset = 0
+column_offset = 0
+column_notes = [60, 61, 62, 63]
+stop_notes = [64, 65, 66, 67]
+stop_all = 68
+lights = { empty = 0, clip = 32, queued = 64, playing = 127 }
+```
+
+Everything but `[pad_grid]` itself may be left out (the defaults above, without the optional
+notes). A note that is a pad's is that pad, whatever the other lists say.
+
 ## Notes
 
-- MIDI inputs open when the project has a MIDI mapping, a learn starts or the Mappings window opens, and stay open. On Windows a MIDI input can be open in only one place at a time, so a MIDI In operator on the same device may fail after that.
+- MIDI inputs open when the project has a MIDI mapping or a pad grid, a learn starts or the Mappings window opens, and stay open. On Windows a MIDI input can be open in only one place at a time, so a MIDI In operator on the same device may fail after that.
 - Unless **This computer only** is on, the OSC socket and OSCQuery listen on every network interface; your firewall may ask about them the first time.
 - Mappings target the main network (`networks/main.toml`). A promoted parameter of a Pack instance is a parameter of that network: Learn works on it, the control moves the parameters inside the Pack that take its value, and saving stores what it wrote on the instance. A parameter inside a Pack that is not promoted cannot be mapped ([`packs.md`](packs.md)). OSCQuery advertises the nodes inside a Pack under their own names, not the promoted parameters.

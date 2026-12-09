@@ -32,6 +32,32 @@ fn random_mappings(rng: &mut Rng) -> Mappings {
             oscquery_port: rng.next(65_536) as u16,
         };
     }
+    if rng.next(2) == 0 {
+        let notes = |rng: &mut Rng| (0..rng.next(5)).map(|_| rng.next(128) as u8).collect();
+        m.pad_grid = Some(PadGrid {
+            device: if rng.next(2) == 0 {
+                String::new()
+            } else {
+                format!("pads {}", rng.next(9))
+            },
+            channel: (rng.next(2) == 0).then(|| 1 + rng.next(16) as u8),
+            rows: 1 + rng.next(16) as u8,
+            columns: 1 + rng.next(16) as u8,
+            first: rng.next(128) as u8,
+            row_step: rng.next(129) as i8 - 64,
+            layer_offset: rng.next(1024) as u16,
+            column_offset: rng.next(16) as u16,
+            column_notes: notes(rng),
+            stop_notes: notes(rng),
+            stop_all: (rng.next(2) == 0).then(|| rng.next(128) as u8),
+            lights: PadLights {
+                empty: rng.next(128) as u8,
+                clip: rng.next(128) as u8,
+                queued: rng.next(128) as u8,
+                playing: rng.next(128) as u8,
+            },
+        });
+    }
     for _ in 0..rng.next(12) {
         let source = if rng.next(3) == 0 {
             Source::Osc {
@@ -339,4 +365,54 @@ fn ids_are_not_reused_after_deleting_every_mapping() {
     let second = back.mappings.add(osc, target, [0.0, 1.0]);
     assert_ne!(second, first, "IDs are never reused");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pad grid's notes, and the file's limits on them (PRD A114).
+#[test]
+fn a_pad_grid_names_its_pads_and_is_checked() {
+    let g = PadGrid::default();
+    // Sixteen pads numbered 36..51 from the bottom left: layer 1 is the
+    // top row.
+    assert_eq!(
+        (g.note(0, 0), g.note(0, 3), g.note(3, 0)),
+        (Some(48), Some(51), Some(36))
+    );
+    assert_eq!(g.pad(37), Some((3, 1)));
+    assert_eq!(g.pad(52), None);
+    let mut up = g.clone();
+    up.first = 120;
+    up.row_step = 8;
+    assert_eq!(up.note(1, 0), None, "past 127 is no note");
+    for bad in [
+        "rows = 0",
+        "rows = 17",
+        "channel = 0",
+        "row_step = 65",
+        "first = 128",
+        "stop_notes = [1, 200]",
+        "lights = { dim = 3 }",
+        "column_offset = 16",
+        "colour = 1",
+    ] {
+        let text = format!("format = 1\nnext_id = 0\n[pad_grid]\n{bad}\n");
+        assert!(mappings_from_str(&text).is_err(), "{bad}");
+    }
+    let text = "format = 1\nnext_id = 0\n[pad_grid]\ndevice = \"pads\"\n";
+    let m = mappings_from_str(text).unwrap();
+    assert_eq!(
+        m.pad_grid,
+        Some(PadGrid {
+            device: "pads".into(),
+            ..PadGrid::default()
+        })
+    );
+}
+
+/// A project whose mappings are only a pad grid keeps its `mappings.toml`.
+#[test]
+fn a_pad_grid_alone_is_not_empty() {
+    let mut m = Mappings::default();
+    assert!(m.is_empty());
+    m.pad_grid = Some(PadGrid::default());
+    assert!(!m.is_empty());
 }

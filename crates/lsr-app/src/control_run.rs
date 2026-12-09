@@ -92,6 +92,9 @@ pub struct ControlReport {
     /// Per mapping that has written: its target and the output it last
     /// wrote ([`MappingRuntime::written`]). Saving stores these.
     pub written: Vec<(Target, f64)>,
+    /// The pad grid's lights output, for the window to say where they go
+    /// or why not; with the number of the grid it belongs to.
+    pub pad_lights: (u64, Option<lsr_io::midi::OutHandle>),
 }
 
 /// Where a socket listens: the port, and whether on this computer only.
@@ -202,6 +205,8 @@ pub struct ControlRun {
     midi_open: bool,
     /// See [`ControlReport::waiting`].
     waiting: bool,
+    /// The Stage's pad grid (PRD A114).
+    pads: crate::pad_grid::PadGridRun,
 }
 
 impl std::fmt::Debug for ControlRun {
@@ -226,6 +231,7 @@ impl Default for ControlRun {
             fingerprint: None,
             midi_open: false,
             waiting: false,
+            pads: crate::pad_grid::PadGridRun::default(),
         }
     }
 }
@@ -242,6 +248,9 @@ impl ControlRun {
                 self.rt = MappingRuntime::with_hub(hub);
                 self.midi_open = false;
                 self.fingerprint = None;
+                // The pad grid listens on the new hub.
+                self.pads = crate::pad_grid::PadGridRun::default();
+                self.pads.set(self.rt.hub(), self.maps.pad_grid.as_ref());
             }
             ControlCommand::Mappings { doc, name, fresh } => {
                 if fresh {
@@ -251,6 +260,7 @@ impl ControlRun {
                 }
                 self.maps = *doc;
                 self.name = name;
+                self.pads.set(self.rt.hub(), self.maps.pad_grid.as_ref());
             }
             ControlCommand::Settings(settings) => self.settings = settings,
             ControlCommand::Retry => {
@@ -267,6 +277,25 @@ impl ControlRun {
                 self.midi_open = true;
             }
         }
+    }
+
+    /// The pad grid's presses since the last frame, as Stage commands for
+    /// `deck` ([`crate::pad_grid::PadGridRun::commands`]).
+    pub fn pad_commands(
+        &mut self,
+        deck: Option<&lsr_stage::Deck>,
+        send: impl FnMut(crate::stage_run::StageCommand),
+    ) {
+        self.pads.commands(self.rt.hub(), deck, send);
+    }
+
+    /// Lights the pad grid ([`crate::pad_grid::PadGridRun::lights`]).
+    pub fn pad_lights(
+        &mut self,
+        deck: Option<&lsr_stage::Deck>,
+        status: impl Fn(&lsr_stage::Layer) -> Option<lsr_stage::LayerStatus>,
+    ) {
+        self.pads.lights(deck, status);
     }
 
     /// A cue took `param` of `node`: see [`MappingRuntime::let_go`].
@@ -363,6 +392,8 @@ impl ControlRun {
         // Windows they are exclusive, so not before (docs/mappings.md).
         let wants_midi = self.settings.window
             || self.rt.hub().learning()
+            || self.rt.hub().pad_armed()
+            || self.pads.active()
             || self
                 .maps
                 .mappings
@@ -496,6 +527,9 @@ impl ControlRun {
     /// Refills `out` in place: text is copied only when it changed, so a
     /// steady show allocates nothing for it.
     pub fn report(&self, out: &mut ControlReport) {
+        if out.pad_lights.0 != self.pads.serial() {
+            out.pad_lights = self.pads.output();
+        }
         let osc = self.osc.as_ref().map(|l| &l.bound);
         if out.osc.as_ref() != osc {
             out.osc = osc.cloned();

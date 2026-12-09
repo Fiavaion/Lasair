@@ -23,7 +23,7 @@ use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_core::registry::ParamSchema;
 use lsr_format::Mappings;
-use lsr_format::mappings::{Curve, Mode, Target};
+use lsr_format::mappings::{Curve, Mode, PadGrid, Target};
 use lsr_io::mapping::{self, ControlHub, Waker};
 
 use crate::control_run::{ControlCommand, ControlSettings, QUIET, QueryStatus};
@@ -57,6 +57,19 @@ pub struct Control {
     /// Asked for in the window, sent with the next frame.
     retry: bool,
     rescan: bool,
+    /// A pad grid learn waits ([`PadLearn`]).
+    pad_learn: Option<PadLearn>,
+    /// The pad grid's note lists as typed (column, stop notes).
+    pad_text: [String; 2],
+}
+
+/// What the next pad pressed teaches the pad grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PadLearn {
+    /// Layer 1's first clip: the device, the channel and `first`.
+    First,
+    /// The pad under it, layer 2's first clip: `row_step`.
+    NextRow,
 }
 
 impl Control {
@@ -73,6 +86,8 @@ impl Control {
             open: false,
             retry: false,
             rescan: false,
+            pad_learn: None,
+            pad_text: Default::default(),
         }
     }
 
@@ -384,7 +399,277 @@ impl Control {
             change = Some(("Delete mapping", None));
         }
         ui.separator();
+        if let Some(c) = self.pad_grid_ui(ui, engine, maps) {
+            change = Some(c);
+        }
+        ui.separator();
         self.monitor_ui(ui);
+        change
+    }
+
+    /// The Stage's pad grid (PRD A114, docs/mappings.md): on or off, its
+    /// device, layout, extra notes and lights; returns the change made.
+    fn pad_grid_ui(
+        &mut self,
+        ui: &mut Ui,
+        engine: Option<&Session>,
+        maps: &mut Mappings,
+    ) -> Option<Change> {
+        let mut change: Option<Change> = None;
+        // A learn the hub heard.
+        if let (Some(learn), Some(heard)) = (self.pad_learn, self.hub.take_pad_learned()) {
+            let g = maps.pad_grid.get_or_insert_with(PadGrid::default);
+            match learn {
+                PadLearn::First => {
+                    g.device = heard.device;
+                    g.channel = Some(heard.channel);
+                    g.first = heard.note;
+                    change = Some(("Learn pad grid", None));
+                }
+                PadLearn::NextRow => {
+                    let step = i16::from(heard.note) - i16::from(g.first);
+                    if let Ok(step) = i8::try_from(step)
+                        && (-64..=64).contains(&step)
+                    {
+                        g.row_step = step;
+                        change = Some(("Learn pad grid", None));
+                    }
+                }
+            }
+            self.pad_learn = None;
+        }
+        let pad_text = &mut self.pad_text;
+        let mut learn_click = None;
+        let pad_learn = self.pad_learn;
+        egui::CollapsingHeader::new("Pad grid (Stage)")
+            .id_salt("lsr-pad-grid")
+            .default_open(maps.pad_grid.is_some())
+            .show(ui, |ui| {
+                let mut on = maps.pad_grid.is_some();
+                if ui
+                    .checkbox(&mut on, "Launch the Stage's clips from a controller's pads")
+                    .changed()
+                {
+                    maps.pad_grid = on.then(PadGrid::default);
+                    change = Some(("Pad grid on or off", None));
+                }
+                let Some(g) = &mut maps.pad_grid else {
+                    return;
+                };
+                // One undo step per field and drag (or typing run).
+                let edited = |c: &mut Option<Change>, r: &egui::Response, what: &'static str| {
+                    if r.changed() {
+                        *c = Some(("Edit pad grid", Some((what, 0))));
+                    }
+                };
+                ui.horizontal(|ui| {
+                    let l = ui.label("Device");
+                    let r = ui
+                        .add(egui::TextEdit::singleline(&mut g.device).desired_width(140.0))
+                        .labelled_by(l.id)
+                        .on_hover_text(
+                            "Part of the controller's name, for its input and the output its \
+                             lights go to; empty: any input, no lights",
+                        );
+                    edited(&mut change, &r, "pad device");
+                    let l = ui.label("Channel");
+                    let mut ch = g.channel.unwrap_or(0);
+                    let r = ui
+                        .add(egui::DragValue::new(&mut ch).range(0..=16))
+                        .labelled_by(l.id)
+                        .on_hover_text("1 to 16; 0 is any channel");
+                    if r.changed() {
+                        g.channel = (ch > 0).then_some(ch);
+                    }
+                    edited(&mut change, &r, "pad channel");
+                });
+                ui.horizontal(|ui| {
+                    let l = ui.label("Layers");
+                    let r = ui
+                        .add(egui::DragValue::new(&mut g.rows).range(1..=16))
+                        .labelled_by(l.id);
+                    edited(&mut change, &r, "pad rows");
+                    let l = ui.label("× clips");
+                    let r = ui
+                        .add(egui::DragValue::new(&mut g.columns).range(1..=16))
+                        .labelled_by(l.id);
+                    edited(&mut change, &r, "pad columns");
+                    let l = ui.label("from layer");
+                    let mut layer = g.layer_offset + 1;
+                    let r = ui
+                        .add(egui::DragValue::new(&mut layer).range(1..=1024))
+                        .labelled_by(l.id)
+                        .on_hover_text("The Stage tab's layer the first row plays, top first");
+                    if r.changed() {
+                        g.layer_offset = layer - 1;
+                    }
+                    edited(&mut change, &r, "pad layer offset");
+                    let l = ui.label("and clip");
+                    let mut clip = g.column_offset + 1;
+                    let r = ui
+                        .add(egui::DragValue::new(&mut clip).range(1..=16))
+                        .labelled_by(l.id)
+                        .on_hover_text("The clip slot the first column plays (a layer has 16)");
+                    if r.changed() {
+                        g.column_offset = clip - 1;
+                    }
+                    edited(&mut change, &r, "pad column offset");
+                });
+                ui.horizontal(|ui| {
+                    let l = ui.label("First pad: note");
+                    let r = ui
+                        .add(egui::DragValue::new(&mut g.first).range(0..=127))
+                        .labelled_by(l.id)
+                        .on_hover_text("The note of the first layer's first clip");
+                    edited(&mut change, &r, "pad first");
+                    let l = ui.label("next row");
+                    let r = ui
+                        .add(egui::DragValue::new(&mut g.row_step).range(-64..=64))
+                        .labelled_by(l.id)
+                        .on_hover_text(
+                            "Notes from one layer's row to the next: negative on a grid numbered \
+                             from the bottom",
+                        );
+                    edited(&mut change, &r, "pad row step");
+                    for (learn, label, hover) in [
+                        (
+                            PadLearn::First,
+                            "Learn first pad",
+                            "Press the pad for the top layer's first clip",
+                        ),
+                        (
+                            PadLearn::NextRow,
+                            "Learn next row",
+                            "Press the pad below the first one",
+                        ),
+                    ] {
+                        if ui
+                            .selectable_label(pad_learn == Some(learn), label)
+                            .on_hover_text(hover)
+                            .clicked()
+                        {
+                            learn_click = Some(learn);
+                        }
+                    }
+                });
+                // A list of notes, typed with spaces: the text is kept while
+                // the field has the focus, so a space typed stays.
+                let mut notes_field =
+                    |ui: &mut Ui, k: usize, label: &str, notes: &mut Vec<u8>, hover: &str| {
+                        let l = ui.label(label);
+                        let id = egui::Id::unique(("lsr-pad-notes", k));
+                        if !ui.memory(|m| m.has_focus(id)) {
+                            let shown = notes
+                                .iter()
+                                .map(u8::to_string)
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if pad_text[k] != shown {
+                                pad_text[k] = shown;
+                            }
+                        }
+                        let r = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut pad_text[k])
+                                    .id(id)
+                                    .desired_width(120.0),
+                            )
+                            .labelled_by(l.id)
+                            .on_hover_text(hover);
+                        if r.changed() {
+                            *notes = pad_text[k]
+                                .split_whitespace()
+                                .filter_map(|n| n.parse::<u8>().ok().filter(|n| *n < 128))
+                                .take(16)
+                                .collect();
+                        }
+                        r
+                    };
+                ui.horizontal(|ui| {
+                    let r = notes_field(
+                        ui,
+                        0,
+                        "Column notes",
+                        &mut g.column_notes,
+                        "Notes that launch a column, by column (space between)",
+                    );
+                    edited(&mut change, &r, "pad column notes");
+                    let r = notes_field(
+                        ui,
+                        1,
+                        "Stop notes",
+                        &mut g.stop_notes,
+                        "Notes that stop a layer, by layer (space between)",
+                    );
+                    edited(&mut change, &r, "pad stop notes");
+                    let l = ui.label("Stop all");
+                    let mut all = g.stop_all.map_or(-1, i32::from);
+                    let r = ui
+                        .add(egui::DragValue::new(&mut all).range(-1..=127))
+                        .labelled_by(l.id)
+                        .on_hover_text("A note that stops every layer; -1 for none");
+                    if r.changed() {
+                        g.stop_all = u8::try_from(all).ok();
+                    }
+                    edited(&mut change, &r, "pad stop all");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Lights (velocity):");
+                    for (label, v, key) in [
+                        ("empty", &mut g.lights.empty, "pad light empty"),
+                        ("clip", &mut g.lights.clip, "pad light clip"),
+                        ("queued", &mut g.lights.queued, "pad light queued"),
+                        ("playing", &mut g.lights.playing, "pad light playing"),
+                    ] {
+                        let l = ui.label(label);
+                        let r = ui
+                            .add(egui::DragValue::new(v).range(0..=127))
+                            .labelled_by(l.id)
+                            .on_hover_text("Brightness on most controllers, a colour on some");
+                        edited(&mut change, &r, key);
+                    }
+                });
+                // Where the lights go, or why they do not.
+                if !g.device.is_empty() {
+                    let out = engine.and_then(|e| e.control_report().pad_lights.1.as_ref());
+                    match out.map(|o| (o.port(), o.error())) {
+                        Some((Some(port), _)) => {
+                            ui.weak(format!("Lights go to {port}"));
+                        }
+                        Some((None, Some(e))) => {
+                            ui.colored_label(
+                                crate::theme::Theme::of(ui).error_text,
+                                format!("Lights: {e}"),
+                            )
+                            .on_hover_text(
+                                "No MIDI output's name contains the device: shorten it to a part \
+                                 the input and output share",
+                            );
+                        }
+                        _ => {
+                            ui.weak("Lights: looking for the output…");
+                        }
+                    }
+                }
+                if let Some(learn) = pad_learn {
+                    ui.colored_label(
+                        crate::theme::Theme::of(ui).views.learn_active,
+                        match learn {
+                            PadLearn::First => "Press the pad for the top layer's first clip…",
+                            PadLearn::NextRow => "Press the pad below the first one…",
+                        },
+                    );
+                }
+            });
+        if let Some(learn) = learn_click {
+            if self.pad_learn == Some(learn) {
+                self.pad_learn = None;
+                self.hub.cancel_pad();
+            } else {
+                self.pad_learn = Some(learn);
+                self.hub.arm_pad();
+            }
+        }
         change
     }
 

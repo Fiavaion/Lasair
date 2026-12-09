@@ -1538,6 +1538,52 @@ pub(crate) mod tests {
             .clone()
     }
 
+    /// The pad grid (PRD A114) end to end: a pad pressed on the hub the
+    /// show listens on launches the clip under it, as a click would.
+    #[test]
+    fn a_pad_launches_the_clip_under_it() {
+        use crate::control_run::ControlCommand;
+        use lsr_format::mappings::{Mappings, PadGrid};
+        use lsr_io::midi::Message;
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (_, layer) = deck(&mut e);
+        let hub = lsr_io::mapping::ControlHub::default();
+        e.control(ControlCommand::Hub(hub.clone()));
+        e.control(ControlCommand::Mappings {
+            doc: Box::new(Mappings {
+                pad_grid: Some(PadGrid {
+                    rows: 1,
+                    first: 60,
+                    row_step: 0,
+                    ..PadGrid::default()
+                }),
+                ..Mappings::default()
+            }),
+            name: "pads".into(),
+            fresh: false,
+        });
+        let mut panel = StagePanel::default();
+        step(&mut panel, &mut e, 0.0);
+        assert_eq!(target(&mut panel, &mut e, layer), Some(0));
+        hub.push_midi(
+            "pads",
+            Message::NoteOn {
+                channel: 1,
+                note: 63,
+                velocity: 90,
+            },
+        );
+        step(&mut panel, &mut e, 0.1);
+        step(&mut panel, &mut e, 0.2);
+        assert_eq!(
+            target(&mut panel, &mut e, layer),
+            Some(3),
+            "pad 4 launched clip 4"
+        );
+    }
+
     /// A80: a launch is no undo step and leaves the project saved; Save
     /// stores what plays (one step, as for mapped values), the project
     /// reopens on it, and it keeps playing.

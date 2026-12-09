@@ -28,6 +28,7 @@ mod meta_undo;
 mod models_panel;
 mod output_windows;
 mod outputs;
+mod pad_grid;
 mod palette;
 mod panel;
 mod panel_run;

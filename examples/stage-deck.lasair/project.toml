@@ -21,5 +21,9 @@ layer that fades (`3,trigger/wipe/1,8,Glow`), and Stripe fades in on a layer tha
 
 Try: in the Stage tab click a column, hold Strobe, move the crossfader; set the Mixer's
 Autopilot to `next` to launch a column every 16 beats.
+
+A pad grid plays it from a controller (mappings.toml, Mappings window): sixteen pads sending
+notes 36 to 51 from the bottom left, on any device whose name contains "pad", light up and
+launch the four layers' clips; notes 60 to 63 launch a column and 68 stops everything.
 '''
 resolution = [1280, 720]

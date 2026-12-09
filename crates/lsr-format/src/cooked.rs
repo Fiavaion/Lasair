@@ -31,6 +31,7 @@ pub fn mappings(maps: &Mappings, flat: &Flat) -> Mappings {
         mappings: Vec::with_capacity(maps.mappings.len()),
         next_id: maps.next_id,
         osc: maps.osc.clone(),
+        pad_grid: maps.pad_grid.clone(),
     };
     for m in &maps.mappings {
         match inner(flat, m.target.node, &m.target.param) {

@@ -31,6 +31,7 @@ All platforms.
 
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `gradient`
 - [ComfyUI Invert](../../../examples/comfy-invert.lasair/) — `ramp`
+- [Deep output](../../../examples/deep-output.lasair/) — `dusk`
 - [Image processing](../../../examples/image-processing.lasair/) — `palette`
 - [Keying](../../../examples/keying.lasair/) — `backdrop`
 - [Pack: Beat Flash](../../../examples/pack-beat-flash.lasair/) — `wheel`

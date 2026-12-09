@@ -36,6 +36,7 @@ All platforms.
 - [Beat clock](../../../examples/beat-clock.lasair/) — `star`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `star`
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `dot`
+- [Deep output](../../../examples/deep-output.lasair/) — `sun`
 - [Live control](../../../examples/live-control.lasair/) — `shape1`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `dot`
 - [Pack: Colour Grade](../../../examples/pack-colour-grade.lasair/) — `left_half`

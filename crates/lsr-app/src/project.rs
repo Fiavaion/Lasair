@@ -72,7 +72,7 @@ type ComfyImport = Receiver<Result<lsr_ops_ai::comfy::Imported, String>>;
 pub struct ProjectState {
     /// Folder of the open project; `None` until an untitled one is saved.
     pub dir: Option<PathBuf>,
-    /// Name, description and resolution (networks live in the engine).
+    /// Name, description, resolution and depth (networks live in the engine).
     pub meta: Project,
     /// The network as last opened or saved.
     saved: Network,
@@ -233,6 +233,8 @@ impl ProjectState {
                 // An empty network: nothing allowed, nothing to allow.
                 lsr_py::allow::clear();
                 lsr_core::writes::clear();
+                // An untitled project is 8 bits, as it would save.
+                engine.set_depth(lsr_format::Depth::Eight);
                 let opened = self.opened + 1;
                 *self = Self::untitled(engine.network());
                 self.opened = opened;
@@ -552,7 +554,12 @@ impl ProjectState {
             .networks
             .remove(lsr_format::MAIN)
             .ok_or("the autosave has no main network")?;
-        engine.load_project(net, std::mem::take(&mut autosaved.packs))?;
+        let depth_before = engine.image_depth();
+        engine.set_depth(autosaved.depth);
+        if let Err(e) = engine.load_project(net, std::mem::take(&mut autosaved.packs)) {
+            engine.set_depth(depth_before);
+            return Err(e);
+        }
         let [w, h] = autosaved.resolution;
         engine.set_resolution(w, h);
         if self.dir.is_none() {
@@ -560,6 +567,7 @@ impl ProjectState {
             self.meta.description = autosaved.description;
         }
         self.meta.resolution = autosaved.resolution;
+        self.meta.depth = autosaved.depth;
         self.meta.mappings = autosaved.mappings;
         self.meta.timeline = autosaved.timeline;
         self.meta.ai = autosaved.ai;
@@ -742,8 +750,12 @@ pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
     // The document keeps the network as written, a Pack instance as one
     // node; the show cooks it expanded (`Session`). From here the
     // session's Packs are the project's: a save writes those.
+    // The depth before the load, so the operators are made once, for it.
+    let depth_before = engine.image_depth();
+    engine.set_depth(project.depth);
     if let Err(e) = engine.load_project(net, project.packs.clone()) {
         engine.set_project_dir(previous);
+        engine.set_depth(depth_before);
         return Err(format!("{}: {e}", dir.display()));
     }
     // The new project's Script DATs and Python expressions wait for its own

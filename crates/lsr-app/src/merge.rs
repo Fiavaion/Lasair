@@ -205,10 +205,12 @@ pub fn apply_to_open(
             .map_err(|e| format!("the merged patch does not apply: {e}"))?;
     }
     engine.set_resolution(merged.resolution[0], merged.resolution[1]);
+    engine.set_depth(merged.depth);
     let meta = &mut state.meta;
     meta.name = merged.name;
     meta.description = merged.description;
     meta.resolution = merged.resolution;
+    meta.depth = merged.depth;
     history.replace("Merge", meta, merged.mappings, merged.timeline);
     meta.ai = merged.ai;
     meta.models = merged.models;

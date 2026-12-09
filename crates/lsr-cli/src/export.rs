@@ -723,6 +723,7 @@ pub fn verify(bundle: &Path, gpu: bool) -> Result<()> {
             gpu,
             frames: 30,
             allow_python_ops: false,
+            depth: None,
         },
     )
 }

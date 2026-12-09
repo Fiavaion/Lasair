@@ -415,6 +415,9 @@ impl Renderer {
             timeline: project.timeline.take(),
             node: opts.node.clone(),
         });
+        // Before the load, so the operators are made once, for the depth.
+        self.engine
+            .set_format(lsr_gpu::engine::format_of_depth(project.depth.bits()));
         self.engine
             .load(flat.network)
             .map_err(|e| match e {

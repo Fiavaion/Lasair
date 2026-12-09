@@ -103,6 +103,12 @@ jobs:
         # (docs/python-ops.md, the trust gate).
         shell: bash
         run: cargo run -p lsr-cli --release -- check ${{ matrix.gpu == '1' && '--gpu' || '' }} --allow-python-ops examples/*.lasair
+      - name: Example projects at 16 bits (FR-S6, PRD A112)
+        # The same examples cooked with 16-bit float images, as a project
+        # with `depth = 16` runs: no operator may assume 8 bits.
+        if: matrix.gpu == '1'
+        shell: bash
+        run: cargo run -p lsr-cli --release -- check --gpu --depth 16 --allow-python-ops examples/*.lasair
       - name: Shipped Packs (FR-P4)
         # Every Pack in packs/ is valid and canonical; with a GPU, one
         # instance of each cooks with nothing connected.

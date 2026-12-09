@@ -253,6 +253,10 @@ enum Command {
         /// run. See docs/python-ops.md.
         #[arg(long)]
         allow_python_ops: bool,
+        /// With --gpu, cook at this bit depth (8 or 16) instead of each
+        /// project's own `depth`.
+        #[arg(long, value_parser = ["8", "16"])]
+        depth: Option<String>,
     },
     /// What changed between two states of a project (FR-F2): nodes added,
     /// removed, renamed, moved and retyped, parameter and wire changes, and
@@ -449,12 +453,16 @@ fn main() -> ExitCode {
             gpu,
             frames,
             allow_python_ops,
+            depth,
         } => project::check(
             &projects,
             project::CheckOptions {
                 gpu,
                 frames,
                 allow_python_ops,
+                depth: depth
+                    .and_then(|d| d.parse().ok())
+                    .and_then(lsr_format::Depth::from_bits),
             },
         ),
         Command::Diff { a, b, project } => return merge::diff(&a, &b, project.as_deref()),

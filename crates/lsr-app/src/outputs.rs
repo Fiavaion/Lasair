@@ -16,8 +16,9 @@
 //! to them from its own thread (`present.rs`, PRD A78). The panel draws
 //! only the tab, with a picture of the selected output from the show.
 //!
-//! 10-bit/HDR: each window has a surface of its own, which is given the
-//! editor's 8-bit format for now (`present.rs`, `docs/outputs.md`).
+//! 10-bit/HDR: each window has a surface of its own, 10 bits in a 16-bit
+//! project and HDR with the node's HDR switch (`present.rs`, PRD A112,
+//! `docs/outputs.md`); the tab says what a window got.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -294,7 +295,8 @@ impl OutputsPanel {
         }
     }
 
-    /// Window settings: enabled, fullscreen, display, pattern, resolution.
+    /// Window settings: enabled, fullscreen, display, HDR, pattern,
+    /// resolution.
     fn settings(&mut self, ui: &mut Ui, engine: &mut Session, node: NodeId) {
         let b = |name| {
             param(engine, node, name)
@@ -306,7 +308,14 @@ impl OutputsPanel {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
         };
-        let (mut enabled, mut fullscreen) = (b("enabled"), b("fullscreen"));
+        let (mut enabled, mut fullscreen, mut hdr) = (b("enabled"), b("fullscreen"), b("hdr"));
+        let sixteen = engine.config().format == wgpu::TextureFormat::Rgba16Float;
+        let picture = engine
+            .outputs_report()
+            .windows
+            .iter()
+            .find(|w| w.node == node)
+            .map(|w| w.picture);
         let (mut display, mut width, mut height) = (i("display"), i("width"), i("height"));
         let mut pattern = param(engine, node, "pattern")
             .and_then(Value::as_str)
@@ -336,6 +345,20 @@ impl OutputsPanel {
                 .changed()
             {
                 edits.push(("display", json!(display)));
+            }
+            if ui
+                .add_enabled(sixteen, egui::Checkbox::new(&mut hdr, "HDR"))
+                .on_hover_text(
+                    "Values above 1 brighter than white on a display with headroom (HDR, XDR)",
+                )
+                .on_disabled_hover_text("HDR needs a 16-bit project: depth = 16 in project.toml")
+                .changed()
+            {
+                edits.push(("hdr", json!(hdr)));
+            }
+            if let Some(picture) = picture {
+                ui.label(picture.label())
+                    .on_hover_text("What this window's picture holds");
             }
             ui.separator();
             egui::ComboBox::from_id_salt(("output-pattern", node))

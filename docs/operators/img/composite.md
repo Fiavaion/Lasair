@@ -32,6 +32,7 @@ All platforms.
 
 - [Audio-reactive feedback](../../../examples/audio-reactive-feedback.lasair/) — `composite1`
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `glow`, `screen`
+- [Deep output](../../../examples/deep-output.lasair/) — `scene`
 - [Image processing](../../../examples/image-processing.lasair/) — `outlined`, `masked`
 - [Keying](../../../examples/keying.lasair/) — `over`
 - [Scatter to Iso Surface](../../../examples/mesh-scatter-iso.lasair/) — `mix`, `out`

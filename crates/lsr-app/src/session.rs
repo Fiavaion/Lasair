@@ -1191,6 +1191,25 @@ impl Session {
         self.send(Command::Resolution(width, height));
     }
 
+    /// Sets the format of the engine's images from a project's depth
+    /// (PRD A112): the show makes its IMG operators again.
+    pub fn set_depth(&mut self, depth: lsr_format::Depth) {
+        let format = lsr_gpu::engine::format_of_depth(depth.bits());
+        if format != self.config.format {
+            self.config.format = format;
+            self.send(Command::Format(format));
+        }
+    }
+
+    /// The depth of the engine's images as it was last told.
+    pub fn image_depth(&self) -> lsr_format::Depth {
+        if self.config.format == wgpu::TextureFormat::Rgba16Float {
+            lsr_format::Depth::Sixteen
+        } else {
+            lsr_format::Depth::Eight
+        }
+    }
+
     /// The engine's settings as it was last told.
     pub fn config(&self) -> EngineConfig {
         self.config

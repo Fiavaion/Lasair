@@ -53,6 +53,8 @@ pub struct CheckOptions {
     /// Python expressions) when cooking. Without it they are reported as not
     /// run (`docs/python-ops.md`).
     pub allow_python_ops: bool,
+    /// Cook at this depth instead of the project's (`--depth`).
+    pub depth: Option<lsr_format::Depth>,
 }
 
 /// Reads a project's `ops/` declarations (running nothing) and registers
@@ -345,7 +347,10 @@ fn check_one(dir: &Path, gpu: Option<&lsr_gpu::GpuContext>, opts: CheckOptions) 
         &flat,
         Some(dir),
         project.resolution,
-        opts,
+        CheckOptions {
+            depth: Some(opts.depth.unwrap_or(project.depth)),
+            ..opts
+        },
     )?;
     Ok(format!("{summary}{cooked}"))
 }
@@ -401,6 +406,7 @@ fn cook(
     [w, h]: [u32; 2],
     opts: CheckOptions,
 ) -> Result<String> {
+    let depth = opts.depth.unwrap_or_default();
     let mut engine = Engine::new(
         gpu.device.clone(),
         gpu.queue.clone(),
@@ -409,7 +415,7 @@ fn cook(
         EngineConfig {
             width: w,
             height: h,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: lsr_gpu::engine::format_of_depth(depth.bits()),
         },
     );
     engine.set_project_dir(dir.map(Path::to_owned));
@@ -611,6 +617,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         for dir in &all {
             check_one(dir, None, opts).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()));
@@ -642,6 +649,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         let dir = python_example("missing");
         std::fs::remove_file(dir.join("ops/pattern.py")).unwrap();
@@ -680,6 +688,7 @@ mod tests {
             gpu: true,
             frames: 20,
             allow_python_ops: false,
+            depth: None,
         };
         let summary = check_one(&dir, Some(&gpu), opts).unwrap();
         assert!(
@@ -735,6 +744,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         let projects: Vec<lsr_format::Project> = examples()
             .iter()
@@ -796,6 +806,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         check_one(&dir, None, opts).unwrap();
         let pack = dir.join("packs/feedback_trails/pack.toml");

@@ -4,6 +4,11 @@
 //! the frame is skipped and counted. Used by Record (FR-S10) and by AI nodes
 //! sending frames to a host (FR-A1). Buffers are made once, so steady-state
 //! use allocates nothing (rule 2).
+//!
+//! The pixels handed over are always 8-bit RGBA. A texture of another
+//! format (a 16-bit project's images, PRD A112) is first drawn into an
+//! 8-bit texture of the capture's own on the GPU ([`Capture::from_format`]),
+//! clamped to 0 to 1.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -21,10 +26,30 @@ struct Slot {
     seq: u64,
 }
 
-/// Copies a texture of a fixed size (4 bytes a pixel) to the CPU
-/// asynchronously, a few frames in flight.
+/// Draws a texture of another format into an 8-bit one before the copy.
+struct Convert {
+    pass: crate::fullscreen::FullscreenPass,
+    target: wgpu::Texture,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+/// A full-screen copy; the sizes match.
+const COPY: &str = "return textureSample(in0, samp, uv);";
+
+/// Formats copied as they are: 4 bytes a pixel, RGBA order.
+fn is_rgba8(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+    )
+}
+
+/// Copies a texture of a fixed size to the CPU asynchronously as 8-bit
+/// RGBA, a few frames in flight.
 pub struct Capture {
     slots: Vec<Slot>,
+    convert: Option<Convert>,
     width: u32,
     height: u32,
     padded: u32,
@@ -43,6 +68,51 @@ impl std::fmt::Debug for Capture {
 }
 
 impl Capture {
+    /// A capture of textures of `format`: an 8-bit RGBA format is copied
+    /// as it is; any other is drawn into an 8-bit texture first, which
+    /// needs the queue (the pass's uniforms) and compiles a small shader.
+    pub fn from_format(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        slots: usize,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let mut capture = Self::new(device, width, height, slots);
+        if !is_rgba8(format) {
+            let target_format = wgpu::TextureFormat::Rgba8Unorm;
+            capture.convert = Some(Convert {
+                pass: crate::fullscreen::FullscreenPass::new(
+                    device,
+                    "lsr-capture-to-8",
+                    target_format,
+                    1,
+                    "",
+                    COPY,
+                ),
+                target: device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("lsr-capture-to-8"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: target_format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                }),
+                device: device.clone(),
+                queue: queue.clone(),
+            });
+        }
+        capture
+    }
+
+    /// A capture of 8-bit RGBA textures ([`Self::from_format`] for others).
     pub fn new(device: &wgpu::Device, width: u32, height: u32, slots: usize) -> Self {
         let padded = (width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let slots = (0..slots.max(1))
@@ -59,6 +129,7 @@ impl Capture {
             .collect();
         Self {
             slots,
+            convert: None,
             width,
             height,
             padded,
@@ -74,7 +145,14 @@ impl Capture {
     /// Records a copy of `texture` into `encoder` using a free buffer, or
     /// skips the frame when none is free. Call [`Capture::after_submit`] once
     /// the encoder is submitted. Returns whether a copy was recorded.
+    ///
+    /// `texture` has the format the capture was made for; a capture from
+    /// [`Self::new`] given another format, or one of [`Self::from_format`]
+    /// given an 8-bit texture, records nothing and returns false.
     pub fn record(&mut self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) -> bool {
+        if is_rgba8(texture.format()) == self.convert.is_some() {
+            return false;
+        }
         let Some(slot) = self
             .slots
             .iter_mut()
@@ -83,8 +161,16 @@ impl Capture {
             self.skipped += 1;
             return false;
         };
+        let source = match &self.convert {
+            Some(c) => {
+                c.pass
+                    .draw(&c.device, &c.queue, encoder, &[texture], &[], &c.target);
+                &c.target
+            }
+            None => texture,
+        };
         encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
+            source.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &slot.buffer,
                 layout: wgpu::TexelCopyBufferLayout {

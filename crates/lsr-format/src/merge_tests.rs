@@ -575,3 +575,35 @@ fn edits_between_turn_one_network_into_the_other() {
     );
     assert!(diff::edits_between(b, b).is_empty());
 }
+
+/// The project's depth (PRD A112) merges as the resolution does: one
+/// side's change is taken, two different changes conflict.
+#[test]
+fn the_depth_merges_like_the_resolution() {
+    let b = base();
+    let mut deep = b.clone();
+    deep.depth = crate::Depth::Sixteen;
+    let m = merge(&b, &b, &deep);
+    assert!(m.is_clean(), "{:?}", m.conflicts);
+    assert_eq!(m.result().unwrap().depth, crate::Depth::Sixteen);
+
+    let mut base16 = b.clone();
+    base16.depth = crate::Depth::Sixteen;
+    let mut eight = base16.clone();
+    eight.depth = crate::Depth::Eight;
+    let mut ours = base16.clone();
+    ours.resolution = [64, 64];
+    let m = merge(&base16, &ours, &eight);
+    assert!(m.is_clean(), "{:?}", m.conflicts);
+    let merged = m.result().unwrap();
+    assert_eq!(
+        (merged.depth, merged.resolution),
+        (crate::Depth::Eight, [64, 64])
+    );
+
+    // Both sides to 16 from 8 agree; the value reads back from its text.
+    let m = merge(&b, &deep, &deep);
+    assert!(m.is_clean());
+    let v = merge::parse_value(&Slot::Depth, "16").unwrap();
+    assert_eq!(merge::value_text(&Slot::Depth, v.as_ref()), "16");
+}

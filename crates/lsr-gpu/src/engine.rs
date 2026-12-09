@@ -1410,6 +1410,16 @@ pub struct EngineConfig {
     pub format: wgpu::TextureFormat,
 }
 
+/// The format of the engine's images at a project's bit depth (8 or 16;
+/// PRD A112): `Rgba8Unorm`, or `Rgba16Float` at 16.
+pub fn format_of_depth(bits: u32) -> wgpu::TextureFormat {
+    if bits >= 16 {
+        wgpu::TextureFormat::Rgba16Float
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    }
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
@@ -1541,20 +1551,7 @@ impl Engine {
         library: OpLibrary,
         config: EngineConfig,
     ) -> Self {
-        let black = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("lsr-black"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: config.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let black = black_texture(&device, config.format);
         let pool = TexturePool::new(device.clone());
         let buffers = BufferPool::new(device.clone());
         Self {
@@ -1888,6 +1885,27 @@ impl Engine {
         self.config.height = height;
         let all: Vec<NodeId> = self.net.nodes().map(|n| n.id).collect();
         self.scheduler.mark_dirty(&self.net, all);
+    }
+
+    /// Changes the format of the engine's images (a project's bit depth,
+    /// FR-S6, PRD A112). The IMG operators were made for the old format,
+    /// so they are made again, and every node cooks again; an operator's
+    /// own state (a feedback picture) starts afresh. The network, undo
+    /// history and live values are kept.
+    pub fn set_format(&mut self, format: wgpu::TextureFormat) {
+        if format == self.config.format {
+            return;
+        }
+        self.config.format = format;
+        self.gpu_ops.clear();
+        self.builds.clear();
+        // Textures may still be read by a submitted frame: release them
+        // with the next frame's.
+        self.released.extend(self.results.drain().map(|(_, t)| t));
+        self.black = black_texture(&self.device, format);
+        let all: Vec<NodeId> = self.net.nodes().map(|n| n.id).collect();
+        self.scheduler.mark_dirty(&self.net, all);
+        self.prebuild(None);
     }
 
     pub fn network(&self) -> &Network {
@@ -3648,6 +3666,24 @@ fn count_consumers(net: &Network, out: &mut HashMap<NodeId, u32>) {
     for w in net.wires() {
         *out.entry(w.from.node).or_default() += 1;
     }
+}
+
+/// A 1×1 transparent black texture of `format`, for unconnected inputs.
+fn black_texture(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("lsr-black"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
 }
 
 /// Records a clear of `texture` to transparent black.

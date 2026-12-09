@@ -39,6 +39,8 @@ enum State {
 struct Live {
     recorder: Recorder,
     capture: Capture,
+    /// The format of the images the capture was made for.
+    format: wgpu::TextureFormat,
     path: PathBuf,
     /// The frame being filled from capture rows.
     filling: Option<Vec<u8>>,
@@ -185,16 +187,6 @@ impl RecordRun {
         let Some(texture) = texture else { return };
         if let State::Starting(path) = &self.state {
             let path = path.clone();
-            if !matches!(
-                texture.format(),
-                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
-            ) {
-                self.fail(format!(
-                    "Record needs an 8-bit RGBA image; this one is {:?}",
-                    texture.format()
-                ));
-                return;
-            }
             let codec = Codec::for_path(&path).unwrap_or(Codec::ProRes422);
             match Recorder::start(Settings {
                 path: path.clone(),
@@ -207,7 +199,16 @@ impl RecordRun {
                 Ok(recorder) => {
                     self.state = State::Recording(Box::new(Live {
                         recorder,
-                        capture: Capture::new(device, texture.width(), texture.height(), SLOTS),
+                        // A 16-bit image is recorded as 8 bits (PRD A112).
+                        capture: Capture::from_format(
+                            device,
+                            queue,
+                            texture.width(),
+                            texture.height(),
+                            SLOTS,
+                            texture.format(),
+                        ),
+                        format: texture.format(),
                         path,
                         filling: None,
                     }));
@@ -231,6 +232,14 @@ impl RecordRun {
             self.stop();
             self.message = Some((
                 "Recording stopped: the viewed image changed size".into(),
+                true,
+            ));
+            return;
+        }
+        if texture.format() != live.format {
+            self.stop();
+            self.message = Some((
+                "Recording stopped: the viewed image changed format".into(),
                 true,
             ));
             return;

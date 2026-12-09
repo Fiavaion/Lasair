@@ -300,6 +300,79 @@ fn fill_invert_chain_cooks_and_caches() {
     assert_eq!(pixel(&e, fill), [204, 0, 0, 255]);
 }
 
+/// A project's depth changes the engine's format (PRD A112): the
+/// operators are made again for it, and read back as 8 bits the picture
+/// is the same.
+#[test]
+fn the_format_can_change_under_a_network() {
+    let Some(mut e) = engine() else {
+        return no_gpu();
+    };
+    let fill = add(&mut e, "img.fill", "fill1");
+    let inv = add(&mut e, "img.invert", "invert1");
+    wire(&mut e, fill, inv, "in");
+    set_colour(&mut e, fill, [1.0, 0.0, 0.2, 1.0]);
+    e.cook(&[inv], 0.0).unwrap();
+    assert_eq!(pixel(&e, inv), [0, 255, 204, 255]);
+
+    e.set_format(wgpu::TextureFormat::Rgba16Float);
+    e.cook(&[inv], 1.0).unwrap();
+    let tex = e.result(inv).unwrap();
+    assert_eq!(tex.format(), wgpu::TextureFormat::Rgba16Float);
+    assert_eq!(pixel(&e, inv), [0, 255, 204, 255]);
+    assert!(e.history().can_undo(), "the edits are kept");
+
+    // Values above 1 stay above 1 at 16 bits; read back as 8 they clamp.
+    set_colour(&mut e, fill, [2.0, 0.5, 0.0, 1.0]);
+    e.cook(&[fill], 2.0).unwrap();
+    assert_eq!(pixel(&e, fill), [255, 128, 0, 255]);
+
+    e.set_format(wgpu::TextureFormat::Rgba8Unorm);
+    e.cook(&[inv], 3.0).unwrap();
+    assert_eq!(
+        e.result(inv).unwrap().format(),
+        wgpu::TextureFormat::Rgba8Unorm
+    );
+    assert_eq!(pixel(&e, inv), [0, 127, 255, 255]);
+}
+
+/// A capture of 16-bit float images hands over 8-bit RGBA (Record and
+/// ComfyUI's inputs in a 16-bit project, PRD A112).
+#[test]
+fn a_capture_of_half_floats_hands_over_eight_bits() {
+    let Some(mut e) = engine() else {
+        return no_gpu();
+    };
+    e.set_format(wgpu::TextureFormat::Rgba16Float);
+    e.set_resolution(64, 4);
+    let fill = add(&mut e, "img.fill", "fill1");
+    set_colour(&mut e, fill, [0.5, 2.0, -1.0, 1.0]);
+    e.cook(&[fill], 0.0).unwrap();
+    let tex = e.result(fill).unwrap().clone();
+    let (device, queue) = (e.device().clone(), e.queue().clone());
+
+    // A capture for 8-bit textures takes none of these.
+    let mut eight = lsr_gpu::capture::Capture::new(&device, 64, 4, 1);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    assert!(!eight.record(&mut encoder, &tex));
+
+    let mut capture =
+        lsr_gpu::capture::Capture::from_format(&device, &queue, 64, 4, 2, tex.format());
+    capture.copy(&device, &queue, &tex);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let mut rows = 0;
+    capture.poll(&device, |row, _| {
+        assert_eq!(row.len(), 64 * 4);
+        assert!(
+            row.chunks(4).all(|p| p == [128, 255, 0, 255]),
+            "{:?}",
+            &row[..4]
+        );
+        rows += 1;
+    });
+    assert_eq!(rows, 4);
+}
+
 #[test]
 fn dragging_an_output_size_does_not_keep_every_size() {
     use lsr_gpu::pool::{FREE_BUDGET, KEEP_FRAMES};

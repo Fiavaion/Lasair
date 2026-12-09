@@ -18,6 +18,14 @@
 //!
 //! A window that nothing cooked for is not presented again: it keeps
 //! showing its last picture, and an idle show stays idle.
+//!
+//! **Bit depth** (FR-S6, PRD A112). A window's surface follows its image:
+//! 8 bits for an 8-bit project's, 10 bits for a 16-bit project's (values
+//! clamped to 0 to 1, as in 8 bits, without the banding), and with the
+//! Window node's HDR on, 16-bit float in extended sRGB, where values above
+//! 1 are brighter than white on a display with headroom (EDR). Each falls
+//! back to the nearest the surface offers ([`pick`]); the report says
+//! what a window got.
 
 use std::time::{Duration, Instant};
 
@@ -34,6 +42,66 @@ pub struct OutputWindow {
     pub presents: u64,
     /// Its size in pixels.
     pub size: (u32, u32),
+    /// What its surface holds.
+    pub picture: Picture,
+}
+
+/// What a window's surface holds (PRD A112).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Picture {
+    /// 8 bits a channel.
+    #[default]
+    Eight,
+    /// 10 bits a channel (16 where the surface has no 10-bit format),
+    /// 0 to 1.
+    Ten,
+    /// 16-bit float in extended sRGB: above 1 is brighter than white on a
+    /// display with headroom.
+    Hdr,
+}
+
+impl Picture {
+    /// For the Outputs tab.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eight => "8-bit",
+            Self::Ten => "10-bit",
+            Self::Hdr => "HDR (16-bit float, extended sRGB)",
+        }
+    }
+}
+
+/// The picture a window wants for an image of `format` (`None`: no image
+/// this frame, so what it has) and its node's HDR switch.
+fn wanted(format: Option<wgpu::TextureFormat>, hdr: bool, now: Picture) -> Picture {
+    match format {
+        None => now,
+        Some(wgpu::TextureFormat::Rgba16Float) if hdr => Picture::Hdr,
+        Some(wgpu::TextureFormat::Rgba16Float) => Picture::Ten,
+        Some(_) => Picture::Eight,
+    }
+}
+
+/// The surface format and colour space nearest to `want` that the surface
+/// offers, and the picture they give: HDR falls back to 10 bits, 10 bits
+/// to 8.
+fn pick(
+    caps: &wgpu::SurfaceCapabilities,
+    want: Picture,
+) -> Option<(wgpu::TextureFormat, wgpu::SurfaceColorSpace, Picture)> {
+    use wgpu::{SurfaceColorSpace as Space, SurfaceColorSpaces as Spaces, TextureFormat as F};
+    let has = |format, space| caps.color_spaces(format).contains(space);
+    if want == Picture::Hdr && has(F::Rgba16Float, Spaces::EXTENDED_SRGB) {
+        return Some((F::Rgba16Float, Space::ExtendedSrgb, Picture::Hdr));
+    }
+    if want != Picture::Eight {
+        for format in [F::Rgb10a2Unorm, F::Rgba16Float] {
+            if has(format, Spaces::SRGB) {
+                return Some((format, Space::Srgb, Picture::Ten));
+            }
+        }
+    }
+    pick_format(&caps.formats).map(|f| (f, Space::Auto, Picture::Eight))
 }
 
 /// The output windows as of the last frame.
@@ -93,10 +161,12 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 @group(0) @binding(0) var samp: sampler;
 @group(0) @binding(1) var image: texture_2d<f32>;
 
-// Projectors show colour only: alpha is ignored.
+// Projectors show colour only: alpha is ignored. Below 0 is black (an
+// HDR surface would show it as colours outside sRGB); above 1 is kept for
+// an HDR surface, and clamped by the others.
 @fragment
 fn fs(v: VsOut) -> @location(0) vec4f {
-    return vec4f(textureSample(image, samp, v.uv).rgb, 1.0);
+    return vec4f(max(textureSample(image, samp, v.uv).rgb, vec3f(0.0)), 1.0);
 }
 ";
 
@@ -247,7 +317,12 @@ struct Shown<'a> {
 struct Out {
     node: NodeId,
     surface: wgpu::Surface<'static>,
+    caps: wgpu::SurfaceCapabilities,
     format: wgpu::TextureFormat,
+    space: wgpu::SurfaceColorSpace,
+    /// The picture asked for, and the one the surface gives ([`pick`]).
+    want: Picture,
+    picture: Picture,
     /// See [`no_wait_mode`].
     no_wait: wgpu::PresentMode,
     pipeline: wgpu::RenderPipeline,
@@ -329,7 +404,7 @@ impl Presenter {
                         continue;
                     };
                     let caps = surface.get_capabilities(&adapter);
-                    let Some(format) = pick_format(&caps.formats) else {
+                    let Some((format, space, picture)) = pick(&caps, Picture::Eight) else {
                         log::error!("an output window's surface does not work with this GPU");
                         continue;
                     };
@@ -337,8 +412,12 @@ impl Presenter {
                     self.outs.push(Out {
                         node,
                         surface,
-                        format,
                         no_wait: no_wait_mode(&caps.present_modes),
+                        caps,
+                        format,
+                        space,
+                        want: Picture::Eight,
+                        picture,
                         pipeline: blit.pipeline(device, format),
                         place,
                         configured: None,
@@ -379,6 +458,16 @@ impl Presenter {
                     _ => follower_mode(o.no_wait, o.place.display_mhz, pacer_mhz),
                 };
                 let image = engine.result(o.node);
+                let hdr = engine
+                    .network()
+                    .node(o.node)
+                    .and_then(|n| n.params.get("hdr"))
+                    .and_then(|p| p.value.as_bool())
+                    .unwrap_or(false);
+                let want = wanted(image.map(wgpu::Texture::format), hdr, o.want);
+                if want != o.want {
+                    o.set_picture(device, blit, want);
+                }
                 let shown = Shown {
                     image,
                     mode,
@@ -403,12 +492,31 @@ impl Presenter {
             node: o.node,
             presents: o.presents,
             size: o.place.size,
+            picture: o.picture,
         }));
         paced
     }
 }
 
 impl Out {
+    /// Asks for `want`: a new format or colour space needs a pipeline and
+    /// a configure, which happen only when the picture changes (a project
+    /// of another depth opened, HDR switched).
+    fn set_picture(&mut self, device: &wgpu::Device, blit: &Blit, want: Picture) {
+        self.want = want;
+        let Some((format, space, picture)) = pick(&self.caps, want) else {
+            return;
+        };
+        if (format, space) != (self.format, self.space) {
+            self.format = format;
+            self.space = space;
+            self.pipeline = blit.pipeline(device, format);
+            self.configured = None;
+            self.stale = true;
+        }
+        self.picture = picture;
+    }
+
     /// Makes the surface fit the window and the present mode; `false` if
     /// it cannot be presented to now.
     fn configure(&mut self, device: &wgpu::Device, mode: wgpu::PresentMode) -> bool {
@@ -439,7 +547,7 @@ impl Out {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.format,
-            color_space: wgpu::SurfaceColorSpace::Auto,
+            color_space: self.space,
             width,
             height,
             present_mode: mode,
@@ -596,6 +704,83 @@ mod tests {
         assert_eq!(pick_format(&[Rgba16Float, Rgba8Unorm]), Some(Rgba8Unorm));
         assert_eq!(pick_format(&[Bgra8UnormSrgb]), Some(Bgra8UnormSrgb));
         assert_eq!(pick_format(&[]), None);
+    }
+
+    /// A surface as Metal offers it on Apple silicon: 8-bit formats, a
+    /// half-float one with the extended colour spaces, and 10 bits.
+    fn metal_caps(ten: bool) -> wgpu::SurfaceCapabilities {
+        use wgpu::{SurfaceColorSpaces as S, TextureFormat as F};
+        let plain = S::SRGB | S::DISPLAY_P3;
+        let mut formats = vec![
+            (F::Bgra8Unorm, plain),
+            (F::Bgra8UnormSrgb, plain),
+            (
+                F::Rgba16Float,
+                plain | S::EXTENDED_SRGB | S::EXTENDED_SRGB_LINEAR | S::EXTENDED_DISPLAY_P3,
+            ),
+        ];
+        if ten {
+            formats.push((F::Rgb10a2Unorm, plain | S::BT2100_PQ));
+        }
+        wgpu::SurfaceCapabilities {
+            formats: formats.iter().map(|f| f.0).collect(),
+            format_capabilities: formats
+                .iter()
+                .map(|&(format, color_spaces)| wgpu::SurfaceFormatCapabilities {
+                    format,
+                    color_spaces,
+                })
+                .collect(),
+            present_modes: vec![wgpu::PresentMode::Fifo],
+            alpha_modes: vec![wgpu::CompositeAlphaMode::Opaque],
+            usages: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        }
+    }
+
+    #[test]
+    fn a_window_takes_the_depth_of_its_image() {
+        use wgpu::SurfaceColorSpace as Space;
+        use wgpu::TextureFormat::{Bgra8Unorm, Rgb10a2Unorm, Rgba8Unorm, Rgba16Float};
+        let caps = metal_caps(true);
+        assert_eq!(
+            pick(&caps, Picture::Eight),
+            Some((Bgra8Unorm, Space::Auto, Picture::Eight))
+        );
+        assert_eq!(
+            pick(&caps, Picture::Ten),
+            Some((Rgb10a2Unorm, Space::Srgb, Picture::Ten))
+        );
+        assert_eq!(
+            pick(&caps, Picture::Hdr),
+            Some((Rgba16Float, Space::ExtendedSrgb, Picture::Hdr))
+        );
+        // Without a 10-bit format: half floats, clamped as sRGB.
+        assert_eq!(
+            pick(&metal_caps(false), Picture::Ten),
+            Some((Rgba16Float, Space::Srgb, Picture::Ten))
+        );
+        // A surface with 8 bits only gives 8 bits, HDR asked or not.
+        let mut eight = metal_caps(false);
+        eight
+            .format_capabilities
+            .retain(|f| f.format != Rgba16Float);
+        eight.formats.retain(|&f| f != Rgba16Float);
+        assert_eq!(
+            pick(&eight, Picture::Hdr).map(|p| p.2),
+            Some(Picture::Eight)
+        );
+
+        // The image says the depth; HDR counts only at 16 bits.
+        assert_eq!(wanted(Some(Rgba8Unorm), true, Picture::Hdr), Picture::Eight);
+        assert_eq!(
+            wanted(Some(Rgba16Float), false, Picture::Eight),
+            Picture::Ten
+        );
+        assert_eq!(
+            wanted(Some(Rgba16Float), true, Picture::Eight),
+            Picture::Hdr
+        );
+        assert_eq!(wanted(None, false, Picture::Hdr), Picture::Hdr);
     }
 
     #[test]

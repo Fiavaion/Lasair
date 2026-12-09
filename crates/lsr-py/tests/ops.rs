@@ -600,6 +600,17 @@ def floats(ctx):
     let px =
         lsr_interop::readback::read_rgba8(e.device(), e.queue(), e.result(f).unwrap()).unwrap();
     assert_eq!(px, [255, 0, 0, 255, 0, 128, 255, 255]);
+
+    // A 16-bit project (PRD A112): the 8-bit pixels are drawn into the
+    // half-float output and read back the same.
+    e.set_format(wgpu::TextureFormat::Rgba16Float);
+    e.cook(&[r, f], 0.0).unwrap();
+    assert_eq!(e.error(r), None);
+    let tex = e.result(r).unwrap();
+    assert_eq!(tex.format(), wgpu::TextureFormat::Rgba16Float);
+    let px = lsr_interop::readback::read_rgba8(e.device(), e.queue(), tex).unwrap();
+    assert_eq!(&px[..8], &[0, 0, 7, 255, 64, 0, 7, 255]);
+    assert_eq!(&px[16..20], &[0, 255, 7, 255]);
 }
 
 /// Exceptions and bad results show on the node with the file's line.

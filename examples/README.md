@@ -28,6 +28,7 @@ every IMG and SIG operator (CLAUDE.md rule 7); each operator's page in
 | [dat-script](dat-script.lasair/) | Script DATs: Python `cook(inputs)` over a table and a text, gated like the project's Python operators |
 | [batch-wedge](batch-wedge.lasair/) | Batch Graph (M5): a noise seed × scale wedge through the built-in Invert model, and a 10 prompts × 10 seeds wedge across two LAN hosts; results land in the Stage tab's Media Bin ([`docs/batch.md`](../docs/batch.md)) |
 | [beat-clock](beat-clock.lasair/) | Tap tempo, nudge, resync and MIDI clock in/out on Beat, with beat-synced LFOs and a Timer (M3) |
+| [deep-output](deep-output.lasair/) | A 16-bit project (`depth = 16`): a brightened dark gradient without steps, and a sun above white in an HDR output window (FR-S6, [`docs/outputs.md`](../docs/outputs.md)) |
 | [two-outputs](two-outputs.lasair/) | One composition to two output windows (`cmp.window`): slices, a corner pin, a Catmull-Rom warp, a mask and soft edges over the overlap (M3, [`docs/outputs.md`](../docs/outputs.md)) |
 | [kaleidoscope-tunnel](kaleidoscope-tunnel.lasair/) | Noise through kaleidoscope, mirror, tile, hue and bloom |
 | [keying](keying.lasair/) | Chroma and luma keys on a still |

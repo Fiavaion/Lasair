@@ -633,6 +633,7 @@ fn project_folders_save_and_load() {
     let mut project = Project::with_main("Show ✨", random_network(&reg, &mut rng));
     project.description = "Line one.\nLine two.".into();
     project.resolution = [1920, 1080];
+    project.depth = Depth::Sixteen;
     project
         .networks
         .insert("extra".into(), random_network(&reg, &mut rng));
@@ -689,6 +690,16 @@ fn project_errors_name_the_file() {
     .unwrap();
     let e = load(&dir).unwrap_err().to_string();
     assert!(e.starts_with("project.toml: `resolution`"), "{e}");
+    std::fs::write(
+        dir.join("project.toml"),
+        "format = 1\nname = \"x\"\ndepth = 10\n",
+    )
+    .unwrap();
+    let e = load(&dir).unwrap_err().to_string();
+    assert!(
+        e.starts_with("project.toml: `depth` must be 8 or 16"),
+        "{e}"
+    );
     let mut p = Project::new("x");
     p.networks.insert("Bad Name".into(), Network::default());
     assert!(save(&dir, &p).is_err());
@@ -733,4 +744,25 @@ fn a_network_saved_before_the_beat_clock_grew_still_loads() {
         Some(&json!("internal"))
     );
     assert_eq!(network_to_string(&net).unwrap(), OLD_BEAT);
+}
+
+/// `depth` is written only when it is 16, so a file from before it loads
+/// as 8 bits and saves back without the key (rule 8).
+#[test]
+fn the_depth_is_written_only_when_it_is_sixteen() {
+    let mut p = Project::new("x");
+    let text = project_to_string(&p);
+    assert!(!text.contains("depth"), "{text}");
+    assert_eq!(project_from_str(&text).unwrap().depth, Depth::Eight);
+    p.depth = Depth::Sixteen;
+    let text = project_to_string(&p);
+    assert!(text.contains("\ndepth = 16\n"), "{text}");
+    assert_eq!(project_from_str(&text).unwrap().depth, Depth::Sixteen);
+    let a = Project::new("x");
+    let d = diff::diff(&a, &p);
+    assert_eq!(d.settings.len(), 1);
+    assert_eq!(
+        (d.settings[0].old.as_str(), d.settings[0].new.as_str()),
+        ("8", "16")
+    );
 }

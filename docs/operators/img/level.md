@@ -35,6 +35,7 @@ All platforms.
 - [Audio-reactive feedback](../../../examples/audio-reactive-feedback.lasair/) — `level1`
 - [Beat clock](../../../examples/beat-clock.lasair/) — `beat_flash`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `level1`
+- [Deep output](../../../examples/deep-output.lasair/) — `lift`, `glow`
 - [Live control](../../../examples/live-control.lasair/) — `level1`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `dim`
 - [Perform panel](../../../examples/perform-panel.lasair/) — `out`

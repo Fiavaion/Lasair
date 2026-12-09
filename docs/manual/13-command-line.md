@@ -150,13 +150,14 @@ Loads each project, validates it against the operator registry, and checks it is
 form. With `--gpu` it also cooks every node.
 
 ```sh
-lasair check <PROJECTS>... [--gpu] [--frames <N>] [--allow-python-ops]
+lasair check <PROJECTS>... [--gpu] [--frames <N>] [--allow-python-ops] [--depth 8|16]
 lasair check examples/*.lasair
 lasair check --gpu --frames 120 myshow.lasair
 ```
 
 `--frames` is how many frames `--gpu` cooks (default 60). Python operators are listed as "not
-run" unless `--allow-python-ops` is given. It also checks Pack folders (`lasair check
+run" unless `--allow-python-ops` is given. `--depth 16` cooks with 16-bit float images
+whatever each project's own `depth` says (CI runs the examples both ways). It also checks Pack folders (`lasair check
 packs/*/`) and batch wedges, and lists nodes that this platform cannot run.
 
 ## bake

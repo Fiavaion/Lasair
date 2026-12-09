@@ -73,6 +73,20 @@ void main() {
 /// judged on the RTX 4070 lab PC; other adapters report what they reach
 /// (software adapters run fewer frames).
 fn pt1(gpu: &GpuContext) -> anyhow::Result<Case> {
+    img_chain_4k(gpu, wgpu::TextureFormat::Rgba8Unorm, "pt1.img_chain_4k")
+}
+
+/// PT-1's chain with 16-bit float images, as a project with `depth = 16`
+/// cooks (FR-S6, PRD A112): what the depth costs, beside `pt1`.
+fn chain_4k_16bit(gpu: &GpuContext) -> anyhow::Result<Case> {
+    img_chain_4k(gpu, wgpu::TextureFormat::Rgba16Float, "img.chain_4k_16bit")
+}
+
+fn img_chain_4k(
+    gpu: &GpuContext,
+    format: wgpu::TextureFormat,
+    id: &'static str,
+) -> anyhow::Result<Case> {
     use lsr_core::graph::{Edit, Endpoint, Node, Param, Wire};
     use lsr_gpu::engine::{Engine, EngineConfig, OpLibrary};
     use serde_json::json;
@@ -94,7 +108,7 @@ fn pt1(gpu: &GpuContext) -> anyhow::Result<Case> {
         EngineConfig {
             width: w,
             height: h,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format,
         },
     );
 
@@ -205,12 +219,17 @@ fn pt1(gpu: &GpuContext) -> anyhow::Result<Case> {
     let pct = |p: f64| frames[((frames.len() - 1) as f64 * p).round() as usize];
     let (p50, p95, max) = (pct(0.5), pct(0.95), frames[frames.len() - 1]);
     Ok(Case {
-        id: "pt1.img_chain_4k",
+        id,
         status: Status::Ok,
         ms: Some(p50),
         note: Some(format!(
-            "{} nodes at {w}×{h}, {} frames: p50 {p50:.2} ms ({:.1} fps), p95 {p95:.2} ms, max {max:.2} ms; target p95 ≤ 16.7 ms on RTX 4070{}",
+            "{} nodes at {w}×{h}{}, {} frames: p50 {p50:.2} ms ({:.1} fps), p95 {p95:.2} ms, max {max:.2} ms; target p95 ≤ 16.7 ms on RTX 4070{}",
             ids.len(),
+            if format == wgpu::TextureFormat::Rgba16Float {
+                ", 16-bit float images"
+            } else {
+                ""
+            },
             frames.len(),
             1000.0 / p50,
             if software { " (software adapter)" } else { "" }
@@ -1157,6 +1176,14 @@ pub fn run(out: Option<&Path>, use_gpu: bool, only: Option<&str>) -> anyhow::Res
                             note: Some(format!("{err:#}")),
                         },
                     });
+                }
+                if want("img.chain_4k_16bit") {
+                    cases.push(chain_4k_16bit(&gpu).unwrap_or_else(|err| Case {
+                        id: "img.chain_4k_16bit",
+                        status: Status::Error,
+                        ms: None,
+                        note: Some(format!("{err:#}")),
+                    }));
                 }
                 if want("pt2.particles_2m") {
                     cases.push(match pt2(&gpu) {

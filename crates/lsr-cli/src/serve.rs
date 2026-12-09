@@ -122,7 +122,7 @@ impl ServeWorkspace {
             EngineConfig {
                 width: w,
                 height: h,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: lsr_gpu::engine::format_of_depth(loaded.project.depth.bits()),
             },
         );
         engine.set_project_dir(Some(dir.to_owned()));

@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! myshow.lasair/
-//!   project.toml          name, description, output resolution, AI settings and
-//!                         the models the project needs (see [`models`])
+//!   project.toml          name, description, output resolution and bit depth,
+//!                         AI settings and the models the project needs (see [`models`])
 //!   networks/main.toml    the patch: nodes, inputs, parameters
 //!   packs/<name>/         the project's copy of each Pack it uses (see [`pack`])
 //!   mappings.toml         MIDI/OSC mappings and OSC settings (see [`mappings`])
@@ -86,6 +86,36 @@ impl FormatError {
     }
 }
 
+/// The bits a channel the engine's images have (FR-S6, PRD A112).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Depth {
+    /// 8 bits a channel, 0 to 1 (`Rgba8Unorm`): the default.
+    #[default]
+    Eight,
+    /// 16-bit float a channel (`Rgba16Float`): no banding in gradients and
+    /// fades, and values above 1 for an HDR output.
+    Sixteen,
+}
+
+impl Depth {
+    /// The number written in `project.toml`.
+    pub fn bits(self) -> u32 {
+        match self {
+            Self::Eight => 8,
+            Self::Sixteen => 16,
+        }
+    }
+
+    /// The depth `bits` names, if any.
+    pub fn from_bits(bits: i64) -> Option<Self> {
+        match bits {
+            8 => Some(Self::Eight),
+            16 => Some(Self::Sixteen),
+            _ => None,
+        }
+    }
+}
+
 /// A project: settings and its networks by ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Project {
@@ -95,6 +125,8 @@ pub struct Project {
     pub description: String,
     /// Output resolution in pixels.
     pub resolution: [u32; 2],
+    /// Bits a channel of the engine's images (`depth`; 8 when absent).
+    pub depth: Depth,
     /// Networks by ID (file stem in `networks/`). [`MAIN`] is the patch.
     pub networks: BTreeMap<String, Network>,
     /// The project's Pack definitions (`packs/<name>/`). Check them with
@@ -118,6 +150,7 @@ impl Project {
             name: name.into(),
             description: String::new(),
             resolution: [1280, 720],
+            depth: Depth::Eight,
             networks: BTreeMap::from([(MAIN.to_owned(), Network::default())]),
             packs: PackSet::default(),
             mappings: Mappings::default(),
@@ -165,6 +198,11 @@ pub fn project_to_string(p: &Project) -> String {
     res.push(i64::from(p.resolution[0]));
     res.push(i64::from(p.resolution[1]));
     doc.insert("resolution", Item::Value(Value::Array(res)));
+    // Written only when it is not the default, so older files stay as
+    // they were.
+    if p.depth != Depth::Eight {
+        doc.insert("depth", Item::Value(Value::from(i64::from(p.depth.bits()))));
+    }
     models::write(&mut doc, &p.ai, &p.models);
     doc.to_string()
 }
@@ -182,6 +220,7 @@ pub fn project_from_str(source: &str) -> Result<Project, FormatError> {
             "name",
             "description",
             "resolution",
+            "depth",
             "ai",
             "models",
         ],
@@ -209,11 +248,19 @@ pub fn project_from_str(source: &str) -> Result<Project, FormatError> {
             [v[0], v[1]]
         }
     };
+    let depth = match root.get("depth") {
+        None => Depth::Eight,
+        Some(item) => item
+            .as_integer()
+            .and_then(Depth::from_bits)
+            .ok_or_else(|| FormatError::Invalid("`depth` must be 8 or 16".into()))?,
+    };
     let (ai, models) = models::read(root)?;
     Ok(Project {
         name,
         description,
         resolution,
+        depth,
         networks: BTreeMap::new(),
         packs: PackSet::default(),
         mappings: Mappings::default(),

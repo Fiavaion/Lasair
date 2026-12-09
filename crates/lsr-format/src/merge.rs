@@ -120,6 +120,7 @@ pub enum Slot {
     Name,
     Description,
     Resolution,
+    Depth,
     Ai,
     Mappings,
     Timeline,
@@ -206,6 +207,7 @@ impl Slot {
             ["name"] => Self::Name,
             ["description"] => Self::Description,
             ["resolution"] => Self::Resolution,
+            ["depth"] => Self::Depth,
             ["ai"] => Self::Ai,
             ["mappings"] => Self::Mappings,
             ["timeline"] => Self::Timeline,
@@ -250,6 +252,7 @@ impl fmt::Display for Slot {
             Self::Name => f.write_str("name"),
             Self::Description => f.write_str("description"),
             Self::Resolution => f.write_str("resolution"),
+            Self::Depth => f.write_str("depth"),
             Self::Ai => f.write_str("ai"),
             Self::Mappings => f.write_str("mappings"),
             Self::Timeline => f.write_str("timeline"),
@@ -549,6 +552,7 @@ pub fn merge(base: &Project, ours: &Project, theirs: &Project) -> Merge {
         Slot::Name,
         Slot::Description,
         Slot::Resolution,
+        Slot::Depth,
         Slot::Ai,
         Slot::Mappings,
         Slot::Timeline,
@@ -881,6 +885,7 @@ struct Parts {
     name: String,
     description: String,
     resolution: [u32; 2],
+    depth: crate::Depth,
     ai: AiSettings,
     mappings: Mappings,
     timeline: Option<TimelineDoc>,
@@ -1014,6 +1019,7 @@ impl From<&Project> for Parts {
             name: p.name.clone(),
             description: p.description.clone(),
             resolution: p.resolution,
+            depth: p.depth,
             ai: p.ai.clone(),
             mappings: p.mappings.clone(),
             timeline: p.timeline.clone(),
@@ -1047,6 +1053,7 @@ impl Parts {
             Slot::Name => j(&json!(self.name)),
             Slot::Description => j(&json!(self.description)),
             Slot::Resolution => j(&json!(self.resolution)),
+            Slot::Depth => j(&json!(self.depth.bits())),
             Slot::Ai => Some(Value::Ai(Box::new(self.ai.clone()))),
             Slot::Mappings => Some(Value::Mappings(Box::new(self.mappings.clone()))),
             Slot::Timeline => self
@@ -1097,6 +1104,13 @@ impl Parts {
             Slot::Resolution => {
                 let j = json(&value)?.ok_or_else(wrong)?;
                 self.resolution = serde_json::from_value(j).map_err(|e| e.to_string())?;
+            }
+            Slot::Depth => {
+                let j = json(&value)?.ok_or_else(wrong)?;
+                self.depth = j
+                    .as_i64()
+                    .and_then(crate::Depth::from_bits)
+                    .ok_or("depth must be 8 or 16")?;
             }
             Slot::Ai => match value {
                 Some(Value::Ai(ai)) => self.ai = *ai,
@@ -1241,6 +1255,7 @@ impl Parts {
             name: self.name,
             description: self.description,
             resolution: self.resolution,
+            depth: self.depth,
             networks,
             packs,
             mappings: self.mappings,

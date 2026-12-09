@@ -54,6 +54,8 @@ pub enum Command {
     Operators(Box<(Registry, OpLibrary)>),
     ProjectDir(Option<PathBuf>),
     Resolution(u32, u32),
+    /// The format of the engine's images (a project's depth, PRD A112).
+    Format(wgpu::TextureFormat),
     /// The timeline document to play. `fresh`: it belongs to another
     /// project, so the old one stops and its values go; otherwise the
     /// player keeps its place and takes the document in.
@@ -481,6 +483,7 @@ impl Show {
             }
             Command::ProjectDir(dir) => self.engine.set_project_dir(dir),
             Command::Resolution(width, height) => self.engine.set_resolution(width, height),
+            Command::Format(format) => self.engine.set_format(format),
             Command::Timeline { doc, fresh } => {
                 if fresh && let Some(mut old) = self.player.take() {
                     old.stop(&mut self.engine);

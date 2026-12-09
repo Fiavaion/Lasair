@@ -144,6 +144,7 @@ Main Window parameters:
 | Enabled | Opens the window. Closing the window turns this off |
 | Fullscreen, Display | Borderless fullscreen on display *n* (0 is the first) |
 | Width, Height | The resolution of the mapped image. Match the display |
+| HDR | In a 16-bit project, values above 1 brighter than white on an HDR display |
 | Test Pattern | Grid, bars, gradient or circles, to line up projectors |
 | Slices | The mapping, as text |
 
@@ -158,5 +159,12 @@ takes a rectangle of your picture and places it in the output through a **warp**
 Drag the control points over the preview. Every drag is an undoable edit. **Match display** sets
 the resolution to the display's.
 
-Limits: 10-bit and HDR output are not available yet. Displays are chosen by number, not name.
-Each window updates at the app's own frame rate.
+**10 bits and HDR.** Write `depth = 16` in the project's `project.toml` and its images are
+16-bit float: no steps in slow gradients and fades. Each output window then shows 10 bits a
+channel, and with **HDR** on, values above 1 are brighter than white on an HDR or XDR display.
+The Outputs tab says what each window got. Recording and `lasair render` still write 8 bits.
+Details and the cost: [`docs/outputs.md`](../outputs.md), "Bit depth and HDR". Example:
+[`deep-output`](../../examples/deep-output.lasair/).
+
+Limits: displays are chosen by number, not name. Each window updates at the app's own frame
+rate.

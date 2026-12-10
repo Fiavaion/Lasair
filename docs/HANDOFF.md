@@ -1,5 +1,14 @@
 # Handoff: continuing M1 locally
 
+> **2026-12-10 (newest; read this first):** Mark: "do the smaller gaps - no technical debt, I want this app released on mac first before we build the pc version". Four phases built, each with its gate, one review fixed in one pass, and a local commit. **Nothing is pushed**: local commits `ca99c49` (10-bit/HDR, the phase before) to `2796c65`.
+> - `7706245`: **16-bit recording and renders** (A112 (5)). ProRes keeps 10 bits from a 16-bit project, and PNGs are 16-bit. FFmpeg 9's 256/255 gain on 16-bit RGB is measured and taken out, so white is legal white.
+> - `a9f8065`: **HAP encoder** (A113). HAP, HAP Alpha and HAP Q are compressed on the GPU and muxed by FFmpeg. Record gets a codec menu. 1080p renders faster than ProRes; FFmpeg decodes our files at 44 to 49 dB PSNR.
+> - `3692b24`: **Pad grid** (A114). A controller's pads launch, stop and light the Stage's clips (`[pad_grid]` in `mappings.toml`, Mappings window); `stage-deck` has one.
+> - `2796c65`: **Ableton Link** (A115). It is a GPL run-time plugin (`crates/lsr-plugin-link`, `packaging/link/`), loaded by `lsr-io`, and drives Beat's `link` source. It is distributed on its own, with its source. CI builds and tests it.
+> - **Gates:** last full run 1723 passed, 3 failed, 11 ignored. The 3 failures (two CoreAudio missing-device timeouts, one macOS certificate check) are this Mac's state: the same code passes in a fresh worktree, and they passed an hour earlier. They are flagged, not retried; a macOS permission prompt may be waiting.
+> - **Also:** `serde_json` 1.0.157 and `serde` 1.0.230 (new advisories and a yanked release; `Cargo.lock` only).
+> - **For Mark:** A112 to A115 are Proposed. Hand checks are in M3.md: HDR on the XDR screen, a pad controller, and Link with another app. Whether to push. Next after these: B1 (Mac release: version, signing, notarisation), then the Windows port.
+
 > **2026-12-09 (newest; read this first):** Mark: "continue with the next phase as recommended". No phase had been recommended since R14; asked, he answered "you decide which one is the best for this project". Built: **10-bit and HDR output** (FR-S6, PRD A112, **Proposed**; `docs/milestones/M3.md`, "10-bit and HDR output (FR-S6): results").
 > - **What it does:** `depth = 16` in `project.toml` gives 16-bit float images. An output window gets 10 bits, or HDR (EDR) with the Window node's new HDR switch, and the Outputs tab says which. Record, render, ComfyUI and Python IMG operators convert to 8 bits. `lasair check --depth 16` exists, and CI runs the examples at 16 bits. New bench case `img.chain_4k_16bit`; new example `deep-output`.
 > - **Measured** (M5 Pro): the example's gradient has 123 levels at 16 bits against 21 at 8. PT-1's 4K chain takes 21.2 ms a frame against 20.6.

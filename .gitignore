@@ -36,3 +36,6 @@ desktop.ini
 *.log
 .venv/
 .claude/settings.local.json
+
+# Ableton Link source for the optional plugin (packaging/link/fetch-link.sh)
+crates/lsr-plugin-link/link-src/

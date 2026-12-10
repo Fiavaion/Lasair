@@ -270,37 +270,10 @@ pub fn start_list(storage: Storage) -> Job<Vec<Entry>> {
     Job::spawn("lsr-storage-list", move |_| storage.list())
 }
 
-/// The settings folder: `%APPDATA%\Lasair` on Windows,
-/// `~/Library/Application Support/Lasair` on macOS, else
-/// `$XDG_CONFIG_HOME/lasair` (or `~/.config/lasair`). The app keeps
+/// The settings folder (`lsr_core::user_data::config_dir`): the app keeps
 /// `ui.toml` and `learn.toml` here (`lsr-app::settings::config_dir` is this).
 pub fn config_dir() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if cfg!(windows) {
-        // An MSI custom action may run without APPDATA set.
-        var("APPDATA")
-            .or_else(|| var("USERPROFILE").map(|h| h.join("AppData").join("Roaming")))
-            .map(|d| d.join("Lasair"))
-    } else if cfg!(target_os = "macos") {
-        Some(var("HOME")?.join("Library/Application Support/Lasair"))
-    } else {
-        xdg_config_dir(var)
-    }
-}
-
-/// `$XDG_CONFIG_HOME/lasair` when that is absolute (the XDG spec says to
-/// ignore a relative one), else `~/.config/lasair`.
-fn xdg_config_dir(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    Some(
-        var("XDG_CONFIG_HOME")
-            .filter(|p| p.is_absolute())
-            .or_else(|| var("HOME").map(|h| h.join(".config")))?
-            .join("lasair"),
-    )
+    lsr_core::user_data::config_dir()
 }
 
 /// Bytes for people, in decimal units as file managers show them.
@@ -635,31 +608,6 @@ mod tests {
         assert!(!s.packages.exists());
         assert!(outside.join("keep.bin").is_file());
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A relative `XDG_CONFIG_HOME` would point the settings (and their
-    /// removal) at a folder under whatever the current directory is.
-    #[test]
-    fn a_relative_xdg_config_home_is_ignored() {
-        let home = std::env::temp_dir().join("home");
-        let env = |xdg: &'static str| {
-            let home = home.clone();
-            move |k: &str| match k {
-                "XDG_CONFIG_HOME" => Some(PathBuf::from(xdg)),
-                "HOME" => Some(home.clone()),
-                _ => None,
-            }
-        };
-        let abs = std::env::temp_dir().join("xdg");
-        let abs_env = {
-            let abs = abs.clone();
-            move |k: &str| (k == "XDG_CONFIG_HOME").then(|| abs.clone())
-        };
-        assert_eq!(xdg_config_dir(abs_env), Some(abs.join("lasair")));
-        assert_eq!(
-            xdg_config_dir(env("relative/config")),
-            Some(home.join(".config/lasair"))
-        );
     }
 
     #[test]

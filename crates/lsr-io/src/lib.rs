@@ -32,6 +32,7 @@ pub mod dmx;
 pub mod fixture;
 pub mod image;
 pub mod input;
+pub mod link;
 pub mod mapping;
 pub mod midi;
 pub mod midi_clock;

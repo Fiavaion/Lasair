@@ -16,7 +16,7 @@ stops the picture.
 | [Spectrum](../operators/sig/spectrum.md) | Turns audio into frequency bands and a level |
 | [Envelope](../operators/sig/envelope.md) | Follows the loudness of the sound |
 | [Onset](../operators/sig/onset.md) | Detects hits |
-| [Beat](../operators/sig/beat.md) | A tempo clock with `beat`, `bar` and pulse channels; tap tempo, nudge, resync, MIDI clock in and out |
+| [Beat](../operators/sig/beat.md) | A tempo clock with `beat`, `bar` and pulse channels; tap tempo, nudge, resync, MIDI clock in and out, Ableton Link (an optional plugin: [`docs/link.md`](../link.md)) |
 
 To make a picture follow sound: add Audio File In (or Audio In), wire it into Spectrum, then
 **bind** a parameter to one of Spectrum's bands (chapter 5). The Learn quest

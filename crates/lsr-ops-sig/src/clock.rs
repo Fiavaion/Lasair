@@ -19,7 +19,7 @@ use crate::ops::sig;
 /// Device name for a port with no hardware behind it (tests, offline).
 const VIRTUAL: &str = "virtual";
 
-const SOURCES: &[&str] = &["internal", "midi", "audio"];
+const SOURCES: &[&str] = &["internal", "midi", "audio", "link"];
 
 /// A gap this long (seconds) between taps starts a new tap tempo.
 const TAP_RESET: f64 = 2.0;
@@ -199,6 +199,11 @@ pub(crate) struct Beat {
     /// Raw follower position at the last resync (the display's zero).
     midi_offset: f64,
     out: Option<ClockLink>,
+    /// Ableton Link: the tempo last proposed to the session (`None`
+    /// until joined: joining takes the session's tempo), and Reset held
+    /// on the last cook.
+    link_bpm: Option<f64>,
+    link_reset: bool,
     #[cfg(test)]
     now_micros: Option<u64>,
 }
@@ -223,6 +228,8 @@ impl Default for Beat {
             seen_jumps: 0,
             midi_offset: 0.0,
             out: None,
+            link_bpm: None,
+            link_reset: false,
             #[cfg(test)]
             now_micros: None,
         }
@@ -267,7 +274,8 @@ impl SigOp for Beat {
         let source = p.str("source");
         let reset = p.bool("reset");
         let tap = p.bool("tap");
-        let resync_now = p.bool("resync") && !self.prev_resync;
+        // With Link the session keeps the time: Resync does nothing.
+        let resync_now = p.bool("resync") && !self.prev_resync && source != "link";
         self.prev_resync = p.bool("resync");
 
         // Tempo: the parameter, until a tap replaces it; a changed
@@ -288,6 +296,7 @@ impl SigOp for Beat {
         let mut jumped = resync_now;
         let (beats, bpm) = match source {
             "midi" => {
+                self.link_bpm = None;
                 let device = if p.mode().is_offline() {
                     VIRTUAL
                 } else {
@@ -328,11 +337,57 @@ impl SigOp for Beat {
                     self.follower.bpm().unwrap_or(set_bpm),
                 )
             }
+            // Ableton Link (PRD A115), live only: offline renders run at BPM
+            // (the branch below), so they stay deterministic.
+            "link" if !p.mode().is_offline() => {
+                if self.midi.take().is_some() {
+                    self.opened = None;
+                }
+                let joined = match lsr_io::link::session() {
+                    lsr_io::link::Joining::Ready(s) => Some(s),
+                    lsr_io::link::Joining::Failed(e) => {
+                        ctx.output.set_single(&[], &[]);
+                        return Err(e.to_owned());
+                    }
+                    // Joining on a worker (never in this frame): run at BPM
+                    // meanwhile.
+                    lsr_io::link::Joining::Waiting => None,
+                };
+                match joined {
+                    None => {
+                        self.beats += ctx.dt * set_bpm / 60.0;
+                        (self.beats, set_bpm)
+                    }
+                    Some(session) => {
+                        // Joining takes the session's tempo; a BPM changed
+                        // here or a tap afterwards is proposed to every app
+                        // in it.
+                        match self.link_bpm {
+                            None => self.link_bpm = Some(set_bpm),
+                            Some(sent) if (sent - set_bpm).abs() > 1e-9 => {
+                                session.set_tempo(set_bpm);
+                                self.link_bpm = Some(set_bpm);
+                            }
+                            Some(_) => {}
+                        }
+                        // Beats and bars are the session's, aligned to a bar
+                        // of `beats_per_bar`; Reset holds 0 and lets go onto
+                        // them.
+                        let st = session.state(per_bar as f64);
+                        if self.link_reset && !reset {
+                            jumped = true;
+                        }
+                        self.link_reset = reset;
+                        (if reset { 0.0 } else { st.beat }, st.tempo)
+                    }
+                }
+            }
             _ => {
                 // Leaving MIDI releases the port.
                 if self.midi.take().is_some() {
                     self.opened = None;
                 }
+                self.link_bpm = None;
                 let audio = source == "audio";
                 let mut bpm = set_bpm;
                 if audio {
@@ -481,7 +536,7 @@ pub static DEFS9: &[Def] = &[Def {
                 ParamSchema::toggle("reset", "Reset", false)
                     .help("While on, holds the clock at beat zero."),
                 ParamSchema::menu("source", "Source", SOURCES, "internal")
-                    .help("`internal` runs at BPM. `midi` follows a MIDI clock (24 pulses per quarter note, Start, Stop, Continue, Song Position). `audio` follows beats in the input, for example the `onset` channel of an Onset operator."),
+                    .help("`internal` runs at BPM. `midi` follows a MIDI clock (24 pulses per quarter note, Start, Stop, Continue, Song Position). `audio` follows beats in the input, for example the `onset` channel of an Onset operator. `link` follows Ableton Link, an optional plugin (docs/link.md): tempo, beats and bars shared with other Link apps on the network; changing BPM or tapping proposes a tempo to them, and Nudge does nothing. Offline renders run at BPM."),
                 ParamSchema::pulse("tap", "Tap")
                     .help("Tap to set the tempo: the mean interval of the last 2–8 taps; a gap over 2 seconds starts again."),
                 ParamSchema::float("nudge", "Nudge", 0.0, Some(-1.0), Some(1.0))
@@ -605,6 +660,50 @@ mod tests {
 
     fn v(c: &Channels, name: &str) -> f32 {
         c.value(name).unwrap_or_else(|| panic!("channel {name}"))
+    }
+
+    /// Ableton Link (PRD A115), with the plugin built in this workspace
+    /// (`cargo build -p lsr-plugin-link` after packaging/link/fetch-link.sh;
+    /// skipped otherwise; run with `-- --ignored`, as CI's Link job does):
+    /// the Beat follows the session's tempo and beats,
+    /// a BPM changed here is proposed to it, and an offline render runs at
+    /// BPM.
+    #[test]
+    #[ignore = "joins the local network's Link session and moves its tempo"]
+    fn the_link_source_follows_the_session() {
+        let lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug")
+            .join(lsr_io::link::FILE);
+        if !lib.is_file() {
+            eprintln!("skipping: {} is not built", lib.display());
+            return;
+        }
+        let Ok(session) = lsr_io::link::session_from(&lib) else {
+            eprintln!("skipping: the plugin has no Link in it");
+            return;
+        };
+        let mut rig = Rig::new(&[("source", json!("link")), ("bpm", json!(128.0))]);
+        let mut op = Beat::default();
+        // Joining takes the session's tempo (120), not this node's BPM.
+        let first = rig.step(&mut op, 0.0, 0.0);
+        assert!(
+            (v(&first, "bpm") - 120.0).abs() < 0.01,
+            "{}",
+            v(&first, "bpm")
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let later = rig.step(&mut op, 0.3, 0.3);
+        let beats = f64::from(v(&later, "beat") + v(&later, "beat_phase"))
+            - f64::from(v(&first, "beat") + v(&first, "beat_phase"));
+        assert!((0.4..0.8).contains(&beats), "{beats} beats in 0.3 s at 120");
+        // A BPM changed here goes to the session.
+        rig.set("bpm", json!(140.0));
+        rig.step(&mut op, 0.31, 0.01);
+        assert!((session.state(4.0).tempo - 140.0).abs() < 1e-3);
+        // Offline: BPM, from 0, without Link.
+        let mut off = Beat::default();
+        let out = rig.cook(&mut off, None, 1.0, 1.0, CookMode::Offline { fps: 1.0 });
+        assert!((v(&out, "bpm") - 140.0).abs() < 1e-3);
     }
 
     #[test]

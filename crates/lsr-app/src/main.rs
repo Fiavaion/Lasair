@@ -16,6 +16,7 @@ mod dat_view;
 mod diff_view;
 mod dock;
 mod frame_stats;
+mod generated;
 mod heartbeat;
 mod help;
 mod icons;

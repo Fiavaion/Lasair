@@ -57,7 +57,9 @@ Examples: [`kernel-particles`](../../examples/kernel-particles.lasair/),
   last working shader keeps running while you edit.
 - [**Compute**](../operators/img/compute.md) runs a compute shader, once per output pixel. Use
   it when the shader needs to iterate, keep images from frame to frame, or use a scratch buffer.
-  `#bind` lines declare inputs, state images, parameters and buffers. Reference:
+  `#bind` lines declare inputs, state images, parameters and buffers. A parameter you name there
+  shows its name in the Parameters panel. **Generated WGSL…** shows the whole shader Lasair makes
+  from your code. Reference:
   [`docs/compute.md`](../compute.md). Example:
   [`compute-shaders`](../../examples/compute-shaders.lasair/).
 - **ISF shaders.** If you have a folder of ISF `.fs` shaders, set `LASAIR_ISF_PATH` and each

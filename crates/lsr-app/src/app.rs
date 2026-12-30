@@ -186,6 +186,8 @@ struct Panels {
     /// Compare with a folder or Git revision (FR-F2).
     diff: crate::diff_view::DiffView,
     make_pack: crate::make_pack::MakePack,
+    /// The Generated WGSL window (FR-K3, FR-K5).
+    generated: crate::generated::Generated,
     /// Three-way merge and conflict resolution (FR-F3).
     merge: crate::merge::MergePanel,
     /// The assistant: prompt to network, explain (FR-G4).
@@ -412,6 +414,7 @@ impl LasairApp {
                 palette: Default::default(),
                 diff: Default::default(),
                 make_pack: Default::default(),
+                generated: Default::default(),
                 merge: Default::default(),
                 assistant: Default::default(),
             },
@@ -833,6 +836,7 @@ impl eframe::App for LasairApp {
             p.diff.window(ui.ctx(), p.engine.as_ref(), &self.project);
             p.make_pack
                 .window(ui.ctx(), p.engine.as_mut(), &mut p.patch);
+            p.generated.window(ui.ctx(), p.engine.as_ref());
             p.palette.window(ui.ctx(), p.engine.as_mut());
         }
         let merged = if tools {
@@ -1974,7 +1978,13 @@ impl TabViewer for Panels {
             Tab::Parameters => match (&mut self.engine, self.patch.selected) {
                 (Some(engine), Some(node)) => {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        if let Some(e) = crate::params::ui(ui, engine, node, &mut self.control) {
+                        if let Some(e) = crate::params::ui(
+                            ui,
+                            engine,
+                            node,
+                            &mut self.control,
+                            &mut self.generated,
+                        ) {
                             self.patch.status(e);
                         }
                     });

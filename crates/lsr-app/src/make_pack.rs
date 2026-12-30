@@ -171,7 +171,17 @@ impl MakePack {
                             for p in params() {
                                 let key = (*id, p.name.clone());
                                 let mut on = self.promote.contains(&key);
-                                if ui.checkbox(&mut on, &p.label).changed() {
+                                if ui
+                                    .checkbox(
+                                        &mut on,
+                                        crate::params::label(
+                                            &crate::params::names(ui.ctx(), engine, *id),
+                                            p,
+                                        ),
+                                    )
+                                    .on_hover_text(&p.help)
+                                    .changed()
+                                {
                                     if on {
                                         self.promote.insert(key);
                                     } else {

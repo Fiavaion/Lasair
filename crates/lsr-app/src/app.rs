@@ -97,6 +97,12 @@ pub struct LasairApp {
     title: String,
     /// The user confirmed quitting with unsaved changes.
     quitting: bool,
+    /// The window or the app was asked to close, and [`Self::quit_frame`]
+    /// has not answered yet (see [`Self::closing_logic`]).
+    closing: bool,
+    /// Nothing objects to closing: the window's next close request ends
+    /// the app.
+    may_close: bool,
     /// A crash report of an earlier session, to offer once (`crash_log`).
     crash_report: Option<std::path::PathBuf>,
     /// Perform mode (FR-P6): the project's Panel alone on the screen.
@@ -289,7 +295,8 @@ impl LasairApp {
         let started_with_project = open.is_some();
         if let (Some(engine), Some(dir)) = (engine.as_mut(), open) {
             viewed = project.run(engine, Action::OpenDir(dir));
-            if shell.allow_python && project.dir.is_some() {
+            // An example's copy has a folder and is no titled project.
+            if shell.allow_python && engine.project_dir().is_some() {
                 project.allow_python(lsr_py::allow::items(
                     engine.cooked_network(),
                     engine.registry(),
@@ -432,6 +439,8 @@ impl LasairApp {
             project,
             title: String::new(),
             quitting: false,
+            closing: false,
+            may_close: false,
             crash_report,
             perform,
             panel_window,
@@ -519,6 +528,14 @@ impl std::fmt::Debug for LasairApp {
     }
 }
 
+/// Brings the app's window in sight and to the front.
+fn bring_up(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().minimized == Some(true)) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
 impl eframe::App for LasairApp {
     /// Stop the AI Hosts and keep the layout. A clean quit leaves no
     /// autosave behind. Billed cloud pods were stopped before the window
@@ -539,6 +556,13 @@ impl eframe::App for LasairApp {
             );
             std::process::exit(1);
         }
+    }
+
+    /// Called before each `ui`, and alone while the window is minimised or
+    /// covered: what must not wait for a window in sight.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app_events_logic(ctx);
+        self.closing_logic(ctx);
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -581,7 +605,6 @@ impl eframe::App for LasairApp {
         self.panels.ai_hosts.frame(ai, opened, &mut self.settings);
         self.python_frame(ui.ctx());
         self.writes_frame(ui.ctx());
-        self.app_events_frame(ui.ctx());
         self.autosave_frame(ui.ctx());
         self.crash_report_frame(ui.ctx());
         self.welcome_frame(ui.ctx());
@@ -922,8 +945,11 @@ impl eframe::App for LasairApp {
             smoke.tick(ui.ctx(), show);
         }
         if let Some(test) = &mut self.show_test {
-            let dir = self.project.dir.as_deref();
-            let name = dir.and_then(|d| d.file_name()).map_or_else(
+            let engine = self.panels.engine.as_ref();
+            let dir = engine
+                .and_then(|e| e.project_dir())
+                .map(std::path::Path::to_owned);
+            let name = dir.as_deref().and_then(|d| d.file_name()).map_or_else(
                 || self.project.meta.name.clone(),
                 |n| n.to_string_lossy().into_owned(),
             );
@@ -935,7 +961,7 @@ impl eframe::App for LasairApp {
                 ui.ctx(),
                 self.panels.engine.as_mut(),
                 &name,
-                dir,
+                dir.as_deref(),
                 &self.project.meta.mappings,
                 self.project.meta.timeline.as_ref(),
                 &gpu,
@@ -1092,20 +1118,16 @@ impl LasairApp {
     /// is then done as if asked now, with the take among the unsaved
     /// changes (PRD A98).
     fn take_frame(&mut self, ctx: &egui::Context) {
+        let attended = self.asks_closing();
         let Some(engine) = &mut self.panels.engine else {
             return;
         };
-        let closing = ctx.input(|i| i.viewport().close_requested());
         if self.held.is_none() {
-            let attended = !self.quitting && self.smoke.is_none() && self.show_test.is_none();
-            if !(closing && attended && engine.taking()) {
+            if !(self.closing && attended && engine.taking()) {
                 return;
             }
             engine.transport(crate::show::TransportCommand::RecordStage(false));
             self.held = Some((Action::Quit, false));
-        }
-        if closing {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         ctx.request_repaint();
         let Some((action, ended)) = self.held.take() else {
@@ -1152,14 +1174,8 @@ impl LasairApp {
             self.title = title;
         }
         let dirty = self.project.dirty(engine);
-        if ctx.input(|i| i.viewport().close_requested())
-            && dirty
-            && self.held.is_none()
-            && !self.quitting
-            && self.smoke.is_none()
-            && self.show_test.is_none()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        let asks = self.asks_closing();
+        if self.closing && dirty && self.held.is_none() && asks {
             self.project.confirm = Some(Action::Quit);
         }
         let Some(action) = self.project.confirm.clone() else {
@@ -1243,7 +1259,7 @@ impl LasairApp {
         };
         let now = self.start.elapsed().as_secs_f64();
         let learn = &mut self.panels.learn;
-        learn.frame(now, engine, &self.project);
+        learn.frame(now, engine, &self.project, self.held.is_some());
         if learn.is_active() {
             ctx.request_repaint_after(std::time::Duration::from_millis(400));
         }
@@ -1529,24 +1545,60 @@ impl LasairApp {
 
     /// What the system asked of the app: a project to open, or to quit
     /// (`lsr_interop::app_events`), which goes the way of closing the
-    /// window, with its questions.
-    fn app_events_frame(&mut self, ctx: &egui::Context) {
+    /// window, with its questions. The window comes in sight for either.
+    fn app_events_logic(&mut self, ctx: &egui::Context) {
         use lsr_interop::app_events;
         if let Some(dir) = app_events::take_opened()
             && !self.shell.kiosk
         {
             self.help.welcome = false;
             self.request(Action::OpenDir(dir));
+            bring_up(ctx);
         }
         if app_events::take_quit() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.closing = true;
         }
+        app_events::set_may_quit(!self.holds_closing());
+    }
+
+    /// Whether closing has to wait: for an answer about unsaved work, for
+    /// the Stage's take, or for billed pods to stop.
+    fn holds_closing(&self) -> bool {
         let loses = self
             .panels
             .engine
             .as_ref()
             .is_some_and(|e| self.project.dirty(e) || e.taking());
-        app_events::set_may_quit(!loses && !self.quit_stop.has_running());
+        self.asks_closing() && loses || self.quit_stop.has_running()
+    }
+
+    /// Whether closing with unsaved work asks: once, and where someone can
+    /// answer (not in a kiosk, a smoke run or a show test).
+    fn asks_closing(&self) -> bool {
+        !self.quitting && !self.shell.kiosk && self.smoke.is_none() && self.show_test.is_none()
+    }
+
+    /// A request to close is kept until [`Self::quit_frame`] has seen to
+    /// it. eframe closes the window in the very pass that has the request
+    /// unless it is cancelled there, and `ui`, with the questions, is not
+    /// part of every pass: not while the window is minimised or covered.
+    /// So then the window is brought back, and `ui` asked for.
+    fn closing_logic(&mut self, ctx: &egui::Context) {
+        let (asked, visible) = ctx.input(|i| {
+            let window = i.viewport();
+            (window.close_requested(), window.visible())
+        });
+        if asked && !self.may_close && self.holds_closing() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.closing = true;
+        }
+        if self.closing {
+            bring_up(ctx);
+        }
+        if (self.closing || self.held.is_some()) && visible == Some(false) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
     }
 
     /// The welcome (`crate::welcome`): at the first start, or from the Help
@@ -1652,7 +1704,8 @@ impl LasairApp {
         let answer = if !recover {
             crate::autosave::Answer::Discard
         } else {
-            match self.project.recover(engine, found.project.clone()) {
+            let folder = found.folder.as_deref();
+            match self.project.recover(engine, found.project.clone(), folder) {
                 Ok(view) => {
                     self.autosave.answered(
                         found,
@@ -1835,14 +1888,17 @@ impl LasairApp {
     /// changes?" question is answered first.
     fn quit_frame(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        if ctx.input(|i| i.viewport().close_requested())
+        // The take and the project's question come first.
+        if std::mem::take(&mut self.closing)
             && self.project.confirm.is_none()
             && self.held.is_none()
-            && self.quit_stop.close_requested(now)
+            && !self.quit_stop.close_requested(now)
         {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.may_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.quit_stop.poll(now) {
+            self.may_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.quit_stop.dialog(ctx, now);

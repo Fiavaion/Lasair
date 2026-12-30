@@ -27,8 +27,26 @@ fn installed(dir: &Path) -> bool {
 /// Whether `dir` is an example of the installation at `root`; a source
 /// checkout is none.
 fn inside(dir: &Path, root: &Path) -> bool {
-    let whole = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
-    !root.join("Cargo.toml").exists() && whole(dir).starts_with(whole(&root.join("examples")))
+    let (dir, examples) = (whole(dir), whole(&root.join("examples")));
+    !root.join("Cargo.toml").exists() && dir != examples && dir.starts_with(examples)
+}
+
+/// `path` without links and `..`: as far as it exists, for one that is
+/// still to be made.
+fn whole(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => {
+                whole(parent).join(name)
+            }
+            _ => path.to_owned(),
+        })
+}
+
+/// Whether `to` lies in the folder `from`, below it.
+pub fn is_within(to: &Path, from: &Path) -> bool {
+    let (to, from) = (whole(to), whole(from));
+    to != from && to.starts_with(from)
 }
 
 fn copies() -> PathBuf {
@@ -43,12 +61,18 @@ pub fn copy_of(dir: &Path) -> std::io::Result<Option<PathBuf>> {
     if !installed(dir) {
         return Ok(None);
     }
-    let to = copies().join(dir.file_name().unwrap_or(dir.as_os_str()));
+    // The name of the folder itself, whatever `..` the path has: the copy
+    // is always one folder in `copies`, which may be removed.
+    let dir = whole(dir);
+    let Some(name) = dir.file_name() else {
+        return Ok(None);
+    };
+    let to = copies().join(name);
     // What an earlier look at it left (caches) goes.
     if to.exists() {
         std::fs::remove_dir_all(&to)?;
     }
-    copy(dir, &to)?;
+    copy(&dir, &to)?;
     Ok(Some(to))
 }
 
@@ -73,7 +97,7 @@ pub fn take_along(from: &Path, to: &Path, all: bool) -> std::io::Result<bool> {
 
 /// Whether `dir` is one of the copies.
 pub fn is_copy(dir: &Path) -> bool {
-    dir.starts_with(copies())
+    dir.parent() == Some(copies().as_path())
 }
 
 /// A file, or a folder with all in it.
@@ -110,9 +134,26 @@ mod tests {
         assert!(inside(&example, &app));
         assert!(!inside(&app.join("packs"), &app));
         assert!(!inside(&std::env::temp_dir(), &app));
+        // The folder of them all, however it is written, is no example: its
+        // copy would have no name of its own.
+        assert!(!inside(&example.join(".."), &app));
+        assert!(!inside(&app.join("examples"), &app));
+        assert!(inside(&example.join("../a.lasair"), &app));
         std::fs::write(app.join("Cargo.toml"), "").unwrap();
         assert!(!inside(&example, &app), "a checkout's are projects");
         std::fs::remove_dir_all(app).unwrap();
+    }
+
+    #[test]
+    fn a_folder_inside_another_is_noticed_before_it_exists() {
+        let from = root("within");
+        std::fs::create_dir_all(from.join("ops")).unwrap();
+        assert!(is_within(&from.join("ops/new.lasair"), &from));
+        assert!(is_within(&from.join("not/there/new.lasair"), &from));
+        assert!(!is_within(&from, &from));
+        assert!(!is_within(&from.join("ops/.."), &from));
+        assert!(!is_within(&from.with_extension("lasair"), &from));
+        std::fs::remove_dir_all(from).unwrap();
     }
 
     #[test]

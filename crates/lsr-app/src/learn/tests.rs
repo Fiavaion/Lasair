@@ -1103,11 +1103,21 @@ fn the_panel_resumes_saves_and_restarts() {
     let mut again = LearnPanel::with(shipped(), Progress::load(file.clone()));
     again.open_quest(0);
     assert_eq!(again.done, 1);
+    assert_eq!(
+        again.wants_tick(1.5),
+        None,
+        "the patch open now may have nothing to do with the quest"
+    );
+    again.begin();
     // Changing the patch afterwards does not take progress back.
     let noise = w.by_type("img.noise");
     w.edit(Edit::RemoveNode { id: noise });
     tick(&mut again, &w, 2.0);
     assert_eq!(again.done, 1);
+
+    // Begun before: the welcome shows it as it stands.
+    again.start_first();
+    assert_eq!((again.done, again.take_request()), (1, None));
 
     // Restarted, it waits again: the open patch would tick it at once.
     again.begin();
@@ -1118,6 +1128,21 @@ fn the_panel_resumes_saves_and_restarts() {
     again.start_first();
     assert_eq!(again.take_request(), Some(Request::NewProject));
     assert_eq!(again.wants_tick(3.0), None);
+    // Asked about unsaved work, and cancelled: the project opened later is
+    // another.
+    again.follow(0, true);
+    assert!(again.asked);
+    again.follow(0, false);
+    again.follow(1, false);
+    assert_eq!(again.wants_tick(3.0), None);
+    // Asked again, and answered.
+    again.ask_project(0);
+    again.follow(1, false);
+    assert!(again.asked, "the app has not taken the request yet");
+    again.take_request();
+    again.follow(1, true);
+    again.follow(2, false);
+    assert!(again.wants_tick(3.0).is_some());
 
     // Another quest keeps its own count.
     again.open_quest(1);
@@ -1132,6 +1157,13 @@ fn a_finished_quest_is_complete_in_the_progress_file() {
     assert!(!progress.is_complete(&q));
     progress.set(&q.id, q.steps.len());
     assert!(progress.is_complete(&q));
+
+    // Progress from a version whose quest had more steps.
+    progress.set(&q.id, q.steps.len() + 2);
+    let mut panel = LearnPanel::with(shipped(), progress);
+    let index = panel.quests.iter().position(|p| p.id == q.id).unwrap();
+    panel.open_quest(index);
+    assert_eq!((panel.done, panel.waiting), (q.steps.len(), false));
 }
 
 #[test]

@@ -349,6 +349,12 @@ impl ProjectState {
         self.after_save.take()
     }
 
+    /// Whether an action that was asked for may still happen: a question
+    /// about unsaved changes, or a dialog, has not been answered.
+    pub fn waits(&self) -> bool {
+        self.confirm.is_some() || self.after_save.is_some() || self.dialog.is_some()
+    }
+
     /// Asks where to save, then saves there.
     pub fn save_as(&mut self) {
         if self.dialog.is_some() {
@@ -394,15 +400,16 @@ impl ProjectState {
     /// After a Save As that took the project's operators along: from here
     /// on the files in the new folder are the project's, and changes to
     /// them reload. They are the same files, so what was allowed stays
-    /// allowed.
+    /// allowed; with others that were in the folder already they are not
+    /// the same, and it is asked again.
     fn follow_operators(&mut self, engine: &mut Session, dir: &Path) {
         let mut python = lsr_py::ops::PythonOps::open(dir);
-        if self
-            .python
-            .as_ref()
-            .is_some_and(|old| old.is_allowed() && old.hash() == python.hash())
-        {
-            python.allow();
+        if let Some(old) = self.python.as_ref().filter(|old| old.is_allowed()) {
+            if old.hash() == python.hash() {
+                python.allow();
+            } else if !python.is_empty() && !python.is_allowed() {
+                self.python_ask = true;
+            }
         }
         let mut kernels = lsr_ops_pnt::project::ProjectKernels::open(dir);
         let comfy = lsr_ops_ai::comfy::ProjectComfy::open(dir);
@@ -546,6 +553,21 @@ impl ProjectState {
             ));
             return;
         }
+        // Its files are copied along, and would be copied into themselves.
+        if engine
+            .project_dir()
+            .is_some_and(|from| crate::examples::is_within(&dir, from))
+        {
+            self.after_save = None;
+            self.message = Some((
+                format!(
+                    "{} is inside the open project's own folder: choose a place outside it",
+                    dir.display()
+                ),
+                true,
+            ));
+            return;
+        }
         if self.dir.is_none() || self.meta.name == "Untitled" {
             self.meta.name = dir
                 .file_stem()
@@ -562,13 +584,17 @@ impl ProjectState {
         // along, and the paths stay as they are.
         let example = from.as_deref().is_some_and(crate::examples::is_copy);
         let mut operators = false;
+        // What cannot be copied (the old folder may be gone) does not keep
+        // the work from being saved.
+        let mut lost = None;
         if let Some(from) = &from {
             match crate::examples::take_along(from, &dir, example) {
                 Ok(any) => operators = any,
                 Err(e) => {
-                    self.after_save = None;
-                    self.message = Some((format!("{}: {e}", dir.display()), true));
-                    return;
+                    lost = Some(format!(
+                        "Saved, but not everything in {} could be copied along: {e}",
+                        from.display()
+                    ));
                 }
             }
         }
@@ -617,6 +643,13 @@ impl ProjectState {
                 true,
             ));
         }
+        if let Some(lost) = lost
+            && self.message.as_ref().is_some_and(|m| !m.1)
+        {
+            // Left to be read before what waited for the save happens.
+            self.after_save = None;
+            self.message = Some((lost, true));
+        }
         if self.dir.as_deref() != Some(dir.as_path()) || self.dirty(engine) {
             // Not saved: stay in the project.
             self.after_save = None;
@@ -631,21 +664,35 @@ impl ProjectState {
     /// they are, so Save writes to the same folder. Nothing is allowed by
     /// this: Python not on the allow-list asks again, file writes stay
     /// behind `lsr_core::writes`, and the AI Hosts panel sees `[ai]`
-    /// change as a project's settings, not the user's. Returns the node to
-    /// view.
+    /// change as a project's settings, not the user's. `folder` is the
+    /// example's copy an untitled project came from: its operators and
+    /// media are there. Returns the node to view.
     pub(crate) fn recover(
         &mut self,
         engine: &mut Session,
         mut autosaved: Project,
+        folder: Option<&Path>,
     ) -> Result<Option<NodeId>, String> {
         let net = autosaved
             .networks
             .remove(lsr_format::MAIN)
             .ok_or("the autosave has no main network")?;
+        let folder = folder.filter(|_| self.dir.is_none());
+        let previous = engine.project_dir().map(Path::to_owned);
+        if let Some(folder) = folder {
+            engine.extend(|r, l| lsr_ops_img::isf::register_project_shaders(folder, r, l));
+            self.follow_operators(engine, folder);
+            engine.set_project_dir(Some(folder.to_owned()));
+        }
         let depth_before = engine.image_depth();
         engine.set_depth(autosaved.depth);
         if let Err(e) = engine.load_project(net, std::mem::take(&mut autosaved.packs)) {
             engine.set_depth(depth_before);
+            engine.set_project_dir(previous);
+            if folder.is_some() {
+                // The untitled project that stays open has none.
+                (self.python, self.kernels, self.comfy) = (None, None, None);
+            }
             return Err(e);
         }
         let [w, h] = autosaved.resolution;
@@ -1236,6 +1283,78 @@ pub(crate) mod tests {
         let Some(mut fresh) = engine() else { return };
         open(&mut fresh, &to).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The old folder is gone (an ejected disk, a removed copy of an
+    /// example): the work is saved all the same, and what is missing said.
+    /// Into the project's own folder it is not saved.
+    #[test]
+    fn save_as_does_not_need_the_old_folder() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let root = std::env::temp_dir().join(format!("lsr-save-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (old, new) = (root.join("old.lasair"), root.join("new.lasair"));
+        let mut state = ProjectState::untitled(&Network::default());
+        state.save_to(&mut e, &old, Vec::new());
+        state.run(&mut e, Action::OpenDir(old.clone()));
+        std::fs::create_dir_all(old.join("ops")).unwrap();
+        let within = old.join("ops/mine.lasair");
+        state.save_new(&mut e, within.clone(), |_| Vec::new());
+        assert!(state.message.as_ref().is_some_and(|m| m.1));
+        assert!(!within.exists() && state.dir.as_deref() == Some(old.as_path()));
+        std::fs::remove_dir_all(&old).unwrap();
+        state.save_new(&mut e, new.clone(), |_| Vec::new());
+        assert_eq!(state.dir.as_deref(), Some(new.as_path()));
+        let message = &state.message.as_ref().unwrap().0;
+        assert!(message.starts_with("Saved, but"), "{message}");
+        open(&mut e, &new).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Saved over a project that has other Python operators, the folder's
+    /// are not the ones that were allowed: it is asked again.
+    #[test]
+    fn save_as_among_other_operators_asks_again() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let example =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-ops.lasair");
+        let root = std::env::temp_dir().join(format!("lsr-save-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let to = root.join("theirs.lasair");
+        let mut state = ProjectState::untitled(&Network::default());
+        state.save_to(&mut e, &to, Vec::new());
+        std::fs::create_dir_all(to.join("ops")).unwrap();
+        std::fs::write(to.join("ops/theirs.py"), "x = 1\n").unwrap();
+        state.run(&mut e, Action::OpenDir(example));
+        state.python.as_mut().unwrap().allow();
+        state.python_ask = false;
+        state.save_new(&mut e, to.clone(), |_| Vec::new());
+        assert_eq!(state.dir.as_deref(), Some(to.as_path()));
+        assert!(!state.python.as_ref().unwrap().is_allowed());
+        assert!(state.python_ask);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What a crash left of an example's copy finds the copy's operators,
+    /// which are not allowed by it.
+    #[test]
+    fn an_examples_copy_recovers_with_its_operators() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let example =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-ops.lasair");
+        let autosaved = lsr_format::load(&example).unwrap();
+        let mut state = ProjectState::untitled(&Network::default());
+        let without = state.recover(&mut e, autosaved.clone(), None);
+        assert!(without.is_err(), "its operators are not known");
+        state
+            .recover(&mut e, autosaved, Some(example.as_path()))
+            .unwrap();
+        assert_eq!(e.project_dir(), Some(example.as_path()));
+        assert_eq!(state.dir, None, "still unsaved");
+        assert!(state.python_ask && !state.python.as_ref().unwrap().is_allowed());
     }
 
     /// Opening a project with Python operators loads its patch and

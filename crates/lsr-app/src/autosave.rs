@@ -36,6 +36,8 @@ use crate::project::ProjectState;
 
 /// The least time between two autosaves.
 pub const INTERVAL: Duration = Duration::from_secs(30);
+/// In a session's folder: the path of the folder its project's files are in.
+const FOLDER_FILE: &str = "folder.txt";
 /// The folder of untitled autosaves in the user settings folder.
 const SESSIONS: &str = "autosave";
 /// The lock file the running app holds in its session folder.
@@ -80,6 +82,9 @@ pub enum Source {
 pub struct Found {
     pub source: Source,
     pub project: Project,
+    /// The example's copy an untitled project came from
+    /// (`crate::examples`), if it is still there.
+    pub folder: Option<PathBuf>,
     /// When it was written.
     pub when: SystemTime,
     /// The saved project changed after the copy was written (a pull, an
@@ -135,7 +140,8 @@ pub enum Answer {
 /// Work for the worker thread; each command gets one [`Reply`].
 #[derive(Debug)]
 enum Command {
-    Write(Target, Box<Project>),
+    /// With the folder an untitled project's files are in.
+    Write(Target, Box<Project>, Option<PathBuf>),
     Remove(Target),
     /// Let go of the previous project's lock; take the lock of the titled
     /// project in `dir` and look for its autosave (for `opened`).
@@ -529,7 +535,12 @@ impl Autosave {
         let store = store(engine);
         match crate::project::snapshot(engine, &project.meta, dir.as_deref(), &store) {
             Ok(snapshot) => {
-                self.send(Command::Write(target, Box::new(snapshot)));
+                let folder = engine.project_dir().filter(|_| dir.is_none());
+                self.send(Command::Write(
+                    target,
+                    Box::new(snapshot),
+                    folder.map(Path::to_owned),
+                ));
                 self.writing = true;
                 self.on_disk = true;
                 true
@@ -625,7 +636,9 @@ impl Worker {
     fn run(mut self, commands: Receiver<Command>, replies: Sender<Reply>) {
         for command in commands {
             let reply = match command {
-                Command::Write(target, project) => Reply::Written(self.write(&target, &project)),
+                Command::Write(target, project, folder) => {
+                    Reply::Written(self.write(&target, &project, folder.as_deref()))
+                }
                 Command::Remove(target) => {
                     self.remove(&target);
                     Reply::Done
@@ -675,7 +688,12 @@ impl Worker {
         Ok(dir)
     }
 
-    fn write(&mut self, target: &Target, project: &Project) -> Result<(), String> {
+    fn write(
+        &mut self,
+        target: &Target,
+        project: &Project,
+        folder: Option<&Path>,
+    ) -> Result<(), String> {
         let dir = match target {
             Target::Project(dir) => {
                 // Only with the project's lock (Bind took it).
@@ -684,7 +702,16 @@ impl Worker {
                 }
                 project_autosave(dir)
             }
-            Target::Session => self.session()?,
+            Target::Session => {
+                let dir = self.session()?;
+                let file = dir.join(FOLDER_FILE);
+                match folder.and_then(Path::to_str) {
+                    Some(folder) => std::fs::write(&file, folder)
+                        .map_err(|e| format!("{}: {e}", file.display()))?,
+                    None => drop(std::fs::remove_file(&file)),
+                }
+                dir
+            }
         };
         lsr_format::save(&dir, project).map_err(|e| format!("{}: {e}", dir.display()))
     }
@@ -831,6 +858,7 @@ fn probe(dir: &Path) -> Result<Option<Found>, String> {
     Ok(Some(Found {
         source: Source::Project(dir.to_owned()),
         project,
+        folder: None,
         when,
         saved_newer: newest_saved(dir).is_some_and(|saved| saved > when),
         opened: 0,
@@ -911,9 +939,16 @@ fn scan(sessions: &Path, own: Option<&Path>) -> (Option<(Found, File)>, Vec<Stri
     for (when, dir, lock) in dead {
         match lsr_format::load(&dir) {
             Ok(project) => {
+                // Only one of the examples' copies: nothing else is
+                // written there.
+                let folder = std::fs::read_to_string(dir.join(FOLDER_FILE))
+                    .map(PathBuf::from)
+                    .ok()
+                    .filter(|f| crate::examples::is_copy(f) && f.is_dir());
                 let found = Found {
                     source: Source::Session(dir),
                     project,
+                    folder,
                     when,
                     saved_newer: false,
                     opened: 0,
@@ -1177,7 +1212,7 @@ mod tests {
         // Recovered into a session that has moved on.
         let before = e.network().clone();
         e.undo().unwrap();
-        state.recover(&mut e, copy).unwrap();
+        state.recover(&mut e, copy, None).unwrap();
         assert_eq!(*e.network(), before);
         assert_eq!(e.packs().len(), 1);
         a.finish();
@@ -1217,7 +1252,7 @@ mod tests {
                 .contains("Recover the unsaved changes from")
         );
         let before = state.opened;
-        let recovered = state.recover(&mut e, found.project.clone());
+        let recovered = state.recover(&mut e, found.project.clone(), found.folder.as_deref());
         assert!(recovered.is_ok(), "{recovered:?}");
         a.answered(found, Answer::Recovered, &state, t0);
         assert!(e.network().node_by_name("noise2").is_some());
@@ -1527,7 +1562,9 @@ mod tests {
         settle(&mut b, &mut state);
         let found = b.offer.take().expect("the dead session is offered");
         assert_eq!(found.source, Source::Session(session.clone()));
-        state.recover(&mut e, found.project.clone()).unwrap();
+        state
+            .recover(&mut e, found.project.clone(), found.folder.as_deref())
+            .unwrap();
         b.answered(found, Answer::Recovered, &state, t0);
         assert!(e.network().node_by_name("sketch").is_some());
         assert!(state.dirty(&e) && state.dir.is_none());

@@ -63,6 +63,20 @@ impl Area {
     }
 }
 
+/// Has the panel `salt` of `ui` take its size from [`DockState::sizes`].
+/// egui keeps the size it drew last, which a small window or a reset of the
+/// layout must not leave behind.
+fn forget_size(ui: &Ui, salt: &'static str) {
+    let id = ui.scope_id().with_salt(egui::IdSalt::new(salt));
+    ui.data_mut(|d| d.remove::<egui::containers::panel::PanelState>(id));
+}
+
+/// Whether an area that was to be `size` and was drawn as `drawn` has a new
+/// size, and is not only cut to the `room` there is.
+fn chosen(size: f32, drawn: f32, room: f32) -> bool {
+    size <= room || drawn < room - 1.0
+}
+
 /// Renders tab contents for a [`DockState`].
 pub trait TabViewer {
     type Tab;
@@ -307,15 +321,29 @@ impl<Tab> DockState<Tab> {
                 continue;
             }
             let size = area.size_index().map_or(0.0, |i| self.sizes[i]);
+            let room = if area == Area::Bottom {
+                ui.available_height()
+            } else {
+                ui.available_width()
+            };
             let mut contents = |ui: &mut Ui| {
                 if let Some(mv) = self.column_ui(ui, area, dragging, viewer) {
                     pending = Some(mv);
                 }
             };
             let panel = match area {
-                Area::Left => egui::Panel::left("dock_left"),
-                Area::Right => egui::Panel::right("dock_right"),
-                Area::Bottom => egui::Panel::bottom("dock_bottom"),
+                Area::Left => {
+                    forget_size(ui, "dock_left");
+                    egui::Panel::left("dock_left")
+                }
+                Area::Right => {
+                    forget_size(ui, "dock_right");
+                    egui::Panel::right("dock_right")
+                }
+                Area::Bottom => {
+                    forget_size(ui, "dock_bottom");
+                    egui::Panel::bottom("dock_bottom")
+                }
                 _ => {
                     egui::CentralPanel::default().show(ui, &mut contents);
                     continue;
@@ -337,6 +365,7 @@ impl<Tab> DockState<Tab> {
             if let Some(i) = area.size_index()
                 && !empty
                 && drawn > 0.0
+                && chosen(size, drawn, room)
             {
                 self.sizes[i] = drawn;
             }
@@ -365,7 +394,9 @@ impl<Tab> DockState<Tab> {
         let keep = has_tabs(area) && has_tabs(lower);
         let i = lower.size_index()?;
         let most = (ui.available_height() - UPPER_MIN).max(UPPER_MIN);
-        let below = egui::Panel::bottom(Id::unique(("dock_lower", i)))
+        let salt = ["dock_lower_left", "dock_lower_right"][usize::from(area == Area::Right)];
+        forget_size(ui, salt);
+        let below = egui::Panel::bottom(salt)
             .resizable(true)
             .default_size(self.sizes[i])
             .size_range(UPPER_MIN..=most)
@@ -379,7 +410,10 @@ impl<Tab> DockState<Tab> {
                 self.area_ui(ui, lower, viewer)
             });
         if keep {
-            self.sizes[i] = below.response.rect.height();
+            let drawn = below.response.rect.height();
+            if chosen(self.sizes[i], drawn, most) {
+                self.sizes[i] = drawn;
+            }
         }
         let above = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -602,6 +636,7 @@ mod tests {
         }
         fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
             self.0.insert(tab, ui.max_rect());
+            ui.take_available_space();
         }
     }
 
@@ -638,6 +673,46 @@ mod tests {
         assert!(s.close(|t| *t == "c"));
         let r = shown(&mut s);
         assert!(r["e"].height() > 700.0, "{r:?}");
+    }
+
+    /// Sizes stay as they are from frame to frame, a window that was small
+    /// for a while gives them back, and new sizes are taken at once.
+    #[test]
+    fn sizes_outlive_a_small_window() {
+        let ctx = egui::Context::default();
+        let draw = |s: &mut DockState<&'static str>, height: f32| {
+            for _ in 0..10 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1600.0, height),
+                    )),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| s.show(ui, &mut Rects(Default::default())))
+                    .textures_delta
+                    .clear();
+            }
+        };
+        let new = || {
+            DockState::new(vec!["a"], vec!["c"], vec!["b"], vec!["d"])
+                .with_lower(vec!["f"], vec!["e"])
+        };
+        let mut s = new();
+        draw(&mut s, 1200.0);
+        let sizes = s.sizes();
+        for (i, (now, first)) in sizes.iter().zip(DEFAULT_SIZES).enumerate() {
+            assert!((now - first).abs() < 1.0, "{i}: {now} for {first}");
+        }
+        draw(&mut s, 500.0);
+        draw(&mut s, 1200.0);
+        assert_eq!(s.sizes(), sizes);
+        s.sizes = [200.0, 300.0, 120.0, 250.0, 260.0];
+        draw(&mut s, 1200.0);
+        assert_eq!(s.sizes(), [200.0, 300.0, 120.0, 250.0, 260.0]);
+        s = new();
+        draw(&mut s, 1200.0);
+        assert_eq!(s.sizes(), sizes, "a reset");
     }
 
     #[test]

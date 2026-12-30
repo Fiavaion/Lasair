@@ -184,7 +184,7 @@ Panel in place of the Viewer, with the cursor
 ([chapter 3](03-views.md#perform-mode-your-own-interface)). Or add `--panel-window`: the Viewer
 fills one screen and the Panel opens in a window of its own, for the operator's screen.
 
-Nobody can answer a question in a kiosk. If the project has Python of its own, add
+Nobody can answer a question in a kiosk, so it quits without asking about unsaved changes. If the project has Python of its own, add
 `--allow-python-ops`; if it writes files outside its folder, add `--allow-file-writes`. Do so only
 for projects you trust.
 

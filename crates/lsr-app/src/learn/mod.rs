@@ -40,11 +40,13 @@ pub struct LearnPanel {
     open: Option<usize>,
     /// Steps of the open quest that are done.
     done: usize,
-    /// The open quest has not begun: nothing is checked until the student
-    /// has the project it starts from, or says to use the open one. A patch
-    /// that happens to have the nodes would tick the steps by itself.
+    /// The open quest has not begun, or not gone on after it was opened:
+    /// nothing is checked until the student has the project it starts from,
+    /// or says to use the open one. A patch that happens to have the nodes
+    /// would tick the steps by itself.
     waiting: bool,
-    /// The project was asked for; the quest begins when one has opened.
+    /// The project was asked for; the quest begins when it has opened, and
+    /// not with another that opens after the question was cancelled.
     asked: bool,
     /// [`ProjectState::opened`] at the last frame.
     opened: u64,
@@ -131,14 +133,9 @@ impl LearnPanel {
 
     /// Once per frame: evaluates the open quest's step when it is time.
     /// Reads the project, never writes it, and does nothing while no quest
-    /// is open.
-    pub fn frame(&mut self, now: f64, engine: &Session, project: &ProjectState) {
-        if project.opened != self.opened {
-            self.opened = project.opened;
-            if std::mem::take(&mut self.asked) {
-                self.begin();
-            }
-        }
+    /// is open. `held`: what was asked for waits for the Stage's take.
+    pub fn frame(&mut self, now: f64, engine: &Session, project: &ProjectState, held: bool) {
+        self.follow(project.opened, held || project.waits());
         let Some(need_stage) = self.wants_tick(now) else {
             return;
         };
@@ -158,9 +155,24 @@ impl LearnPanel {
             stage: stage.as_ref(),
             mappings: &project.meta.mappings,
             pack_instances: &packs,
-            project_dir: project.dir.as_deref(),
+            // An example's copy has one before it is saved.
+            project_dir: engine.project_dir(),
         };
         self.tick(now, &snapshot);
+    }
+
+    /// Begins the quest when the project it asked for has opened (`opened`,
+    /// [`ProjectState::opened`], went up). Once nothing is waited for and
+    /// none has, it is not coming: it was cancelled, or did not open.
+    fn follow(&mut self, opened: u64, waits: bool) {
+        if opened != self.opened {
+            self.opened = opened;
+            if std::mem::take(&mut self.asked) {
+                self.begin();
+            }
+        } else if self.request.is_none() && !waits {
+            self.asked = false;
+        }
     }
 
     /// Whether the panel wants frames even when nothing else changes, so
@@ -170,9 +182,11 @@ impl LearnPanel {
     }
 
     fn open_quest(&mut self, index: usize) {
+        let quest = &self.quests[index];
         self.open = Some(index);
-        self.done = self.progress.done(&self.quests[index].id);
-        self.waiting = self.done == 0;
+        // A version with more steps may have written the progress.
+        self.done = self.progress.done(&quest.id).min(quest.steps.len());
+        self.waiting = self.done < quest.steps.len();
         self.asked = false;
         self.show_hint = false;
         self.last_tick = f64::NEG_INFINITY;
@@ -185,12 +199,14 @@ impl LearnPanel {
         self.last_tick = f64::NEG_INFINITY;
     }
 
-    /// The first quest, in its new project, from its first step: what the
-    /// welcome starts.
+    /// The first quest, in its new project: what the welcome starts. One
+    /// that was begun before is shown as it stands: going on or starting
+    /// again is the student's choice.
     pub fn start_first(&mut self) {
         self.open_quest(0);
-        self.restart(0);
-        self.ask_project(0);
+        if self.done == 0 {
+            self.ask_project(0);
+        }
     }
 
     /// The first quest, for the welcome to announce.
@@ -462,18 +478,12 @@ fn mark(ui: &mut Ui, kind: Mark) {
     }
 }
 
-/// Finds an example project: next to the working directory, next to the
-/// program (a release folder), or in the source tree this was built from.
+/// Finds an example project that ships with Lasair
+/// ([`crate::palette::shipped`]).
 pub fn resolve_example(rel: &str) -> Option<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        roots.extend(exe.ancestors().skip(1).take(5).map(PathBuf::from));
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    roots.into_iter().map(|r| r.join(rel)).find(|p| p.is_dir())
+    crate::palette::shipped()
+        .map(|root| root.join(rel))
+        .filter(|p| p.is_dir())
 }
 
 #[cfg(test)]

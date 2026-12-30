@@ -6,10 +6,12 @@
 //! layers play, through the device's MIDI output; only changes are sent.
 //!
 //! Rows are the Stage tab's layers, top first (from `layer_offset`);
-//! columns its clips (from `column_offset`). Nothing here allocates on a
-//! frame where no pad was pressed and no light changed.
+//! columns its clips (from `column_offset`). The page buttons move that
+//! bank: the page is live state, not saved and not an edit. Nothing here
+//! allocates on a frame where no pad was pressed and no light changed.
 
-use lsr_format::mappings::PadGrid;
+use lsr_core::graph::NodeId;
+use lsr_format::mappings::{PadButton, PadGrid};
 use lsr_io::mapping::{ControlHub, PadEvent};
 use lsr_io::midi::{MidiOut, OutHandle};
 use lsr_stage::{Deck, Layer, LayerStatus, SLOTS};
@@ -30,10 +32,126 @@ pub struct PadGridRun {
     /// Bumped each time the grid is set: the report hands the editor the
     /// output again only then.
     serial: u64,
-    /// The velocity last sent for each note.
+    /// The velocity last sent for each note, then for each CC ([`light`]).
     sent: Vec<u8>,
-    /// This frame's pad notes (keeps its capacity).
+    /// This frame's presses and releases (keeps its capacity).
     events: Vec<PadEvent>,
+    /// Banks moved from the configured offsets, down and right.
+    page: [i32; 2],
+    /// See [`Self::paged`].
+    paged: Option<PadBank>,
+    /// By note, the clip its pad pressed and still holds: what its release
+    /// lets go, wherever the bank is by then.
+    held: Vec<Option<(NodeId, usize)>>,
+    /// The grid changed while pads may be held: their releases may never
+    /// be heard, so the next frame lets them go.
+    let_go: bool,
+}
+
+/// The layers and clips the pads show: first and last, counted from 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadBank {
+    pub layers: [usize; 2],
+    pub clips: [usize; 2],
+}
+
+impl std::fmt::Display for PadBank {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let range = |f: &mut std::fmt::Formatter<'_>, what: &str, [a, b]: [usize; 2]| {
+            if a == b {
+                write!(f, "{what} {a}")
+            } else {
+                write!(f, "{what}s {a} to {b}")
+            }
+        };
+        f.write_str("The pads show ")?;
+        range(f, "layer", self.layers)?;
+        f.write_str(" and ")?;
+        range(f, "clip", self.clips)
+    }
+}
+
+/// One way the bank moves: down the layers, or right along the clips.
+#[derive(Debug, Clone, Copy)]
+struct Axis {
+    /// Where page 0 starts, as configured.
+    offset: u16,
+    /// What a page moves by.
+    size: u8,
+    /// How many layers or clips there are.
+    count: usize,
+}
+
+impl Axis {
+    /// The layers and the clips of `g` on a deck of `layers` layers.
+    fn both(g: &PadGrid, layers: usize) -> [Self; 2] {
+        [
+            Self {
+                offset: g.layer_offset,
+                size: g.rows,
+                count: layers,
+            },
+            Self {
+                offset: g.column_offset,
+                size: g.columns,
+                count: SLOTS,
+            },
+        ]
+    }
+
+    /// The first layer or clip of `page`: never before the first.
+    fn start(self, page: i32) -> usize {
+        (i32::from(self.offset) + page * i32::from(self.size)).max(0) as usize
+    }
+
+    /// Whether there is a bank after (`forward`) or before `page`.
+    fn more(self, page: i32, forward: bool) -> bool {
+        if forward {
+            self.start(page + 1) < self.count
+        } else {
+            self.start(page) > 0
+        }
+    }
+
+    /// `page`, or the last one that still holds something (layers may have
+    /// been deleted), but not before the configured one.
+    fn within(self, mut page: i32) -> i32 {
+        while page > 0 && self.start(page) >= self.count {
+            page -= 1;
+        }
+        page
+    }
+
+    /// The first and last of `page`, counted from 1.
+    fn shown(self, page: i32) -> [usize; 2] {
+        let start = self.start(page);
+        let end = (start + usize::from(self.size)).min(self.count);
+        [start + 1, end.max(start + 1)]
+    }
+}
+
+/// The page buttons: which axis each moves along, and whether forward.
+fn page_buttons(g: &PadGrid) -> [(Option<PadButton>, usize, bool); 4] {
+    [
+        (g.page_up, 0, false),
+        (g.page_down, 0, true),
+        (g.page_left, 1, false),
+        (g.page_right, 1, true),
+    ]
+}
+
+/// Where `button`'s light is in [`PadGridRun::sent`].
+fn light(button: PadButton) -> usize {
+    match button {
+        PadButton::Note(n) => usize::from(n),
+        PadButton::Cc(n) => 128 + usize::from(n),
+    }
+}
+
+/// The message that sets the light at `at` ([`light`]) on `channel` (from 0).
+fn light_message(at: usize, channel: u8, velocity: u8) -> [u8; 3] {
+    let status = if at < 128 { 0x90 } else { 0xB0 };
+    [status | channel, (at % 128) as u8, velocity]
 }
 
 /// The `row`th layer of the Stage tab, top first.
@@ -63,8 +181,23 @@ impl PadGridRun {
         self.connection = None;
         self.serial += 1;
         self.sent.clear();
-        self.sent.resize(128, UNSENT);
+        self.sent.resize(256, UNSENT);
         self.events.reserve(256);
+        self.page = [0; 2];
+        self.held.resize(128, None);
+        self.let_go = true;
+    }
+
+    /// Another project was opened: the bank is the configured one again,
+    /// and the pads held belong to the old project's deck.
+    pub fn project_opened(&mut self) {
+        self.page = [0; 2];
+        self.held.fill(None);
+    }
+
+    /// The bank the pads show, while it is not the configured one.
+    pub fn paged(&self) -> Option<PadBank> {
+        self.paged
     }
 
     /// Changes each time the grid is set.
@@ -91,40 +224,71 @@ impl PadGridRun {
         deck: Option<&Deck>,
         mut send: impl FnMut(StageCommand),
     ) {
+        let release = |(layer, slot)| StageCommand::Release { layer, slot };
+        if std::mem::take(&mut self.let_go) {
+            for held in self.held.iter_mut().filter_map(Option::take) {
+                send(release(held));
+            }
+        }
+        self.paged = None;
         let Some(g) = &self.grid else { return };
         hub.drain_pads(&mut self.events);
-        let Some(deck) = deck else { return };
-        let layer = |row: usize| row_layer(deck, usize::from(g.layer_offset) + row);
+        let axes = Axis::both(g, deck.map_or(0, |d| d.layers.len()));
+        if deck.is_some() {
+            for (page, axis) in self.page.iter_mut().zip(axes) {
+                *page = axis.within(*page);
+            }
+        }
         for e in &self.events {
-            if let Some((row, column)) = g.pad(e.note) {
-                let slot = usize::from(g.column_offset) + column;
+            let pad = match e.button {
+                PadButton::Note(n) => g.pad(n).map(|at| (usize::from(n), at)),
+                PadButton::Cc(_) => None,
+            };
+            if let Some((note, _)) = pad
+                && let Some(held) = self.held[note].take()
+            {
+                send(release(held));
+            }
+            // Only pads act on release.
+            let (Some(deck), true) = (deck, e.pressed) else {
+                continue;
+            };
+            let first_slot = axes[1].start(self.page[1]);
+            let layer = |row: usize| row_layer(deck, axes[0].start(self.page[0]) + row);
+            let is = |b: &PadButton| *b == e.button;
+            if let Some((note, (row, column))) = pad {
+                let slot = first_slot + column;
                 if let Some(l) = layer(row).filter(|_| slot < SLOTS) {
-                    send(if e.pressed {
-                        StageCommand::Press {
-                            layer: l.node,
-                            slot,
-                        }
-                    } else {
-                        StageCommand::Release {
-                            layer: l.node,
-                            slot,
-                        }
+                    self.held[note] = Some((l.node, slot));
+                    send(StageCommand::Press {
+                        layer: l.node,
+                        slot,
                     });
                 }
-            } else if !e.pressed {
-                // Only pads act on release.
-            } else if let Some(i) = g.column_notes.iter().position(|n| *n == e.note) {
-                let column = usize::from(g.column_offset) + i;
+            } else if let Some(i) = g.column_notes.iter().position(is) {
+                let column = first_slot + i;
                 if column < SLOTS {
                     send(StageCommand::Column(column));
                 }
-            } else if let Some(i) = g.stop_notes.iter().position(|n| *n == e.note) {
+            } else if let Some(i) = g.stop_notes.iter().position(is) {
                 if let Some(l) = layer(i) {
                     send(StageCommand::Stop { layer: l.node });
                 }
-            } else if g.stop_all == Some(e.note) {
+            } else if g.stop_all.as_ref().is_some_and(is) {
                 send(StageCommand::StopAll);
+            } else if let Some((_, axis, forward)) = page_buttons(g)
+                .into_iter()
+                .find(|(b, ..)| b.as_ref().is_some_and(is))
+                && axes[axis].more(self.page[axis], forward)
+            {
+                self.page[axis] += if forward { 1 } else { -1 };
             }
+        }
+        if deck.is_some() && self.page != [0; 2] {
+            self.paged = Some(PadBank {
+                layers: axes[0].shown(self.page[0]),
+                clips: axes[1].shown(self.page[1]),
+            });
         }
     }
 
@@ -145,31 +309,29 @@ impl PadGridRun {
         }
         let channel = g.channel.unwrap_or(1) - 1;
         let lights = g.lights;
-        // Each note is lit once a frame, by the first thing it is, in the
-        // order a press resolves it: pads, then column, stop and stop-all
-        // notes. A note that is two things does not flicker between them.
-        let mut lit = 0u128;
-        let mut send = |note: u8, velocity: u8, sent: &mut [u8]| {
-            let bit = 1u128 << note;
-            if lit & bit != 0 {
-                return;
-            }
-            lit |= bit;
-            let at = usize::from(note);
-            if sent[at] != velocity {
+        // Each button is lit once a frame, by the first thing it is, in the
+        // order a press resolves it: pads, then column, stop, stop-all and
+        // page buttons. One that is two things does not flicker between them.
+        let mut lit = [false; 256];
+        let mut send = |button: PadButton, velocity: u8, sent: &mut [u8]| {
+            let at = light(button);
+            if !std::mem::replace(&mut lit[at], true) && sent[at] != velocity {
                 sent[at] = velocity;
-                out.send([0x90 | channel, note, velocity]);
+                out.send(light_message(at, channel, velocity));
             }
         };
+        let axes = Axis::both(g, deck.map_or(0, |d| d.layers.len()));
+        let first_layer = axes[0].start(self.page[0]);
+        let first_slot = axes[1].start(self.page[1]);
         let current = deck.and_then(Deck::current_column);
         for row in 0..usize::from(g.rows) {
-            let layer = deck.and_then(|d| row_layer(d, usize::from(g.layer_offset) + row));
+            let layer = deck.and_then(|d| row_layer(d, first_layer + row));
             let st = layer.and_then(&status);
             for column in 0..usize::from(g.columns) {
                 let Some(note) = g.note(row, column) else {
                     continue;
                 };
-                let slot = usize::from(g.column_offset) + column;
+                let slot = first_slot + column;
                 let v = match (layer, st) {
                     _ if slot >= SLOTS => lights.empty,
                     (Some(_), Some(s)) if s.playing == Some(slot) => lights.playing,
@@ -177,11 +339,11 @@ impl PadGridRun {
                     (Some(l), _) if l.clip(slot).is_some() => lights.clip,
                     _ => lights.empty,
                 };
-                send(note, v, &mut self.sent);
+                send(PadButton::Note(note), v, &mut self.sent);
             }
         }
-        for (i, &note) in g.column_notes.iter().enumerate() {
-            let slot = usize::from(g.column_offset) + i;
+        for (i, &button) in g.column_notes.iter().enumerate() {
+            let slot = first_slot + i;
             let any = deck.is_some_and(|d| d.layers.iter().any(|l| l.clip(slot).is_some()));
             let v = if current == Some(slot) {
                 lights.playing
@@ -190,19 +352,29 @@ impl PadGridRun {
             } else {
                 lights.empty
             };
-            send(note, v, &mut self.sent);
+            send(button, v, &mut self.sent);
         }
-        for (row, &note) in g.stop_notes.iter().enumerate() {
-            let layer = deck.and_then(|d| row_layer(d, usize::from(g.layer_offset) + row));
+        for (row, &button) in g.stop_notes.iter().enumerate() {
+            let layer = deck.and_then(|d| row_layer(d, first_layer + row));
             let playing = layer.and_then(&status).is_some_and(|s| s.playing.is_some());
             send(
-                note,
+                button,
                 if playing { lights.clip } else { lights.empty },
                 &mut self.sent,
             );
         }
-        if let Some(note) = g.stop_all {
-            send(note, lights.clip, &mut self.sent);
+        if let Some(button) = g.stop_all {
+            send(button, lights.clip, &mut self.sent);
+        }
+        for (button, axis, forward) in page_buttons(g) {
+            if let Some(button) = button {
+                let more = deck.is_some() && axes[axis].more(self.page[axis], forward);
+                send(
+                    button,
+                    if more { lights.clip } else { lights.empty },
+                    &mut self.sent,
+                );
+            }
         }
     }
 
@@ -212,9 +384,9 @@ impl PadGridRun {
             return;
         };
         let channel = g.channel.unwrap_or(1) - 1;
-        for (note, v) in self.sent.iter_mut().enumerate() {
+        for (at, v) in self.sent.iter_mut().enumerate() {
             if *v != UNSENT && *v != 0 {
-                out.send([0x90 | channel, note as u8, 0]);
+                out.send(light_message(at, channel, 0));
             }
             *v = UNSENT;
         }
@@ -236,7 +408,6 @@ impl Drop for PadGridRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lsr_core::graph::NodeId;
     use lsr_io::midi::Message;
 
     /// A deck of three layers (bottom first): the bottom one (node 1)
@@ -292,9 +463,9 @@ mod tests {
         PadGrid {
             device: "pads".into(),
             channel: Some(10),
-            column_notes: vec![60, 61],
-            stop_notes: vec![64],
-            stop_all: Some(68),
+            column_notes: vec![PadButton::Note(60), PadButton::Note(61)],
+            stop_notes: vec![PadButton::Note(64)],
+            stop_all: Some(PadButton::Note(68)),
             ..PadGrid::default()
         }
     }
@@ -404,12 +575,12 @@ mod tests {
     }
 
     /// Steady frames allocate nothing (rule 2): pads pressed, lights
-    /// checked against a connected output.
+    /// checked against a connected output, the page moving.
     #[test]
     fn steady_pad_frames_allocate_nothing() {
         let hub = ControlHub::default();
         let mut run = PadGridRun::default();
-        run.set(&hub, Some(&grid()));
+        run.set(&hub, Some(&paged()));
         run.detach();
         let d = deck();
         let status = |l: &Layer| {
@@ -424,11 +595,15 @@ mod tests {
         for f in 0..60u8 {
             // Arriving notes are the input thread's (it logs them).
             note(&hub, "pads", 10, 48 + f % 4, f % 2 == 0);
+            cc(&hub, 105 - f / 2 % 2, 127 * (f % 2));
             let n = crate::stage::tests::count(|| {
                 commands.clear();
                 run.commands(&hub, Some(&d), |c| commands.push(c));
-                run.lights(Some(&d), status);
             });
+            // The test's output keeps what it is sent, so the frame that
+            // sends a page's lights is not counted, the next one is.
+            run.lights(Some(&d), status);
+            let n = n + crate::stage::tests::count(|| run.lights(Some(&d), status));
             if f >= 5 {
                 allocations += n;
             }
@@ -444,7 +619,7 @@ mod tests {
         let hub = ControlHub::default();
         let mut run = PadGridRun::default();
         let mut g = grid();
-        g.column_notes = vec![48];
+        g.column_notes = vec![PadButton::Note(48)];
         run.set(&hub, Some(&g));
         run.detach();
         let d = deck();
@@ -471,5 +646,198 @@ mod tests {
         let off = run.out.as_ref().unwrap().sent();
         assert_eq!(off.len(), lit, "{off:?}");
         assert!(off.iter().all(|m| m[0] == 0x99 && m[2] == 0));
+    }
+
+    /// The deck and grid, with two rows and four clips to a page, and
+    /// page buttons on CCs 104 to 107 (up, down, left, right).
+    fn paged() -> PadGrid {
+        PadGrid {
+            rows: 2,
+            page_up: Some(PadButton::Cc(104)),
+            page_down: Some(PadButton::Cc(105)),
+            page_left: Some(PadButton::Cc(106)),
+            page_right: Some(PadButton::Cc(107)),
+            ..grid()
+        }
+    }
+
+    fn cc(hub: &ControlHub, controller: u8, value: u8) {
+        let message = Message::Control {
+            channel: 10,
+            controller,
+            value,
+        };
+        hub.push_midi("pads", message);
+    }
+
+    /// A page button pressed and let go, and what the frame after it sends.
+    fn page(run: &mut PadGridRun, hub: &ControlHub, d: &Deck, controller: u8) {
+        cc(hub, controller, 127);
+        cc(hub, controller, 0);
+        run.commands(hub, Some(d), |c| {
+            panic!("a page button sends nothing: {c:?}")
+        });
+    }
+
+    fn commands(run: &mut PadGridRun, hub: &ControlHub, d: &Deck) -> Vec<StageCommand> {
+        let mut got = Vec::new();
+        run.commands(hub, Some(d), |c| got.push(c));
+        got
+    }
+
+    #[test]
+    fn page_buttons_move_the_bank_within_the_deck() {
+        let hub = ControlHub::default();
+        let mut run = PadGridRun::default();
+        run.set(&hub, Some(&paged()));
+        let d = deck();
+        page(&mut run, &hub, &d, 104);
+        page(&mut run, &hub, &d, 106);
+        assert_eq!(run.paged(), None, "nothing before the first");
+        // Three layers in rows of two: the second page is the last.
+        for _ in 0..3 {
+            page(&mut run, &hub, &d, 105);
+        }
+        for _ in 0..9 {
+            page(&mut run, &hub, &d, 107);
+        }
+        let bank = run.paged().unwrap();
+        assert_eq!((bank.layers, bank.clips), ([3, 3], [13, 16]));
+        assert_eq!(bank.to_string(), "The pads show layer 3 and clips 13 to 16");
+        // Pads, column and stop buttons all play that bank.
+        note(&hub, "pads", 10, 48, true);
+        note(&hub, "pads", 10, 60, true);
+        note(&hub, "pads", 10, 64, true);
+        let layer = NodeId(1);
+        assert_eq!(
+            commands(&mut run, &hub, &d),
+            [
+                StageCommand::Press { layer, slot: 12 },
+                StageCommand::Column(12),
+                StageCommand::Stop { layer },
+            ]
+        );
+        // A layer deleted: back to the last page that holds one.
+        let mut fewer = d.clone();
+        fewer.layers.pop();
+        run.commands(&hub, Some(&fewer), |_| {});
+        assert_eq!(run.paged().unwrap().layers, [1, 2]);
+        // The same settings again keep the page, others reset it, as does
+        // another project.
+        run.set(&hub, Some(&paged()));
+        run.commands(&hub, Some(&d), |_| {});
+        assert!(run.paged().is_some());
+        run.project_opened();
+        run.commands(&hub, Some(&d), |_| {});
+        assert_eq!(run.paged(), None);
+        page(&mut run, &hub, &d, 105);
+        assert!(run.paged().is_some());
+        run.set(&hub, Some(&grid()));
+        run.commands(&hub, Some(&d), |_| {});
+        assert_eq!(run.paged(), None);
+    }
+
+    /// Offsets that are no whole number of pages: paging back stops at the
+    /// first layer, and paging on again returns to the configured bank.
+    #[test]
+    fn paging_back_past_the_offset_stops_at_the_first() {
+        let axis = Axis {
+            offset: 1,
+            size: 2,
+            count: 4,
+        };
+        assert_eq!([-1, 0, 1].map(|p| axis.start(p)), [0, 1, 3]);
+        assert!(axis.more(0, false) && !axis.more(-1, false));
+        assert!(axis.more(-1, true) && axis.more(0, true) && !axis.more(1, true));
+        assert_eq!(axis.shown(1), [4, 4]);
+    }
+
+    #[test]
+    fn a_cc_button_is_pressed_once_as_it_rises_from_0() {
+        let hub = ControlHub::default();
+        let mut run = PadGridRun::default();
+        let mut g = paged();
+        g.stop_all = Some(PadButton::Cc(20));
+        run.set(&hub, Some(&g));
+        let d = deck();
+        cc(&hub, 20, 0);
+        assert_eq!(commands(&mut run, &hub, &d), []);
+        for value in [1, 90, 127, 3] {
+            cc(&hub, 20, value);
+        }
+        assert_eq!(commands(&mut run, &hub, &d), [StageCommand::StopAll]);
+        cc(&hub, 20, 0);
+        assert_eq!(commands(&mut run, &hub, &d), []);
+        cc(&hub, 20, 127);
+        assert_eq!(commands(&mut run, &hub, &d), [StageCommand::StopAll]);
+        // The note of that number is another button.
+        note(&hub, "pads", 10, 20, true);
+        assert_eq!(commands(&mut run, &hub, &d), []);
+    }
+
+    /// A held flash does not stick: its pad's release lets go the clip it
+    /// pressed after a page change, and changed settings let it go.
+    #[test]
+    fn a_pad_lets_go_the_clip_it_pressed() {
+        let hub = ControlHub::default();
+        let mut run = PadGridRun::default();
+        run.set(&hub, Some(&paged()));
+        let d = deck();
+        let (layer, slot) = (NodeId(3), 2);
+        let (press, release) = (
+            StageCommand::Press { layer, slot },
+            StageCommand::Release { layer, slot },
+        );
+        note(&hub, "pads", 10, 50, true);
+        cc(&hub, 105, 127);
+        cc(&hub, 107, 127);
+        assert_eq!(commands(&mut run, &hub, &d), [press]);
+        note(&hub, "pads", 10, 50, false);
+        assert_eq!(commands(&mut run, &hub, &d), [release]);
+
+        run.project_opened();
+        note(&hub, "pads", 10, 50, true);
+        assert_eq!(commands(&mut run, &hub, &d), [press]);
+        run.set(&hub, None);
+        assert_eq!(commands(&mut run, &hub, &d), [release]);
+        assert_eq!(commands(&mut run, &hub, &d), []);
+    }
+
+    #[test]
+    fn a_page_change_lights_the_new_bank_and_its_buttons() {
+        let hub = ControlHub::default();
+        let mut run = PadGridRun::default();
+        run.set(&hub, Some(&paged()));
+        run.detach();
+        let d = deck();
+        let sent = |run: &mut PadGridRun| {
+            run.lights(Some(&d), |_| None);
+            run.out.as_ref().unwrap().sent()
+        };
+        let first = sent(&mut run);
+        for (n, v) in [(104, 0), (105, 32), (106, 0), (107, 32)] {
+            assert!(first.contains(&[0xB9, n, v]), "cc{n}: {first:?}");
+        }
+        assert!(first.contains(&[0x99, 48, 32]) && first.contains(&[0x99, 50, 32]));
+        assert!(first.contains(&[0x99, 51, 0]));
+        // Down: the bottom layer (clips 1 and 4) is the first row now.
+        page(&mut run, &hub, &d, 105);
+        let mut changed = sent(&mut run);
+        changed.sort_unstable();
+        assert_eq!(
+            changed,
+            [
+                [0x99, 50, 0],
+                [0x99, 51, 32],
+                [0xB9, 104, 32],
+                [0xB9, 105, 0]
+            ]
+        );
+        assert!(sent(&mut run).is_empty(), "nothing changed");
+        // Another grid: the CC lights go off as CCs.
+        run.set(&hub, Some(&grid()));
+        let off = run.out.as_ref().unwrap().sent();
+        assert!(off.contains(&[0xB9, 104, 0]) && off.contains(&[0xB9, 107, 0]));
+        assert!(off.iter().all(|m| m[2] == 0));
     }
 }

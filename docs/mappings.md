@@ -108,10 +108,22 @@ one-shot) and the deck's quantise apply, and letting go of a held flash ends it.
   Press **Learn first pad**, then the pad for the top layer's first clip. Press **Learn next
   row**, then the pad below it. A grid numbered from the bottom left, as many controllers are,
   has a negative next row: 16 pads sending 36 to 51 are first 48, next row −4 (the default).
-- **Column notes** launch a column, one note per column. **Stop notes** stop a layer, one note per
-  layer. **Stop all** stops every layer. Each is optional.
+- **Column buttons** launch a column, one button per column. **Stop buttons** stop a layer, one
+  button per layer. **Stop all** stops every layer. Each is optional.
+- **Page up** and **Page down** move the pads to the layers above or below, a whole grid at a time.
+  **Page left** and **Page right** move them along the clips. They stop at the first layer or clip
+  and at the last page that holds one. The column and stop buttons move with the pads. While the
+  pads are on another page, the Mappings window and the Stage tab say which layers and clips they
+  show. The page is not saved: it goes back to **from layer** and **and clip** when a project opens
+  or a setting of the pad grid changes. A held flash ends when you let its pad go, even if you
+  changed the page meanwhile.
+- These buttons can send notes or CCs (the pads themselves send notes). Type a note as its number
+  and a CC as `cc` and its number, such as `cc104`, or press **Learn** and then the button. In a
+  list, Learn adds the button to the end. A CC button counts as pressed when its value rises from 0,
+  and as let go at 0. The buttons must be on the pads' device and channel.
 - **Lights** are the velocities sent for an empty slot, a clip, a queued launch and the clip
-  playing. Most controllers show a velocity as brightness; some pick a colour from a palette, so
+  playing. A page button is lit as a clip while there is a page that way. A CC button is lit with a
+  CC. Most controllers show a velocity as brightness; some pick a colour from a palette, so
   set them to taste. Only changes are sent, and every pad is lit again when the controller is
   plugged back in.
 
@@ -130,11 +142,16 @@ column_offset = 0
 column_notes = [60, 61, 62, 63]
 stop_notes = [64, 65, 66, 67]
 stop_all = 68
+page_up = "cc104"
+page_down = "cc105"
+page_left = "cc106"
+page_right = "cc107"
 lights = { empty = 0, clip = 32, queued = 64, playing = 127 }
 ```
 
 Everything but `[pad_grid]` itself may be left out (the defaults above, without the optional
-notes). A note that is a pad's is that pad, whatever the other lists say.
+buttons). In `column_notes`, `stop_notes`, `stop_all` and the page buttons, a number is a note and
+`"cc104"` is CC 104. A note that is a pad's is that pad, whatever the other lists say.
 
 ## Notes
 

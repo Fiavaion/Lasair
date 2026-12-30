@@ -95,6 +95,8 @@ pub struct ControlReport {
     /// The pad grid's lights output, for the window to say where they go
     /// or why not; with the number of the grid it belongs to.
     pub pad_lights: (u64, Option<lsr_io::midi::OutHandle>),
+    /// The bank the pad grid shows, while its page buttons have moved it.
+    pub pad_bank: Option<crate::pad_grid::PadBank>,
 }
 
 /// Where a socket listens: the port, and whether on this computer only.
@@ -257,6 +259,7 @@ impl ControlRun {
                     engine.clear_live();
                     self.rt.forget_written();
                     self.fingerprint = None;
+                    self.pads.project_opened();
                 }
                 self.maps = *doc;
                 self.name = name;
@@ -530,6 +533,7 @@ impl ControlRun {
         if out.pad_lights.0 != self.pads.serial() {
             out.pad_lights = self.pads.output();
         }
+        out.pad_bank = self.pads.paged();
         let osc = self.osc.as_ref().map(|l| &l.bound);
         if out.osc.as_ref() != osc {
             out.osc = osc.cloned();

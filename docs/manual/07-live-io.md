@@ -54,7 +54,8 @@ range (reverse it to invert), a curve (linear, exponential or stepped) and a mod
 Mappings window, press **Learn first pad** and then the top layer's first pad, then **Learn next
 row** and the pad below it. Each row of pads is a layer of the Stage tab, top first, and each
 column a clip; a press is a click on the clip (launch modes and quantise apply), and the pads
-light up for clips, queued launches and what plays. Details: [`docs/mappings.md`](../mappings.md),
+light up for clips, queued launches and what plays. Buttons round the pads, sending notes or CCs, can
+launch columns, stop layers, and page the pads to more layers and clips. Details: [`docs/mappings.md`](../mappings.md),
 "A pad grid for the Stage".
 
 **Pick-up** (soft takeover) makes a control do nothing until it reaches the parameter's current

@@ -23,8 +23,8 @@ use egui::{RichText, Ui};
 use lsr_core::graph::{Edit, NodeId, Param};
 use lsr_core::registry::ParamSchema;
 use lsr_format::Mappings;
-use lsr_format::mappings::{Curve, Mode, PadGrid, Target};
-use lsr_io::mapping::{self, ControlHub, Waker};
+use lsr_format::mappings::{Curve, Mode, PadButton, PadGrid, Target};
+use lsr_io::mapping::{self, ControlHub, PadArm, PadLearned, Waker};
 
 use crate::control_run::{ControlCommand, ControlSettings, QUIET, QueryStatus};
 use crate::meta_undo::{Gesture, MetaHistory};
@@ -59,8 +59,8 @@ pub struct Control {
     rescan: bool,
     /// A pad grid learn waits ([`PadLearn`]).
     pad_learn: Option<PadLearn>,
-    /// The pad grid's note lists as typed (column, stop notes).
-    pad_text: [String; 2],
+    /// The pad grid's buttons as typed, by [`PadField`].
+    pad_text: [String; PadField::ALL.len()],
 }
 
 /// What the next pad pressed teaches the pad grid.
@@ -70,6 +70,162 @@ enum PadLearn {
     First,
     /// The pad under it, layer 2's first clip: `row_step`.
     NextRow,
+    /// A button beside the pads.
+    Button(PadField),
+}
+
+/// A setting of the pad grid that is a button beside the pads, or a list
+/// of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PadField {
+    Columns,
+    Stops,
+    StopAll,
+    PageUp,
+    PageDown,
+    PageLeft,
+    PageRight,
+}
+
+impl PadField {
+    const ALL: [Self; 7] = [
+        Self::Columns,
+        Self::Stops,
+        Self::StopAll,
+        Self::PageUp,
+        Self::PageDown,
+        Self::PageLeft,
+        Self::PageRight,
+    ];
+
+    /// How the window lays them out.
+    const ROWS: [&[Self]; 4] = [
+        &[Self::Columns, Self::Stops],
+        &[Self::StopAll],
+        &[Self::PageUp, Self::PageDown],
+        &[Self::PageLeft, Self::PageRight],
+    ];
+
+    /// Its label, what it does, and its undo gesture.
+    fn text(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Columns => (
+                "Column buttons",
+                "Buttons that launch a column, by column (space between)",
+                "pad column notes",
+            ),
+            Self::Stops => (
+                "Stop buttons",
+                "Buttons that stop a layer, by layer (space between)",
+                "pad stop notes",
+            ),
+            Self::StopAll => (
+                "Stop all",
+                "A button that stops every layer; empty for none",
+                "pad stop all",
+            ),
+            Self::PageUp => (
+                "Page up",
+                "A button that moves the pads to the layers above; empty for none",
+                "pad page up",
+            ),
+            Self::PageDown => (
+                "Page down",
+                "A button that moves the pads to the layers below; empty for none",
+                "pad page down",
+            ),
+            Self::PageLeft => (
+                "Page left",
+                "A button that moves the pads to the clips before; empty for none",
+                "pad page left",
+            ),
+            Self::PageRight => (
+                "Page right",
+                "A button that moves the pads to the clips after; empty for none",
+                "pad page right",
+            ),
+        }
+    }
+
+    /// How many buttons it takes.
+    fn max(self) -> usize {
+        match self {
+            Self::Columns | Self::Stops => 16,
+            _ => 1,
+        }
+    }
+
+    fn single(self, g: &mut PadGrid) -> Option<&mut Option<PadButton>> {
+        match self {
+            Self::Columns | Self::Stops => None,
+            Self::StopAll => Some(&mut g.stop_all),
+            Self::PageUp => Some(&mut g.page_up),
+            Self::PageDown => Some(&mut g.page_down),
+            Self::PageLeft => Some(&mut g.page_left),
+            Self::PageRight => Some(&mut g.page_right),
+        }
+    }
+
+    fn get(self, g: &mut PadGrid) -> Vec<PadButton> {
+        match self {
+            Self::Columns => g.column_notes.clone(),
+            Self::Stops => g.stop_notes.clone(),
+            _ => self.single(g).and_then(|b| *b).into_iter().collect(),
+        }
+    }
+
+    fn set(self, g: &mut PadGrid, buttons: Vec<PadButton>) {
+        match self {
+            Self::Columns => g.column_notes = buttons,
+            Self::Stops => g.stop_notes = buttons,
+            _ => {
+                if let Some(b) = self.single(g) {
+                    *b = buttons.first().copied();
+                }
+            }
+        }
+    }
+
+    /// Takes a learned button: a list gets it as its next one.
+    fn learn(self, g: &mut PadGrid, button: PadButton) {
+        let mut buttons = self.get(g);
+        if self.max() == 1 {
+            buttons.clear();
+        }
+        if buttons.len() < self.max() && !buttons.contains(&button) {
+            buttons.push(button);
+        }
+        self.set(g, buttons);
+    }
+}
+
+/// Puts what a pad learn heard into the pad grid; whether that changed it.
+fn learn_pad(grid: &mut Option<PadGrid>, learn: PadLearn, heard: PadLearned) -> bool {
+    let before = grid.clone();
+    match (learn, heard.button) {
+        (PadLearn::First, PadButton::Note(note)) => {
+            let g = grid.get_or_insert_with(PadGrid::default);
+            g.device = heard.device;
+            g.channel = Some(heard.channel);
+            g.first = note;
+        }
+        (PadLearn::NextRow, PadButton::Note(note)) => {
+            if let Some(g) = grid
+                && let Ok(step) = i8::try_from(i16::from(note) - i16::from(g.first))
+                && (-64..=64).contains(&step)
+            {
+                g.row_step = step;
+            }
+        }
+        (PadLearn::Button(field), button) => {
+            if let Some(g) = grid {
+                field.learn(g, button);
+            }
+        }
+        // The hub gives those two notes only (`PadArm::Pad`).
+        (PadLearn::First | PadLearn::NextRow, PadButton::Cc(_)) => {}
+    }
+    *grid != before
 }
 
 impl Control {
@@ -418,23 +574,8 @@ impl Control {
         let mut change: Option<Change> = None;
         // A learn the hub heard.
         if let (Some(learn), Some(heard)) = (self.pad_learn, self.hub.take_pad_learned()) {
-            let g = maps.pad_grid.get_or_insert_with(PadGrid::default);
-            match learn {
-                PadLearn::First => {
-                    g.device = heard.device;
-                    g.channel = Some(heard.channel);
-                    g.first = heard.note;
-                    change = Some(("Learn pad grid", None));
-                }
-                PadLearn::NextRow => {
-                    let step = i16::from(heard.note) - i16::from(g.first);
-                    if let Ok(step) = i8::try_from(step)
-                        && (-64..=64).contains(&step)
-                    {
-                        g.row_step = step;
-                        change = Some(("Learn pad grid", None));
-                    }
-                }
+            if learn_pad(&mut maps.pad_grid, learn, heard) {
+                change = Some(("Learn pad grid", None));
             }
             self.pad_learn = None;
         }
@@ -552,67 +693,60 @@ impl Control {
                         }
                     }
                 });
-                // A list of notes, typed with spaces: the text is kept while
-                // the field has the focus, so a space typed stays.
-                let mut notes_field =
-                    |ui: &mut Ui, k: usize, label: &str, notes: &mut Vec<u8>, hover: &str| {
-                        let l = ui.label(label);
-                        let id = egui::Id::unique(("lsr-pad-notes", k));
-                        if !ui.memory(|m| m.has_focus(id)) {
-                            let shown = notes
-                                .iter()
-                                .map(u8::to_string)
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            if pad_text[k] != shown {
-                                pad_text[k] = shown;
+                // Typed with spaces between: the text is kept while the
+                // field has the focus, so a space typed stays.
+                for row in PadField::ROWS {
+                    ui.horizontal(|ui| {
+                        for &field in row {
+                            let (label, hover, gesture) = field.text();
+                            let text = &mut pad_text[field as usize];
+                            let l = ui.label(label);
+                            let id = egui::Id::unique(("lsr-pad-notes", field as usize));
+                            if !ui.memory(|m| m.has_focus(id)) {
+                                let shown: Vec<String> =
+                                    field.get(g).iter().map(PadButton::to_string).collect();
+                                *text = shown.join(" ");
+                            }
+                            let width = if field.max() == 1 { 44.0 } else { 120.0 };
+                            let r = ui
+                                .add(egui::TextEdit::singleline(text).id(id).desired_width(width))
+                                .labelled_by(l.id)
+                                .on_hover_text(format!(
+                                    "{hover}. A note is its number, a CC is cc and its number: \
+                                     cc104"
+                                ));
+                            if r.changed() {
+                                let typed = text.to_lowercase();
+                                let buttons = typed.split_whitespace().filter_map(PadButton::parse);
+                                field.set(g, buttons.take(field.max()).collect());
+                            }
+                            edited(&mut change, &r, gesture);
+                            let learn = PadLearn::Button(field);
+                            let waits = pad_learn == Some(learn);
+                            let r = ui.selectable_label(waits, "Learn").on_hover_text(
+                                if field.max() == 1 {
+                                    "Press the button on the controller"
+                                } else {
+                                    "Press the next button of the list on the controller"
+                                },
+                            );
+                            r.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Button,
+                                    true,
+                                    waits,
+                                    format!("Learn {}", label.to_lowercase()),
+                                )
+                            });
+                            if r.clicked() {
+                                learn_click = Some(learn);
                             }
                         }
-                        let r = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut pad_text[k])
-                                    .id(id)
-                                    .desired_width(120.0),
-                            )
-                            .labelled_by(l.id)
-                            .on_hover_text(hover);
-                        if r.changed() {
-                            *notes = pad_text[k]
-                                .split_whitespace()
-                                .filter_map(|n| n.parse::<u8>().ok().filter(|n| *n < 128))
-                                .take(16)
-                                .collect();
-                        }
-                        r
-                    };
-                ui.horizontal(|ui| {
-                    let r = notes_field(
-                        ui,
-                        0,
-                        "Column notes",
-                        &mut g.column_notes,
-                        "Notes that launch a column, by column (space between)",
-                    );
-                    edited(&mut change, &r, "pad column notes");
-                    let r = notes_field(
-                        ui,
-                        1,
-                        "Stop notes",
-                        &mut g.stop_notes,
-                        "Notes that stop a layer, by layer (space between)",
-                    );
-                    edited(&mut change, &r, "pad stop notes");
-                    let l = ui.label("Stop all");
-                    let mut all = g.stop_all.map_or(-1, i32::from);
-                    let r = ui
-                        .add(egui::DragValue::new(&mut all).range(-1..=127))
-                        .labelled_by(l.id)
-                        .on_hover_text("A note that stops every layer; -1 for none");
-                    if r.changed() {
-                        g.stop_all = u8::try_from(all).ok();
-                    }
-                    edited(&mut change, &r, "pad stop all");
-                });
+                    });
+                }
+                if let Some(bank) = engine.and_then(|e| e.control_report().pad_bank) {
+                    ui.weak(bank.to_string());
+                }
                 ui.horizontal(|ui| {
                     ui.label("Lights (velocity):");
                     for (label, v, key) in [
@@ -655,8 +789,14 @@ impl Control {
                     ui.colored_label(
                         crate::theme::Theme::of(ui).views.learn_active,
                         match learn {
-                            PadLearn::First => "Press the pad for the top layer's first clip…",
-                            PadLearn::NextRow => "Press the pad below the first one…",
+                            PadLearn::First => {
+                                "Press the pad for the top layer's first clip…".to_owned()
+                            }
+                            PadLearn::NextRow => "Press the pad below the first one…".to_owned(),
+                            PadLearn::Button(field) => format!(
+                                "{}: press the button, on the pads' device and channel…",
+                                field.text().0
+                            ),
                         },
                     );
                 }
@@ -667,7 +807,10 @@ impl Control {
                 self.hub.cancel_pad();
             } else {
                 self.pad_learn = Some(learn);
-                self.hub.arm_pad();
+                self.hub.arm_pad(match learn {
+                    PadLearn::First | PadLearn::NextRow => PadArm::Pad,
+                    PadLearn::Button(_) => PadArm::Button,
+                });
             }
         }
         change
@@ -1326,5 +1469,64 @@ pub(crate) mod tests {
         maps.remove(blue);
         apply(&mut c, &mut e, &maps);
         assert_eq!(e.live_values().get(a, "colour"), None, "deleted");
+    }
+
+    /// Learn takes a note or a CC for the buttons beside the pads, only
+    /// from the pads' device and channel; the pads themselves take notes.
+    #[test]
+    fn pad_buttons_learn_notes_and_ccs() {
+        use lsr_io::midi::Message;
+        let hub = ControlHub::default();
+        let mut grid = Some(PadGrid {
+            device: "pads".into(),
+            channel: Some(1),
+            ..PadGrid::default()
+        });
+        hub.set_pads(Some(("pads", Some(1))));
+        let press = |device: &str, channel: u8, controller: u8| {
+            for value in [127, 0] {
+                hub.push_midi(
+                    device,
+                    Message::Control {
+                        channel,
+                        controller,
+                        value,
+                    },
+                );
+            }
+        };
+        let mut learn = |learn, arm, controller| {
+            hub.arm_pad(arm);
+            press("keys", 1, 1);
+            press("Pads", 2, 2);
+            press("Pads", 1, controller);
+            hub.take_pad_learned()
+                .map(|heard| learn_pad(&mut grid, learn, heard))
+        };
+        let up = PadLearn::Button(PadField::PageUp);
+        assert_eq!(learn(up, PadArm::Button, 104), Some(true));
+        assert_eq!(learn(up, PadArm::Button, 105), Some(true), "replaced");
+        let columns = PadLearn::Button(PadField::Columns);
+        for (controller, changed) in [(20, true), (21, true), (20, false)] {
+            assert_eq!(learn(columns, PadArm::Button, controller), Some(changed));
+        }
+        assert_eq!(learn(PadLearn::First, PadArm::Pad, 30), None, "no CC pads");
+        hub.push_midi(
+            "keys",
+            Message::NoteOn {
+                channel: 3,
+                note: 40,
+                velocity: 1,
+            },
+        );
+        let heard = hub.take_pad_learned().unwrap();
+        assert!(learn_pad(&mut grid, PadLearn::First, heard));
+        let g = grid.unwrap();
+        assert_eq!(g.page_up, Some(PadButton::Cc(105)));
+        assert_eq!(g.column_notes, [PadButton::Cc(20), PadButton::Cc(21)]);
+        assert_eq!(
+            (g.device.as_str(), g.channel, g.first),
+            ("keys", Some(3), 40)
+        );
     }
 }

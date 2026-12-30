@@ -654,6 +654,9 @@ impl StagePanel {
             ui.label(format!("Autopilot: {autopilot}"))
                 .on_hover_text("Set on the Mixer's Autopilot parameters");
             ui.weak(format!("beat {:.1}", beat));
+            if let Some(bank) = engine.control_report().pad_bank {
+                ui.weak(bank.to_string());
+            }
             ui.separator();
             crate::timeline::record_button(ui, engine);
         });

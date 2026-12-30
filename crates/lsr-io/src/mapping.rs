@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use lsr_core::graph::{Network, NodeId, assign_value};
 use lsr_core::registry::{ParamKind, Registry};
-use lsr_format::mappings::{Curve, Mapping, Mappings, MidiControl, Mode, Source, Target};
+use lsr_format::mappings::{
+    Curve, Mapping, Mappings, MidiControl, Mode, PadButton, Source, Target,
+};
 use rosc::{OscPacket, OscType};
 use serde_json::Value;
 
@@ -279,30 +281,45 @@ struct HubState {
     learned: Option<(Target, Source)>,
     received: u64,
     /// The pad grid's input (PRD A114): lower-case device pattern and
-    /// channel; its notes queue in `pad_events` for the show.
+    /// channel; its notes and CC buttons queue in `pad_events` for the
+    /// show.
     pads: Option<(String, Option<u8>)>,
     pad_events: VecDeque<PadEvent>,
-    /// A pad learn waits for the next note on.
-    pad_armed: bool,
+    /// The CCs of `pads` above 0, a bit each, by channel.
+    pad_ccs: [u128; 16],
+    /// A pad learn waits for the next press.
+    pad_armed: Option<PadArm>,
     pad_learned: Option<PadLearned>,
 }
 
-/// A pad grid note: pressed (note on with a velocity) or released.
+/// A pad or button of the pad grid's controller: pressed (note on with a
+/// velocity, or a CC that rises from 0) or released (note off, the CC back
+/// at 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PadEvent {
-    pub note: u8,
+    pub button: PadButton,
     pub pressed: bool,
 }
 
-/// What a pad learn heard: the device, the channel (1–16) and the note.
+/// What a pad learn listens for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PadArm {
+    /// A pad of the grid: a note from any device.
+    Pad,
+    /// A button beside the pads: a note or a CC, from the device and on
+    /// the channel of [`ControlHub::set_pads`].
+    Button,
+}
+
+/// What a pad learn heard: the device, the channel (1–16) and the pad.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PadLearned {
     pub device: String,
     pub channel: u8,
-    pub note: u8,
+    pub button: PadButton,
 }
 
-/// Pad notes kept for the show between frames; older ones go first.
+/// Pad presses kept for the show between frames; older ones go first.
 const PAD_QUEUE: usize = 256;
 
 impl HubState {
@@ -414,23 +431,49 @@ impl ControlHub {
                 st.feed(i, x, gate);
             }
         }
-        if let (MidiControl::Note(note), Some(pressed)) = (control, gate) {
-            if pressed && st.pad_armed {
-                st.pad_armed = false;
+        let pads = st
+            .pads
+            .as_ref()
+            .is_some_and(|(p, ch)| lower.contains(p.as_str()) && ch.is_none_or(|c| c == channel));
+        let event = match (control, gate) {
+            (MidiControl::Note(n), Some(pressed)) => Some(PadEvent {
+                button: PadButton::Note(n),
+                pressed,
+            }),
+            // Only the CC's way through 0 is a press or a release.
+            (MidiControl::Cc(n), _) if pads => {
+                let held = &mut st.pad_ccs[usize::from(channel.clamp(1, 16) - 1)];
+                let (bit, pressed) = (1u128 << (n & 127), x > 0.0);
+                let changed = (*held & bit != 0) != pressed;
+                if changed {
+                    *held ^= bit;
+                }
+                changed.then_some(PadEvent {
+                    button: PadButton::Cc(n),
+                    pressed,
+                })
+            }
+            _ => None,
+        };
+        if let Some(event) = event {
+            let heard = match st.pad_armed {
+                Some(PadArm::Pad) => matches!(event.button, PadButton::Note(_)),
+                Some(PadArm::Button) => pads,
+                None => false,
+            };
+            if event.pressed && heard {
+                st.pad_armed = None;
                 st.pad_learned = Some(PadLearned {
                     device: device.to_owned(),
                     channel,
-                    note,
+                    button: event.button,
                 });
             }
-            let pad = st.pads.as_ref().is_some_and(|(p, ch)| {
-                lower.contains(p.as_str()) && ch.is_none_or(|c| c == channel)
-            });
-            if pad {
+            if pads {
                 if st.pad_events.len() == PAD_QUEUE {
                     st.pad_events.pop_front();
                 }
-                st.pad_events.push_back(PadEvent { note, pressed });
+                st.pad_events.push_back(event);
             }
         }
         let text = format!("{device} · {} = {x}", control_label(control, channel));
@@ -498,19 +541,23 @@ impl ControlHub {
         self.lock().received
     }
 
-    /// Listens for the pad grid's notes from devices whose name contains
+    /// Listens for the pad grid's notes and CC buttons from devices whose name contains
     /// `device` (any case; empty: any) on `channel` (`None`: any), or for
-    /// none. Notes already queued are dropped.
+    /// none. Presses already queued are dropped.
     pub fn set_pads(&self, pads: Option<(&str, Option<u8>)>) {
         let mut st = self.lock();
-        st.pads = pads.map(|(d, c)| (d.to_lowercase(), c));
+        let pads = pads.map(|(d, c)| (d.to_lowercase(), c));
+        if st.pads != pads {
+            st.pads = pads;
+            st.pad_ccs = [0; 16];
+        }
         st.pad_events.clear();
         if st.pads.is_some() {
             st.pad_events.reserve(PAD_QUEUE);
         }
     }
 
-    /// Moves the pad notes received since the last call into `out`
+    /// Moves the pad presses and releases received since the last call into `out`
     /// (cleared first), oldest first. Allocates nothing once `out` has
     /// room for them.
     pub fn drain_pads(&self, out: &mut Vec<PadEvent>) {
@@ -518,23 +565,23 @@ impl ControlHub {
         out.extend(self.lock().pad_events.drain(..));
     }
 
-    /// The next note on from any device becomes a pad learn
+    /// The next press `arm` listens for becomes a pad learn
     /// ([`Self::take_pad_learned`]).
-    pub fn arm_pad(&self) {
+    pub fn arm_pad(&self, arm: PadArm) {
         let mut st = self.lock();
         // One press teaches one thing: a mapping learn waiting ends.
         st.armed = None;
-        st.pad_armed = true;
+        st.pad_armed = Some(arm);
         st.pad_learned = None;
     }
 
     pub fn cancel_pad(&self) {
-        self.lock().pad_armed = false;
+        self.lock().pad_armed = None;
     }
 
     /// Whether a pad learn waits.
     pub fn pad_armed(&self) -> bool {
-        self.lock().pad_armed
+        self.lock().pad_armed.is_some()
     }
 
     /// What the pad learn heard, once.
@@ -548,7 +595,7 @@ impl ControlHub {
         let mut st = self.lock();
         st.armed = Some(target);
         st.learned = None;
-        st.pad_armed = false;
+        st.pad_armed = None;
     }
 
     pub fn cancel_learn(&self) {

@@ -34,8 +34,15 @@
 //! column_notes = [60, 61]  # launch a column (optional)
 //! stop_notes = [64, 65]    # stop a layer (optional)
 //! stop_all = 68            # (optional)
+//! page_up = "cc104"        # the bank of layers above (optional)
+//! page_down = "cc105"      # the bank of layers below (optional)
+//! page_left = "cc106"      # the bank of clips to the left (optional)
+//! page_right = "cc107"     # the bank of clips to the right (optional)
 //! lights = { empty = 0, clip = 32, queued = 64, playing = 127 }
 //! ```
+//!
+//! Every button that is not a pad of the grid (`column_notes` to
+//! `page_right`) is a note, or a CC written `"cc<number>"`.
 //!
 //! - Mappings have stable IDs and are written sorted by ID; targets refer
 //!   to node IDs in `networks/main.toml`, so renaming a node changes
@@ -100,12 +107,70 @@ pub struct PadGrid {
     pub row_step: i8,
     pub layer_offset: u16,
     pub column_offset: u16,
-    /// Notes that launch a column, by column from `column_offset`.
-    pub column_notes: Vec<u8>,
-    /// Notes that stop a layer, by layer from `layer_offset`.
-    pub stop_notes: Vec<u8>,
-    pub stop_all: Option<u8>,
+    /// Buttons that launch a column, by column of the bank shown.
+    pub column_notes: Vec<PadButton>,
+    /// Buttons that stop a layer, by layer of the bank shown.
+    pub stop_notes: Vec<PadButton>,
+    pub stop_all: Option<PadButton>,
+    /// Buttons that move the bank shown by `rows` layers.
+    pub page_up: Option<PadButton>,
+    pub page_down: Option<PadButton>,
+    /// Buttons that move the bank shown by `columns` clips.
+    pub page_left: Option<PadButton>,
+    pub page_right: Option<PadButton>,
     pub lights: PadLights,
+}
+
+/// A button beside the pads: a note, or a CC that is above 0 while the
+/// button is held. As text a note is its number, a CC `cc<number>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PadButton {
+    /// `0..=127`.
+    Note(u8),
+    /// `0..=127`.
+    Cc(u8),
+}
+
+impl PadButton {
+    /// Reads the text [`Display`](std::fmt::Display) writes.
+    pub fn parse(s: &str) -> Option<Self> {
+        let (digits, button): (_, fn(u8) -> Self) = match s.strip_prefix("cc") {
+            Some(n) => (n, Self::Cc),
+            None => (s, Self::Note),
+        };
+        // `u8::from_str` takes a sign.
+        if !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse().ok().filter(|n| *n < 128).map(button)
+    }
+
+    fn value(self) -> Value {
+        match self {
+            Self::Note(n) => Value::from(i64::from(n)),
+            Self::Cc(_) => Value::from(self.to_string()),
+        }
+    }
+
+    fn read(v: &Value) -> Option<Self> {
+        match v.as_str() {
+            Some(s) => Self::parse(s).filter(|b| matches!(b, Self::Cc(_))),
+            None => v
+                .as_integer()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|n| *n < 128)
+                .map(Self::Note),
+        }
+    }
+}
+
+impl std::fmt::Display for PadButton {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Note(n) => write!(f, "{n}"),
+            Self::Cc(n) => write!(f, "cc{n}"),
+        }
+    }
 }
 
 /// The velocity a pad's light is sent, by what its clip does. What a
@@ -146,6 +211,10 @@ impl Default for PadGrid {
             column_notes: Vec::new(),
             stop_notes: Vec::new(),
             stop_all: None,
+            page_up: None,
+            page_down: None,
+            page_left: None,
+            page_right: None,
             lights: PadLights::default(),
         }
     }
@@ -414,13 +483,8 @@ pub fn mappings_to_string(m: &Mappings) -> Result<String, FormatError> {
     if let Some(g) = &m.pad_grid {
         let mut t = Table::new();
         let n = |v: u8| Item::Value(Value::from(i64::from(v)));
-        let notes = |v: &[u8]| {
-            let mut a = Array::new();
-            for x in v {
-                a.push(i64::from(*x));
-            }
-            Item::Value(Value::Array(a))
-        };
+        let buttons =
+            |v: &[PadButton]| Item::Value(Value::Array(v.iter().map(|b| b.value()).collect()));
         t.insert("device", Item::Value(string(&g.device)));
         if let Some(c) = g.channel {
             t.insert("channel", n(c));
@@ -438,13 +502,21 @@ pub fn mappings_to_string(m: &Mappings) -> Result<String, FormatError> {
             Item::Value(Value::from(i64::from(g.column_offset))),
         );
         if !g.column_notes.is_empty() {
-            t.insert("column_notes", notes(&g.column_notes));
+            t.insert("column_notes", buttons(&g.column_notes));
         }
         if !g.stop_notes.is_empty() {
-            t.insert("stop_notes", notes(&g.stop_notes));
+            t.insert("stop_notes", buttons(&g.stop_notes));
         }
-        if let Some(s) = g.stop_all {
-            t.insert("stop_all", n(s));
+        for (key, button) in [
+            ("stop_all", g.stop_all),
+            ("page_up", g.page_up),
+            ("page_down", g.page_down),
+            ("page_left", g.page_left),
+            ("page_right", g.page_right),
+        ] {
+            if let Some(b) = button {
+                t.insert(key, Item::Value(b.value()));
+            }
         }
         let mut l = InlineTable::new();
         for (k, v) in [
@@ -790,6 +862,10 @@ fn read_pad_grid(item: &Item) -> Result<PadGrid, FormatError> {
             "column_notes",
             "stop_notes",
             "stop_all",
+            "page_up",
+            "page_down",
+            "page_left",
+            "page_right",
             "lights",
         ],
         at,
@@ -798,7 +874,6 @@ fn read_pad_grid(item: &Item) -> Result<PadGrid, FormatError> {
     if t.contains_key("device") {
         required_str(t, "device", at)?.clone_into(&mut g.device);
     }
-    let note = |key: &str| small(t, key, at, 127).map(|v| v.map(|v| v as u8));
     g.channel = small(t, "channel", at, 16)?.map(|v| v as u8);
     if g.channel == Some(0) {
         return Err(invalid(format!("{at}: `channel` is 1 to 16")));
@@ -811,8 +886,8 @@ fn read_pad_grid(item: &Item) -> Result<PadGrid, FormatError> {
             *field = v as u8;
         }
     }
-    if let Some(v) = note("first")? {
-        g.first = v;
+    if let Some(v) = small(t, "first", at, 127)? {
+        g.first = v as u8;
     }
     if let Some(item) = t.get("row_step") {
         g.row_step = item
@@ -830,31 +905,36 @@ fn read_pad_grid(item: &Item) -> Result<PadGrid, FormatError> {
             *field = v as u16;
         }
     }
-    let notes = |key: &str| -> Result<Vec<u8>, FormatError> {
+    const BUTTON: &str = "a note (0 to 127) or a CC (\"cc0\" to \"cc127\")";
+    let buttons = |key: &str| -> Result<Vec<PadButton>, FormatError> {
         match t.get(key) {
             None => Ok(Vec::new()),
             Some(item) => item
                 .as_array()
-                .and_then(|a| {
-                    a.iter()
-                        .map(|v| {
-                            v.as_integer()
-                                .and_then(|n| u8::try_from(n).ok())
-                                .filter(|n| *n < 128)
-                        })
-                        .collect::<Option<Vec<u8>>>()
-                })
+                .and_then(|a| a.iter().map(PadButton::read).collect::<Option<Vec<_>>>())
                 .filter(|v| v.len() <= 16)
                 .ok_or_else(|| {
                     invalid(format!(
-                        "{at}: `{key}` is a list of up to 16 notes, 0 to 127"
+                        "{at}: `{key}` is a list of up to 16 buttons, each {BUTTON}"
                     ))
                 }),
         }
     };
-    g.column_notes = notes("column_notes")?;
-    g.stop_notes = notes("stop_notes")?;
-    g.stop_all = note("stop_all")?;
+    g.column_notes = buttons("column_notes")?;
+    g.stop_notes = buttons("stop_notes")?;
+    for (key, field) in [
+        ("stop_all", &mut g.stop_all),
+        ("page_up", &mut g.page_up),
+        ("page_down", &mut g.page_down),
+        ("page_left", &mut g.page_left),
+        ("page_right", &mut g.page_right),
+    ] {
+        if let Some(item) = t.get(key) {
+            let button = item.as_value().and_then(PadButton::read);
+            *field =
+                Some(button.ok_or_else(|| invalid(format!("{at}: `{key}` must be {BUTTON}")))?);
+        }
+    }
     if let Some(item) = t.get("lights") {
         let lat = "[pad_grid] lights";
         let l = table_like(item, lat)?;

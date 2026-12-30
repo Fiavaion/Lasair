@@ -2348,6 +2348,8 @@ impl Engine {
                     live,
                     time,
                     frame: *frame as f64,
+                    iteration: step.iteration,
+                    iterations: step.iterations,
                 }
                 .eval_node(id);
             }
@@ -2633,6 +2635,8 @@ impl Engine {
                                     live,
                                     time,
                                     frame: *frame as f64,
+                                    iteration: next.iteration,
+                                    iterations: next.iterations,
                                 }
                                 .eval_node(b);
                             }
@@ -3072,6 +3076,8 @@ impl Engine {
                 live,
                 time,
                 frame: *frame as f64,
+                iteration: 0,
+                iterations: 1,
             }
             .update_python_jobs(py_jobs);
             if mode.is_offline() {
@@ -3480,6 +3486,8 @@ impl Unroll<'_> {
                 live: self.live,
                 time: self.time,
                 frame: self.frame as f64,
+                iteration: 0,
+                iterations: 1,
             }
             .eval_node(head);
         }

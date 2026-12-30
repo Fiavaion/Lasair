@@ -191,6 +191,7 @@ pub fn ui(
                                         .small_button("=")
                                         .on_hover_text(
                                             "Follow an expression: time, frame, me.digits, \
+                                             iteration (the pass of a loop), \
                                              op('name').par.x, op('name')['channel'], maths, \
                                              or any Python",
                                         )

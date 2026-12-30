@@ -12,6 +12,10 @@
 //! cell again only when the DAT gives a new value or the row or column
 //! changes. The DAT is a dependency like any `op('…')`, so a change to it
 //! cooks the expression's node again.
+//!
+//! In a loop's later passes ([`crate::engine::Repeat`]) only the expressions
+//! that can give another value there are evaluated again
+//! ([`Entry::varies`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -57,6 +61,10 @@ pub(crate) struct Entry {
     /// The current error, formatted only when it changes.
     pub error: RefCell<Option<String>>,
     last_error: Cell<Option<EvalError>>,
+    /// It failed in a pass of this frame's loop. The error then stays until
+    /// a frame in which every pass succeeds, so one failing pass is shown,
+    /// and is formatted once.
+    failed: Cell<bool>,
     /// What was wrong with the last Python result the worker gave, so the
     /// error is formatted only when it changes.
     py_fault: Cell<Option<PyFault>>,
@@ -93,6 +101,13 @@ enum PyFault {
 }
 
 impl Entry {
+    /// Whether a native expression can give another value in a later pass
+    /// of the same loop: it reads the pass, or another node (whose own
+    /// expression may read it, or which may cook in the loop).
+    fn varies(expr: &Expr) -> bool {
+        expr.uses_iteration() || !expr.refs().is_empty()
+    }
+
     /// Refuses a tuple the parameter cannot take: any tuple for a number or
     /// toggle, one of another length than the components it drives for a
     /// vector or colour (a colour takes red, green and blue).
@@ -256,6 +271,7 @@ impl ExprTable {
                     value: Cell::new(value),
                     error: RefCell::new(error),
                     last_error: Cell::new(None),
+                    failed: Cell::new(false),
                     py_fault: Cell::new(None),
                     allowed: Cell::new(None),
                 });
@@ -406,6 +422,17 @@ impl ExprTable {
                     Err(msg) => {
                         e.value.set(None);
                         e.py_fault.set(None);
+                        // Python gives one value a frame, a frame late.
+                        let msg = match ["iteration", "iterations"]
+                            .into_iter()
+                            .find(|n| msg.contains(&format!("name '{n}' is not defined")))
+                        {
+                            Some(n) => format!(
+                                "`{n}` works only in a native expression, and this one is Python \
+                                 (docs/expressions.md lists what is native)"
+                            ),
+                            None => msg,
+                        };
                         e.error
                             .replace(Some(format!("expression for `{}`: {msg}", e.param)));
                         continue;
@@ -475,10 +502,15 @@ pub(crate) struct Ctx<'a> {
     pub live: &'a crate::engine::LiveValues,
     pub time: f64,
     pub frame: f64,
+    /// The pass being cooked, and how many its loop makes (0 and 1 outside
+    /// loops).
+    pub iteration: u32,
+    pub iterations: u32,
 }
 
 impl Ctx<'_> {
     /// Evaluates `node`'s native expressions, keeping values and errors.
+    /// After a loop's first pass, only those that vary by pass.
     pub(crate) fn eval_node(&self, node: NodeId) {
         let Some(entries) = self.table.nodes.get(&node) else {
             return;
@@ -487,6 +519,12 @@ impl Ctx<'_> {
             let Tier::Native { expr, refs, cells } = &e.tier else {
                 continue;
             };
+            let varies = Entry::varies(expr);
+            if self.iteration == 0 {
+                e.failed.set(false);
+            } else if !varies {
+                continue;
+            }
             let result = self.eval(node, expr, refs, cells, 0).and_then(|v| {
                 if v.is_finite() {
                     Ok(v)
@@ -497,14 +535,19 @@ impl Ctx<'_> {
             match result {
                 Ok(v) => {
                     e.value.set(Some(ExprValue::Number(v)));
-                    if e.last_error.take().is_some() {
+                    let done = !varies || self.iteration + 1 >= self.iterations;
+                    // The message may be from before the last edit, which
+                    // makes the entries anew without `last_error`.
+                    if done && !e.failed.get() {
+                        e.last_error.set(None);
                         e.error.replace(None);
                     }
                 }
                 Err(err) => {
                     // The parameter falls back to its stored value.
                     e.value.set(None);
-                    if e.last_error.get() != Some(err) {
+                    // The first pass that fails gives the message.
+                    if !e.failed.replace(true) && e.last_error.get() != Some(err) {
                         e.last_error.set(Some(err));
                         let mut message = err.message(expr);
                         // Name the channels there are (formatted only when
@@ -736,6 +779,12 @@ impl expr::Env for Env<'_> {
     }
     fn frame(&self) -> f64 {
         self.ctx.frame
+    }
+    fn iteration(&self) -> f64 {
+        f64::from(self.ctx.iteration)
+    }
+    fn iterations(&self) -> f64 {
+        f64::from(self.ctx.iterations)
     }
     fn me_digits(&self) -> Option<f64> {
         self.me

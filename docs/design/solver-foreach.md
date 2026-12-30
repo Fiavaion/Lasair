@@ -95,9 +95,7 @@ consistent with it was taken: the same engine loops as the Solver's sub-steps.
   rule). Every point of pass k carries `iteration = k` (a `u32` attribute, also a detail
   value), so the body differs per pass through operators keyed by an attribute: Randomize
   keyed by `iteration`, Attribute Math reading it (fit to an offset, say), Group, Delete,
-  Colour by Attribute. Per-pass parameters through expressions (an `iteration` variable)
-  are not built: the expression language has no loop context yet, and the Kernel DSL (A12)
-  covers per-element code.
+  Colour by Attribute; or through parameter expressions (next section).
 - **Begin writes into buffers of its own** (made when the input's attributes or size change,
   not per frame), handed to the body uniquely, so the body works in place and binds the same
   buffers in every pass: no bind group per pass, whatever the count.
@@ -120,12 +118,32 @@ error; End outside a block passes through), `tests/alloc_batch.rs` (a four-piece
 eight-pass block: no buffer, bind-group or texture creation after warm-up), the example
 `examples/pnt-foreach.lasair`.
 
+## Per-pass parameters by expression
+
+**Built (2026-12-30).** Native expressions read `iteration` (the pass, from 0) and `iterations`
+(how many); 0 and 1 outside a loop.
+
+- The engine evaluates a node's expressions before each of its cooks, now with the pass in the
+  context. In passes after the first it evaluates again only the expressions that read the pass
+  or another node; the rest keep the value of the first pass.
+- Each pass is submitted on its own (above), so an operator's uniforms are its pass's. Fused
+  runs stay inside one pass.
+- Not a time dependency: outside a loop such a node cooks once. (A loop cooks every frame
+  anyway, because its head has a feedback input.)
+- An expression that fails in any pass shows its error on the node until every pass succeeds.
+- `op('name').par.x` is evaluated for the pass of the node that reads it.
+- Limits: a node that feeds the body from the side is not in the body and cooks once, with
+  `iteration` 0; MSH operators cook on a worker and keep one result, so live they cannot differ
+  per pass; Python expressions give one value per frame, so `iteration` in one is an error that
+  asks for a native expression.
+
+Evidence: `tests/batch/foreach.rs` (both modes, fused and not, a body of several nodes, nested
+blocks, a Pack in the body, sub-steps, a failing pass) and `tests/alloc_batch.rs`.
+
 ## Questions for Mark
 
 1. ~~Solver sub-steps~~: ratified 2026-10-30 and built (above), by engine loops instead of
    flatten-time unrolling.
 2. ~~For-Each~~: ratified 2026-10-30 and built (above) as blocks evaluated per pass; the
    `piece` attribute with keyed operators remains for one-dispatch work.
-3. **Per-pass parameters by expression**: add an `iteration` variable to parameter
-   expressions (a change to the expression language in `lsr-core`), or leave per-pass
-   variation to attribute-keyed operators and the Kernel DSL?
+3. ~~Per-pass parameters by expression~~: built 2026-12-30 (above).

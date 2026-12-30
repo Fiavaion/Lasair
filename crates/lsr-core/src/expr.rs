@@ -17,6 +17,9 @@
 //!   log10 sin cos tan asin acos atan atan2 hypot degrees radians floor ceil
 //!   trunc`, plus `clamp(x, low, high)` and `lerp(a, b, t)`;
 //! - `time` (seconds) and `frame`, which make the node cook every frame;
+//! - `iteration` and `iterations`: which pass of its loop the node is
+//!   cooking (0 first) and how many there are; 0 and 1 outside a loop.
+//!   They do not make the node cook every frame;
 //! - `me.digits`: the number at the end of the node's name (`noise3` → 3);
 //! - `op('name').par.param` (`[i]` for one component of a vector or colour)
 //!   and `op('name')['channel']`, another node's parameter or SIG channel;
@@ -45,6 +48,7 @@ pub struct Expr {
     /// for messages.
     cells: Vec<CellSpec>,
     uses_time: bool,
+    uses_iteration: bool,
     uses_channels: bool,
 }
 
@@ -86,6 +90,8 @@ enum Node {
     Num(f64),
     Time,
     Frame,
+    Iteration,
+    Iterations,
     MeDigits,
     Neg(Box<Node>),
     Not(Box<Node>),
@@ -305,6 +311,14 @@ impl EvalError {
 pub trait Env {
     fn time(&self) -> f64;
     fn frame(&self) -> f64;
+    /// The pass of its loop the node is cooking, from 0 (0 outside a loop).
+    fn iteration(&self) -> f64 {
+        0.0
+    }
+    /// How many passes that loop makes (1 outside a loop).
+    fn iterations(&self) -> f64 {
+        1.0
+    }
     /// The number at the end of the evaluating node's name.
     fn me_digits(&self) -> Option<f64>;
     /// Parameter `param` of referenced node `node` (an index into
@@ -382,6 +396,7 @@ impl Expr {
             refs: Vec::new(),
             cells: Vec::new(),
             uses_time: false,
+            uses_iteration: false,
             uses_channels: false,
         };
         let root = p.ternary()?;
@@ -396,6 +411,7 @@ impl Expr {
             refs: p.refs,
             cells: p.cells,
             uses_time: p.uses_time,
+            uses_iteration: p.uses_iteration,
             uses_channels: p.uses_channels,
         })
     }
@@ -435,6 +451,12 @@ impl Expr {
         self.uses_time
     }
 
+    /// Reads `iteration` or `iterations`: its value may differ from pass to
+    /// pass of a loop.
+    pub fn uses_iteration(&self) -> bool {
+        self.uses_iteration
+    }
+
     /// Reads a SIG channel.
     pub fn uses_channels(&self) -> bool {
         self.uses_channels
@@ -463,6 +485,8 @@ fn eval(n: &Node, env: &dyn Env) -> Result<f64, EvalError> {
         Node::Num(v) => *v,
         Node::Time => env.time(),
         Node::Frame => env.frame(),
+        Node::Iteration => env.iteration(),
+        Node::Iterations => env.iterations(),
         Node::MeDigits => env.me_digits().ok_or(EvalError::NoDigits)?,
         Node::Neg(a) => -eval(a, env)?,
         Node::Not(a) => f64::from(u8::from(!truthy(eval(a, env)?))),
@@ -794,6 +818,8 @@ fn depth_within(root: &Node, max: usize) -> bool {
             Node::Num(_)
             | Node::Time
             | Node::Frame
+            | Node::Iteration
+            | Node::Iterations
             | Node::MeDigits
             | Node::Par { .. }
             | Node::Chan { .. } => {}
@@ -829,6 +855,7 @@ struct Parser {
     refs: Vec<String>,
     cells: Vec<CellSpec>,
     uses_time: bool,
+    uses_iteration: bool,
     uses_channels: bool,
 }
 
@@ -1055,6 +1082,14 @@ impl Parser {
             "frame" => {
                 self.uses_time = true;
                 return Ok(Node::Frame);
+            }
+            "iteration" => {
+                self.uses_iteration = true;
+                return Ok(Node::Iteration);
+            }
+            "iterations" => {
+                self.uses_iteration = true;
+                return Ok(Node::Iterations);
             }
             "me" => {
                 self.expect_op(".")?;
@@ -1443,6 +1478,43 @@ mod tests {
         assert!(e.uses_channels() && !e.uses_time());
         assert!(Expr::parse("frame % 2").unwrap().uses_time());
         assert!(!Expr::parse("1 + 1").unwrap().uses_time());
+    }
+
+    #[test]
+    fn the_pass_of_a_loop() {
+        struct Pass(f64);
+        impl Env for Pass {
+            fn time(&self) -> f64 {
+                0.0
+            }
+            fn frame(&self) -> f64 {
+                0.0
+            }
+            fn iteration(&self) -> f64 {
+                self.0
+            }
+            fn iterations(&self) -> f64 {
+                4.0
+            }
+            fn me_digits(&self) -> Option<f64> {
+                None
+            }
+            fn param(&self, node: usize, _: &str, _: Option<usize>) -> Result<f64, EvalError> {
+                Err(EvalError::NoParam(node))
+            }
+            fn channel(&self, node: usize, _: &str) -> Result<f64, EvalError> {
+                Err(EvalError::NoChannel(node))
+            }
+        }
+        let e = Expr::parse("iteration / (iterations - 1)").unwrap();
+        assert!(e.uses_iteration() && !e.uses_time() && !e.uses_channels());
+        assert!(!Expr::parse("time + 1").unwrap().uses_iteration());
+        let got: Vec<f64> = (0..4)
+            .map(|k| e.eval(&Pass(f64::from(k))).unwrap())
+            .collect();
+        assert_eq!(got, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
+        // Outside a loop: the first pass of one.
+        assert_eq!(ev("iteration + 10 * iterations").unwrap(), 10.0);
     }
 
     #[test]

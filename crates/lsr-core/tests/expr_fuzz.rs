@@ -163,10 +163,35 @@ const NUMBERS: [&str; 22] = [
     "2.675",
 ];
 
-const WORDS: [&str; 26] = [
-    "True", "False", "pi", "e", "tau", "time", "frame", "me", "digits", "op", "par", "if", "else",
-    "and", "or", "not", "lambda", "import", "None", "x", "abs", "min", "round", "log", "clamp",
+const WORDS: [&str; 28] = [
+    "True",
+    "False",
+    "pi",
+    "e",
+    "tau",
+    "time",
+    "frame",
+    "me",
+    "digits",
+    "op",
+    "par",
+    "if",
+    "else",
+    "and",
+    "or",
+    "not",
+    "lambda",
+    "import",
+    "None",
+    "x",
+    "abs",
+    "min",
+    "round",
+    "log",
+    "clamp",
     "lerp",
+    "iteration",
+    "iterations",
 ];
 
 const OPS: [&str; 30] = [
@@ -196,7 +221,7 @@ fn gen_expr(rng: &mut Rng, depth: usize) -> String {
     if depth == 0 {
         return match rng.next(6) {
             0 => rng
-                .pick(&["time", "frame", "me.digits", "pi", "True"])
+                .pick(&["time", "frame", "me.digits", "pi", "True", "iteration"])
                 .to_owned(),
             1 => "op('a').par.size[1]".into(),
             _ => rng.pick(&NUMBERS).to_owned(),

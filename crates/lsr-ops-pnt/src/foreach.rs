@@ -39,7 +39,7 @@ pub fn begin_schema() -> OperatorSchema {
     crate::pnt(
         "foreach",
         "For-Each",
-        "For-Each Begin: the operators between it and a For-Each End run once per pass, and End merges the passes' results. Count: every pass gets the whole input; pieces: pass k gets the points whose piece attribute is k (from Piece). Each pass's points carry `iteration` (its number, also a detail value), so operators keyed by an attribute (Randomize, Attribute Math, Colour by Attribute) differ per pass. Wire End's output into `end` to close the block.",
+        "For-Each Begin: the operators between it and a For-Each End run once per pass, and End merges the passes' results. Count: every pass gets the whole input; pieces: pass k gets the points whose piece attribute is k (from Piece). A parameter expression between them can read `iteration`, the pass being cooked (0 first), and `iterations`, how many there are: `iteration * 0.25`. Each pass's points also carry `iteration` as an attribute (and a detail value), for operators keyed by an attribute (Randomize, Attribute Math, Colour by Attribute). Wire End's output into `end` to close the block.",
         &[("in", false), ("end", true)],
         vec![
             ParamSchema::menu("mode", "Mode", MODES, "count").help(

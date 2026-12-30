@@ -15,8 +15,8 @@ use lsr_core::graph::{Edit, Endpoint, Node, NodeId, Param, Wire};
 use lsr_core::registry::Registry;
 use lsr_gpu::engine::{Engine, EngineConfig, OpLibrary};
 use lsr_interop::readback::read_rgba8;
+use lsr_ops_ai::feed::ClipFeeds;
 use lsr_stage::Stage;
-use lsr_stage::ai::{Feeds, LiveValue};
 use serde_json::{Value, json};
 
 fn engine(sup: &'static Supervisor) -> Option<Engine> {
@@ -61,11 +61,34 @@ fn add(e: &mut Engine, ty: &str, name: &str, params: &[(&str, Value)]) -> NodeId
     id
 }
 
+fn set(e: &mut Engine, node: NodeId, param: &str, value: Value) {
+    e.edit(
+        "set",
+        [Edit::SetParam {
+            node,
+            param: param.into(),
+            value: Some(Param::constant(value)),
+        }],
+    )
+    .unwrap();
+}
+
 fn wire(e: &mut Engine, from: NodeId, to: NodeId, input: &str) {
     e.edit(
         "wire",
         [Edit::Connect {
             wire: Wire::new(Endpoint::new(from, "out"), Endpoint::new(to, input)),
+        }],
+    )
+    .unwrap();
+}
+
+/// A Field's text into `input`.
+fn wire_text(e: &mut Engine, from: NodeId, to: NodeId, input: &str) {
+    e.edit(
+        "wire",
+        [Edit::Connect {
+            wire: Wire::new(Endpoint::new(from, "text"), Endpoint::new(to, input)),
         }],
     )
     .unwrap();
@@ -192,26 +215,210 @@ fn a_wired_text_is_prompt_1() {
     shows(&mut e, "the parameter");
 }
 
-/// The input a cook reads the wired prompt from is where the schema has
-/// the `prompt` socket, for each operator that takes prompts and for none
-/// of the others.
+/// Cooks live until `node` shows `want`.
+fn shows(e: &mut Engine, node: NodeId, want: [f64; 3], what: &str) {
+    let start = Instant::now();
+    loop {
+        e.cook_frame(Some(node), start.elapsed().as_secs_f64())
+            .unwrap();
+        let p = read_rgba8(e.device(), e.queue(), e.result(node).unwrap()).unwrap();
+        let far = (0..3)
+            .map(|i| (f64::from(p[i]) - want[i]).abs())
+            .fold(0.0, f64::max);
+        if far <= 2.0 {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "never showed {what}: {:?} is {far} off, {:?}",
+            &p[..4],
+            e.status(node)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The inputs a cook reads the wired texts from are where the schema has
+/// the sockets, for each operator that takes prompts and for none of the
+/// others.
 #[test]
 fn the_prompt_input_is_where_the_cook_reads_it() {
-    use lsr_ops_ai::schemas::{Kind, prompt_input_index, schema};
+    use lsr_ops_ai::schemas::{Kind, negative_input_index, prompt_input_index, schema};
     for (type_id, kind) in [
         ("ai.diffusion", Kind::Diffusion),
         ("ai.video_model", Kind::Video),
         ("ai.model", Kind::Model),
         ("ai.depth", Kind::Vision("depth")),
     ] {
-        let at = schema(type_id)
-            .inputs
+        let inputs = schema(type_id).inputs;
+        let at = |name: &str| inputs.iter().position(|i| i.name == name);
+        let first = prompt_input_index(kind);
+        for (i, name) in ["prompt", "prompt2", "prompt3", "prompt4"]
             .iter()
-            .position(|i| i.name == "prompt");
-        assert_eq!(prompt_input_index(kind), at, "{type_id}");
+            .enumerate()
+        {
+            assert_eq!(first.map(|f| f + i), at(name), "{type_id} {name}");
+        }
+        assert_eq!(negative_input_index(kind), at("negative"), "{type_id}");
     }
     assert_eq!(prompt_input_index(Kind::Diffusion), Some(2));
     assert_eq!(prompt_input_index(Kind::Video), Some(1));
+}
+
+/// A network saved before prompts 2 to 4 and the negative had inputs loads
+/// with the wires it was saved with, and saves as the same text.
+#[test]
+fn an_older_project_keeps_its_wires() {
+    let old = r#"# Lasair network. Node IDs are stable: inputs and bindings refer to them.
+format = 1
+next_id = 6
+
+[[node]]
+id = 0
+name = "picture"
+type = "img.noise"
+pos = [0.0, 0.0]
+
+[[node]]
+id = 1
+name = "edges"
+type = "ai.control_prep"
+pos = [0.0, 0.0]
+inputs.image = { node = 0, output = "out" }
+
+[[node]]
+id = 2
+name = "typed"
+type = "cmp.field"
+pos = [0.0, 0.0]
+
+[[node]]
+id = 3
+name = "diffusion1"
+type = "ai.diffusion"
+pos = [0.0, 0.0]
+inputs.control = { node = 1, output = "out" }
+inputs.image = { node = 0, output = "out" }
+inputs.prompt = { node = 2, output = "text" }
+
+[[node]]
+id = 4
+name = "video1"
+type = "ai.video_model"
+pos = [0.0, 0.0]
+inputs.image = { node = 0, output = "out" }
+inputs.prompt = { node = 2, output = "text" }
+
+[[node]]
+id = 5
+name = "clip1"
+type = "ai.prompt"
+pos = [0.0, 0.0]
+inputs.image = { node = 0, output = "out" }
+"#;
+    let mut reg = Registry::default();
+    lsr_ops_img::register(&mut reg);
+    lsr_ops_cmp::register(&mut reg);
+    lsr_ops_ai::register(&mut reg);
+    let net = lsr_format::network_from_str(old)
+        .unwrap()
+        .validated(&reg)
+        .unwrap();
+    let wires = |id: u64| {
+        let mut w: Vec<(String, u64)> = net
+            .inputs_of(NodeId(id))
+            .map(|(name, from)| (name.to_owned(), from.node.0))
+            .collect();
+        w.sort();
+        w
+    };
+    let w = |name: &str, from: u64| (name.to_owned(), from);
+    assert_eq!(wires(3), [w("control", 1), w("image", 0), w("prompt", 2)]);
+    assert_eq!(wires(4), [w("image", 0), w("prompt", 2)]);
+    assert_eq!(wires(5), [w("image", 0)]);
+    assert_eq!(lsr_format::network_to_string(&net).unwrap(), old);
+}
+
+/// A text wired into a Prompt Clip is the prompt the deck gives its
+/// follower, while it is not blank; the clip on the other side keeps its
+/// own, and a text wired into the follower itself wins over the deck.
+#[test]
+fn a_text_wired_into_a_prompt_clip_reaches_the_follower() {
+    let Some(mut e) = hosted_engine() else {
+        return;
+    };
+    let clip_a = add(
+        &mut e,
+        "ai.prompt",
+        "forest",
+        &[("prompt", json!("a forest"))],
+    );
+    let clip_b = add(&mut e, "ai.prompt", "city", &[("prompt", json!("a city"))]);
+    let layer_a = add(&mut e, "img.layer", "layerA", &[("target", json!(0))]);
+    let layer_b = add(&mut e, "img.layer", "layerB", &[("target", json!(0))]);
+    let deck = [("group0", json!("a")), ("group1", json!("b"))];
+    let mixer = add(&mut e, "img.mixer", "deck", &deck);
+    wire(&mut e, clip_a, layer_a, "clip0");
+    wire(&mut e, clip_b, layer_b, "clip0");
+    wire(&mut e, layer_a, mixer, "layer0");
+    wire(&mut e, layer_b, mixer, "layer1");
+    let typed = add(
+        &mut e,
+        "cmp.field",
+        "typed",
+        &[("value", json!(" a red moon "))],
+    );
+    wire_text(&mut e, typed, clip_a, "prompt");
+    let ai = add(
+        &mut e,
+        "ai.diffusion",
+        "diffusion",
+        &[
+            ("model", json!("builtin.prompts")),
+            ("prompts_from", json!("deck")),
+            ("width", json!(32)),
+            ("height", json!(16)),
+        ],
+    );
+    wire(&mut e, mixer, ai, "image");
+    let mut feeds = ClipFeeds::default();
+    // The feed reads what the last cook left, so a change shows in the
+    // second frame after it.
+    let mut frames = |e: &mut Engine| {
+        for i in 0..2 {
+            let t = f64::from(i) / 60.0;
+            let stage = Stage::read(e.network(), e.registry());
+            feeds.frame(e, &stage, 0.0);
+            let texts: Vec<NodeId> = feeds.texts().collect();
+            assert_eq!(texts, [typed]);
+            e.cook_frame_with(Some(ai), &texts, t).unwrap();
+        }
+        let live = |p| e.live_values().get(ai, p).cloned().unwrap();
+        (live("prompt1"), live("prompt2"))
+    };
+    assert_eq!(frames(&mut e), (json!("a red moon"), json!("a city")));
+    set(&mut e, typed, "value", json!("  "));
+    assert_eq!(frames(&mut e), (json!("a forest"), json!("a city")));
+    set(&mut e, typed, "value", json!("blue hills"));
+    assert_eq!(frames(&mut e), (json!("blue hills"), json!("a city")));
+    // The host is sent it (the crossfader is given to side A).
+    set(&mut e, mixer, "crossfader", json!(0.0));
+    frames(&mut e);
+    shows(&mut e, ai, colour("blue hills"), "the clip's wired text");
+    // The follower's own input wins, for either side.
+    let own = add(
+        &mut e,
+        "cmp.field",
+        "own",
+        &[("value", json!("a paper boat"))],
+    );
+    wire_text(&mut e, own, ai, "prompt");
+    shows(
+        &mut e,
+        ai,
+        colour("a paper boat"),
+        "the follower's own text",
+    );
 }
 
 #[test]
@@ -261,35 +468,16 @@ fn a_prompt_crossfade_is_smooth_at_60_fps() {
     wire(&mut e, mixer, ai, "image");
 
     let stage = Stage::read(e.network(), e.registry());
-    let mut feeds = Feeds::read(e.network(), e.registry(), &stage);
-    assert_eq!(feeds.feeds.len(), 1, "the Diffusion node follows the deck");
-    let targets = |l: NodeId| (l == layer_a || l == layer_b).then_some(0);
+    let mut feeds = ClipFeeds::default();
 
     let frame = Duration::from_secs_f64(1.0 / 60.0);
     let mut x = 0.0f64;
     let mut worst = Duration::ZERO;
-    let cook = |e: &mut Engine, feeds: &mut Feeds, x: f64, worst: &mut Duration, t: f64| {
+    let cook = |e: &mut Engine, feeds: &mut ClipFeeds, x: f64, worst: &mut Duration, t: f64| {
         let c = Instant::now();
-        let mut live: Vec<(NodeId, &'static str, Value)> = Vec::new();
-        feeds.frame(
-            t * 2.0,
-            |_| Some(x),
-            targets,
-            |n, p, v| {
-                live.push((
-                    n,
-                    p,
-                    match v {
-                        LiveValue::Value(v) => v.clone(),
-                        LiveValue::Float(f) => json!(f),
-                        LiveValue::Int(i) => json!(i),
-                    },
-                ));
-            },
-        );
-        for (n, p, v) in &live {
-            e.set_live(*n, p, Some(v));
-        }
+        e.set_live(mixer, "crossfader", Some(&json!(x)));
+        feeds.frame(e, &stage, t * 2.0);
+        assert!(feeds.active(), "the Diffusion node follows the deck");
         e.cook_frame(Some(ai), t).unwrap();
         *worst = (*worst).max(c.elapsed());
         std::thread::sleep(frame.saturating_sub(c.elapsed()));

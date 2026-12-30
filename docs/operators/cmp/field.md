@@ -29,5 +29,5 @@ All platforms.
 
 ## Examples
 
-- [Live AI](../../../examples/ai-live.lasair/) — `typed`
+- [Live AI](../../../examples/ai-live.lasair/) — `typed`, `typed2`, `typed_negative`, `typed_clip`
 - [Perform panel](../../../examples/perform-panel.lasair/) — `sides`

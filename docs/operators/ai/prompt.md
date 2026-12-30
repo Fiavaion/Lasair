@@ -9,6 +9,7 @@ An AI clip for the Stage: wire it into a layer slot and the AI nodes that follow
 | Name | Type | Notes |
 |---|---|---|
 | `image` | Img | optional |
+| `prompt` | Dat | optional |
 
 ## Outputs
 
@@ -20,7 +21,7 @@ An AI clip for the Stage: wire it into a layer slot and the AI nodes that follow
 
 | Name | Label | Type | Default | Range / options | Description |
 |---|---|---|---|---|---|
-| `prompt` | Prompt | string | `"a watercolour painting"` |  | The prompt this clip plays. |
+| `prompt` | Prompt | string | `"a watercolour painting"` |  | The prompt this clip plays. A text wired into the `prompt` input (a Panel's Field, Speech to Text, LLM Chat) takes its place while it is not blank. |
 | `negative` | Negative | string | `""` |  | What to steer away from while this clip leads the blend. |
 | `seed` | Seed | int | `1` | ≥ 0 | Noise seed while this clip leads the blend. |
 | `reseed` | Reseed | menu | `"off"` | `off`, `launch`, `beat`, `bar` | Moves the seed on: each time the clip is launched, every beat, or every bar of the deck's clock. |
@@ -33,4 +34,4 @@ All platforms.
 
 ## Examples
 
-No example project uses it yet.
+- [Live AI](../../../examples/ai-live.lasair/) — `clip_a`, `clip_b`

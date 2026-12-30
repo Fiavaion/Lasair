@@ -97,6 +97,7 @@ All platforms.
 
 ## Examples
 
+- [Live AI](../../../examples/ai-live.lasair/) — `deck`
 - [Movie deck](../../../examples/movie-deck.lasair/) — `deck`
 - [Soak show](../../../examples/soak-show.lasair/) — `deck`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `deck`, `overlays`

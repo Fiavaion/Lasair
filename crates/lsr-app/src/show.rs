@@ -688,6 +688,7 @@ impl Show {
         }
         // The Stage's deck cooks whatever node is viewed.
         self.extra.extend(self.stage.frame(&mut self.engine, time));
+        self.extra.extend(self.stage.clip_texts());
         // A take reads what the faders in a hand are now.
         if let Some(p) = &self.player {
             record_faders(&mut self.mover, &self.engine, p);

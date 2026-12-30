@@ -15,8 +15,12 @@ cloud provider, which Sovereign mode blocks until you turn it off and set a spen
 
 Try: drag Diffusion's Weight 2 to morph from the first prompt to the second; switch the
 Governor between hold, blend and flow and watch the motion between AI frames. View the Panel
-(or View > Perform Mode), type a prompt into its Field and press Enter: the Field's text is
-wired into Diffusion's `prompt` input and takes Prompt 1's place. Clear the Field to get
-Prompt 1 back.
+(or View > Perform Mode), type into a Field and press Enter: the Fields are wired into the first
+Diffusion's `prompt`, `prompt2` and `negative` inputs, and each text takes its parameter's place
+(Prompt 2 shows once Weight 2 is up). Clear a Field to get the parameter back.
+
+The second Diffusion follows the deck: two Prompt Clips play on the crossfader's sides, and it
+paints the blend of their prompts. View it and move the crossfader in the Stage tab. The Panel's
+Clip prompt is wired into the first clip and takes the place of that clip's Prompt.
 '''
 resolution = [1280, 720]

@@ -2620,6 +2620,7 @@ dependencies = [
  "log",
  "lsr-ai",
  "lsr-core",
+ "lsr-format",
  "lsr-gpu",
  "lsr-interop",
  "lsr-io",

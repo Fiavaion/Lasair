@@ -53,6 +53,7 @@ All platforms.
 
 ## Examples
 
+- [Live AI](../../../examples/ai-live.lasair/) — `layer_a`, `layer_b`
 - [Movie deck](../../../examples/movie-deck.lasair/) — `restarts`, `legato`
 - [Soak show](../../../examples/soak-show.lasair/) — `backs`, `shapes`, `accents`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `backs`, `shapes`, `accents`, `sparks`

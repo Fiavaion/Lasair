@@ -7,6 +7,7 @@ pub mod chat;
 pub mod clip;
 pub mod comfy;
 pub mod control;
+pub mod feed;
 pub mod node;
 pub mod schemas;
 pub mod stt;

@@ -16,7 +16,7 @@
 
 use lsr_core::graph::NodeId;
 use lsr_gpu::engine::Engine;
-use lsr_stage::ai::{Feeds, LiveValue};
+use lsr_ops_ai::feed::ClipFeeds;
 use lsr_stage::handover::{Handover, LAUNCHED, Tell, WAIT};
 use lsr_stage::{Deck, Launch, Launcher, LayerStatus, Stage};
 use serde_json::{Value, json};
@@ -80,10 +80,8 @@ pub struct StageRun {
     /// The Stage model and the engine revision it was read at: read again
     /// only when the network changes, so a frame allocates nothing.
     model: Option<(u64, Stage)>,
-    /// AI clip feeds (FR-A5) for the model's revision.
-    feeds: Option<(u64, Feeds)>,
-    /// Crossfaders this frame, by mixer (keeps its capacity).
-    crossfaders: Vec<(NodeId, f64)>,
+    /// AI clip feeds (FR-A5).
+    feeds: ClipFeeds,
     /// The live `target` set on each layer launched on.
     launched: Vec<(NodeId, Value)>,
     /// What tells the clips' movies of their launch (PRD A97).
@@ -135,7 +133,7 @@ impl StageRun {
         self.launcher = Launcher::default();
         self.deck = None;
         self.model = None;
-        self.feeds = None;
+        self.feeds = ClipFeeds::default();
         self.launched.clear();
         self.handover = Handover::default();
         self.told.clear();
@@ -263,53 +261,17 @@ impl StageRun {
             );
             tell(engine, &self.told);
         }
-        self.feed_ai(engine, &model, time);
+        let beat = model.1.deck().map_or(time * 2.0, |d| now(engine, d, time));
+        self.feeds.frame(engine, &model.1, beat);
         self.model = Some(model);
         self.deck
     }
 
-    /// Feeds the Prompt Clips playing on each deck to the AI nodes that
-    /// follow it, as live values (AI clips, FR-A5).
-    fn feed_ai(&mut self, engine: &mut Engine, model: &(u64, Stage), time: f64) {
-        let mut feeds = match self.feeds.take() {
-            Some(f) if f.0 == model.0 => f,
-            _ => (
-                model.0,
-                Feeds::read(engine.network(), engine.registry(), &model.1),
-            ),
-        };
-        if !feeds.1.feeds.is_empty() {
-            self.crossfaders.clear();
-            for f in &feeds.1.feeds {
-                if let Some(x) = engine
-                    .live_values()
-                    .get(f.mixer, "crossfader")
-                    .and_then(|v| v.as_f64())
-                {
-                    self.crossfaders.push((f.mixer, x));
-                }
-            }
-            let beat = model.1.deck().map_or(time * 2.0, |d| now(engine, d, time));
-            let stage = &model.1;
-            let crossfaders = &self.crossfaders;
-            feeds.1.frame(
-                beat,
-                |m| crossfaders.iter().find(|c| c.0 == m).map(|c| c.1),
-                |layer| {
-                    stage
-                        .decks
-                        .iter()
-                        .find_map(|d| d.layer(layer))
-                        .and_then(|l| l.target)
-                },
-                |node, param, v| match v {
-                    LiveValue::Value(v) => engine.set_live(node, param, Some(v)),
-                    LiveValue::Float(f) => engine.set_live(node, param, Some(&json!(f))),
-                    LiveValue::Int(i) => engine.set_live(node, param, Some(&json!(i))),
-                },
-            );
-        }
-        self.feeds = Some(feeds);
+    /// The nodes whose texts are wired into the Prompt Clips of a followed
+    /// deck, which the frame cooks too: a clip's text is then there when
+    /// the clip is launched.
+    pub fn clip_texts(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.feeds.texts()
     }
 
     /// Every deck, as read at the last frame.

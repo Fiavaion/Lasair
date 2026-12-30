@@ -163,7 +163,8 @@ driver and build** give byte-identical frames. That is the promise; nothing more
   crossed; a range started part-way arms them rather than firing them.
 - **The Stage** plays what the layers' `target` parameters (and the timeline's launch cues) say.
   The autopilot, one-shot returns and flash releases are app behaviour and do not run in
-  `lasair render`.
+  `lasair render`. The Prompt Clips playing on a deck feed the AI nodes that follow it
+  (`prompts_from`) as in the show.
 - **Files** are read as they are when the render reaches them. A WGSL file is compiled once at the
   start; edits during a render are not picked up.
 

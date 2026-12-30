@@ -2,7 +2,8 @@
 //!
 //! The key is a SHA-256 over a canonical text of everything the target's
 //! image depends on that the project says: the nodes upstream of the
-//! target (through wires and channel bindings) in ID order, each with its
+//! target (through wires, channel bindings and the deck an AI node follows)
+//! in ID order, each with its
 //! type, its inputs, and every parameter of its schema with its stored
 //! value, expression and binding, or the schema default; the checksums of
 //! the project's pinned models those nodes name; the frame, frame rate and
@@ -46,6 +47,12 @@ pub struct KeyInput<'a> {
     pub models: &'a BTreeMap<String, String>,
 }
 
+/// The deck's Mixer an AI node takes its prompts from (`prompts_from`).
+fn followed_deck(net: &Network, id: NodeId) -> Option<NodeId> {
+    let name = net.node(id)?.params.get("prompts_from")?.value.as_str()?;
+    net.node_by_name(name).map(|n| n.id)
+}
+
 /// The nodes `target` depends on, itself included, in ID order.
 pub fn upstream(net: &Network, target: NodeId) -> BTreeSet<NodeId> {
     let mut seen = BTreeSet::new();
@@ -56,6 +63,7 @@ pub fn upstream(net: &Network, target: NodeId) -> BTreeSet<NodeId> {
         }
         todo.extend(net.inputs_of(id).map(|(_, from)| from.node));
         todo.extend(net.bindings_of(id).map(|b| b.node));
+        todo.extend(followed_deck(net, id));
     }
     seen
 }
@@ -70,6 +78,9 @@ pub fn key_text(k: &KeyInput<'_>) -> String {
         let _ = writeln!(s, "node {} {}", id.0, node.type_id);
         for (socket, from) in k.net.inputs_of(id) {
             let _ = writeln!(s, "  in {socket} <- {}.{}", from.node.0, from.socket);
+        }
+        if let Some(deck) = followed_deck(k.net, id) {
+            let _ = writeln!(s, "  deck {}", deck.0);
         }
         let schema = k.registry.get(&node.type_id);
         let mut names: BTreeSet<&str> = node.params.keys().map(String::as_str).collect();
@@ -169,6 +180,7 @@ mod tests {
             1,
             vec![
                 ParamSchema::string("prompt", "Prompt", "a cat"),
+                ParamSchema::string("prompts_from", "Prompts From", ""),
                 ParamSchema::string("route", "Route", "local"),
                 ParamSchema::string("model", "Model", "m1"),
             ],
@@ -284,6 +296,15 @@ mod tests {
         };
         assert_ne!(k(1, [64, 64]), k0);
         assert_ne!(k(0, [64, 32]), k0);
+
+        // The deck an AI node follows counts, wired to it or not.
+        let mut n = base.clone();
+        let deck = n.node(NodeId(3)).unwrap().name.clone();
+        set(&mut n, &reg, 2, "prompts_from", json!(deck));
+        let follows = key(&n, &reg, &none);
+        assert_ne!(follows, k0);
+        set(&mut n, &reg, 3, "level", json!(0.9));
+        assert_ne!(key(&n, &reg, &none), follows);
 
         // A pinned model's checksum counts once it is named.
         let pinned = BTreeMap::from([("m1".to_owned(), "ab".repeat(32))]);

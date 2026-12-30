@@ -322,6 +322,10 @@ pub struct Renderer {
     python: Option<lsr_py::ops::PythonOps>,
     /// The project's timeline, evaluated at each frame's time.
     timeline: Option<lsr_timeline::Player>,
+    /// The project's decks, and what their Prompt Clips give the AI nodes
+    /// that follow them (FR-A5).
+    stage: lsr_stage::Stage,
+    clips: lsr_ops_ai::feed::ClipFeeds,
     /// The loaded project's kernel operators (their files' texts).
     kernels: Option<lsr_ops_pnt::project::ProjectKernels>,
     /// The hosts the project's AI nodes run on.
@@ -379,6 +383,8 @@ impl Renderer {
             warnings: Vec::new(),
             python: None,
             timeline: None,
+            stage: lsr_stage::Stage::default(),
+            clips: lsr_ops_ai::feed::ClipFeeds::default(),
             kernels: None,
             supervisor,
             source: None,
@@ -491,6 +497,8 @@ impl Renderer {
         // Live values belong to the project they were set for.
         self.engine.clear_live();
         self.timeline = timeline.map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
+        self.stage = lsr_stage::Stage::read(self.engine.network(), self.engine.registry());
+        self.clips = lsr_ops_ai::feed::ClipFeeds::default();
         if let Some(p) = &self.timeline {
             self.warnings.extend(
                 unplayed
@@ -565,11 +573,34 @@ impl Renderer {
         }
         self.engine.clear_live();
         self.timeline = timeline.map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
+        self.stage = lsr_stage::Stage::read(self.engine.network(), self.engine.registry());
+        self.clips = lsr_ops_ai::feed::ClipFeeds::default();
         self.output = output;
         self.output_label = label;
         self.output_kind = kind;
         self.unavailable.clear();
         Ok(())
+    }
+
+    /// Gives the AI nodes that follow a deck what its Prompt Clips play at
+    /// `time`, as the show does. What that reads (the texts wired into the
+    /// clips, the deck's clock) is added to `requested`.
+    fn feed_clips(&mut self, time: f64, requested: &mut Vec<NodeId>) {
+        let live = self.engine.live_values();
+        self.stage
+            .follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
+        let clock = self.stage.deck().and_then(lsr_stage::Deck::clock);
+        let channels = clock.and_then(|c| self.engine.channels(c));
+        let beat = lsr_stage::beat_position(
+            channels.and_then(|c| c.value("beat")),
+            channels.and_then(|c| c.value("beat_phase")),
+            time,
+        );
+        self.clips.frame(&mut self.engine, &self.stage, beat);
+        if self.clips.active() {
+            requested.extend(clock);
+            requested.extend(self.clips.texts());
+        }
     }
 
     /// Cooks frame `i` (at `i / fps` seconds) with the output node and what
@@ -582,6 +613,7 @@ impl Renderer {
             // Nodes the timeline's conditions read cook with the output.
             requested.extend_from_slice(p.watched());
         }
+        self.feed_clips(i as f64 / self.fps, &mut requested);
         self.engine
             .cook(&requested, i as f64 / self.fps)
             .with_context(|| format!("frame {i}"))?;
@@ -1362,6 +1394,45 @@ mod tests {
             "{:?}",
             a.engine.status(shapes)
         );
+    }
+
+    /// AI clips offline (FR-A5): the node that follows a deck gets what the
+    /// deck's Prompt Clips play, a text wired into a clip included, as in
+    /// the show. The clip whose text it is need not play when the render
+    /// starts: its text is there on the frame that launches it.
+    #[test]
+    fn prompt_clips_feed_their_follower_offline() {
+        let Some(mut r) = renderer() else { return };
+        let mut b = Builder::new();
+        let typed = b.node("cmp.field", "typed", &[("value", json!("a red moon"))]);
+        let plain = b.node("ai.prompt", "plain", &[("prompt", json!("a forest"))]);
+        let wired = b.node("ai.prompt", "wired", &[("prompt", json!("a city"))]);
+        b.edit(Edit::Connect {
+            wire: Wire::new(Endpoint::new(typed, "text"), Endpoint::new(wired, "prompt")),
+        });
+        let layer = b.node("img.layer", "layer", &[("target", json!(0))]);
+        let mixer = b.node("img.mixer", "deck", &[]);
+        b.wire(plain, layer, "clip0");
+        b.wire(wired, layer, "clip1");
+        b.wire(layer, mixer, "layer0");
+        // Not cooked: what it is sent is what counts here.
+        let follower = b.node(
+            "ai.diffusion",
+            "follower",
+            &[("prompts_from", json!("deck"))],
+        );
+        let project = b.save("ai-clips");
+        let o = RenderOptions {
+            node: Some("deck".into()),
+            ..opts(0..4)
+        };
+        r.load(&project.0, &o).unwrap();
+        let prompt = |r: &Renderer| r.engine.live_values().get(follower, "prompt1").cloned();
+        render(&mut r, 0..2);
+        assert_eq!(prompt(&r), Some(json!("a forest")));
+        r.engine.set_live(layer, "target", Some(&json!(1)));
+        render(&mut r, 2..3);
+        assert_eq!(prompt(&r), Some(json!("a red moon")));
     }
 
     /// The kernel examples (project kernel operators from `kernels/*.atk`,

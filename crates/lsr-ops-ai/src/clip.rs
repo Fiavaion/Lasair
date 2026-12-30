@@ -2,11 +2,14 @@
 //! following its deck (`prompts_from`). Wired into a layer slot it shows
 //! its input (or black), so the deck stays a picture; the Stage feeds its
 //! prompt, seed and LoRA to the followers' Prompt Blend with the crossfader
-//! as the blend (`lsr_stage::ai`).
+//! as the blend (`lsr_stage::ai`, [`crate::feed`]). A text wired into its
+//! `prompt` input takes the place of its Prompt on that way.
 
 use lsr_core::registry::{OpFamily, OperatorSchema, ParamSchema, SocketSchema, WireType};
 use lsr_gpu::engine::{CookCtx, GpuOp};
 use lsr_gpu::fullscreen::FullscreenPass;
+
+use crate::schemas::text_input;
 
 pub fn schema() -> OperatorSchema {
     OperatorSchema {
@@ -18,7 +21,7 @@ pub fn schema() -> OperatorSchema {
         params: vec![
             ParamSchema::string("prompt", "Prompt", "a watercolour painting")
                 .multiline()
-                .help("The prompt this clip plays."),
+                .help("The prompt this clip plays. A text wired into the `prompt` input (a Panel's Field, Speech to Text, LLM Chat) takes its place while it is not blank."),
             ParamSchema::string("negative", "Negative", "").help("What to steer away from while this clip leads the blend."),
             ParamSchema::int("seed", "Seed", 1, Some(0), None).help("Noise seed while this clip leads the blend."),
             ParamSchema::menu("reseed", "Reseed", &["off", "launch", "beat", "bar"], "off")
@@ -26,12 +29,15 @@ pub fn schema() -> OperatorSchema {
             ParamSchema::path("lora", "LoRA").help("A LoRA file used while this clip leads the blend."),
             ParamSchema::float("lora_weight", "LoRA Weight", 1.0, Some(0.0), Some(2.0)).help("Strength of the LoRA."),
         ],
-        inputs: vec![SocketSchema {
-            name: "image".into(),
-            wire: WireType::Img,
-            optional: true,
-            feedback: false,
-        }],
+        inputs: vec![
+            SocketSchema {
+                name: "image".into(),
+                wire: WireType::Img,
+                optional: true,
+                feedback: false,
+            },
+            text_input("prompt"),
+        ],
         outputs: vec![SocketSchema {
             name: "out".into(),
             wire: WireType::Img,

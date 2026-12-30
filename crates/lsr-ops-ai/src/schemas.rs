@@ -73,18 +73,22 @@ fn common(route: &str, size: i64) -> Vec<ParamSchema> {
     ]
 }
 
-/// The text input of the operators that take prompts: a text wired there
-/// is Prompt 1.
-fn prompt_input() -> SocketSchema {
+/// An optional text input: a text wired there takes the place of the
+/// parameter it is named after.
+pub(crate) fn text_input(name: &str) -> SocketSchema {
     SocketSchema {
-        name: "prompt".into(),
+        name: name.into(),
         wire: WireType::Dat,
         optional: true,
         feedback: false,
     }
 }
 
-/// Where [`prompt_input`] is among the operator's inputs.
+/// The text inputs of the operators that take prompts, for prompts 1 to 4.
+const PROMPT_INPUTS: [&str; PROMPTS] = ["prompt", "prompt2", "prompt3", "prompt4"];
+
+/// Where the text input of Prompt 1 is among the operator's inputs; those
+/// of prompts 2 to 4 follow it.
 pub fn prompt_input_index(kind: Kind) -> Option<usize> {
     match kind {
         // After `image` and `control`.
@@ -95,21 +99,34 @@ pub fn prompt_input_index(kind: Kind) -> Option<usize> {
     }
 }
 
+/// Where the text input of the negative prompt is among the operator's
+/// inputs.
+pub fn negative_input_index(kind: Kind) -> Option<usize> {
+    match kind {
+        // After the prompts.
+        Kind::Diffusion => prompt_input_index(kind).map(|i| i + PROMPTS),
+        Kind::Video | Kind::Model | Kind::Vision(_) => None,
+    }
+}
+
 fn prompt_params() -> Vec<ParamSchema> {
     let mut v = vec![ParamSchema::string("prompts_from", "Prompts From", "").help(
-        "The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). Empty: the prompts below.",
+        "The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). A text wired into one of this node's own text inputs still wins over what the deck gives. Empty: the prompts below.",
     )];
-    for i in 0..PROMPTS {
+    for (i, input) in PROMPT_INPUTS.iter().enumerate() {
         let n = i + 1;
         let default = if i == 0 { "a watercolour painting" } else { "" };
         v.push(
             ParamSchema::string(&format!("prompt{n}"), &format!("Prompt {n}"), default)
                 .multiline()
-                .help(if i == 0 {
-                    "A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not empty."
-                } else {
-                    "A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings."
-                }),
+                .help(&format!(
+                    "A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `{input}` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not blank{}; its share is still Weight {n}.",
+                    match i {
+                        0 => ", also that of the clip on side A with Prompts From",
+                        1 => ", also that of the clip on side B with Prompts From",
+                        _ => "",
+                    },
+                )),
         );
         v.push(
             ParamSchema::float(
@@ -143,7 +160,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             ]);
             params.extend(prompt_params());
             params.extend([
-                ParamSchema::string("negative", "Negative", "").help("What to steer away from (used by residual CFG `onetime` and full guidance)."),
+                ParamSchema::string("negative", "Negative", "").help("What to steer away from (used by residual CFG `onetime` and full guidance). A text wired into the `negative` input takes its place while it is not blank, also that of the leading clip with Prompts From."),
                 ParamSchema::int("seed", "Seed", 1, Some(0), None).help("Noise seed; change it on a beat for a new look."),
                 ParamSchema::float("strength", "Strength", 0.5, Some(0.0), Some(1.0)).help("How far the result departs from the input (img2img denoising strength)."),
                 ParamSchema::int("steps", "Steps", 1, Some(1), Some(4)).help("Denoising steps; each adds one stage to the stream batch."),
@@ -155,7 +172,8 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 ParamSchema::float("lora_weight", "LoRA Weight", 1.0, Some(0.0), Some(2.0)).help("Strength of the LoRA."),
             ]);
             inputs.push(img("control", true));
-            inputs.push(prompt_input());
+            inputs.extend(PROMPT_INPUTS.map(text_input));
+            inputs.push(text_input("negative"));
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),
                 fallback: Fallback::RouteRemote {
@@ -231,7 +249,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 "Streaming video model (a cloud provider's model name, or a local model id).",
             ));
             params.extend(prompt_params());
-            inputs.push(prompt_input());
+            inputs.extend(PROMPT_INPUTS.map(text_input));
             params.push(ParamSchema::int("seed", "Seed", 1, Some(0), None).help("Noise seed."));
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),

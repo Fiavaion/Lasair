@@ -20,12 +20,12 @@ use std::time::{Duration, Instant};
 use lsr_ai::link::{FrameParams, Link, LinkConfig, LinkState, ModelSpec, NoResult, PVal};
 use lsr_ai::router::Route;
 use lsr_ai::supervisor::Supervisor;
-use lsr_core::dat::Dat;
 use lsr_gpu::capture::Capture;
-use lsr_gpu::engine::{CookCtx, GpuOp, Params};
+use lsr_gpu::engine::{CookCtx, DatInputs, GpuOp, Params};
 use lsr_gpu::fullscreen::FullscreenPass;
 
-use crate::schemas::{Kind, PROMPTS, prompt_input_index};
+use crate::schemas::{Kind, PROMPTS, negative_input_index, prompt_input_index};
+use crate::text::wired_prompt;
 
 /// How often the status line is refreshed.
 const STATUS_EVERY: Duration = Duration::from_millis(500);
@@ -197,47 +197,7 @@ pub fn create(
     kind: Kind,
     supervisor: &'static Supervisor,
 ) -> Box<dyn GpuOp> {
-    let empty: Arc<str> = Arc::from("");
-    Box::new(AiOp {
-        kind,
-        supervisor,
-        link: None,
-        applied: Applied::default(),
-        outside: false,
-        path_check: None,
-        error: None,
-        prep: FullscreenPass::new(
-            device,
-            "ai.prep",
-            wgpu::TextureFormat::Rgba8Unorm,
-            1,
-            "",
-            PREP,
-        ),
-        govern: FullscreenPass::new(device, "ai.govern", format, 4, "", GOVERN),
-        flow: FullscreenPass::new(
-            device,
-            "ai.flow",
-            wgpu::TextureFormat::Rgba16Float,
-            2,
-            "",
-            FLOW,
-        ),
-        flow_tex: None,
-        send: None,
-        capture: None,
-        results: [None, None],
-        cur: 0,
-        have: 0,
-        seen: 0,
-        latest_at: None,
-        params: FrameParams::with_capacity(32),
-        texts: std::array::from_fn(|_| empty.clone()),
-        strings: std::array::from_fn(|_| empty.clone()),
-        status: String::with_capacity(160),
-        status_at: None,
-        offline_sent: None,
-    })
+    Box::new(AiOp::new(device, format, kind, supervisor))
 }
 
 fn texture(
@@ -311,6 +271,55 @@ fn outside_catalogue(adapter: &str, model: &str) -> bool {
 }
 
 impl AiOp {
+    fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        kind: Kind,
+        supervisor: &'static Supervisor,
+    ) -> Self {
+        let empty: Arc<str> = Arc::from("");
+        Self {
+            kind,
+            supervisor,
+            link: None,
+            applied: Applied::default(),
+            outside: false,
+            path_check: None,
+            error: None,
+            prep: FullscreenPass::new(
+                device,
+                "ai.prep",
+                wgpu::TextureFormat::Rgba8Unorm,
+                1,
+                "",
+                PREP,
+            ),
+            govern: FullscreenPass::new(device, "ai.govern", format, 4, "", GOVERN),
+            flow: FullscreenPass::new(
+                device,
+                "ai.flow",
+                wgpu::TextureFormat::Rgba16Float,
+                2,
+                "",
+                FLOW,
+            ),
+            flow_tex: None,
+            send: None,
+            capture: None,
+            results: [None, None],
+            cur: 0,
+            have: 0,
+            seen: 0,
+            latest_at: None,
+            params: FrameParams::with_capacity(32),
+            texts: std::array::from_fn(|_| empty.clone()),
+            strings: std::array::from_fn(|_| empty.clone()),
+            status: String::with_capacity(160),
+            status_at: None,
+            offline_sent: None,
+        }
+    }
+
     fn adapter_and_task<'a>(&self, p: &Params<'a>) -> (&'a str, &'a str) {
         match self.kind {
             Kind::Diffusion => ("diffusion.sd", ""),
@@ -471,14 +480,11 @@ impl AiOp {
         Ok(true)
     }
 
-    /// Fills the per-frame parameters in place. `wired`: the text on the
-    /// `prompt` input, which is Prompt 1 while it is not empty. Allocates
-    /// only when a text changes.
-    fn frame_params(&mut self, p: &Params<'_>, wired: Option<&Dat>) {
-        let wired = wired
-            .filter(|d| d.is_text())
-            .map(Dat::as_text)
-            .filter(|t| !t.trim().is_empty());
+    /// Fills the per-frame parameters in place. A text wired into a prompt
+    /// input or the negative takes that parameter's place while it is not
+    /// blank. Allocates only when a text changes.
+    fn frame_params(&mut self, p: &Params<'_>, dats: DatInputs<'_>) {
+        let wired = |input: Option<usize>| wired_prompt(input.and_then(|i| dats.get(i)));
         let set_text = |slot: &mut Arc<str>, text: &str| {
             if &**slot != text {
                 *slot = Arc::from(text);
@@ -487,10 +493,8 @@ impl AiOp {
         match self.kind {
             Kind::Diffusion | Kind::Video => {
                 for (i, (prompt, weight)) in PROMPT_PARAM.iter().enumerate() {
-                    let text = match &wired {
-                        Some(text) if i == 0 => text.trim(),
-                        _ => p.str(prompt),
-                    };
+                    let input = prompt_input_index(self.kind).map(|first| first + i);
+                    let text = wired(input).unwrap_or_else(|| p.str(prompt));
                     set_text(&mut self.texts[i], text);
                     self.params
                         .set(PROMPT_TEXT[i], PVal::S(self.texts[i].clone()));
@@ -503,7 +507,9 @@ impl AiOp {
         }
         if self.kind == Kind::Diffusion {
             for (i, (param, key)) in DIFFUSION_STRINGS.iter().enumerate() {
-                set_text(&mut self.strings[i], p.str(param));
+                let input = negative_input_index(self.kind).filter(|_| *param == "negative");
+                let text = wired(input).unwrap_or_else(|| p.str(param));
+                set_text(&mut self.strings[i], text);
                 self.params.set(key, PVal::S(self.strings[i].clone()));
             }
             for key in ["strength", "guidance", "delta", "similarity", "lora_weight"] {
@@ -596,8 +602,7 @@ impl GpuOp for AiOp {
                 return Err(e);
             }
         }
-        let wired = prompt_input_index(self.kind).and_then(|i| ctx.dat_inputs.get(i));
-        self.frame_params(&ctx.params, wired);
+        self.frame_params(&ctx.params, ctx.dat_inputs);
         let size = self.applied.size;
         if self
             .send
@@ -803,5 +808,93 @@ impl GpuOp for AiOp {
 
     fn status(&self) -> Option<&str> {
         (!self.status.is_empty()).then_some(self.status.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use lsr_core::dat::{Dat, Table};
+    use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
+    use lsr_core::registry::Registry;
+
+    use super::*;
+
+    /// Every text input of an operator takes its parameter's place while its
+    /// text is not blank; a table does not. A frame whose texts did not
+    /// change keeps the strings it has (rule 2).
+    #[test]
+    fn wired_texts_take_their_parameters_place() {
+        let Ok(gpu) = lsr_gpu::GpuContext::headless() else {
+            let required =
+                std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+            assert!(
+                !required,
+                "LSR_REQUIRE_GPU is set but there is no GPU adapter"
+            );
+            return;
+        };
+        let sup: &'static Supervisor = Box::leak(Box::new(Supervisor::new()));
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut reg = Registry::default();
+        crate::register(&mut reg);
+        for (type_id, kind) in [
+            ("ai.diffusion", Kind::Diffusion),
+            ("ai.video_model", Kind::Video),
+        ] {
+            let mut op = AiOp::new(&gpu.device, format, kind, sup);
+            let mut net = Network::default();
+            let id = net.alloc_id();
+            let node = Node::new(id, type_id, "node1");
+            net.apply(&reg, Edit::AddNode { node }).unwrap();
+            // The parameter, the host's key and the input of each text.
+            let prompts = prompt_input_index(kind).unwrap();
+            let mut texts: Vec<(&str, &str, usize)> = (0..PROMPTS)
+                .map(|i| (PROMPT_PARAM[i].0, PROMPT_TEXT[i], prompts + i))
+                .collect();
+            texts.extend(negative_input_index(kind).map(|i| ("negative", "negative", i)));
+            for (param, ..) in &texts {
+                let edit = Edit::SetParam {
+                    node: id,
+                    param: (*param).into(),
+                    value: Some(Param::constant(format!("{param} set").into())),
+                };
+                net.apply(&reg, edit).unwrap();
+            }
+            let sig = HashMap::new();
+            let params = Params::new(&net, &reg, &sig, id);
+            let source = NodeId(99);
+            let inputs = crate::schemas::schema(type_id).inputs.len();
+            let sent = |op: &AiOp, key| match op.params.get(key) {
+                Some(PVal::S(s)) => s.clone(),
+                other => panic!("{key}: {other:?}"),
+            };
+            for (_, wired, input) in &texts {
+                let mut sources = vec![None; inputs];
+                sources[*input] = Some(source);
+                for (dat, taken) in [
+                    (Dat::text(" by wire\n"), true),
+                    (Dat::text(" \n"), false),
+                    (Dat::table(Table::parse("a,b", ',')), false),
+                ] {
+                    let dats = HashMap::from([(source, dat)]);
+                    op.frame_params(&params, DatInputs::new(&sources, &dats));
+                    for (param, key, _) in &texts {
+                        let got = sent(&op, key);
+                        if taken && key == wired {
+                            assert_eq!(&*got, "by wire", "{key}");
+                        } else {
+                            assert_eq!(*got, format!("{param} set"), "{key}");
+                        }
+                    }
+                    let before: Vec<_> = texts.iter().map(|t| sent(&op, t.1)).collect();
+                    op.frame_params(&params, DatInputs::new(&sources, &dats));
+                    for (t, before) in texts.iter().zip(&before) {
+                        assert!(Arc::ptr_eq(before, &sent(&op, t.1)), "{}", t.1);
+                    }
+                }
+            }
+        }
     }
 }

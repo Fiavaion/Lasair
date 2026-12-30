@@ -12,6 +12,9 @@ Cooks every frame (time-dependent).
 |---|---|---|
 | `image` | Img |  |
 | `prompt` | Dat | optional |
+| `prompt2` | Dat | optional |
+| `prompt3` | Dat | optional |
+| `prompt4` | Dat | optional |
 
 ## Outputs
 
@@ -31,14 +34,14 @@ Cooks every frame (time-dependent).
 | `in_flight` | In Flight | int | `1` | 1 – 4 | Frames sent to the host at once. More hides network latency; fewer keeps the result closer to the input. |
 | `budget_ms` | Latency Budget | float | `0.0` | 0 – 5000 | When the round trip stays above this many milliseconds for 3 s, the node moves to the next host on its route; 0 turns it off. |
 | `model` | Model | string | `"lucy-2.6"` |  | Streaming video model (a cloud provider's model name, or a local model id). |
-| `prompts_from` | Prompts From | string | `""` |  | The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). Empty: the prompts below. |
-| `prompt1` | Prompt 1 | string | `"a watercolour painting"` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not empty. |
+| `prompts_from` | Prompts From | string | `""` |  | The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). A text wired into one of this node's own text inputs still wins over what the deck gives. Empty: the prompts below. |
+| `prompt1` | Prompt 1 | string | `"a watercolour painting"` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not blank, also that of the clip on side A with Prompts From; its share is still Weight 1. |
 | `weight1` | Weight 1 | float | `1.0` | 0 – 1 | This prompt's share of the blend (weights are normalised). Bind it to a channel or the crossfader to morph between prompts. |
-| `prompt2` | Prompt 2 | string | `""` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. |
+| `prompt2` | Prompt 2 | string | `""` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt2` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not blank, also that of the clip on side B with Prompts From; its share is still Weight 2. |
 | `weight2` | Weight 2 | float | `0.0` | 0 – 1 | This prompt's share of the blend (weights are normalised). Bind it to a channel or the crossfader to morph between prompts. |
-| `prompt3` | Prompt 3 | string | `""` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. |
+| `prompt3` | Prompt 3 | string | `""` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt3` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not blank; its share is still Weight 3. |
 | `weight3` | Weight 3 | float | `0.0` | 0 – 1 | This prompt's share of the blend (weights are normalised). Bind it to a channel or the crossfader to morph between prompts. |
-| `prompt4` | Prompt 4 | string | `""` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. |
+| `prompt4` | Prompt 4 | string | `""` |  | A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `prompt4` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not blank; its share is still Weight 4. |
 | `weight4` | Weight 4 | float | `0.0` | 0 – 1 | This prompt's share of the blend (weights are normalised). Bind it to a channel or the crossfader to morph between prompts. |
 | `seed` | Seed | int | `1` | ≥ 0 | Noise seed. |
 

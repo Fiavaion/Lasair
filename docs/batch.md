@@ -104,7 +104,8 @@ AI settings in the app, or pass `--allow-project-ai`; hosts on this computer alw
 ## Cache (FR-B3)
 
 Each item has a **cache key**: a SHA-256 over the target's upstream subgraph after the
-item's values are set — every upstream node's type, inputs and channel bindings, every
+item's values are set — every upstream node's type, inputs and channel bindings (the deck an
+AI node's Prompts From names counts as upstream), every
 parameter's value (stored or default; expressions and bindings as written), the checksums
 of pinned models (`[[models]]` in `project.toml`) the nodes name — and the frame, frame rate
 and output size. Node names, canvas positions and placement parameters (an AI node's

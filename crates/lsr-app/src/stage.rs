@@ -2365,6 +2365,55 @@ pub(crate) mod tests {
         assert_eq!(out.len(), 4, "a picture for each clip");
     }
 
+    /// Live, a text wired into a Prompt Clip is asked for from the first
+    /// frame and reaches the node that follows the deck; while it stays the
+    /// same, a frame of the feed allocates nothing (rule 2).
+    #[test]
+    fn a_clips_wired_text_reaches_its_follower_without_allocating() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        e.extend(|registry, _| lsr_ops_ai::register(registry));
+        let mixer = node(&mut e, "img.mixer", "deck", &[]);
+        let layer = node(&mut e, "img.layer", "layer", &[("target", json!(0))]);
+        let clip = node(&mut e, "ai.prompt", "clip", &[]);
+        let field = node(
+            &mut e,
+            "cmp.field",
+            "typed",
+            &[("value", json!("a red moon"))],
+        );
+        wire(&mut e, clip, layer, "clip0");
+        wire(&mut e, layer, mixer, "layer0");
+        e.edit(
+            "wire",
+            [Edit::Connect {
+                wire: Wire::new(Endpoint::new(field, "text"), Endpoint::new(clip, "prompt")),
+            }],
+        )
+        .unwrap();
+        let deck = [("prompts_from", json!("deck"))];
+        let follower = node(&mut e, "ai.diffusion", "follower", &deck);
+        let mut run = StageRun::default();
+        run.frame(e.engine_mut(), 0.0);
+        let texts: Vec<_> = run.clip_texts().collect();
+        assert_eq!(texts, [field]);
+        e.engine_mut().cook(&texts, 0.0).unwrap();
+        for f in 1..10 {
+            run.frame(e.engine_mut(), f64::from(f) / 60.0);
+        }
+        assert_eq!(
+            e.engine().live_values().get(follower, "prompt1"),
+            Some(&json!("a red moon"))
+        );
+        let n = count(|| {
+            for f in 10..130 {
+                run.frame(e.engine_mut(), f64::from(f) / 60.0);
+            }
+        });
+        assert_eq!(n, 0, "allocations in 120 frames of the feed");
+    }
+
     /// A second deck with a layer, and a group of one layer in `mixer`:
     /// what a take reads beside the deck the Stage shows (PRD A103).
     /// Gives the second deck, its layer, the group and its layer.

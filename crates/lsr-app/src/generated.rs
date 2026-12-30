@@ -1,19 +1,20 @@
 //! The Generated WGSL window: the whole module Lasair makes from the code of
-//! a Compute node (FR-K5) or a Pixels Kernel node (FR-K3), to read and copy.
+//! a Compute node (FR-K5), a WGSL node or a Pixels Kernel node (FR-K3), to
+//! read and copy.
 //!
 //! It stays on the node it was opened for. The text is made again only when
 //! the node's code, file or tile changes, and nothing is made while the
 //! window is closed. A shader file is read by a thread of its own.
 //!
-//! Not here: WGSL and ISF nodes, whose modules `lsr-gpu` keeps to itself,
-//! and Points kernels, whose module depends on the attributes that reach
-//! the node.
+//! Not here: ISF nodes, whose module is made by a compiler that wants the
+//! GPU's limits, and Points kernels, whose module depends on the attributes
+//! that reach the node.
 
 use egui::RichText;
 use lsr_core::graph::NodeId;
 use lsr_kernel::{CompileOptions, Target};
 use lsr_ops_img::watch::{Watcher, watch};
-use lsr_ops_img::{compute, kernel};
+use lsr_ops_img::{compute, kernel, wgsl};
 
 use crate::session::Session;
 
@@ -21,12 +22,14 @@ use crate::session::Session;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Maker {
     Compute,
+    Wgsl,
     Pixels,
 }
 
 fn maker(type_id: &str) -> Option<Maker> {
     match type_id {
         "img.compute" => Some(Maker::Compute),
+        "img.wgsl" => Some(Maker::Wgsl),
         "img.kernel" => Some(Maker::Pixels),
         _ => None,
     }
@@ -47,18 +50,26 @@ struct Module {
     note: String,
 }
 
+/// The note where the user's code stands in the module as it is.
+fn starts_at(first: usize) -> String {
+    format!(
+        "The node's errors count the lines of your own code. Its line 1 is line {first} here, so \
+         add {} to the line an error names.",
+        first - 1
+    )
+}
+
 fn make(maker: Maker, source: &str, tile: &str) -> Result<Module, String> {
     let (wgsl, note) = match maker {
         Maker::Compute => {
             // How large a buffer may be is for the node's compiler to say.
             let plan = compute::parse(source, u64::MAX)?;
             let (wgsl, first) = compute::generate(&plan, source, compute::tile(tile));
-            let note = format!(
-                "The node's errors count the lines of your own code. Its line 1 is line {first} \
-                 here, so add {} to the line an error names.",
-                first - 1
-            );
-            (wgsl, note)
+            (wgsl, starts_at(first))
+        }
+        Maker::Wgsl => {
+            let (wgsl, first) = wgsl::generate(source);
+            (wgsl, starts_at(first))
         }
         Maker::Pixels => {
             let mut options = CompileOptions::new(Target::Pixels);
@@ -242,6 +253,9 @@ mod tests {
         assert_eq!(m.numbers.lines().count(), m.wgsl.lines().count());
         let e = make(Maker::Compute, "#bind outptu dst", "8x8").unwrap_err();
         assert!(e.starts_with("line 1, col 7"), "{e}");
+        let m = make(Maker::Wgsl, "// one\nreturn p1();", "").unwrap();
+        let at = m.wgsl.lines().position(|l| l == "return p1();").unwrap() + 1;
+        assert!(m.note.contains(&format!("add {} to", at - 2)), "{}", m.note);
         let m = make(Maker::Pixels, "@Cd = vec4(1, 0, 0, 1);", "").unwrap();
         assert!(m.wgsl.contains("@fragment"), "{}", m.wgsl);
         assert!(make(Maker::Pixels, "@Cd = ;", "").is_err());

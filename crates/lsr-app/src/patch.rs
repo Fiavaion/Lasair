@@ -652,14 +652,15 @@ impl PatchEditor {
                         leave = Some(i + 1);
                     }
                 }
-                if let Some((_, def)) = entered.last() {
+                if !entered.is_empty() {
                     ui.separator();
-                    if def.locked {
+                    let unlocks = engine.unlocks();
+                    if !unlocks.is_empty() {
                         ui.label("Locked: look, do not edit.").on_hover_text(
                             "A locked Pack is the same in every project that uses it. Unlock \
                              gives this instance its own copy to edit.",
                         );
-                        let (text, hover) = unlock_text(&engine.unlocks());
+                        let (text, hover) = unlock_text(&unlocks);
                         unlock = ui.small_button(text).on_hover_text(hover).clicked();
                     } else {
                         ui.weak("Edits here change every instance of this Pack.");

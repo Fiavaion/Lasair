@@ -716,7 +716,9 @@ pub enum PackError {
     Invalid { pack: String, message: String },
     #[error("Pack `{pack}`, inner network: {source}")]
     Graph { pack: String, source: GraphError },
-    #[error("Pack `{0}` is locked: unlock the instance to edit its own copy")]
+    #[error(
+        "Pack `{0}` is locked, or a locked Pack holds it: unlock the instance to edit its own copy"
+    )]
     Locked(String),
     #[error("{0}")]
     Network(String),
@@ -760,9 +762,21 @@ impl PackSet {
         self.defs.is_empty()
     }
 
-    /// True if nodes of `type_id` are instances of a locked Pack.
-    pub fn is_locked(&self, type_id: &str) -> bool {
-        self.for_type(type_id).is_some_and(|d| d.locked)
+    /// Whether Pack `name` must stay as it is: it is locked, or a locked
+    /// Pack contains it (directly or not) and would change with it.
+    pub fn is_locked(&self, name: &str) -> bool {
+        let mut todo = vec![name];
+        let mut seen = BTreeSet::new();
+        while let Some(name) = todo.pop() {
+            if self.get(name).is_some_and(|d| d.locked) {
+                return true;
+            }
+            if seen.insert(name) {
+                let around = self.iter().filter(|d| d.dependencies().contains(name));
+                todo.extend(around.map(|d| d.name.as_str()));
+            }
+        }
+        false
     }
 
     /// Pack names in dependency order (each after the Packs it contains).
@@ -911,7 +925,7 @@ impl PackSet {
             .defs
             .get(name)
             .ok_or_else(|| PackError::Unknown(name.into()))?;
-        if def.locked {
+        if self.is_locked(name) {
             return Err(PackError::Locked(name.into()));
         }
         let reg = self.register(base)?;
@@ -937,7 +951,7 @@ impl PackSet {
             .defs
             .get(&def.name)
             .ok_or_else(|| PackError::Unknown(def.name.clone()))?;
-        if old.locked {
+        if self.is_locked(&def.name) {
             return Err(PackError::Locked(def.name));
         }
         let old = self.insert(def).expect("checked");
@@ -958,14 +972,14 @@ impl PackSet {
     }
 
     /// The Packs [`Self::unlock`] would copy for the instance at `path`,
-    /// outermost first: the first locked one on the way there and every one
-    /// inside it. Empty if none is locked.
+    /// outermost first: the first locked one ([`Self::is_locked`]) on the way
+    /// there and every one inside it. Empty if none is.
     pub fn unlocks(&self, net: &Network, path: &[NodeId]) -> Result<Vec<&PackDef>, PackError> {
         let mut net = net;
         let mut out: Vec<&PackDef> = Vec::new();
         for instance in path {
             let def = self.of_instance(net, *instance)?;
-            if def.locked || !out.is_empty() {
+            if !out.is_empty() || self.is_locked(&def.name) {
                 out.push(def);
             }
             net = &def.network;
@@ -1000,7 +1014,7 @@ impl PackSet {
         for (i, instance) in path.iter().enumerate() {
             let around = holder.as_ref().map_or(&top, |h| &packs.defs[h].network);
             let def = packs.of_instance(around, *instance)?;
-            if i + 1 == path.len() && !def.locked {
+            if i + 1 == path.len() && count == 0 {
                 return Err(PackError::Invalid {
                     pack: def.name.clone(),
                     message: "is not locked".into(),
@@ -1059,7 +1073,7 @@ impl PackSet {
             .get(holder)
             .ok_or_else(|| PackError::Unknown(holder.into()))?
             .clone();
-        if def.locked {
+        if self.is_locked(holder) {
             return Err(PackError::Locked(holder.into()));
         }
         if self.defs.contains_key(name) {

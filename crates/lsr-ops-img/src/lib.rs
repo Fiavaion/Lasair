@@ -26,7 +26,7 @@ mod stateful;
 mod text;
 mod time_machine;
 pub mod watch;
-mod wgsl;
+pub mod wgsl;
 
 use lsr_core::registry::Registry;
 use lsr_gpu::engine::{CookCtx, GpuOp, OpLibrary};

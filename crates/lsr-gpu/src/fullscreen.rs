@@ -183,7 +183,7 @@ fn caches(uniform_size: u64) -> std::sync::Mutex<Caches> {
 }
 
 /// The complete WGSL module, and the 1-based line where `shade_body` starts.
-fn source(inputs: usize, helpers: &str, shade_body: &str) -> (String, usize) {
+pub fn source(inputs: usize, helpers: &str, shade_body: &str) -> (String, usize) {
     let mut source = String::from(VERTEX);
     for i in 0..inputs {
         source.push_str(&format!(

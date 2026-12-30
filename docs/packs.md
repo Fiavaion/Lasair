@@ -21,7 +21,7 @@ Code: `crates/lsr-core/src/pack.rs` (model, validation, flattening, lock, update
 | Output | A name and the inner output it shows. |
 | Version | `MAJOR.MINOR.PATCH`. Requests: `1.2.3` (exactly), `^1.2` (compatible, as in Cargo), `*`. |
 | Help | Markdown, shown in the app; `help.md` in the Pack folder. |
-| Locked | A locked Pack cannot be edited inside. Library Packs are locked. |
+| Locked | A locked Pack cannot be edited inside, nor can a Pack it contains, wherever that one is opened. Library Packs are locked. |
 | Derived from | For an unlocked copy: the Pack and version it was copied from. |
 
 **Checks** (`PackSet::register`, which turns each Pack into an operator schema, in dependency

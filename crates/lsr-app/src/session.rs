@@ -854,11 +854,8 @@ impl Session {
     }
 
     /// The Packs [`Self::unlock_entered`] would copy, outermost first and
-    /// the one the canvas is inside last. Empty unless that one is locked.
+    /// the one the canvas is inside last. Empty where edits are allowed.
     pub fn unlocks(&self) -> Vec<&PackDef> {
-        if !self.inside().is_some_and(|def| def.locked) {
-            return Vec::new();
-        }
         self.doc
             .packs
             .unlocks(&self.doc.net, &self.scope_path)

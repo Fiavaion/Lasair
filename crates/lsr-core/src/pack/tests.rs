@@ -886,6 +886,38 @@ fn around(name: &str, inner: &str, param: &str, packs: &PackSet) -> PackDef {
 /// Unlocking deep inside copies from the first locked Pack inwards, an
 /// unlocked one between them too; what cooks does not change, and neither
 /// does any other instance.
+/// A locked Pack stays the same, so a Pack inside it does too, wherever it
+/// is opened: an instance of it elsewhere is unlocked like a locked one.
+#[test]
+fn what_a_locked_pack_contains_is_locked_with_it() {
+    let base = base();
+    let mut packs = set_of([PackDef {
+        locked: false,
+        ..glow()
+    }]);
+    let mut net = Network::default();
+    assert!(!packs.is_locked("glow"));
+    packs.insert(PackDef {
+        locked: false,
+        ..around("mid", "glow", "amount", &packs)
+    });
+    packs.insert(around("shell", "mid", "level", &packs));
+    assert!(["glow", "mid", "shell"].iter().all(|n| packs.is_locked(n)));
+    let moved = |pos| {
+        [Edit::Move {
+            node: NodeId(0),
+            pos,
+        }]
+    };
+    let refused = packs.edit("glow", &base, moved([1.0, 1.0]));
+    assert_eq!(refused.unwrap_err(), PackError::Locked("glow".into()));
+    let reg = packs.register(&base).unwrap();
+    let own = node(&mut net, &reg, "cmp.pack_glow", "own1");
+    let copies = packs.unlock(&mut net, &[own], &base).unwrap();
+    assert_eq!(copies, ["glow_local1"]);
+    packs.edit("glow_local1", &base, moved([1.0, 1.0])).unwrap();
+}
+
 #[test]
 fn unlocking_a_nested_pack_unlocks_the_locked_ones_around_it() {
     let base = base();

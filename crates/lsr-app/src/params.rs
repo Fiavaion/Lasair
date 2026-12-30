@@ -182,12 +182,12 @@ pub fn ui(
                     continue;
                 }
                 let current = engine
-                    .network()
+                    .canvas()
                     .param_value(engine.registry(), node, &p.name)
                     .cloned()
                     .unwrap_or_else(|| p.default.clone());
                 let overridden = engine
-                    .network()
+                    .canvas()
                     .node(node)
                     .is_some_and(|n| n.params.contains_key(&p.name));
                 let bindable = p.kind.can_follow();
@@ -221,12 +221,12 @@ pub fn ui(
                     None
                 };
                 let bind = engine
-                    .network()
+                    .canvas()
                     .node(node)
                     .and_then(|n| n.params.get(&p.name))
                     .and_then(|p| p.bind.clone());
                 let expr = engine
-                    .network()
+                    .canvas()
                     .node(node)
                     .and_then(|n| n.params.get(&p.name))
                     .and_then(|p| p.expr.clone());
@@ -246,7 +246,7 @@ pub fn ui(
                     }
                     Some(b) => {
                         let src = engine
-                            .network()
+                            .canvas()
                             .node(b.node)
                             .map_or("?", |n| n.name.as_str());
                         let chan = if b.channel.is_empty() {
@@ -401,7 +401,7 @@ pub fn ui(
 fn shown(engine: &Session, node: NodeId, p: &ParamSchema) -> bool {
     !p.internal
         || engine
-            .network()
+            .canvas()
             .node(node)
             .is_some_and(|n| n.params.contains_key(&p.name))
 }
@@ -783,6 +783,63 @@ mod tests {
         };
         e.edit("set", [set]).unwrap();
         assert!(rows(&e).contains(&"launched".to_owned()));
+    }
+
+    /// Inside a Pack the panel shows the values of the Pack's nodes, not of
+    /// project nodes that have the same IDs.
+    #[test]
+    fn inside_a_pack_the_values_are_the_packs() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        crate::session::tests::with_example(&mut e, "pack-beat-flash.lasair");
+        let flash = e.network().node_by_name("flash1").unwrap().id;
+        assert!(e.enter(flash));
+        // An expression no node of the project has, on a node inside.
+        e.unlock_entered().unwrap();
+        let clock = e.canvas().node_by_name("clock").unwrap().id;
+        let schema = e.registry().get("sig.beat").unwrap().clone();
+        let p = schema.params.iter().find(|p| p.kind.can_follow()).unwrap();
+        e.edit_here(
+            "set",
+            [Edit::SetParam {
+                node: clock,
+                param: p.name.clone(),
+                value: Some(Param {
+                    value: p.default.clone(),
+                    expr: Some("41 + 1".into()),
+                    bind: None,
+                }),
+            }],
+        )
+        .unwrap();
+        e.settle();
+        let mut control = crate::mappings::Control::new(false);
+        let mut generated = crate::generated::Generated::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 2000.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input(), |ui| {
+                super::ui(ui, &mut e, clock, &mut control, &mut generated);
+            });
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(texts.iter().any(|t| t == "41 + 1"), "{texts:?}");
     }
 
     /// A drag in another view (here the Stage's crossfader) stays one undo

@@ -104,8 +104,8 @@ as for Feedback).
 your code: the declarations, your lines and the entry point, with line numbers and a Copy button.
 You can select the text but not edit it. Errors count the lines of your code, not of this module;
 the window says how far apart the two are. It follows the code as you change it. A mistake in a
-`#bind` line leaves no module to show, so the window shows that error. The Pixels Kernel node
-(`img.kernel`) has the same button.
+`#bind` line leaves no module to show, so the window shows that error. The WGSL and Pixels
+Kernel nodes (`img.wgsl`, `img.kernel`) have the same button.
 
 ## How it runs
 
@@ -120,7 +120,8 @@ Bind groups are cached per set of input textures, so steady-state frames create 
 
 - Your own entry point (`@compute fn main` with workgroup barriers and shared memory over a
   tile): only `fn kernel` is supported now. `TILE_X`/`TILE_Y` are there for when it is.
-- A "Generated WGSL" window for WGSL, ISF and Points Kernel nodes. For a Points kernel,
+- A "Generated WGSL" window for ISF and Points Kernel nodes, and for the operators a project
+  makes of kernels in `kernels/`. For a kernel,
   `lasair kernel FILE --emit-wgsl` prints it.
 - Geometry buffers: see `docs/milestones/m2/nca-compute.md` for how `#bind` extends to PNT/MSH
   attributes.

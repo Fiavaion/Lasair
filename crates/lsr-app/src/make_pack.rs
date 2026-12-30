@@ -19,7 +19,7 @@ use crate::session::Session;
 
 /// Why Make Pack cannot be used where the canvas is now, if it cannot.
 pub fn refusal(engine: &Session, selection: &BTreeSet<NodeId>) -> Option<&'static str> {
-    if engine.inside().is_some_and(|def| def.locked) {
+    if !engine.unlocks().is_empty() {
         Some("This Pack is locked. Unlock it first, with the button above the canvas.")
     } else if selection.is_empty() {
         Some("Select the nodes to make a Pack of first.")

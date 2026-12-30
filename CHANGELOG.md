@@ -20,14 +20,16 @@ version follows (PRD A89).
 
 ### Perform
 - **Stage**: decks of layers and clips with launch modes, quantised launches, transitions,
-  groups, a crossfader, an autopilot, and clip pictures. A **pad grid** plays it from a
-  controller's pads and lights them.
+  groups, a crossfader, an autopilot, clip pictures, and the effects of each layer and group.
+  Movie clips start on their beat on every deck. A **pad grid** plays the Stage from a
+  controller's pads, lights them, and pages through a larger deck.
 - **Timeline**: keyframes, markers and cues with conditions, timecode chase, and recording the
   Stage's launches and faders into tracks.
 - **Panels**: build an interface for a patch from sliders, buttons, pads and fields, and play
-  it in perform mode.
+  it full screen in perform mode, or in a window of its own on a second screen.
 - **Clock**: tap tempo, MIDI clock in and out, following beats in sound, and **Ableton Link**
-  through an optional plugin (a separate download, GPL; docs/link.md).
+  through an optional plugin (a separate download, GPL; docs/link.md), with its start and
+  stop if you want them.
 - **Control**: MIDI and OSC learn, OSCQuery, DMX and pixel mapping (Art-Net, sACN).
 - **Outputs**: projector windows with slices, warps, masks and soft edges; 10-bit, and HDR on
   displays with headroom. Picture sharing with other apps through Syphon.

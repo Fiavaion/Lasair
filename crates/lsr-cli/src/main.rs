@@ -603,6 +603,7 @@ fn main() -> ExitCode {
     // Share workers stop Syphon/Spout and release the GPU on their own
     // threads; exiting under them can trap on macOS, so give them a moment.
     lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(2));
+    lsr_io::link::leave();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

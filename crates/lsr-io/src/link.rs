@@ -4,6 +4,10 @@
 //! this module loads at run time, the first time a Beat operator follows
 //! Link. Nothing of Link is linked into the app.
 //!
+//! The app is in the session while a Beat asks for it ([`session`]): a
+//! thread of this module's own joins, leaves [`LEAVE_AFTER`] the last use,
+//! and joins again at the next.
+//!
 //! The plugin is looked for, in order, in the folder `LASAIR_PLUGINS`
 //! names, next to the app's executable (and in a macOS bundle's
 //! `Contents/PlugIns`), and in the per-user folder's `Plugins`
@@ -13,7 +17,10 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::thread::Thread;
+use std::time::Duration;
 
 /// The plugin interface this build speaks (`lsr_plugin_link::ABI`).
 pub const ABI: u32 = 1;
@@ -175,15 +182,13 @@ impl Plugin {
         &self.about
     }
 
-    /// A session at `bpm`, on.
+    /// A session at `bpm`, not joined yet.
     pub fn session(self, bpm: f64) -> Result<Session, String> {
         // SAFETY: the plugin's constructor; freed in `Session::drop`.
         let handle = unsafe { (self.new)(bpm) };
         if handle.is_null() {
             return Err(format!("{}: {}", self.path.display(), self.about));
         }
-        // SAFETY: a live handle.
-        unsafe { (self.enable)(handle, 1) };
         Ok(Session {
             plugin: self,
             handle: Mutex::new(Handle(handle)),
@@ -191,7 +196,8 @@ impl Plugin {
     }
 }
 
-/// A plugin session handle; used under [`Session`]'s lock only.
+/// A plugin session handle (null once ended); used under [`Session`]'s
+/// lock only.
 struct Handle(*mut c_void);
 
 // SAFETY: the plugin's handle may move between threads; the lock makes
@@ -214,19 +220,36 @@ impl std::fmt::Debug for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let h = self.handle.get_mut().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: freed once, here.
-        unsafe { (self.plugin.free)(h.0) };
+        self.end();
     }
 }
 
 impl Session {
+    /// Joins the network's session, or leaves it: Link does it on its own
+    /// thread, a moment later.
+    fn enable(&self, on: bool) {
+        let h = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live handle under the lock, or null, which is ignored.
+        unsafe { (self.plugin.enable)(h.0, u8::from(on)) };
+    }
+
+    /// Leaves for good, and returns when Link's threads have ended. The
+    /// plugin ignores the null handle left here, so later calls do
+    /// nothing.
+    fn end(&self) {
+        let mut h = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        let handle = std::mem::replace(&mut h.0, std::ptr::null_mut());
+        // SAFETY: freed once: the handle is null from here on.
+        unsafe { (self.plugin.free)(handle) };
+    }
+
     /// The session now, its beat and phase aligned to `quantum` beats.
     /// Allocates nothing.
     pub fn state(&self, quantum: f64) -> LinkState {
         let h = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         let mut st = LinkState::default();
-        // SAFETY: a live handle under the lock; `st` is writable.
+        // SAFETY: a live handle under the lock (null is ignored); `st` is
+        // writable.
         unsafe { (self.plugin.state)(h.0, quantum, &mut st) };
         st
     }
@@ -234,7 +257,7 @@ impl Session {
     /// Proposes `bpm` to every app in the session.
     pub fn set_tempo(&self, bpm: f64) {
         let h = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a live handle under the lock.
+        // SAFETY: a live handle under the lock, or null, which is ignored.
         unsafe { (self.plugin.tempo)(h.0, bpm) };
     }
 
@@ -243,52 +266,159 @@ impl Session {
     }
 }
 
+/// The session is left when nothing has asked for it for this long.
+pub const LEAVE_AFTER: Duration = Duration::from_secs(2);
+
+/// Whether the app is in the session, and when it was last asked for. The
+/// show's thread only marks a use; the keeper's joins and leaves.
+struct Presence {
+    /// When [`session`] was last called (`midi::now_micros`).
+    used: AtomicU64,
+    /// Goes up at each join and each leave: odd while joined.
+    turns: AtomicU32,
+}
+
+impl Presence {
+    const fn new() -> Self {
+        Self {
+            used: AtomicU64::new(0),
+            turns: AtomicU32::new(0),
+        }
+    }
+
+    /// Marks a use at `now` (microseconds) and gives the number of the
+    /// join, if joined.
+    fn used(&self, now: u64) -> Option<u32> {
+        // Before reading `turns`: a keeper that leaves meanwhile reads
+        // this use after it has left, and joins again.
+        self.used.store(now, Ordering::SeqCst);
+        let turns = self.turns.load(Ordering::SeqCst);
+        (turns % 2 == 1).then_some(turns)
+    }
+
+    /// The keeper's turn at `now`: joins or leaves with `enable` when it is
+    /// time to. Gives how long nothing can change by itself; `None`: until
+    /// the next use.
+    fn keep(&self, now: u64, enable: impl FnOnce(bool)) -> Option<Duration> {
+        let joined = self.turns.load(Ordering::SeqCst) % 2 == 1;
+        let idle = Duration::from_micros(now.saturating_sub(self.used.load(Ordering::SeqCst)));
+        let left = LEAVE_AFTER.checked_sub(idle).filter(|d| !d.is_zero());
+        match (joined, left) {
+            (true, Some(left)) => Some(left),
+            (false, None) => None,
+            (false, Some(left)) => {
+                enable(true);
+                self.turns.fetch_add(1, Ordering::SeqCst);
+                Some(left)
+            }
+            (true, None) => {
+                self.turns.fetch_add(1, Ordering::SeqCst);
+                enable(false);
+                // Looked at once more: a use may have come meanwhile.
+                Some(Duration::ZERO)
+            }
+        }
+    }
+}
+
 static SESSION: OnceLock<Result<Session, String>> = OnceLock::new();
-static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PRESENCE: Presence = Presence::new();
+/// The thread that joins and leaves, once it was asked to start.
+static KEEPER: OnceLock<Option<Thread>> = OnceLock::new();
+/// The app is quitting: [`leave`] was called.
+static ENDED: AtomicBool = AtomicBool::new(false);
 
 /// What [`session`] has to say.
 #[derive(Debug, Clone, Copy)]
 pub enum Joining {
-    /// The session, joined.
-    Ready(&'static Session),
-    /// The plugin is being loaded and the session started, on a worker:
-    /// ask again on a later frame.
+    /// The session, joined. `join` is another number each time it is
+    /// joined.
+    Ready {
+        session: &'static Session,
+        join: u32,
+    },
+    /// The session is being joined, on a thread of its own: ask again on a
+    /// later frame.
     Waiting,
     /// No session: why (no plugin, another interface version).
     Failed(&'static str),
 }
 
-/// The app's Link session. The first call starts loading the plugin and
-/// joining Link on a worker thread and returns [`Joining::Waiting`]: a
-/// library is opened from disk and Link's threads started there, never in
-/// the caller's frame (rule 1). Later calls answer without waiting. A
-/// failure is kept until the app restarts (a plugin installed meanwhile
-/// counts then).
+/// The app's Link session, for a caller that asks every frame it follows
+/// it: [`LEAVE_AFTER`] the last call it is left. The first call, and the
+/// first after it was left, has it joined on a worker thread and returns
+/// [`Joining::Waiting`]: a library is opened from disk and Link's threads
+/// started there, never in the caller's frame (rule 1). Later calls answer
+/// without waiting. A failure is kept until the app restarts (a plugin
+/// installed meanwhile counts then).
 pub fn session() -> Joining {
-    if let Some(r) = SESSION.get() {
-        return match r {
-            Ok(s) => Joining::Ready(s),
-            Err(e) => Joining::Failed(e),
-        };
+    if ENDED.load(Ordering::SeqCst) {
+        return Joining::Waiting;
     }
-    if !STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        let spawned = std::thread::Builder::new()
-            .name("lsr-link-join".into())
-            .spawn(|| {
-                SESSION.get_or_init(|| Plugin::find().and_then(|p| p.session(120.0)));
-            });
-        if let Err(e) = spawned {
-            let _ = SESSION.set(Err(format!("cannot start joining Link: {e}")));
+    let join = PRESENCE.used(crate::midi::now_micros());
+    match (SESSION.get(), join) {
+        (Some(Err(e)), _) => Joining::Failed(e),
+        (Some(Ok(session)), Some(join)) => Joining::Ready { session, join },
+        _ => {
+            if let Some(keeper) = start_keeper() {
+                keeper.unpark();
+            }
+            Joining::Waiting
         }
     }
-    Joining::Waiting
 }
 
-/// [`session`], from the plugin at `path` rather than the search folders,
-/// joined on this thread (tests, tools): if no session was made yet. The
-/// session made first wins.
+/// The keeper's thread, started by the first call.
+fn start_keeper() -> Option<&'static Thread> {
+    KEEPER
+        .get_or_init(|| {
+            let spawned = std::thread::Builder::new()
+                .name("lsr-link".into())
+                .spawn(|| {
+                    if let Ok(s) =
+                        SESSION.get_or_init(|| Plugin::find().and_then(|p| p.session(120.0)))
+                    {
+                        keep(s);
+                    }
+                });
+            match spawned {
+                Ok(t) => Some(t.thread().clone()),
+                Err(e) => {
+                    let _ = SESSION.set(Err(format!("cannot start joining Link: {e}")));
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Joins and leaves `session` as it is used, until [`leave`]. Asleep while
+/// the session is not used.
+fn keep(session: &Session) {
+    while !ENDED.load(Ordering::SeqCst) {
+        match PRESENCE.keep(crate::midi::now_micros(), |on| session.enable(on)) {
+            Some(d) => std::thread::park_timeout(d),
+            None => std::thread::park(),
+        }
+    }
+    // The app quit while the plugin was being loaded.
+    session.end();
+}
+
+/// Leaves the session for good, at quit: the other apps are told, so they
+/// stop counting this one at once. Waits for Link's threads to end; call it
+/// when the show is over. Nothing happens if Link was not used.
+pub fn leave() {
+    ENDED.store(true, Ordering::SeqCst);
+    if let Some(Ok(s)) = SESSION.get() {
+        s.end();
+    }
+}
+
+/// Has [`session`] use the plugin at `path` rather than one from the search
+/// folders (tests, tools), loaded on this thread: if no session was made
+/// yet. The session made first wins.
 pub fn session_from(path: &Path) -> Result<&'static Session, &'static str> {
-    STARTED.store(true, std::sync::atomic::Ordering::Release);
     SESSION
         .get_or_init(|| Plugin::load(path).and_then(|p| p.session(120.0)))
         .as_ref()
@@ -305,6 +435,52 @@ mod tests {
         assert!(e.contains("cannot load"), "{e}");
         let dirs = search_dirs();
         assert!(dirs.iter().any(|d| d.ends_with("Plugins")), "{dirs:?}");
+    }
+
+    const SECOND: u64 = 1_000_000;
+
+    /// Runs the keeper at `now` and gives what it did to Link.
+    fn keep_at(p: &Presence, now: u64) -> (Option<bool>, Option<Duration>) {
+        let mut did = None;
+        let wait = p.keep(now, |on| did = Some(on));
+        (did, wait)
+    }
+
+    #[test]
+    fn the_session_is_joined_when_used_and_left_two_seconds_after() {
+        let p = Presence::new();
+        let t = 100 * SECOND;
+        assert_eq!(keep_at(&p, t), (None, None), "never used: asleep");
+        assert_eq!(p.used(t), None, "joining is the keeper's");
+        assert_eq!(keep_at(&p, t), (Some(true), Some(LEAVE_AFTER)));
+        let first = p.used(t + SECOND).expect("joined");
+        // Used a second ago: a second more.
+        assert_eq!(
+            keep_at(&p, t + 2 * SECOND),
+            (None, Some(Duration::from_secs(1)))
+        );
+        assert_eq!(p.used(t + 2 * SECOND), Some(first), "the same join");
+        // Not used for two seconds: left, once.
+        assert_eq!(keep_at(&p, t + 4 * SECOND).0, Some(false));
+        assert_eq!(keep_at(&p, t + 4 * SECOND), (None, None));
+        // Used again: joined again, as another join.
+        assert_eq!(p.used(t + 9 * SECOND), None);
+        assert_eq!(keep_at(&p, t + 9 * SECOND).0, Some(true));
+        assert!(p.used(t + 9 * SECOND).is_some_and(|j| j != first));
+    }
+
+    #[test]
+    fn a_use_while_leaving_joins_again() {
+        let p = Presence::new();
+        p.used(10 * SECOND);
+        keep_at(&p, 10 * SECOND);
+        let mut wait = p.keep(12 * SECOND, |on| {
+            assert!(!on);
+            assert_eq!(p.used(12 * SECOND), None, "no longer joined");
+        });
+        assert_eq!(wait, Some(Duration::ZERO), "the keeper does not sleep");
+        wait = p.keep(12 * SECOND, |on| assert!(on));
+        assert_eq!(wait, Some(LEAVE_AFTER));
     }
 
     /// The plugin built in this workspace, if it is (`cargo build -p
@@ -348,9 +524,58 @@ mod tests {
             .join(FILE);
         let p = Plugin::load(&lib).unwrap();
         let s = p.session(97.0).unwrap();
+        s.enable(true);
         let st = s.state(4.0);
         assert_eq!(st.enabled, 1);
         assert!(st.tempo > 0.0, "{st:?}");
         assert!((0.0..4.0).contains(&st.phase), "{st:?}");
+    }
+
+    /// The app's session as another Link app sees it: there while it is
+    /// used, gone about two seconds after, there again when used again, and
+    /// gone at quit. Counted against the apps already on the network.
+    #[test]
+    #[ignore = "joins the local network's Link session"]
+    fn the_apps_session_is_left_when_unused_and_at_quit() {
+        let lib = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            })
+            .join(FILE);
+        let other = Plugin::load(&lib).unwrap().session(120.0).unwrap();
+        other.enable(true);
+        std::thread::sleep(Duration::from_secs(2));
+        let before = other.state(4.0).peers;
+        let ready = || matches!(session(), Joining::Ready { .. });
+        // Whether `other` sees `peers` within `secs`; the session is used
+        // meanwhile if `using`.
+        let sees = |peers: u64, secs: u64, using: bool| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(secs) {
+                if using {
+                    session();
+                }
+                if other.state(4.0).peers == peers {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            false
+        };
+        session_from(&lib).unwrap();
+        assert!(!ready(), "joining is never in the caller's frame");
+        assert!(sees(before + 1, 10, true), "joined");
+        assert!(ready());
+        assert!(!sees(before, 1, false), "left too soon");
+        // Link forgets an app that vanished after 5 s: sooner is a goodbye.
+        assert!(sees(before, 3, false), "not left");
+        assert!(sees(before + 1, 10, true), "joined again");
+        assert!(ready());
+        leave();
+        assert!(sees(before, 2, false), "not left at quit");
+        assert!(!ready());
     }
 }

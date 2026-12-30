@@ -9,6 +9,7 @@
 
 use lsr_core::registry::ParamSchema;
 use lsr_gpu::engine::{SigCtx, SigOp};
+use lsr_io::link::{Joining, LinkState};
 use lsr_io::midi::{Message, MidiIn, MidiOut};
 use lsr_io::midi_clock::ClockFollower;
 use lsr_io::midi_clock_out::ClockOut;
@@ -176,6 +177,61 @@ struct ClockLink {
     bpm: f64,
 }
 
+/// The Link session as the Beat uses it (the tests have one of their own).
+trait LinkSession: Sync {
+    fn state(&self, quantum: f64) -> LinkState;
+    fn set_tempo(&self, bpm: f64);
+}
+
+impl LinkSession for lsr_io::link::Session {
+    fn state(&self, quantum: f64) -> LinkState {
+        self.state(quantum)
+    }
+
+    fn set_tempo(&self, bpm: f64) {
+        self.set_tempo(bpm);
+    }
+}
+
+/// A joined session and the number of the join.
+type Joined = (&'static dyn LinkSession, u32);
+
+/// What the Beat keeps while it follows Ableton Link.
+#[derive(Debug, Default)]
+struct LinkFollow {
+    /// The join this follows and the tempo last proposed in it (`None`
+    /// until joined: joining takes the session's tempo).
+    proposed: Option<(u32, f64)>,
+    /// Reset held on the last cook.
+    reset: bool,
+    /// Start/Stop Sync holds the beat: the session is stopped, or plays
+    /// and its next bar has not come yet.
+    held: bool,
+    /// The session's position in the bar on the last cook.
+    phase: f64,
+}
+
+impl LinkFollow {
+    /// Takes in the session's state: whether the beat is held, with
+    /// Start/Stop Sync on (`sync`). It is let go where a bar begins.
+    fn hold(&mut self, st: &LinkState, sync: bool) {
+        if !sync {
+            self.held = false;
+        } else if st.playing == 0 {
+            self.held = true;
+        } else if st.phase < self.phase && st.phase < 1.0 {
+            self.held = false;
+        }
+        self.phase = st.phase;
+    }
+
+    /// Another source is followed: coming back is joining again.
+    fn stop(&mut self) {
+        self.proposed = None;
+        self.held = false;
+    }
+}
+
 /// The `sig.beat` operator.
 pub(crate) struct Beat {
     /// Position in beats for the internal and audio sources.
@@ -199,13 +255,15 @@ pub(crate) struct Beat {
     /// Raw follower position at the last resync (the display's zero).
     midi_offset: f64,
     out: Option<ClockLink>,
-    /// Ableton Link: the tempo last proposed to the session (`None`
-    /// until joined: joining takes the session's tempo), and Reset held
-    /// on the last cook.
-    link_bpm: Option<f64>,
-    link_reset: bool,
+    link: LinkFollow,
+    /// The position given on the last cook, and the tempo on the last one
+    /// that was not held: what a held beat keeps.
+    last_beats: f64,
+    last_bpm: Option<f64>,
     #[cfg(test)]
     now_micros: Option<u64>,
+    #[cfg(test)]
+    fake_link: Option<&'static tests::FakeLink>,
 }
 
 impl Default for Beat {
@@ -228,10 +286,13 @@ impl Default for Beat {
             seen_jumps: 0,
             midi_offset: 0.0,
             out: None,
-            link_bpm: None,
-            link_reset: false,
+            link: LinkFollow::default(),
+            last_beats: 0.0,
+            last_bpm: None,
             #[cfg(test)]
             now_micros: None,
+            #[cfg(test)]
+            fake_link: None,
         }
     }
 }
@@ -265,6 +326,19 @@ impl Beat {
         }
         lsr_io::midi::now_micros()
     }
+
+    /// The app's Link session; `None` while it is being joined.
+    fn join_link(&self) -> Result<Option<Joined>, &'static str> {
+        #[cfg(test)]
+        if let Some(fake) = self.fake_link {
+            return Ok(fake.joined());
+        }
+        match lsr_io::link::session() {
+            Joining::Ready { session, join } => Ok(Some((session, join))),
+            Joining::Waiting => Ok(None),
+            Joining::Failed(e) => Err(e),
+        }
+    }
 }
 
 impl SigOp for Beat {
@@ -296,7 +370,7 @@ impl SigOp for Beat {
         let mut jumped = resync_now;
         let (beats, bpm) = match source {
             "midi" => {
-                self.link_bpm = None;
+                self.link.stop();
                 let device = if p.mode().is_offline() {
                     VIRTUAL
                 } else {
@@ -343,43 +417,62 @@ impl SigOp for Beat {
                 if self.midi.take().is_some() {
                     self.opened = None;
                 }
-                let joined = match lsr_io::link::session() {
-                    lsr_io::link::Joining::Ready(s) => Some(s),
-                    lsr_io::link::Joining::Failed(e) => {
+                let joined = match self.join_link() {
+                    Ok(joined) => joined,
+                    Err(e) => {
                         ctx.output.set_single(&[], &[]);
                         return Err(e.to_owned());
                     }
-                    // Joining on a worker (never in this frame): run at BPM
-                    // meanwhile.
-                    lsr_io::link::Joining::Waiting => None,
                 };
-                match joined {
+                let sync = p.bool("start_stop");
+                let was_held = self.link.held;
+                let (beats, bpm) = match joined {
+                    // Joining on a worker (never in this frame): run at BPM
+                    // meanwhile; with Start/Stop Sync, hold until the
+                    // session is known to play.
                     None => {
-                        self.beats += ctx.dt * set_bpm / 60.0;
+                        self.link.held = sync;
+                        if !sync {
+                            self.beats += ctx.dt * set_bpm / 60.0;
+                        }
                         (self.beats, set_bpm)
                     }
-                    Some(session) => {
+                    Some((session, join)) => {
                         // Joining takes the session's tempo; a BPM changed
                         // here or a tap afterwards is proposed to every app
                         // in it.
-                        match self.link_bpm {
-                            None => self.link_bpm = Some(set_bpm),
-                            Some(sent) if (sent - set_bpm).abs() > 1e-9 => {
-                                session.set_tempo(set_bpm);
-                                self.link_bpm = Some(set_bpm);
+                        match self.link.proposed {
+                            Some((j, sent)) if j == join => {
+                                if (sent - set_bpm).abs() > 1e-9 {
+                                    session.set_tempo(set_bpm);
+                                    self.link.proposed = Some((join, set_bpm));
+                                }
                             }
-                            Some(_) => {}
+                            _ => {
+                                self.link.proposed = Some((join, set_bpm));
+                                self.link.held = sync;
+                                self.link.phase = 0.0;
+                            }
                         }
                         // Beats and bars are the session's, aligned to a bar
                         // of `beats_per_bar`; Reset holds 0 and lets go onto
                         // them.
                         let st = session.state(per_bar as f64);
-                        if self.link_reset && !reset {
+                        self.link.hold(&st, sync);
+                        if self.link.reset && !reset {
                             jumped = true;
                         }
-                        self.link_reset = reset;
+                        self.link.reset = reset;
                         (if reset { 0.0 } else { st.beat }, st.tempo)
                     }
+                };
+                if self.link.held {
+                    let kept = if reset { 0.0 } else { self.last_beats };
+                    (kept, self.last_bpm.unwrap_or(bpm))
+                } else {
+                    // Let go: a new beginning, not beats that went by.
+                    jumped |= was_held && !reset;
+                    (beats, bpm)
                 }
             }
             _ => {
@@ -387,7 +480,7 @@ impl SigOp for Beat {
                 if self.midi.take().is_some() {
                     self.opened = None;
                 }
-                self.link_bpm = None;
+                self.link.stop();
                 let audio = source == "audio";
                 let mut bpm = set_bpm;
                 if audio {
@@ -433,6 +526,12 @@ impl SigOp for Beat {
             }
         };
 
+        let held = self.link.held;
+        self.last_beats = beats;
+        if !held {
+            self.last_bpm = Some(bpm);
+        }
+
         // MIDI clock out. Not while following a MIDI clock (that would echo
         // it back) and not in an offline render (sinks do not emit).
         if p.bool("send_clock") && source != "midi" && !p.mode().is_offline() {
@@ -462,7 +561,7 @@ impl SigOp for Beat {
                 link.clock.set_tempo(bpm);
                 link.bpm = bpm;
             }
-            let running = !reset && bpm > 0.0;
+            let running = !reset && !held && bpm > 0.0;
             if running && (resync_now || !link.running) {
                 // A resync is a new beginning at 0; otherwise the transport
                 // starts, or resumes, where the clock is.
@@ -487,10 +586,13 @@ impl SigOp for Beat {
         let beat = beats.floor();
         let bar = (beats / per_bar_f).floor();
         let (beat_i, bar_i) = (beat as i64, bar as i64);
-        let beat_pulse = beat_i != self.prev_beat || jumped;
+        // A held beat begins nothing, wherever it is held.
+        let beat_pulse = !held && (beat_i != self.prev_beat || jumped);
         let at_bar_start = beat_i.rem_euclid(per_bar) == 0;
         // A jump into the middle of a bar is not a downbeat.
-        let downbeat = if jumped {
+        let downbeat = if held {
+            false
+        } else if jumped {
             at_bar_start
         } else {
             bar_i != self.prev_bar
@@ -536,7 +638,9 @@ pub static DEFS9: &[Def] = &[Def {
                 ParamSchema::toggle("reset", "Reset", false)
                     .help("While on, holds the clock at beat zero."),
                 ParamSchema::menu("source", "Source", SOURCES, "internal")
-                    .help("`internal` runs at BPM. `midi` follows a MIDI clock (24 pulses per quarter note, Start, Stop, Continue, Song Position). `audio` follows beats in the input, for example the `onset` channel of an Onset operator. `link` follows Ableton Link, an optional plugin (docs/link.md): tempo, beats and bars shared with other Link apps on the network; changing BPM or tapping proposes a tempo to them, and Nudge does nothing. Offline renders run at BPM."),
+                    .help("`internal` runs at BPM. `midi` follows a MIDI clock (24 pulses per quarter note, Start, Stop, Continue, Song Position). `audio` follows beats in the input, for example the `onset` channel of an Onset operator. `link` follows Ableton Link, an optional plugin (docs/link.md): tempo, beats and bars shared with other Link apps on the network; changing BPM or tapping proposes a tempo to them, and Nudge does nothing. Start/Stop Sync also follows their transport. Offline renders run at BPM."),
+                ParamSchema::toggle("start_stop", "Start/Stop Sync", false)
+                    .help("Source `link`: follows the session's start and stop. While it is stopped the beat holds still, with no pulses; when it starts, the beat starts at the session's next bar. Off, the beat always runs. It follows only: it does not start or stop the other apps."),
                 ParamSchema::pulse("tap", "Tap")
                     .help("Tap to set the tempo: the mean interval of the last 2–8 taps; a gap over 2 seconds starts again."),
                 ParamSchema::float("nudge", "Nudge", 0.0, Some(-1.0), Some(1.0))
@@ -569,6 +673,7 @@ pub static DEFS9: &[Def] = &[Def {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
     use lsr_core::registry::Registry;
@@ -682,6 +787,11 @@ mod tests {
             eprintln!("skipping: the plugin has no Link in it");
             return;
         };
+        let asked = std::time::Instant::now();
+        while !matches!(lsr_io::link::session(), Joining::Ready { .. }) {
+            assert!(asked.elapsed().as_secs() < 5, "never joined");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let mut rig = Rig::new(&[("source", json!("link")), ("bpm", json!(128.0))]);
         let mut op = Beat::default();
         // Joining takes the session's tempo (120), not this node's BPM.
@@ -704,6 +814,192 @@ mod tests {
         let mut off = Beat::default();
         let out = rig.cook(&mut off, None, 1.0, 1.0, CookMode::Offline { fps: 1.0 });
         assert!((v(&out, "bpm") - 140.0).abs() < 1e-3);
+    }
+
+    /// A Link session of the tests' own: what it says is set by hand, the
+    /// tempos proposed to it are kept.
+    #[derive(Default)]
+    pub(crate) struct FakeLink {
+        join: Mutex<Option<u32>>,
+        state: Mutex<LinkState>,
+        proposed: Mutex<Vec<f64>>,
+    }
+
+    impl LinkSession for FakeLink {
+        fn state(&self, quantum: f64) -> LinkState {
+            let mut st = *self.state.lock().unwrap();
+            st.phase = st.beat.rem_euclid(quantum);
+            st
+        }
+
+        fn set_tempo(&self, bpm: f64) {
+            self.proposed.lock().unwrap().push(bpm);
+            self.state.lock().unwrap().tempo = bpm;
+        }
+    }
+
+    impl FakeLink {
+        /// A session joined at 97 BPM, stopped.
+        fn joined_once() -> &'static Self {
+            Box::leak(Box::new(Self {
+                join: Mutex::new(Some(1)),
+                state: Mutex::new(LinkState {
+                    tempo: 97.0,
+                    enabled: 1,
+                    ..LinkState::default()
+                }),
+                proposed: Mutex::default(),
+            }))
+        }
+
+        pub(crate) fn joined(&'static self) -> Option<Joined> {
+            self.join.lock().unwrap().map(|j| (self as _, j))
+        }
+
+        fn at(&self, beat: f64, playing: bool) {
+            let mut st = self.state.lock().unwrap();
+            st.beat = beat;
+            st.playing = u8::from(playing);
+        }
+    }
+
+    fn on_link(params: &[(&str, Value)]) -> (Rig, Beat, &'static FakeLink) {
+        let mut rig = Rig::new(&[("source", json!("link"))]);
+        for (k, v) in params {
+            rig.set(k, v.clone());
+        }
+        let fake = FakeLink::joined_once();
+        let op = Beat {
+            fake_link: Some(fake),
+            ..Beat::default()
+        };
+        (rig, op, fake)
+    }
+
+    /// Position, then the pulses: beat, bar.
+    fn seen(c: &Channels) -> (f32, f32, f32) {
+        (
+            v(c, "beat") + v(c, "beat_phase"),
+            v(c, "beat_pulse"),
+            v(c, "downbeat"),
+        )
+    }
+
+    #[test]
+    fn without_start_stop_sync_a_stopped_link_session_still_beats() {
+        let (mut rig, mut op, fake) = on_link(&[]);
+        let mut got = Vec::new();
+        for beat in [6.5, 7.25, 8.0, 8.5] {
+            fake.at(beat, false);
+            got.push(seen(&rig.step(&mut op, beat, 0.25)));
+        }
+        assert_eq!(
+            got,
+            [
+                (6.5, 1.0, 1.0),
+                (7.25, 1.0, 0.0),
+                (8.0, 1.0, 1.0),
+                (8.5, 0.0, 0.0)
+            ]
+        );
+        assert!(fake.proposed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn start_stop_sync_holds_the_beat_and_starts_it_on_a_bar() {
+        let (mut rig, mut op, fake) = on_link(&[("start_stop", json!(true))]);
+        let mut at = |rig: &mut Rig, beat: f64, playing: bool| {
+            fake.at(beat, playing);
+            rig.step(&mut op, beat, 0.25)
+        };
+        // Stopped from the beginning: nothing starts, not even bar 0.
+        for beat in [2.5, 3.5, 4.0, 5.0] {
+            let out = at(&mut rig, beat, false);
+            assert_eq!(seen(&out), (0.0, 0.0, 0.0), "at {beat}");
+            assert_eq!(v(&out, "bpm"), 97.0);
+        }
+        // Started in the middle of a bar: from the next one, on its beats.
+        assert_eq!(seen(&at(&mut rig, 6.0, true)), (0.0, 0.0, 0.0));
+        assert_eq!(seen(&at(&mut rig, 7.75, true)), (0.0, 0.0, 0.0));
+        assert_eq!(seen(&at(&mut rig, 8.125, true)), (8.125, 1.0, 1.0));
+        assert_eq!(seen(&at(&mut rig, 8.5, true)), (8.5, 0.0, 0.0));
+        assert_eq!(seen(&at(&mut rig, 9.0, true)), (9.0, 1.0, 0.0));
+        let ran = at(&mut rig, 10.25, true);
+        // Stopped: every channel stays, but for the pulses. The tempo too.
+        fake.state.lock().unwrap().tempo = 140.0;
+        for beat in [10.5, 11.0, 12.0] {
+            let out = at(&mut rig, beat, false);
+            assert_eq!(seen(&out), (10.25, 0.0, 0.0), "at {beat}");
+            for c in ["bar", "bar_phase", "bpm"] {
+                assert_eq!(v(&out, c), v(&ran, c), "{c}");
+            }
+        }
+        // Started exactly between two frames, at a bar: at once.
+        at(&mut rig, 15.9, false);
+        let out = at(&mut rig, 16.0, true);
+        assert_eq!(seen(&out), (16.0, 1.0, 1.0));
+        assert_eq!(v(&out, "bpm"), 140.0);
+        // Reset while stopped is 0, and stays there when let go.
+        at(&mut rig, 17.0, false);
+        rig.set("reset", json!(true));
+        assert_eq!(seen(&at(&mut rig, 18.0, false)), (0.0, 0.0, 0.0));
+        rig.set("reset", json!(false));
+        assert_eq!(seen(&at(&mut rig, 19.0, false)), (0.0, 0.0, 0.0));
+        // Turned off: onto the session's beat, which is not a downbeat.
+        rig.set("start_stop", json!(false));
+        assert_eq!(seen(&at(&mut rig, 21.5, false)), (21.5, 1.0, 0.0));
+    }
+
+    #[test]
+    fn a_held_beat_stops_the_midi_clock_out() {
+        let (mut rig, mut op, fake) = on_link(&[
+            ("start_stop", json!(true)),
+            ("send_clock", json!(true)),
+            ("out_device", json!(VIRTUAL)),
+        ]);
+        let running = |op: &Beat| op.out.as_ref().expect("clock out is open").running;
+        for (beat, playing, runs) in [
+            (3.0, false, false),
+            (3.5, true, false),
+            (4.0, true, true),
+            (5.0, false, false),
+        ] {
+            fake.at(beat, playing);
+            rig.step(&mut op, beat, 0.25);
+            assert_eq!(running(&op), runs, "at {beat}");
+        }
+    }
+
+    #[test]
+    fn a_link_session_joined_again_gives_its_tempo_again() {
+        let (mut rig, mut op, fake) = on_link(&[("bpm", json!(120.0))]);
+        assert_eq!(v(&rig.step(&mut op, 0.0, 0.0), "bpm"), 97.0);
+        rig.set("bpm", json!(130.0));
+        assert_eq!(v(&rig.step(&mut op, 0.1, 0.1), "bpm"), 130.0);
+        assert_eq!(*fake.proposed.lock().unwrap(), [130.0]);
+        // Left, and BPM changed meanwhile: at BPM until joined again, then
+        // the session's tempo, with nothing proposed to it.
+        *fake.join.lock().unwrap() = None;
+        rig.set("bpm", json!(150.0));
+        assert_eq!(v(&rig.step(&mut op, 0.2, 0.1), "bpm"), 150.0);
+        *fake.join.lock().unwrap() = Some(3);
+        assert_eq!(v(&rig.step(&mut op, 0.3, 0.1), "bpm"), 130.0);
+        assert_eq!(*fake.proposed.lock().unwrap(), [130.0]);
+    }
+
+    #[test]
+    fn start_stop_sync_holds_while_joining_and_joins_a_playing_session_on_a_bar() {
+        let (mut rig, mut op, fake) = on_link(&[("start_stop", json!(true))]);
+        *fake.join.lock().unwrap() = None;
+        for f in 0..3 {
+            let out = rig.step(&mut op, f64::from(f), 1.0);
+            assert_eq!(seen(&out), (0.0, 0.0, 0.0));
+        }
+        *fake.join.lock().unwrap() = Some(1);
+        fake.at(4.25, true);
+        assert_eq!(seen(&rig.step(&mut op, 3.0, 0.1)), (0.0, 0.0, 0.0));
+        fake.at(8.0, true);
+        assert_eq!(seen(&rig.step(&mut op, 4.0, 0.1)), (8.0, 1.0, 1.0));
     }
 
     #[test]

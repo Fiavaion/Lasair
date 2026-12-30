@@ -120,8 +120,11 @@ a Share Out something unique so the right sender is picked. Example:
 [`texture-sharing`](../../examples/texture-sharing.lasair/).
 
 **NDI** (pictures over a network) is **not built yet**. The crate `lsr-plugin-ndi` is a
-placeholder. NDI is planned as an optional plugin that loads the NDI library at run time. The
-same is true of tempo sharing between programs over a network (`lsr-plugin-link`).
+placeholder. NDI is planned as an optional plugin that loads the NDI library at run time.
+
+**Ableton Link** shares tempo, beats and bars with other programs on the network, and their
+start and stop if you turn on **Start/Stop Sync** in a [Beat](../operators/sig/beat.md). It is
+an optional plugin: [`docs/link.md`](../link.md).
 
 ## Movies, stills and recording
 

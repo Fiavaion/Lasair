@@ -14,8 +14,19 @@ with the other Link apps.
   do nothing with Link: the session keeps the time.
 - **Offline renders** (`lasair render`, batch) run at **BPM**, without Link, so a render is
   the same every time.
-- Lasair joins Link the first time a Beat operator follows it, on a thread of its own: until it
-  has joined (a moment), the Beat runs at **BPM**. It stays in the session until it quits.
+- **Start and stop.** Turn on **Start/Stop Sync** and the Beat follows the session's transport
+  too. While the session is stopped the beat holds still: its channels keep their values and no
+  beat or bar pulse fires. When the session starts, the beat starts at the session's next bar.
+  In a session that already plays, it starts at the next bar as well. Off (the default), the
+  beat always runs. Other apps share their start and stop only if their own start/stop sync is
+  on. Lasair follows only: it does not start or stop them, so with nobody else in the session
+  the beat stays held.
+- **Joining and leaving.** Lasair joins Link when a Beat operator follows it, on a thread of its
+  own: until it has joined (a moment), the Beat runs at **BPM** (with **Start/Stop Sync**, it
+  holds still). About two seconds after the last Beat stopped following Link (another source,
+  the operator deleted, another project opened), Lasair leaves the session and the other apps
+  stop counting it. Following Link again joins again, and takes the session's tempo again. It
+  also leaves when it quits.
 
 ## The plugin
 
@@ -67,8 +78,6 @@ says Link is not in it, so the workspace builds anywhere.
 
 - Link uses the local network (multicast discovery on UDP port 20808). macOS may ask whether
   Lasair may find devices on the local network the first time.
-- Start/stop sync is on in the session, but the Beat operator does not start or stop with it:
-  `playing` is read and not used.
 - The tests that join a Link session run only when asked (`cargo test -p lsr-plugin-link --
   --ignored`), since they would move the tempo of any Link app on your network; CI runs them.
 - Windows: the plugin's build has the Windows settings Link needs, but it has not been built

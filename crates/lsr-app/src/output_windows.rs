@@ -605,6 +605,8 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
         // eframe drops the app here, and with it the show and its
         // surfaces; the windows go with this handler, after them.
         self.eframe.exiting(event_loop);
+        // Here, not after `run_app`, which does not return on macOS's Quit.
+        lsr_io::link::leave();
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {

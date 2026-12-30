@@ -312,6 +312,37 @@ impl Plan {
             .collect();
         named.join(", ")
     }
+
+    /// The names the shader gives its parameters.
+    pub fn names(&self) -> Names {
+        let mut names = Names::default();
+        for d in &self.decls {
+            if let Decl::Param { slot, name, .. } = d {
+                names[*slot] = Some(name.clone());
+            }
+        }
+        names
+    }
+}
+
+/// The name a shader gives each of `p1`..`p8`, where it gives one.
+pub type Names = [Option<String>; MAX_PARAMS];
+
+/// The names in a node's status line ([`Plan::status`]): those of the last
+/// program that compiled, also when its source is a file.
+pub fn names_in_status(status: &str) -> Names {
+    let mut names = Names::default();
+    for part in status.split(", ") {
+        let named = part.strip_prefix('P').and_then(|s| s.split_once(" = "));
+        let Some((n, rest)) = named else { continue };
+        let slot = n.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        if let (Some(slot), Some((name, _))) = (slot, rest.split_once(':'))
+            && let Some(at) = names.get_mut(slot)
+        {
+            *at = Some(name.to_owned());
+        }
+    }
+    names
 }
 
 /// Names the generated code defines.
@@ -1645,6 +1676,23 @@ mod tests {
         assert!(wgsl.contains("var heat_out: texture_storage_2d<r32float, write>;"));
         assert!(wgsl.contains("fn lsr_init_heat("));
         validate(&wgsl, first, src.lines().count()).unwrap();
+    }
+
+    /// The status line carries the names whole.
+    #[test]
+    fn names_are_read_back_from_the_status_line() {
+        let src = "#bind output dst\n#bind param p1 rate f32\n#bind param p8 tint\n";
+        let plan = parse(src, BIG).unwrap();
+        let names = plan.names();
+        assert_eq!(names[0].as_deref(), Some("rate"));
+        assert_eq!(names[7].as_deref(), Some("tint"));
+        assert_eq!(names.iter().flatten().count(), 2);
+        assert_eq!(names_in_status(&plan.status()), names);
+        assert_eq!(names_in_status(""), Names::default());
+        assert_eq!(
+            names_in_status("P0 = a: f32, P9 = b: f32"),
+            Names::default()
+        );
     }
 
     #[test]

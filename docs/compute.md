@@ -40,7 +40,7 @@ lines become blank lines in the generated code, so error line numbers are the li
 | `#bind input inN` | `inN: texture_2d<f32>` | `N` is 0 to 3, the node's input sockets. Unconnected inputs are a 1×1 transparent black image. Read with `textureLoad(inN, p, 0)` or `textureSampleLevel(inN, samp, uv, 0.0)`. |
 | `#bind output NAME [FORMAT]` | `NAME: texture_storage_2d<FORMAT, write>` | At most one. When present, it is the node's image. Write with `textureStore(NAME, id, colour)`. |
 | `#bind state NAME [FORMAT] [from=inN]` | `NAME: texture_2d<f32>` (read) and `NAME_out: texture_storage_2d<FORMAT, write>` | A pair of images that swap after every iteration: read the previous one with `textureLoad(NAME, p, 0)`, write the next with `textureStore(NAME_out, id, v)`. Without `from=` it persists from frame to frame, starting at zero, and Reset clears it. With `from=inN` it is loaded from that input at the start of every cook (the input is bound for you). If there is no `output`, the first state is the node's image. |
-| `#bind param pN NAME [TYPE]` | `fn NAME() -> TYPE` | Names parameter PN (1 to 8) in the shader. `TYPE` is `f32` (the first component), `vec2f`, `vec3f` or `vec4f` (default). The node's status line lists the names. `p1()` to `p8()` (each a `vec4f`) always work too. |
+| `#bind param pN NAME [TYPE]` | `fn NAME() -> TYPE` | Names parameter PN (1 to 8) in the shader. `TYPE` is `f32` (the first component), `vec2f`, `vec3f` or `vec4f` (default). The Parameters panel shows the name (below). `p1()` to `p8()` (each a `vec4f`) always work too. |
 | `#bind buffer NAME COUNT [TYPE]` | `var<storage, read_write> NAME: array<TYPE, COUNT>` | A scratch buffer that persists from frame to frame, starting at zero; Reset clears it. `COUNT` is a number or `pixels` (one element per output pixel, as a runtime-sized array; index it `id.y * size().x + id.x`). `TYPE` is `f32` (default), `u32`, `i32`, `vec2f`, `vec4f`, `atomic_u32` or `atomic_i32`. |
 
 `FORMAT` is one of `rgba8unorm`, `rgba16float` (default), `rgba32float` or `r32float`. These
@@ -75,6 +75,11 @@ device.
 
 ## Parameters
 
+- **P1 to P8**: four numbers each. A parameter the shader names (`#bind param p1 rate f32`) is
+  shown as `rate` in that node's Parameters panel and in Make Pack; hold the pointer over it to
+  see that it is P1. Names from inline code show at once, and stay while the code has a mistake.
+  Names from a file show once the node has run. Only the label changes: expressions, bindings,
+  mappings, timeline tracks and the project file still say `p1`.
 - **Code / File**: the shader inline, or a file in the project that reloads when saved.
 - **Tile**: the workgroup size, `8x8` (default) to `256x1`; each is at most 256 invocations. The
   image does not depend on it (tested); speed may.
@@ -95,6 +100,13 @@ was when the render started (`docs/render.md`). Compute is in the "waits" class 
 persistent states and buffers also make it stateful (frames of a render started part-way differ,
 as for Feedback).
 
+**Generated WGSL…** in the Parameters panel opens a window with the whole module Lasair makes from
+your code: the declarations, your lines and the entry point, with line numbers and a Copy button.
+You can select the text but not edit it. Errors count the lines of your code, not of this module;
+the window says how far apart the two are. It follows the code as you change it. A mistake in a
+`#bind` line leaves no module to show, so the window shows that error. The Pixels Kernel node
+(`img.kernel`) has the same button.
+
 ## How it runs
 
 Per cook: one uniform block per iteration (256-byte stride, dynamic offset: P1-P8, time, frame,
@@ -108,8 +120,7 @@ Bind groups are cached per set of input textures, so steady-state frames create 
 
 - Your own entry point (`@compute fn main` with workgroup barriers and shared memory over a
   tile): only `fn kernel` is supported now. `TILE_X`/`TILE_Y` are there for when it is.
-- A "Generated WGSL" view in the app (the generated module is `compute::generate`).
-- Per-node labels for named parameters: the parameter panel still says P1 to P8 (the names show
-  in the status line), because operator schemas are per type.
+- A "Generated WGSL" window for WGSL, ISF and Points Kernel nodes. For a Points kernel,
+  `lasair kernel FILE --emit-wgsl` prints it.
 - Geometry buffers: see `docs/milestones/m2/nca-compute.md` for how `#bind` extends to PNT/MSH
   attributes.

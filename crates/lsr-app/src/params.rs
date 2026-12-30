@@ -14,6 +14,11 @@
 //! says so. Errors show at the top of the panel,
 //! with the operator's status line if it has one (e.g. Share Out's
 //! published name).
+//!
+//! A Compute shader names its parameters itself (`#bind param`), which a
+//! schema, being per type, cannot say: [`names`] finds them for one node.
+
+use std::sync::Arc;
 
 use crate::session::Session;
 use egui::{DragValue, Ui};
@@ -21,7 +26,83 @@ use lsr_core::expr::ExprValue;
 use lsr_core::graph::{ChannelRef, Edit, NodeId, Param};
 use lsr_core::registry::WireType;
 use lsr_core::registry::{ParamKind, ParamSchema};
+use lsr_ops_img::compute::{self, Names};
 use serde_json::{Value, json};
+
+/// What [`names`] read last for a node, kept in egui's memory.
+#[derive(Clone, Default)]
+struct NamesRead {
+    /// The project they were read in: node IDs start again with each.
+    generation: u64,
+    from_file: bool,
+    /// The code, or the status line for a file.
+    text: String,
+    /// Of the last text that parsed.
+    names: Option<Arc<Names>>,
+}
+
+/// The names the shader of `cooked` (a node of the cooked network) gives its
+/// parameters; `None` for a node whose parameters have no names of their
+/// own. Inline code is parsed here, once per version, so a node that does
+/// not cook has its names too. A file is not read here, where the disk could
+/// hold the window up: its names come with the status of the last program
+/// that compiled. While the code has a mistake the last good names stay.
+pub fn names(ctx: &egui::Context, engine: &Session, cooked: NodeId) -> Option<Arc<Names>> {
+    let net = engine.cooked_network();
+    if net.node(cooked)?.type_id != "img.compute" {
+        return None;
+    }
+    let value = |param| {
+        net.param_value(engine.registry(), cooked, param)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let status = engine.status(cooked).unwrap_or_default();
+    let generation = engine.generation();
+    let from_file = !value("file").is_empty();
+    let text = if from_file { status } else { value("code") };
+    let id = egui::Id::unique(("lsr-param-names", cooked.0));
+    let names = ctx.data_mut(|d| {
+        let read = d.get_temp_mut_or_default::<NamesRead>(id);
+        let same = read.generation == generation && read.from_file == from_file;
+        if !same {
+            *read = NamesRead {
+                generation,
+                from_file,
+                ..Default::default()
+            };
+        }
+        if !same || read.text != text {
+            text.clone_into(&mut read.text);
+            let new = if from_file {
+                Some(compute::names_in_status(text))
+            } else {
+                // How large a buffer may be is for the compiler to say.
+                compute::parse(text, u64::MAX).ok().map(|plan| plan.names())
+            };
+            if let Some(new) = new {
+                read.names = Some(Arc::new(new));
+            }
+        }
+        read.names.clone()
+    });
+    // Code that was wrong when first seen here: what still runs has names.
+    Some(names.unwrap_or_else(|| Arc::new(compute::names_in_status(status))))
+}
+
+/// The label of `p` on a node with these [`names`]. Only what is shown:
+/// projects, expressions and mappings keep the parameter's own name.
+pub fn label<'a>(names: &'a Option<Arc<Names>>, p: &'a ParamSchema) -> &'a str {
+    let slot = p
+        .name
+        .strip_prefix('p')
+        .and_then(|n| n.parse::<usize>().ok());
+    names
+        .as_ref()
+        .zip(slot)
+        .and_then(|(names, n)| names.get(n.checked_sub(1)?)?.as_deref())
+        .unwrap_or(&p.label)
+}
 
 /// Shows the parameters of `node`; returns an error message if an edit failed.
 /// Right-clicking a label learns a MIDI/OSC mapping (`control`).
@@ -30,6 +111,7 @@ pub fn ui(
     engine: &mut Session,
     node: NodeId,
     control: &mut crate::mappings::Control,
+    generated: &mut crate::generated::Generated,
 ) -> Option<String> {
     let Some(n) = engine.canvas().node(node) else {
         ui.weak("Select a node to edit its parameters.");
@@ -71,6 +153,14 @@ pub fn ui(
             st.last_us, st.avg_us, schema.cook_budget_us, st.cooks
         ));
     }
+    if crate::generated::available(&schema.type_id)
+        && ui
+            .button("Generated WGSL…")
+            .on_hover_text("The whole shader Lasair makes from this node's code")
+            .clicked()
+    {
+        generated.open(engine, cooked);
+    }
     ui.separator();
 
     let mut error = None;
@@ -82,6 +172,7 @@ pub fn ui(
     let open_id = egui::Id::unique("lsr-params-open-gesture");
     let mut open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let was_open = open;
+    let names = names(ui.ctx(), engine, cooked);
     egui::Grid::new(("lsr-params", node.0))
         .num_columns(4)
         .striped(true)
@@ -100,7 +191,13 @@ pub fn ui(
                     .node(node)
                     .is_some_and(|n| n.params.contains_key(&p.name));
                 let bindable = p.kind.can_follow();
-                let label = ui.label(&p.label).on_hover_text(&p.help);
+                let shown_label = label(&names, p);
+                let label = ui.label(shown_label);
+                let label = if shown_label == p.label {
+                    label.on_hover_text(&p.help)
+                } else {
+                    label.on_hover_text(format!("{} (`{}`). {}", p.label, p.name, p.help))
+                };
                 // A mapping names a node of the project's own network.
                 if engine.depth() == 0 {
                     control.param_label(&label, node, p);
@@ -705,6 +802,7 @@ mod tests {
         )
         .unwrap();
         let mut control = crate::mappings::Control::new(false);
+        let mut generated = crate::generated::Generated::default();
         let ctx = egui::Context::default();
         let key = format!("{mixer}:crossfader");
         for step in 1..=5 {
@@ -715,7 +813,10 @@ mod tests {
             };
             e.edit_coalesced("deck.crossfader", &key, [edit]).unwrap();
             ctx.run_ui(egui::RawInput::default(), |ui| {
-                assert_eq!(super::ui(ui, &mut e, mixer, &mut control), None);
+                assert_eq!(
+                    super::ui(ui, &mut e, mixer, &mut control, &mut generated),
+                    None
+                );
             })
             .textures_delta
             .clear();
@@ -727,5 +828,111 @@ mod tests {
             Some("add"),
             "the drag was one step"
         );
+    }
+
+    /// Every text an egui pass drew.
+    fn drawn(ctx: &egui::Context, mut f: impl FnMut(&mut Ui)) -> Vec<String> {
+        fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 1500.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let mut full = ctx.run_ui(input, &mut f);
+        full.textures_delta.clear();
+        for s in &full.shapes {
+            texts(&s.shape, &mut out);
+        }
+        out
+    }
+
+    fn compute(e: &mut Session) -> NodeId {
+        let node = e.alloc_id();
+        let add = Edit::AddNode {
+            node: Node::new(node, "img.compute", format!("sim{node}")),
+        };
+        e.edit("add", [add]).unwrap();
+        node
+    }
+
+    fn set(e: &mut Session, node: NodeId, param: &str, value: &str) {
+        let edit = Edit::SetParam {
+            node,
+            param: param.into(),
+            value: Some(Param::constant(json!(value))),
+        };
+        e.edit("set", [edit]).unwrap();
+    }
+
+    /// The panel shows the names a Compute node's code gives its
+    /// parameters, at once and without a cook, and keeps them while the
+    /// code has a mistake; the parameters without one stay P1 to P8.
+    #[test]
+    fn a_compute_shaders_names_label_its_parameters() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let (node, other) = (compute(&mut e), compute(&mut e));
+        let mut control = crate::mappings::Control::new(false);
+        let mut generated = crate::generated::Generated::default();
+        let ctx = egui::Context::default();
+        let mut rows = |e: &mut Session, node| {
+            // The second pass has the grid's sizes.
+            let mut show = || {
+                drawn(&ctx, |ui| {
+                    super::ui(ui, e, node, &mut control, &mut generated);
+                })
+            };
+            show();
+            let mut rows = show();
+            rows.retain(|t| ["rate", "speed", "P1", "P2", "P8"].contains(&t.as_str()));
+            rows
+        };
+        assert_eq!(rows(&mut e, node), ["P1", "P2", "P8"]);
+        let code = "#bind output dst\n#bind param p2 rate f32\nfn kernel(id: vec2u) {}\n";
+        set(&mut e, node, "code", code);
+        assert_eq!(rows(&mut e, node), ["P1", "rate", "P8"]);
+        assert_eq!(
+            rows(&mut e, other),
+            ["P1", "P2", "P8"],
+            "names are per node"
+        );
+        set(&mut e, node, "code", &code.replace("f32", "f33"));
+        assert_eq!(rows(&mut e, node), ["P1", "rate", "P8"], "the last good");
+        set(&mut e, node, "code", &code.replace("rate", "speed"));
+        assert_eq!(rows(&mut e, node), ["P1", "speed", "P8"]);
+    }
+
+    /// The names of a shader in a file come with the program that runs.
+    #[test]
+    fn a_shader_files_names_come_from_the_running_program() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let file = std::env::temp_dir().join(format!("lsr-names-{}.wgsl", std::process::id()));
+        let code = "#bind output dst\n#bind param p1 glow\n\
+                    fn kernel(id: vec2u) { textureStore(dst, id, glow()); }\n";
+        std::fs::write(&file, code).unwrap();
+        let node = compute(&mut e);
+        set(&mut e, node, "file", &file.to_string_lossy());
+        let ctx = egui::Context::default();
+        let p1 = e.registry().get("img.compute").unwrap().params[2].clone();
+        assert_eq!(label(&names(&ctx, &e, node), &p1), "P1", "not compiled yet");
+        let start = std::time::Instant::now();
+        while e.status(node).is_none() && start.elapsed().as_secs() < 20 {
+            e.run_frame(Some(node), &[], start.elapsed().as_secs_f64());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(label(&names(&ctx, &e, node), &p1), "glow");
     }
 }

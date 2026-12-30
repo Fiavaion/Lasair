@@ -36,8 +36,8 @@ pub use ops::DEFS;
 pub use ops2::DEFS2;
 pub use pixel_map::Senders as DmxSenders;
 pub use share::{
-    SENDERS_KEY as SHARE_SENDERS_KEY, senders as share_senders,
-    wait_for_workers as share_wait_for_workers,
+    SENDERS_KEY as SHARE_SENDERS_KEY, ndi::SOURCES_KEY as NDI_SOURCES_KEY,
+    senders as share_senders, wait_for_workers as share_wait_for_workers,
 };
 pub use stateful::STATEFUL;
 
@@ -145,6 +145,8 @@ pub fn register(registry: &mut Registry) {
             compute::schema(),
             share::out_schema(),
             share::in_schema(),
+            share::ndi::out_schema(),
+            share::ndi::in_schema(),
             stage::layer_schema(),
             stage::mixer_schema(),
         ]);
@@ -165,6 +167,8 @@ pub fn library(library: &mut OpLibrary) {
     library.add(compute::schema().type_id, compute::create);
     library.add(share::out_schema().type_id, share::create_out);
     library.add(share::in_schema().type_id, share::create_in);
+    library.add(share::ndi::out_schema().type_id, share::create_ndi_out);
+    library.add(share::ndi::in_schema().type_id, share::create_ndi_in);
     library.add(stage::layer_schema().type_id, stage::create_layer);
     library.add(stage::mixer_schema().type_id, stage::create_mixer);
     library.add_gpu_to_sig(analyze::schema().type_id, analyze::create);
@@ -198,7 +202,7 @@ mod tests {
         register(&mut registry);
         assert_eq!(
             registry.len(),
-            DEFS.len() + DEFS2.len() + STATEFUL.len() + 12
+            DEFS.len() + DEFS2.len() + STATEFUL.len() + 14
         );
         for op in registry.iter() {
             assert!(op.cook_budget_us > 0, "{} has a cook budget", op.type_id);

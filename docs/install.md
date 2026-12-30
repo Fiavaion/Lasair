@@ -195,7 +195,7 @@ earlier also Control-click the app > Open), or `xattr -dr com.apple.quarantine
 
 The CLI is inside the bundle: `/Applications/Lasair.app/Contents/MacOS/lasair` (link it onto
 your `PATH` if you use it often). Syphon and FFmpeg's four libraries are bundled in
-`Contents/Frameworks`; the licences and `THIRD-PARTY-NOTICES.txt` are in `Contents/Resources`.
+`Contents/Frameworks`; the NDI® plugin (`docs/ndi.md`) in `Contents/PlugIns` (NDI® is a registered trademark of Vizrt NDI AB, https://ndi.video); the licences and `THIRD-PARTY-NOTICES.txt` are in `Contents/Resources`.
 
 ### Building the DMG
 

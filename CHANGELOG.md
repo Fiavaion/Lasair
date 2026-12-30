@@ -9,7 +9,7 @@ The first release: Lasair for Macs with Apple silicon (macOS 13 or later). The W
 version follows (PRD A89).
 
 ### Make
-- **Patch**: a node canvas with 217 operators in eight families: images (IMG), signals (SIG),
+- **Patch**: a node canvas with 219 operators in eight families: images (IMG), signals (SIG),
   points (PNT), meshes (MSH), materials (MAT), text and tables (DAT), compositing and panels
   (CMP) and AI. Parameters take expressions and follow channels; undo covers every edit.
 - **Your own operators**: a kernel language for points and images, WGSL shaders and compute,
@@ -38,7 +38,9 @@ version follows (PRD A89).
 - **Control**: MIDI and OSC learn, OSCQuery, DMX and pixel mapping (Art-Net, sACN), with 16-bit
   channels.
 - **Outputs**: projector windows with slices, warps, masks and soft edges; 10-bit, and HDR on
-  displays with headroom. Picture sharing with other apps through Syphon.
+  displays with headroom. Picture sharing with other apps through Syphon, and with other
+  computers through **NDI®** (docs/ndi.md; needs the free NDI runtime. NDI® is a registered
+  trademark of Vizrt NDI AB, https://ndi.video).
 - **Record** the viewed picture to ProRes (10-bit from a 16-bit project), H.264, H.265 or HAP
   (HAP, HAP Alpha, HAP Q), or in HDR to ProRes or H.265, and render offline to PNG sequences or movies (`lasair render`).
 
@@ -59,7 +61,7 @@ version follows (PRD A89).
 
 ### Learn
 - A **welcome** at the first start leads into a nine-minute lesson, one of ten Learn quests that
-  tick themselves as you work. A 14-chapter manual, 73 example projects, and a reference page
+  tick themselves as you work. A 14-chapter manual, 74 example projects, and a reference page
   for every operator.
 
 ### Known limits

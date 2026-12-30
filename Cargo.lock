@@ -2771,6 +2771,9 @@ dependencies = [
 [[package]]
 name = "lsr-plugin-ndi"
 version = "0.0.1"
+dependencies = [
+ "libloading 0.8.9",
+]
 
 [[package]]
 name = "lsr-py"

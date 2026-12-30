@@ -34,6 +34,10 @@ private = { ignore = true }
 # workarounds list).
 workarounds = ["ring", "rustls", "chrono", "clap", "rustix", "linux-raw-sys", "unicode-ident"]
 
+# Under manifold-rust, for msh.boolean (PRD A74), as in deny.toml's exception.
+[clipper2-rust]
+accepted = ["BSL-1.0"]
+
 # Fonts bundled by egui, as in deny.toml's exception.
 [epaint_default_fonts]
 accepted = ["OFL-1.1", "Ubuntu-font-1.0"]

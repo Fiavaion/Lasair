@@ -65,8 +65,9 @@ that only if you approved it in the app for that project folder, or pass this op
 Deterministic offline render of a project to numbered PNG files or a movie. Frame *i* is cooked at
 *i/fps* seconds, with a fixed step and no wall clock, so two renders of the same project on the same
 computer are identical. Live inputs (audio devices, MIDI, OSC) open nothing and sit idle, and
-outputs such as DMX and Share Out send nothing. The render warns about each. Reference:
-[`docs/render.md`](../render.md).
+outputs such as DMX, Share Out and NDI® Out send nothing. The render warns about each. Reference:
+[`docs/render.md`](../render.md). NDI® is a registered trademark of Vizrt NDI AB,
+[ndi.video](https://ndi.video).
 
 ```sh
 lasair render <PROJECT> --out <OUT> [options]

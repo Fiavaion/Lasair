@@ -124,8 +124,14 @@ Remember the lights trail the picture by one or two frames.
 **Share In shows black.** It is black while there is no sender. Check the sender's name. Syphon
 needs the Metal backend and Spout needs DirectX 12 (the defaults).
 
-**NDI does not work.** NDI is not built yet ([chapter
-7](07-live-io.md#sharing-pictures-with-other-software)).
+**An NDI node shows an error.** NDI Out and NDI In need the NDI® runtime, a free download that
+Lasair does not include; the message has the link. Install it and wait a few seconds ([chapter
+7](07-live-io.md#pictures-over-the-network-ndi)). NDI® is a registered trademark of Vizrt NDI AB,
+[ndi.video](https://ndi.video).
+
+**No NDI sources in the list.** On macOS, check that Lasair is allowed under **System Settings,
+Privacy & Security, Local Network**. Both computers must be on the same network, and the firewall
+must let NDI through. Many venue and guest networks block such discovery between devices.
 
 **HDR is greyed out, or an HDR recording is refused.** Both need a 16-bit project
 ([chapter 7](07-live-io.md#16-bit-images-and-hdr)).

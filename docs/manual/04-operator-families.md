@@ -55,8 +55,9 @@ One thing crosses between types without a wire:
 - **Rendering 3D**: [Render](../operators/img/render.md) and
   [Render Points](../operators/img/render_points.md) turn geometry into a picture.
 - **Sharing and lights**: [Share In](../operators/img/share_in.md),
-  [Share Out](../operators/img/share_out.md) and [Pixel Map](../operators/img/pixel_map.md)
-  (chapter 7).
+  [Share Out](../operators/img/share_out.md), [NDI® In](../operators/img/ndi_in.md),
+  [NDI Out](../operators/img/ndi_out.md) and [Pixel Map](../operators/img/pixel_map.md)
+  (chapter 7). NDI® is a registered trademark of Vizrt NDI AB, [ndi.video](https://ndi.video).
 
 ## SIG: signals
 

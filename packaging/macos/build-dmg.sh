@@ -15,6 +15,10 @@
 # four shared libraries in Contents/Frameworks, replaceable, found through
 # the executables' rpath and nowhere else. The programs are built with the
 # `ffmpeg` feature against it; never against Homebrew's FFmpeg (a GPL build).
+# Contents/PlugIns has the NDI plugin (crates/lsr-plugin-ndi, PRD A122),
+# which opens the NDI runtime the user installs: no NDI file is in the app
+# (docs/ndi.md). The GPL Ableton Link plugin is never put here; it is a
+# download of its own (packaging/link).
 # Contents/Resources/THIRD-PARTY-NOTICES.txt carries every Rust crate's
 # licence, CPython's, Syphon's and FFmpeg's (packaging/third-party-notices.sh;
 # needs cargo-about, pinned in packaging/tools.env).
@@ -71,15 +75,17 @@ fi
 if [ "${LSR_SKIP_BUILD:-}" != "1" ]; then
     if [ "$BUNDLE_FFMPEG" = "1" ]; then
         FFMPEG_DIR="$FF_HOME" PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" \
-            cargo build --release -p lsr-app -p lsr-cli --features lsr-app/ffmpeg,lsr-cli/ffmpeg
+            cargo build --release -p lsr-app -p lsr-cli -p lsr-plugin-ndi --features lsr-app/ffmpeg,lsr-cli/ffmpeg
     else
-        PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" cargo build --release -p lsr-app -p lsr-cli
+        PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" cargo build --release -p lsr-app -p lsr-cli -p lsr-plugin-ndi
     fi
 fi
 REL="$TARGET/release"
 for bin in lasair-app lasair; do
     [ -x "$REL/$bin" ] || { echo "error: $REL/$bin is missing (build first)" >&2; exit 1; }
 done
+NDI_PLUGIN=liblsr_plugin_ndi.dylib
+[ -f "$REL/$NDI_PLUGIN" ] || { echo "error: $REL/$NDI_PLUGIN is missing (build first)" >&2; exit 1; }
 # The Syphon framework lsr-interop's build script made; loaded at run time
 # from Contents/Frameworks (lsr_interop::syphon).
 SYPHON=$(ls -dt "$REL"/build/lsr-interop-*/out/syphon-build/Release/Syphon.framework 2>/dev/null | head -n 1 || true)
@@ -88,7 +94,7 @@ SYPHON=$(ls -dt "$REL"/build/lsr-interop-*/out/syphon-build/Release/Syphon.frame
 STAGE="$DIST/stage-macos"
 APP="$STAGE/Lasair.app"
 rm -rf "$STAGE"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks" "$APP/Contents/PlugIns"
 
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@BUNDLE_ID@/$BUNDLE_ID/g" \
     packaging/macos/Info.plist.in > "$APP/Contents/Info.plist"
@@ -96,6 +102,10 @@ plutil -lint "$APP/Contents/Info.plist" > /dev/null
 # The app and the CLI side by side, so `lasair run` finds the app.
 cp "$REL/lasair-app" "$REL/lasair" "$APP/Contents/MacOS/"
 cp -R "$SYPHON" "$APP/Contents/Frameworks/"
+# The app opens the plugin by its path; the install name is cargo's build
+# folder otherwise.
+cp "$REL/$NDI_PLUGIN" "$APP/Contents/PlugIns/"
+install_name_tool -id "@rpath/$NDI_PLUGIN" "$APP/Contents/PlugIns/$NDI_PLUGIN"
 cp LICENSE-MIT LICENSE-APACHE "$APP/Contents/Resources/"
 cp third-party/Syphon/License.txt "$APP/Contents/Resources/Syphon-License.txt"
 
@@ -177,11 +187,11 @@ iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Lasair.icns"
 rm -rf "$ICONSET"
 
 # The runtime's Mach-O files (libpython, extension modules, the python3.N
-# program), FFmpeg's libraries in Contents/Frameworks, and any in the AI Host
+# program), FFmpeg's libraries in Contents/Frameworks, the NDI plugin, and any in the AI Host
 # folder (none today: it is source only), signed before the bundle that
 # seals them. Syphon.framework is signed as a whole below.
 MACHO="$STAGE/macho.txt"
-find "$PY" "$APP/Contents/Resources/ai-host" "$APP/Contents/Frameworks" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) \
+find "$PY" "$APP/Contents/Resources/ai-host" "$APP/Contents/Frameworks" "$APP/Contents/PlugIns" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -u+x \) \
     ! -path '*/Syphon.framework/*' -print | while IFS= read -r f; do
     if file -b "$f" | grep -q Mach-O; then printf '%s\n' "$f"; fi
 done > "$MACHO"

@@ -1,6 +1,6 @@
 # cargo-deny policy (CLAUDE.md rule 3, PRD §10): no GPL, LGPL-static or
 # non-commercial code in core crates. The optional plugins (lsr-plugin-link
-# binds GPL Ableton Link, lsr-plugin-ndi the proprietary NDI SDK) are
+# binds GPL Ableton Link, lsr-plugin-ndi opens the proprietary NDI runtime) are
 # excluded from this graph and are not default members, so they are never
 # built into core; each is checked on its own once it gains dependencies.
 # A core crate depending on a plugin fails the plugins' own test

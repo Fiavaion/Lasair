@@ -42,6 +42,7 @@ every IMG and SIG operator (CLAUDE.md rule 7); each operator's page in
 | [live-control](live-control.lasair/) | Mouse, OSC, MIDI, DMX, timecode and audio output |
 | [pixel-map](pixel-map.lasair/) | LED pixel mapping: a patch of strips, a pixel grid and PARs sampling an image into DMX universes ([`docs/dmx.md`](../docs/dmx.md)) |
 | [texture-sharing](texture-sharing.lasair/) | Share Out and Share In: publishing to other applications and a loopback (Spout on Windows) |
+| [ndi](ndi.lasair/) | NDI Out and NDI In: pictures to and from other computers over the network ([`docs/ndi.md`](../docs/ndi.md)). NDI® is a registered trademark of Vizrt NDI AB, https://ndi.video |
 | [python-ops](python-ops.lasair/) | Operators written in Python in the project's `ops/` folder: a counter, an LFO and an image generator ([`docs/python-ops.md`](../docs/python-ops.md)) |
 | [points](points.lasair/) | GPU geometry: point clouds deformed by curl noise and drawn as sprites (M2) |
 | [particles](particles.lasair/) | A GPU particle system whose state flows through a force on a feedback wire (M2) |

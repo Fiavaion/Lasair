@@ -71,7 +71,7 @@ const CONSUMERS: [(&str, &str); 7] = [
 /// devices, listen or send on the network, publish shared textures or
 /// write files. Offline (the per-operator sweep and the offline networks)
 /// they are idle and stay in.
-const LIVE_IO: [&str; 26] = [
+const LIVE_IO: [&str; 28] = [
     "sig.audio_in",
     "sig.audio_out",
     "sig.audio_file_in",
@@ -85,6 +85,8 @@ const LIVE_IO: [&str; 26] = [
     "sig.beat",
     "img.share_in",
     "img.share_out",
+    "img.ndi_in",
+    "img.ndi_out",
     "img.pixel_map",
     "img.movie_in",
     "pnt.pixel_out",

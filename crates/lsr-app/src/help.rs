@@ -240,6 +240,15 @@ fn about_ui(ui: &mut Ui, adapter: Option<&lsr_gpu::AdapterReport>, notices: Opti
                 ),
             };
             ui.end_row();
+            // NDI's licence asks for the notice and the link here.
+            ui.weak("NDI\u{ae}");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("NDI\u{ae} is a registered trademark of Vizrt NDI AB.");
+                if ui.link("https://ndi.video").clicked() {
+                    crate::models_panel::open_url("https://ndi.video");
+                }
+            });
+            ui.end_row();
         });
     ui.add_space(6.0);
     ui.weak("Lasair sends nothing about you or your use of it anywhere.");

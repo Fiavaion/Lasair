@@ -36,6 +36,7 @@ All platforms.
 - [Image processing](../../../examples/image-processing.lasair/) — `outlined`, `masked`
 - [Keying](../../../examples/keying.lasair/) — `over`
 - [Scatter to Iso Surface](../../../examples/mesh-scatter-iso.lasair/) — `mix`, `out`
+- [NDI](../../../examples/ndi.lasair/) — `over`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `screen`
 - [Pack: Colour Grade](../../../examples/pack-colour-grade.lasair/) — `masked`, `split`
 - [Pack: Film Grain](../../../examples/pack-film-grain.lasair/) — `scene`

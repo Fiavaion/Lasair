@@ -212,8 +212,9 @@ settings an operator cooks under (project folder, expressions), so every context
    (`device.poll(wait)`) for the previous frame's readback before reading it, so its channels are
    always the measurement of the frame before: exactly one frame late, as Python expressions.
 4. **Inputs idle, sinks silent.** Live inputs (audio, MIDI, OSC, input devices, timecode, Share
-   In) open nothing and output their idle value (no channels, zeros, black); sinks (OSC, DMX, MIDI
-   and audio out, Share Out) pass their input through and emit nothing. `render` warns about each.
+   In, NDI® In) open nothing and output their idle value (no channels, zeros, black); sinks (OSC, DMX, MIDI
+   and audio out, Share Out, NDI Out) pass their input through and emit nothing. `render` warns about each.
+   (NDI® is a registered trademark of Vizrt NDI AB, https://ndi.video.)
    `render` also cooks only what the rendered node needs; sinks elsewhere do not cook at all.
 5. **No pool history.** Pooled textures hold whatever they last held. Every operator writes its
    whole output, and offline the engine also clears each output before the operator cooks, so no

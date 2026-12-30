@@ -274,6 +274,13 @@ jobs:
       - name: Fetch Ableton Link
         shell: bash
         run: packaging/link/fetch-link.sh
+      - name: NDI plugin
+        # Without NDI's runtime, which is proprietary and not fetched here:
+        # the interface, the loader, and the nodes' errors (docs/ndi.md).
+        shell: bash
+        run: |
+          cargo build -p lsr-plugin-ndi
+          cargo test -p lsr-io --lib ndi::
       - name: Plugin, loader and Beat's Link source
         shell: bash
         env:

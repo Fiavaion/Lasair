@@ -618,6 +618,10 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
         self.eframe.exiting(event_loop);
         // Here, not after `run_app`, which does not return on macOS's Quit.
         lsr_io::link::leave();
+        // The nodes went with the app: their workers take their sources off
+        // the network and leave Syphon.
+        lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(1));
+        lsr_io::ndi::leave();
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {

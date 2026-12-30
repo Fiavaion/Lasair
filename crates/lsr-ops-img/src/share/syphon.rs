@@ -337,6 +337,7 @@ impl GpuOp for ShareOut {
             &[],
             ctx.output,
         );
+        ctx.output_stands = true;
 
         if configured && matches!(self.sent, Some(Some(_))) {
             let (w, h) = (ctx.output.width(), ctx.output.height());
@@ -714,6 +715,7 @@ impl GpuOp for ShareIn {
             &[],
             ctx.output,
         );
+        ctx.output_stands = true;
         match &self.error {
             Some(e) => Err(e.clone()),
             None => Ok(()),

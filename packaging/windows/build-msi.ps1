@@ -155,13 +155,13 @@ if (-not $SkipBuild) {
     $env:PYO3_PYTHON = "$pyHome\python.exe"
     if ($bundleFfmpeg) {
         $env:FFMPEG_DIR = $ffHome
-        cargo build --release -p lsr-app -p lsr-cli --features lsr-app/ffmpeg,lsr-cli/ffmpeg
+        cargo build --release -p lsr-app -p lsr-cli -p lsr-plugin-ndi --features lsr-app/ffmpeg,lsr-cli/ffmpeg
     } else {
-        cargo build --release -p lsr-app -p lsr-cli
+        cargo build --release -p lsr-app -p lsr-cli -p lsr-plugin-ndi
     }
     if ($LASTEXITCODE) { throw "cargo build failed" }
 }
-foreach ($exe in 'lasair-app.exe', 'lasair.exe') {
+foreach ($exe in 'lasair-app.exe', 'lasair.exe', 'lsr_plugin_ndi.dll') {
     if (-not (Test-Path "$bin\$exe")) { throw "$bin\$exe is missing (build first)" }
 }
 
@@ -177,11 +177,11 @@ $aboutVersion = (& cargo about --version 2>$null) -replace '^cargo-about\s+', ''
 if ($aboutVersion -ne $toolPins.CARGO_ABOUT_VERSION) {
     throw "cargo-about $($toolPins.CARGO_ABOUT_VERSION) is needed (found: $aboutVersion): cargo install cargo-about --locked --features cli --version $($toolPins.CARGO_ABOUT_VERSION)"
 }
-# cargo-about scans the whole workspace: the optional plugins (not shipped)
-# must have no dependencies, or the notices would list crates not shipped.
+# cargo-about scans the whole workspace: the plugins that are not shipped
+# (all but lsr-plugin-ndi, PRD A122) must have no dependencies, or the notices would list crates not shipped.
 $metadata = cargo metadata --format-version 1 --no-deps
 if ($LASTEXITCODE) { throw "cargo metadata failed" }
-$plugins = ($metadata | ConvertFrom-Json).packages.name | Where-Object { $_ -like 'lsr-plugin-*' }
+$plugins = ($metadata | ConvertFrom-Json).packages.name | Where-Object { $_ -like 'lsr-plugin-*' -and $_ -ne 'lsr-plugin-ndi' }
 foreach ($p in $plugins) {
     $tree = cargo tree -p $p -e normal --target $triple --prefix none -f '{p}'
     if ($LASTEXITCODE) { throw "cargo tree -p $p failed" }
@@ -264,10 +264,12 @@ Write-Host "VC++ runtime $vcVersion (Bld $vcBld)"
 $stage = "$dist\stage-windows"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item "$bin\lasair-app.exe", "$bin\lasair.exe" $stage
+# lsr_plugin_ndi.dll opens the NDI runtime the user installs (docs/ndi.md).
+Copy-Item "$bin\lasair-app.exe", "$bin\lasair.exe", "$bin\lsr_plugin_ndi.dll" $stage
 if ($signing) {
     Sign "$stage\lasair-app.exe"
     Sign "$stage\lasair.exe"
+    Sign "$stage\lsr_plugin_ndi.dll"
 } else {
     Write-Host "no LSR_WIN_SIGN_THUMBPRINT or LSR_WIN_SIGN_PFX: unsigned (SmartScreen will warn)"
 }

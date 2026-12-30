@@ -998,9 +998,9 @@ pub fn classify(type_id: &str) -> Option<Class> {
         // Compile; persistent `state` images and buffers also make it stateful.
         "img.compute" => Waits,
         "img.analyze" => OneFrameLate,
-        "img.share_in" | "sig.audio_in" | "sig.input" | "sig.midi_in" | "sig.osc_in"
+        "img.share_in" | "img.ndi_in" | "sig.audio_in" | "sig.input" | "sig.midi_in" | "sig.osc_in"
         | "sig.timecode_in" => LiveInput,
-        "img.share_out" | "img.pixel_map" | "sig.audio_out" | "sig.dmx_out" | "sig.midi_out"
+        "img.share_out" | "img.ndi_out" | "img.pixel_map" | "sig.audio_out" | "sig.dmx_out" | "sig.midi_out"
         | "sig.osc_out" => Sink,
         _ => return None,
     })

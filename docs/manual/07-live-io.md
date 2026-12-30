@@ -136,8 +136,24 @@ Elsewhere the nodes report an error. Receivers get an 8-bit picture at the input
 a Share Out something unique so the right sender is picked. Example:
 [`texture-sharing`](../../examples/texture-sharing.lasair/).
 
-**NDI** (pictures over a network) is **not built yet**. The crate `lsr-plugin-ndi` is a
-placeholder. NDI is planned as an optional plugin that loads the NDI library at run time.
+## Pictures over the network: NDI
+
+NDI® carries pictures between computers on the same network: to a video mixer, a recorder, a
+media server, or another copy of Lasair. It works with every program and device that speaks NDI.
+NDI® is a registered trademark of Vizrt NDI AB; see [ndi.video](https://ndi.video).
+
+1. Install the **NDI runtime**, a free download from NDI:
+   [macOS](https://ndi.link/NDIRedistV6Apple), [Windows](https://ndi.link/NDIRedistV6). Lasair
+   does not include it. You need not start Lasair again.
+2. To send, wire a picture into [**NDI Out**](../operators/img/ndi_out.md) and give it a
+   **Name**. The panel shows the full name others see, for example `STUDIO-MAC (Lasair)`.
+3. To receive, add [**NDI In**](../operators/img/ndi_in.md) and pick a **Source**. The list
+   fills over the first few seconds.
+
+macOS may ask whether Lasair may find devices on your local network. Allow it, or no sources
+appear. Use a wired gigabit network for a show: a 1080p picture at 60 frames a second takes about
+150 megabits a second. Pictures are 8-bit, and NDI's sound is neither sent nor received. More:
+[`docs/ndi.md`](../ndi.md). Example: [`ndi`](../../examples/ndi.lasair/).
 
 ## Ableton Link
 

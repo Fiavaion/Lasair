@@ -8,6 +8,9 @@
 //! and 2). On Linux the nodes still load (projects stay portable, rule 8)
 //! and report that sharing is not available, as their capability flag
 //! declares (PRD A19).
+//!
+//! Between computers, NDI Out and NDI In do the same over the network
+//! ([`ndi`]).
 
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -15,6 +18,8 @@ use std::time::Duration;
 use lsr_core::capability::{CapabilityRequirement, Fallback};
 use lsr_core::registry::{OpFamily, OperatorSchema, ParamSchema, SocketSchema, WireType};
 use lsr_gpu::engine::GpuOp;
+
+pub mod ndi;
 
 #[cfg(windows)]
 mod spout;
@@ -118,6 +123,15 @@ pub fn senders() -> Vec<String> {
     }
 }
 
+/// NDI Out's and NDI In's implementations.
+pub fn create_ndi_out(device: &wgpu::Device, format: wgpu::TextureFormat) -> Box<dyn GpuOp> {
+    ndi::create_out(device, format)
+}
+
+pub fn create_ndi_in(device: &wgpu::Device, format: wgpu::TextureFormat) -> Box<dyn GpuOp> {
+    ndi::create_in(device, format)
+}
+
 pub fn create_out(device: &wgpu::Device, format: wgpu::TextureFormat) -> Box<dyn GpuOp> {
     #[cfg(windows)]
     {
@@ -155,7 +169,6 @@ static WORKERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// Starts a Share worker thread, counted until `f` has returned and
 /// dropped everything it owns (see [`wait_for_workers`]).
-#[cfg(any(windows, target_os = "macos"))]
 fn spawn_worker(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), String> {
     struct Running;
     impl Drop for Running {

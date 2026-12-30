@@ -726,6 +726,11 @@ pub struct CookCtx<'a> {
     /// compiling on a worker thread): the engine cooks it again next frame
     /// even if nothing upstream changed.
     pub cook_again: bool,
+    /// Set by an operator once it has drawn its whole output, when that is
+    /// its result even if the cook then returns an error: a sender that
+    /// cannot send still passes its picture through. Otherwise an error
+    /// leaves the last good result standing.
+    pub output_stands: bool,
 }
 
 impl CookCtx<'_> {
@@ -3041,23 +3046,28 @@ impl Engine {
                 time,
                 frame: *frame,
                 cook_again: false,
+                output_stands: false,
             };
             let op = gpu_ops.get_mut(&id).expect("instance created above");
             let result = op.cook(&mut ctx);
+            let stands = ctx.output_stands;
             if ctx.cook_again {
                 again.push(id);
             }
-            match result {
+            let stands = match result {
                 Ok(()) => {
                     settle(errors, exprs, id);
-                    if let Some(old) = results.insert(id, output) {
-                        released.push(old);
-                    }
+                    true
                 }
                 Err(e) => {
                     errors.insert(id, e);
-                    released.push(output);
+                    stands
                 }
+            };
+            if !stands {
+                released.push(output);
+            } else if let Some(old) = results.insert(id, output) {
+                released.push(old);
             }
             scheduler.record(id, start.elapsed());
         }

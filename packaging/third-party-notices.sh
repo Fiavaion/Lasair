@@ -34,9 +34,9 @@ if [ "$GOT" != "$CARGO_ABOUT_VERSION" ]; then
 fi
 
 # The workspace's normal dependencies for this target, which are the crates
-# in lsr-app and lsr-cli as long as the optional plugins (lsr-plugin-*, not
-# shipped, outside the core licence policy) have no dependencies of their
-# own; about.toml drops build and dev dependencies and the workspace's own
+# in lsr-app, lsr-cli and lsr-plugin-ndi (in the installers, PRD A122) as
+# long as the plugins that are not shipped (the other lsr-plugin-*, outside
+# the core licence policy) have no dependencies of their own; about.toml drops build and dev dependencies and the workspace's own
 # crates. cargo-about scans one package or the whole workspace, so check that.
 # Each command's output goes to a file first, so a failing command fails here.
 cd "$ROOT"
@@ -47,7 +47,7 @@ trap 'rm -rf "$WORK"' EXIT
 cargo metadata --format-version 1 --no-deps > "$WORK/metadata.json"
 "$PYTHON" -I -c 'import json, sys
 for p in json.load(open(sys.argv[1]))["packages"]:
-    if p["name"].startswith("lsr-plugin-"):
+    if p["name"].startswith("lsr-plugin-") and p["name"] != "lsr-plugin-ndi":
         print(p["name"])' "$WORK/metadata.json" > "$WORK/plugins.txt"
 while IFS= read -r p; do
     cargo tree -p "$p" -e normal --target "$TRIPLE" --prefix none -f '{p}' > "$WORK/tree.txt"

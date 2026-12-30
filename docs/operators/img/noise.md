@@ -39,6 +39,7 @@ All platforms.
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `texture`
 - [Image processing](../../../examples/image-processing.lasair/) — `source`
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `clouds`
+- [NDI](../../../examples/ndi.lasair/) — `pattern`
 - [Pack: Audio Pulse](../../../examples/pack-audio-pulse.lasair/) — `clouds`
 - [Pack: Colour Grade](../../../examples/pack-colour-grade.lasair/) — `source`
 - [Pack: Duotone](../../../examples/pack-duotone.lasair/) — `clouds`

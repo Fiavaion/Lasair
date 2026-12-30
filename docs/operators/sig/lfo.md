@@ -40,6 +40,7 @@ All platforms.
 - [DAT tables](../../../examples/dat-tables.lasair/) — `lfo`
 - [Image processing](../../../examples/image-processing.lasair/) — `move`
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `hue_swing`
+- [NDI](../../../examples/ndi.lasair/) — `drift`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `sweep`
 - [Pack: Chromatic Aberration](../../../examples/pack-chromatic-aberration.lasair/) — `wobble`
 - [Pack: Feedback Trails](../../../examples/pack-feedback-trails.lasair/) — `swing`

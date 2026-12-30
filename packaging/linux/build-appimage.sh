@@ -53,7 +53,7 @@ if [ "${LSR_SKIP_BUILD:-}" != "1" ]; then
     # shellcheck disable=SC2086 # FEATURES is empty or two words
     PYO3_CONFIG_FILE="$PY_HOME/../pyo3-config.txt" \
         RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-rpath,\$ORIGIN/../lib/lasair/python/lib -C link-arg=-Wl,-rpath,\$ORIGIN/../lib/lasair/ffmpeg" \
-        cargo build --release -p lsr-app -p lsr-cli $FEATURES
+        cargo build --release -p lsr-app -p lsr-cli -p lsr-plugin-ndi $FEATURES
 fi
 REL="$TARGET/release"
 
@@ -61,6 +61,9 @@ APPDIR="$DIST/stage-linux/Lasair.AppDir"
 rm -rf "$DIST/stage-linux"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/lasair" "$APPDIR/usr/lib/lasair"
 cp "$REL/lasair-app" "$REL/lasair" "$APPDIR/usr/bin/"
+# The NDI plugin, looked for beside the programs; it opens the NDI runtime
+# the user installs (docs/ndi.md).
+cp "$REL/liblsr_plugin_ndi.so" "$APPDIR/usr/bin/"
 cp -R examples "$APPDIR/usr/share/lasair/examples"
 cp -R packs "$APPDIR/usr/share/lasair/packs"
 cp LICENSE-MIT LICENSE-APACHE "$APPDIR/usr/share/lasair/"

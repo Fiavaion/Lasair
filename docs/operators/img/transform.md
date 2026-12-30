@@ -34,6 +34,7 @@ All platforms.
 
 - [Audio-reactive feedback](../../../examples/audio-reactive-feedback.lasair/) — `transform1`
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `orbit`
+- [NDI](../../../examples/ndi.lasair/) — `corner`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `eraser`
 - [Pack: Beat Flash](../../../examples/pack-beat-flash.lasair/) — `kick`
 - [Pack: Feedback Trails](../../../examples/pack-feedback-trails.lasair/) — `orbit`

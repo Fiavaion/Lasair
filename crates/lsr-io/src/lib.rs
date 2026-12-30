@@ -38,6 +38,7 @@ pub mod mapping;
 pub mod midi;
 pub mod midi_clock;
 pub mod midi_clock_out;
+pub mod ndi;
 pub mod osc;
 pub mod oscquery;
 pub mod reopen;

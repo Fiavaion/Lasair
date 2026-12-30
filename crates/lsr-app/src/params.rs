@@ -133,8 +133,10 @@ pub fn ui(
         ui.weak(format!("{} · {}", schema.label, schema.type_id));
     });
     ui.label(&schema.summary);
+    link_in(ui, &schema.summary);
     if let Some(e) = engine.error(cooked) {
         ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
+        link_in(ui, e);
         if e.contains(lsr_core::expr::PYTHON_NOT_ALLOWED) {
             ui.weak(
                 "This Python expression came with the project, a paste, a merge or an agent and \
@@ -756,11 +758,43 @@ fn widget(ui: &mut Ui, p: &ParamSchema, v: &Value) -> (Option<Value>, bool) {
     }
 }
 
+/// The first https address in `text`, without the sentence's full stop.
+fn address(text: &str) -> Option<&str> {
+    let from = &text[text.find("https://")?..];
+    let end = from
+        .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | ',' | '<' | '>'))
+        .unwrap_or(from.len());
+    Some(from[..end].trim_end_matches(['.', ':', ';']))
+}
+
+/// The address `text` names, as a link to the browser below it.
+fn link_in(ui: &mut Ui, text: &str) {
+    if let Some(url) = address(text)
+        && ui.link(url).clicked()
+    {
+        crate::models_panel::open_url(url);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use lsr_core::graph::Node;
 
     use super::*;
+
+    #[test]
+    fn an_address_ends_where_the_sentence_does() {
+        assert_eq!(address("No link here"), None);
+        assert_eq!(
+            address("Made by them, https://ndi.video. More"),
+            Some("https://ndi.video")
+        );
+        assert_eq!(
+            address("get it from https://ndi.link/A (docs/ndi.md)"),
+            Some("https://ndi.link/A")
+        );
+        assert_eq!(address("(https://a.b/c)"), Some("https://a.b/c"));
+    }
 
     /// A parameter Lasair sets itself has a row only while the project
     /// sets it too.

@@ -3,7 +3,7 @@
   Lasair Windows installer (FR-H5), WiX Toolset v5: `wix build`, run by
   packaging/windows/build-msi.ps1, which passes:
     -d Version=1.2.3    numeric MSI version
-    -d BinDir=...       folder with lasair-app.exe and lasair.exe
+    -d BinDir=...       folder with lasair-app.exe, lasair.exe and lsr_plugin_ndi.dll
     -d Root=...         repository root (licences, the icon)
     -d ExamplesDir=...  a copy of examples\ without .cache folders (WiX
                         cannot exclude a folder name at any depth)
@@ -126,6 +126,10 @@
       <!-- The CLI beside the app, so `lasair run` finds lasair-app.exe. -->
       <Component>
         <File Id="LasairCli" Source="$(BinDir)\lasair.exe" KeyPath="yes" />
+      </Component>
+      <!-- Loaded by the app at run time, from its own folder. -->
+      <Component>
+        <File Id="NdiPlugin" Source="$(BinDir)\lsr_plugin_ndi.dll" KeyPath="yes" />
       </Component>
       <Component>
         <File Source="$(Root)\LICENSE-MIT" KeyPath="yes" />

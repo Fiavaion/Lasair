@@ -223,6 +223,10 @@ impl HostClient {
                 client.session.protocol_version
             )));
         }
+        // The host maps the ring before it answers.
+        if let Some(ring) = &mut client.ring {
+            ring.unlink();
+        }
         Ok(client)
     }
 

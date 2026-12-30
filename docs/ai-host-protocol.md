@@ -17,8 +17,9 @@ in `session.open`); version strings must match exactly.
   connects. Frames go through a shared-memory ring (`transport.kind =
   "shm"`): a file the engine creates new (never an existing file or link)
   under a random 128-bit name in the temp directory (`/dev/shm` on Linux),
-  owner-only on Unix, removed when the session ends; `transport.ring_path`
-  names it. (`--connect <addr>`, where the host dials an engine that listens,
+  owner-only on Unix; `transport.ring_path` names it. The host maps it before
+  it answers `session.open`: on Unix the engine then removes the file (the maps
+  stay), elsewhere when the session ends. (`--connect <addr>`, where the host dials an engine that listens,
   still works for one session without a token; the engine does not use it.)
 - **LAN / cloud:** the host runs `LSR_AI_HOST_TOKEN=<t> lsr-ai-host --listen
   <addr>:<port>` (`--token <t>` also works, but shows the token in the

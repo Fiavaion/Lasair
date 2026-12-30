@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Instant;
 
 const IDLE: u8 = 0;
 /// Copy recorded in a caller's encoder, not yet submitted.
@@ -26,6 +27,21 @@ struct Slot {
     state: Arc<AtomicU8>,
     /// Order of capture, to hand frames over in order.
     seq: u64,
+    /// When its map was asked for.
+    since: Instant,
+}
+
+impl Slot {
+    fn map(&mut self) {
+        self.state.store(MAPPING, Ordering::Release);
+        self.since = Instant::now();
+        let state = self.state.clone();
+        self.buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
+            });
+    }
 }
 
 /// Draws the texture into one of the capture's own before the copy:
@@ -106,7 +122,12 @@ pub struct Capture {
     row: u32,
     padded: u32,
     seq: u64,
-    /// Frames not captured because every buffer was in flight.
+    /// The first frame not yet handed over: one before it that comes later
+    /// (its map was lost and asked for again) is dropped, so that frames
+    /// never go backwards.
+    next: u64,
+    /// Frames not handed over: every buffer was in flight, or the frame
+    /// came after a newer one.
     pub skipped: u64,
 }
 
@@ -193,6 +214,7 @@ impl Capture {
                 }),
                 state: Arc::new(AtomicU8::new(IDLE)),
                 seq: 0,
+                since: Instant::now(),
             })
             .collect();
         Self {
@@ -207,6 +229,7 @@ impl Capture {
             row,
             padded: row,
             seq: 0,
+            next: 0,
             skipped: 0,
         }
     }
@@ -233,6 +256,7 @@ impl Capture {
                 }),
                 state: Arc::new(AtomicU8::new(IDLE)),
                 seq: 0,
+                since: Instant::now(),
             })
             .collect();
         Self {
@@ -247,6 +271,7 @@ impl Capture {
             row: width * texel,
             padded,
             seq: 0,
+            next: 0,
             skipped: 0,
         }
     }
@@ -341,17 +366,27 @@ impl Capture {
     /// Starts mapping every copy recorded since the last call; the encoder
     /// holding them must have been submitted.
     pub fn after_submit(&mut self) {
-        for slot in &self.slots {
-            if slot.state.load(Ordering::Acquire) != RECORDED {
-                continue;
+        for slot in &mut self.slots {
+            if slot.state.load(Ordering::Acquire) == RECORDED {
+                slot.map();
             }
-            slot.state.store(MAPPING, Ordering::Release);
-            let state = slot.state.clone();
-            slot.buffer
-                .slice(..)
-                .map_async(wgpu::MapMode::Read, move |r| {
-                    state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
-                });
+        }
+        self.recover();
+    }
+
+    /// Asks again for a map whose callback was lost ([`crate::MAP_LOST`]):
+    /// the picture is still in the buffer.
+    fn recover(&mut self) {
+        for slot in &mut self.slots {
+            if slot.state.load(Ordering::Acquire) == MAPPING
+                && slot.since.elapsed() > crate::MAP_LOST
+            {
+                // A callback of the earlier map that comes after all
+                // reaches the old state, which nobody reads.
+                slot.state = Arc::new(AtomicU8::new(MAPPING));
+                slot.buffer.unmap();
+                slot.map();
+            }
         }
     }
 
@@ -363,14 +398,15 @@ impl Capture {
         });
         if self.record(&mut encoder, texture) {
             queue.submit([encoder.finish()]);
-            self.after_submit();
         }
+        self.after_submit();
     }
 
     /// Hands every finished copy to `sink` as tightly packed rows
     /// (`sink(row, y)`), oldest first, without waiting.
     pub fn poll(&mut self, device: &wgpu::Device, mut sink: impl FnMut(&[u8], u32)) {
         let _ = device.poll(wgpu::PollType::Poll);
+        self.recover();
         loop {
             let next = self
                 .slots
@@ -378,7 +414,10 @@ impl Capture {
                 .filter(|s| s.state.load(Ordering::Acquire) == READY)
                 .min_by_key(|s| s.seq);
             let Some(slot) = next else { break };
-            if let Ok(data) = slot.buffer.slice(..).get_mapped_range() {
+            if slot.seq < self.next {
+                self.skipped += 1;
+            } else if let Ok(data) = slot.buffer.slice(..).get_mapped_range() {
+                self.next = slot.seq + 1;
                 let row = self.row as usize;
                 for (y, chunk) in data
                     .chunks(self.padded as usize)
@@ -397,7 +436,7 @@ impl Capture {
     pub fn ready(&self) -> bool {
         self.slots
             .iter()
-            .any(|s| s.state.load(Ordering::Acquire) == READY)
+            .any(|s| s.state.load(Ordering::Acquire) == READY && s.seq >= self.next)
     }
 
     /// Whether copies are still in flight.
@@ -405,5 +444,84 @@ impl Capture {
         self.slots
             .iter()
             .any(|s| s.state.load(Ordering::Acquire) != IDLE)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A map whose callback never comes is asked for again, with the same
+    /// picture, whichever call the user makes each frame.
+    #[test]
+    fn a_lost_map_is_asked_for_again() {
+        let gpu = crate::GpuContext::headless().ok();
+        let required = std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+        assert!(gpu.is_some() || !required, "LSR_REQUIRE_GPU is set");
+        let Some(gpu) = gpu else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        for polls in [true, false] {
+            let mut capture = Capture::new(device, 4, 4, 1);
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                texture.as_image_copy(),
+                &[7; 64],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(16),
+                    rows_per_image: None,
+                },
+                texture.size(),
+            );
+            capture.copy(device, queue, &texture);
+            // The callback writes a state nobody reads: it is lost.
+            let slot = &mut capture.slots[0];
+            slot.state = Arc::new(AtomicU8::new(MAPPING));
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert!(!capture.ready() && capture.busy());
+            capture.slots[0].since -= crate::MAP_LOST * 2;
+            if polls {
+                capture.poll(device, |_, _| panic!("not mapped yet"));
+            } else {
+                capture.after_submit();
+            }
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let mut rows = 0;
+            capture.poll(device, |row, _| {
+                assert_eq!(row, [7; 16]);
+                rows += 1;
+            });
+            assert_eq!(rows, 4);
+            assert!(!capture.busy());
+
+            // Behind a newer frame it is dropped.
+            let mut capture = Capture::new(device, 4, 4, 3);
+            for _ in 0..3 {
+                capture.copy(device, queue, &texture);
+            }
+            capture.slots[1].state = Arc::new(AtomicU8::new(MAPPING));
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let mut rows = 0;
+            capture.poll(device, |_, _| rows += 1);
+            capture.slots[1].since -= crate::MAP_LOST * 2;
+            capture.after_submit();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert!(!capture.ready());
+            capture.poll(device, |_, _| rows += 1);
+            assert_eq!((rows, capture.skipped, capture.busy()), (8, 1, false));
+        }
     }
 }

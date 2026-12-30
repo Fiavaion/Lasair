@@ -474,7 +474,10 @@ impl Presenter {
                     cooked,
                 };
                 let mut spent = Spent::default();
-                if o.present(device, queue, blit, shown, &mut spent) && i == 0 {
+                // Not by a mode that does not wait: a window that was a
+                // follower until now, its change put off.
+                let waits = |o: &Out| o.configured.is_some_and(|c| c.2 == wgpu::PresentMode::Fifo);
+                if o.present(device, queue, blit, shown, &mut spent) && i == 0 && waits(o) {
                     paced = true;
                 }
                 match i {
@@ -518,7 +521,9 @@ impl Out {
     }
 
     /// Makes the surface fit the window and the present mode; `false` if
-    /// it cannot be presented to now.
+    /// it cannot be presented to now. While a configure is put off, a
+    /// surface that has one goes on with it: the picture moves on at the
+    /// window's old size, which the system scales.
     fn configure(&mut self, device: &wgpu::Device, mode: wgpu::PresentMode) -> bool {
         let (width, height) = self.place.size;
         if width == 0 || height == 0 {
@@ -530,7 +535,7 @@ impl Out {
             return true;
         }
         if self.retry.is_some_and(|at| Instant::now() < at) {
-            return false;
+            return self.configured.is_some();
         }
         // Only when something changed. A configure waits for the GPU both
         // threads share and fails if the editor submits meanwhile, so the
@@ -540,7 +545,7 @@ impl Out {
         let Some(_alone) = lsr_gpu::gate::configuring(PATIENCE) else {
             log::debug!("output window: the editor is busy on the GPU, configuring later");
             self.retry = Some(Instant::now() + RETRY);
-            return false;
+            return self.configured.is_some();
         };
         // With its errors caught all the same: a thread outside the gate
         // can still submit.

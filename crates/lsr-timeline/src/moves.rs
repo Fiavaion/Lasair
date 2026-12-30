@@ -80,9 +80,11 @@ impl Moves {
     }
 }
 
-/// What a take holds before its buffers grow. A fader that moves in every
-/// frame of a 120 Hz show fills the samples in 36 minutes.
-const SAMPLES: usize = 262_144;
+/// What a take holds before its buffers grow: a fader that moves in every
+/// frame of a 120 Hz show for more than nine hours. The 100 MB are only
+/// addresses: the system gives a page its memory when it is written, 10 MB
+/// for each hour of such a fader.
+const SAMPLES: usize = 4_194_304;
 const RUNS: usize = 4096;
 
 /// A fader as it is now.
@@ -376,11 +378,17 @@ pub fn write(moves: &Moves, doc: &mut TimelineDoc) -> usize {
     let frame = 1.0 / doc.fps.max(1.0);
     let length = doc.length.max(moves.end().ceil());
     let mut written = 0;
+    // Runs in order, each one's corners as they came (a stable sort): a
+    // long take of many runs is read once, not once a run.
+    let mut samples = moves.samples.clone();
+    samples.sort_by_key(|s| s.run);
     let mut points: Vec<(f64, f64)> = Vec::new();
     let mut keys: Vec<Key> = Vec::new();
     for (i, run) in moves.runs.iter().enumerate() {
         points.clear();
-        for (t, v) in moves.points(i) {
+        let first = samples.partition_point(|s| (s.run as usize) < i);
+        let of_run = samples[first..].iter().take_while(|s| s.run as usize == i);
+        for (t, v) in of_run.map(|s| (s.t, s.v)) {
             let n = points.len();
             if n == 0 || t > points[n - 1].0 {
                 points.push((t, v));

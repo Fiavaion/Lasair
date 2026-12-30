@@ -731,6 +731,24 @@ impl AiOp {
 impl GpuOp for AiOp {
     fn cook(&mut self, ctx: &mut CookCtx<'_>) -> Result<(), String> {
         let offline = ctx.params.mode().is_offline();
+        if ctx.params.str("model").trim().is_empty() {
+            // No host is asked for a model without a name.
+            if self.link.take().is_some() {
+                // A later model starts afresh: its results count from 0.
+                self.applied = Applied::default();
+                (self.send, self.capture) = (None, None);
+                (self.seen, self.have, self.offline_sent) = (0, 0, None);
+                self.latest_at = None;
+            }
+            self.error = None;
+            if offline {
+                return Err("Model is empty: name the model to run".into());
+            }
+            self.status.clear();
+            self.status
+                .push_str("choose a model: a name or a file's path in Model");
+            return self.govern_blocked(ctx);
+        }
         match self.configure(&ctx.params, offline) {
             Ok(true) => {}
             Ok(false) => {

@@ -171,6 +171,15 @@ impl FrameRing {
         })
     }
 
+    /// Takes the file's name away once every process that needs it has it
+    /// mapped (Unix; the maps stay): nothing is left behind however this
+    /// process ends. Elsewhere the file goes on drop.
+    pub fn unlink(&mut self) {
+        if cfg!(unix) && self.owner && std::fs::remove_file(&self.path).is_ok() {
+            self.owner = false;
+        }
+    }
+
     pub fn layout(&self) -> RingLayout {
         self.layout
     }

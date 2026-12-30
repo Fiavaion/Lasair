@@ -14,7 +14,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
@@ -342,7 +341,6 @@ struct Shared {
 /// One AI node's connection to its host.
 pub struct Link {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Link {
@@ -364,17 +362,12 @@ impl Link {
             config: Mutex::new((1, config)),
             stop: AtomicBool::new(false),
         });
-        let worker = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("lsr-ai-link".into())
-                .spawn(move || Worker::new(supervisor, shared).run())
-                .expect("spawn AI link worker")
-        };
-        Self {
-            shared,
-            worker: Some(worker),
-        }
+        let own = shared.clone();
+        std::thread::Builder::new()
+            .name("lsr-ai-link".into())
+            .spawn(move || Worker::new(supervisor, own).run())
+            .expect("spawn AI link worker");
+        Self { shared }
     }
 
     /// Replaces the configuration (when the node's route, model or size
@@ -544,9 +537,9 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_all();
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+        // Not waited for: the worker may be inside a call to its host, for
+        // two minutes while a model loads, and this is the render thread
+        // when a node goes (rule 1). It closes its session by itself.
     }
 }
 

@@ -9,7 +9,9 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
 
-use lsr_ai::link::{Extras, FrameInfo, FrameParams, Link, LinkConfig, ModelSpec, NoResult, PVal};
+use lsr_ai::link::{
+    Extras, FrameInfo, FrameParams, Link, LinkConfig, LinkState, ModelSpec, NoResult, PVal,
+};
 use lsr_ai::protocol::{FrameSubmit, codes};
 use lsr_ai::refhost::{RefHostOptions, serve};
 use lsr_ai::router::Route;
@@ -237,6 +239,34 @@ fn a_refused_frame_ends_the_wait() {
     assert!(t0.elapsed() < Duration::from_secs(5));
 }
 
+/// A link that goes does not wait for its host (a node deleted while its
+/// model works, on the render thread).
+#[test]
+fn dropping_a_link_waits_for_nothing() {
+    let slow = RefHostOptions {
+        delay: Duration::from_secs(3),
+        ..Default::default()
+    };
+    let link = link(remote(slow), Extras::default(), 1);
+    let info = FrameInfo {
+        width: W,
+        height: H,
+        timestamp_us: 0,
+        extras: Extras::default(),
+    };
+    link.offer_blocking(info, &FrameParams::with_capacity(0), |px| px.fill(0));
+    let t0 = Instant::now();
+    while link.with_status(|s| s.state != LinkState::Running) {
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Let it send the frame.
+    std::thread::sleep(Duration::from_millis(200));
+    let t0 = Instant::now();
+    drop(link);
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+}
+
 /// Offering a frame with extra images and taking its result allocate
 /// nothing once the buffers have their size (rule 2).
 #[test]
@@ -319,6 +349,8 @@ fn malformed_extra_images_are_refused() {
     assert_eq!(code(&shm, &submit, None), Some(codes::BAD_SLOT));
     shm.ring_mut().unwrap().set_seq(2, 5);
     assert_eq!(code(&shm, &submit, None), None);
+    // Both sides have the ring mapped: its file is gone already.
+    assert!(!cfg!(unix) || !shm.ring().unwrap().path().exists());
     submit.aux_payload = vec!["style".into()];
     assert_eq!(code(&shm, &submit, None), Some(-32602));
 }

@@ -1,7 +1,8 @@
 //! A reference AI Host in Rust: protocol v1 with the built-in models only
-//! (`builtin.invert`, `builtin.echo`). Engine tests and CI use it to drive
-//! the client, supervisor and AI nodes without Python or model weights,
-//! including killing it mid-run (PT-9). The real host is `ai-host/`.
+//! (`builtin.invert`, `builtin.echo`, `builtin.extras`, …). Engine tests and
+//! CI use it to drive the client, supervisor and AI nodes without Python or
+//! model weights, including killing it mid-run (PT-9). The real host is
+//! `ai-host/`.
 //!
 //! Run as `lsr-ai-refhost --listen 127.0.0.1:0 [--token T] [--parent-pid P]
 //! [--fake-vendor V] [--delay-ms N]` (or the token in `LSR_AI_HOST_TOKEN`);
@@ -18,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::client::MAX_LINE;
 use crate::hmac;
-use crate::protocol::{PROTOCOL_VERSION, codes};
+use crate::protocol::{AUX_INLINE, PROTOCOL_VERSION, codes};
 use crate::ring::FrameRing;
 
 /// The longest line before the session is open (the handshake is small).
@@ -27,8 +28,9 @@ const PRE_OPEN_LINE: usize = 4096;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The models this host runs. `builtin.stt_echo` answers `audio.transcribe`.
-const BUILTINS: [&str; 4] = [
+const BUILTINS: [&str; 5] = [
     "builtin.echo",
+    "builtin.extras",
     "builtin.invert",
     "builtin.prompts",
     "builtin.stt_echo",
@@ -41,6 +43,9 @@ pub struct RefHostOptions {
     pub vendor: Option<String>,
     /// Added to every frame, to model a slow GPU.
     pub delay: Duration,
+    /// Acts like a host from before `aux_payload`: it does not list
+    /// `aux-inline` and does not read the extra images on the socket.
+    pub no_aux_inline: bool,
 }
 
 /// Serves sessions on `listener` until the process ends. Without a token in
@@ -107,12 +112,18 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
         let ring = ring.clone();
         let models = models.clone();
         let delay = opts.delay;
+        let aux_inline = !opts.no_aux_inline;
         std::thread::spawn(move || {
             for job in rx {
                 let t0 = Instant::now();
                 std::thread::sleep(delay);
                 let mut ring = ring.lock().expect("ring");
-                let r = frame(&job, ring.as_mut(), &models.lock().expect("models"));
+                let r = frame(
+                    &job,
+                    ring.as_mut(),
+                    &models.lock().expect("models"),
+                    aux_inline,
+                );
                 let host_ms = t0.elapsed().as_secs_f64() * 1e3;
                 match r {
                     Ok((mut result, out)) => {
@@ -259,15 +270,19 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
             }
             "host.capabilities" => {
                 let vendor = opts.vendor.clone().unwrap_or_else(|| "cpu".into());
-                Ok(json!({
+                let mut caps = json!({
                     "vendor": vendor,
                     "devices": [{"name": "reference", "vendor": vendor, "vram_mb": null}],
                     "vram_mb": null,
                     "runtimes": ["cpu-reference"],
                     "transports": ["shm", "inline"],
                     "adapters": ["builtin", "diffusion.sd"],
-                    "models": ["builtin.echo", "builtin.invert", "builtin.prompts", "builtin.stt_echo"],
-                }))
+                    "models": BUILTINS,
+                });
+                if !opts.no_aux_inline {
+                    caps["features"] = json!([AUX_INLINE]);
+                }
+                Ok(caps)
             }
             "host.health" => Ok(json!({
                 "uptime_s": started.elapsed().as_secs_f64(),
@@ -336,11 +351,45 @@ fn session(conn: TcpStream, opts: &RefHostOptions, started: Instant, frames: &At
     let _ = worker.join();
 }
 
-fn frame(job: &Job, ring: Option<&mut FrameRing>, models: &[String]) -> FrameOutcome {
+/// The extra images of a frame, by name.
+type ExtraImages = Vec<(String, Vec<u8>)>;
+
+/// The frame's extra images on the socket: those `aux_payload` names, each
+/// `len` bytes, after the input in the payload.
+fn inline_extras(p: &Value, pixels: &[u8], len: usize) -> Result<ExtraImages, (i64, String)> {
+    let invalid = |why: &str| (-32602, why.to_owned());
+    let names: Vec<String> = match &p["aux_payload"] {
+        Value::Null => vec![],
+        names => serde_json::from_value(names.clone())
+            .map_err(|_| invalid("aux_payload must be a list of names"))?,
+    };
+    if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
+        return Err(invalid("aux_payload repeats a name"));
+    }
+    if !names.is_empty() && pixels.len() != len * (1 + names.len()) {
+        return Err(invalid(
+            "the payload does not hold the input and its extra images",
+        ));
+    }
+    let image = |i: usize| pixels[len * i..][..len].to_vec();
+    Ok((1..).zip(names).map(|(i, n)| (n, image(i))).collect())
+}
+
+fn frame(
+    job: &Job,
+    ring: Option<&mut FrameRing>,
+    models: &[String],
+    aux_inline: bool,
+) -> FrameOutcome {
     let p = &job.params;
     let model = p["model_id"].as_str().unwrap_or_default();
     if !models.iter().any(|m| m == model) {
         return Err((codes::UNKNOWN_MODEL, format!("model {model:?} not loaded")));
+    }
+    // As the diffusion adapter does with a number out of its range.
+    let strength = p["params"]["strength"].as_f64().unwrap_or(0.0);
+    if !(0.0..=1.0).contains(&strength) {
+        return Err((-32602, "strength must be a number in [0, 1]".into()));
     }
     let seq = p["seq"].as_u64().unwrap_or(0);
     let (w, h) = (
@@ -352,7 +401,11 @@ fn frame(job: &Job, ring: Option<&mut FrameRing>, models: &[String]) -> FrameOut
     // `builtin.prompts` stands in for a diffusion model in tests: it paints
     // the weighted mix of a colour per prompt, so a prompt blend shows.
     let prompted = (model == "builtin.prompts").then(|| prompt_colour(&p["params"]["prompts"]));
-    let apply = |src: &[u8], dst: &mut [u8]| {
+    let apply = |src: &[u8], extras: &ExtraImages, dst: &mut [u8]| {
+        if model == "builtin.extras" {
+            show_extras(src, extras, w as usize * 4, dst);
+            return;
+        }
         for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
             if let Some(c) = prompted {
                 d.copy_from_slice(&c);
@@ -366,6 +419,9 @@ fn frame(job: &Job, ring: Option<&mut FrameRing>, models: &[String]) -> FrameOut
     let mut result = json!({"seq": seq, "width": w, "height": h, "skipped": false});
     match (ring, &job.pixels) {
         (Some(ring), None) => {
+            if p["aux_payload"].as_array().is_some_and(|a| !a.is_empty()) {
+                return Err((-32602, "aux_payload is for the inline transport".into()));
+            }
             let (Some(src), Some(dst)) = (p["input_slot"].as_u64(), p["output_slot"].as_u64())
             else {
                 return Err((
@@ -381,17 +437,53 @@ fn frame(job: &Job, ring: Option<&mut FrameRing>, models: &[String]) -> FrameOut
                 return Err((codes::BAD_SLOT, format!("slot {src} holds another frame")));
             }
             let input = ring.frame(src as u32)[..len].to_vec();
-            apply(&input, &mut ring.frame_mut(dst as u32)[..len]);
+            let mut extras = vec![];
+            for (name, slot) in p["aux"].as_object().into_iter().flatten() {
+                match slot.as_u64().filter(|s| *s < count) {
+                    Some(s) if ring.seq(s as u32) == seq => {
+                        extras.push((name.clone(), ring.frame(s as u32)[..len].to_vec()));
+                    }
+                    _ => {
+                        return Err((
+                            codes::BAD_SLOT,
+                            format!("aux slot `{name}` is out of range or holds another frame"),
+                        ));
+                    }
+                }
+            }
+            apply(&input, &extras, &mut ring.frame_mut(dst as u32)[..len]);
             ring.set_seq(dst as u32, seq);
             result["output_slot"] = json!(dst);
             Ok((result, None))
         }
-        (_, Some(pixels)) if pixels.len() == len => {
+        (_, Some(pixels)) => {
+            let extras = if aux_inline {
+                inline_extras(p, pixels, len)?
+            } else {
+                vec![]
+            };
+            if pixels.len() != len * (1 + extras.len()) {
+                return Err((codes::BAD_SLOT, "frame size does not match".into()));
+            }
             let mut out = vec![0; len];
-            apply(pixels, &mut out);
+            apply(&pixels[..len], &extras, &mut out);
             Ok((result, Some(out)))
         }
         _ => Err((codes::BAD_SLOT, "frame size does not match".into())),
+    }
+}
+
+/// What `builtin.extras` draws: rows 0, 3, 6, … of the input, rows 1, 4, …
+/// of the `control` image and rows 2, 5, … of the `style` image, each at its
+/// own place; an image the frame did not bring is opaque black.
+fn show_extras(input: &[u8], extras: &ExtraImages, row: usize, dst: &mut [u8]) {
+    let extra = |name: &str| extras.iter().find(|e| e.0 == name).map(|e| e.1.as_slice());
+    let images = [Some(input), extra("control"), extra("style")];
+    for (y, out) in dst.chunks_exact_mut(row.max(1)).enumerate() {
+        match images[y % 3] {
+            Some(px) => out.copy_from_slice(&px[y * row..][..row]),
+            None => out.as_chunks_mut::<4>().0.fill([0, 0, 0, 255]),
+        }
     }
 }
 

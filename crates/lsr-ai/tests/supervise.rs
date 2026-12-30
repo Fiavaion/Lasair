@@ -6,7 +6,9 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use lsr_ai::link::{FrameParams, Link, LinkConfig, LinkState, ModelSpec, NoResult};
+use lsr_ai::link::{
+    Extras, FrameInfo, FrameParams, Link, LinkConfig, LinkState, ModelSpec, NoResult,
+};
 use lsr_ai::router::{Route, Target};
 use lsr_ai::supervisor::{HostKind, HostSpec, HostState, Supervisor};
 use support::{fill, inverted, listen};
@@ -28,6 +30,17 @@ fn config(route: &str, vendor: Option<&str>) -> LinkConfig {
         in_flight: 2,
         budget_ms: 0.0,
         max_size: (64, 64),
+        extras: Extras::default(),
+    }
+}
+
+/// A 32×16 frame with no extra image.
+fn frame_info(timestamp_us: u64) -> FrameInfo {
+    FrameInfo {
+        width: 32,
+        height: 16,
+        timestamp_us,
+        extras: Extras::default(),
     }
 }
 
@@ -53,7 +66,7 @@ fn drive(
         fill(&mut frame, seq);
         let c = Instant::now();
         if link
-            .offer(32, 16, seq * 16_667, &params, |px| {
+            .offer(frame_info(seq * 16_667), &params, |px| {
                 px.copy_from_slice(&frame)
             })
             .is_some()
@@ -160,7 +173,7 @@ fn fail_fast_bound() -> Duration {
 fn offer_offline(link: &Link, seq: u64) -> (u64, Vec<u8>) {
     let mut frame = vec![0u8; 32 * 16 * 4];
     fill(&mut frame, seq);
-    let n = link.offer_blocking(32, 16, seq * 33_333, &FrameParams::default(), |px| {
+    let n = link.offer_blocking(frame_info(seq * 33_333), &FrameParams::default(), |px| {
         px.copy_from_slice(&frame)
     });
     (n, frame)

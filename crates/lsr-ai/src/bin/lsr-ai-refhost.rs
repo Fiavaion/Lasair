@@ -19,6 +19,7 @@ fn main() {
             "--delay-ms" => {
                 opts.delay = Duration::from_millis(value().parse().unwrap_or_else(|_| usage(&a)));
             }
+            "--no-aux-inline" => opts.no_aux_inline = true,
             "--parent-pid" => watch_parent(value().parse().unwrap_or_else(|_| usage(&a))),
             _ => usage(&a),
         }
@@ -41,7 +42,7 @@ fn main() {
 
 fn usage(arg: &str) -> ! {
     eprintln!(
-        "lsr-ai-refhost: bad argument {arg:?}\nusage: lsr-ai-refhost [--listen ADDR:PORT] [--token T] [--parent-pid PID] [--fake-vendor V] [--delay-ms N]"
+        "lsr-ai-refhost: bad argument {arg:?}\nusage: lsr-ai-refhost [--listen ADDR:PORT] [--token T] [--parent-pid PID] [--fake-vendor V] [--delay-ms N] [--no-aux-inline]"
     );
     std::process::exit(2)
 }

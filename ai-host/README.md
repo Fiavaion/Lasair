@@ -44,7 +44,7 @@ The supervisor's lookup order is `LSR_AI_HOST_CMD`, then the bundled host, then 
 | Extra | Adapter | Runs |
 |---|---|---|
 | (none) | `builtin` | `builtin.invert`, `builtin.echo` (reference models for tests) |
-| `diffusion` | `diffusion.sd` | SD-Turbo-class img2img: stream batch, R-CFG, similarity filter, TAESD, Prompt Blend |
+| `diffusion` | `diffusion.sd` | SD-Turbo-class img2img: stream batch, R-CFG, similarity filter, TAESD, Prompt Blend; SD 1.5 LCM and SDXL-Turbo models; ControlNet (`controlnet`) and IP-Adapter (`ip_adapter`) load options |
 | `diffusion-cuda` | `diffusion.sd` | the same on PyTorch's CUDA build (Windows, Linux) |
 | `vision` | `onnx` | any `.onnx` vision model: depth, segment, pose, flow, background, upscale, generic |
 | – | `video.v2v` | interface only; backends (Decart) arrive later |

@@ -155,7 +155,15 @@ pub struct Capabilities {
     /// Model ids loadable without a path (built-ins).
     #[serde(default)]
     pub models: Vec<String>,
+    /// Optional parts of the protocol the host speaks: [`AUX_INLINE`].
+    /// Absent on older hosts.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
+
+/// The [`Capabilities::features`] entry of a host that reads
+/// [`FrameSubmit::aux_payload`].
+pub const AUX_INLINE: &str = "aux-inline";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Health {
@@ -209,6 +217,10 @@ pub struct FrameSubmit {
     /// `shm` only: extra inputs by name (e.g. `control`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aux: BTreeMap<String, u32>,
+    /// `inline` with codec `rgba8` only: the extra images that follow the
+    /// input in the payload, in this order, each as large as the input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_payload: Vec<String>,
     /// Per-adapter parameters.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub params: Value,

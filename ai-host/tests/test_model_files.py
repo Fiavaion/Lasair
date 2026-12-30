@@ -1,5 +1,6 @@
 """`diffusion.sd` never unpickles a file a project names (runs without torch: the networks are faked)."""
 
+import json
 import sys
 import types
 from pathlib import Path
@@ -120,30 +121,48 @@ def test_lora_loads_safetensors_only(monkeypatch, tmp_path):
     loaded = []
     a = DiffusionAdapter.__new__(DiffusionAdapter)
     a._lora_loaded, a._lora_active = {}, ()
-    a.unet = types.SimpleNamespace(
-        load_lora_adapter=lambda path, **kw: loaded.append((path, kw)),
-        enable_lora=lambda: None,
-        set_adapters=lambda names, weights: None,
-    )
+    a._load_lora = lambda file, name: loaded.append(file) or name
+    a.unet = types.SimpleNamespace(enable_lora=lambda: None, set_adapters=lambda names, weights: None)
     bad = touch(tmp_path / "style.ckpt")
     with pytest.raises(RpcError) as e:
         a._apply_lora(((str(bad), 1.0),))
     assert e.value.code == MODEL_LOAD_FAILED and "style.ckpt" in e.value.message
-    assert loaded == []
     with pytest.raises(RpcError) as e:
         a._apply_lora((("someone/style-lora", 1.0),))
     assert e.value.code == MODEL_LOAD_FAILED
-    # The name as this system writes a path (`someone\style-lora` on Windows).
+    # The name as this system writes a path (`someone\\style-lora` on Windows).
     assert str(Path("someone/style-lora")) in e.value.message and "not on this host's disk" in e.value.message
     assert loaded == []
-    good = touch(tmp_path / "style.safetensors")
+    good = touch(tmp_path / "one" / "style.safetensors")
     a._apply_lora(((str(good), 0.5),))
-    assert loaded == [
-        (
-            str(good),
-            {"prefix": "unet", "adapter_name": "lora0", "use_safetensors": True, "local_files_only": True},
-        )
-    ]
+    a._apply_lora(((str(good.parent), 0.5),))
+    assert loaded == [good, good]
+    touch(tmp_path / "one" / "other.safetensors")
+    a._lora_loaded = {}
+    with pytest.raises(RpcError, match="name one"):
+        a._apply_lora(((str(good.parent), 0.4),))
+
+
+@pytest.mark.parametrize("shard", ["evil.bin", "../elsewhere/x.safetensors"])
+def test_a_shard_index_cannot_lead_to_another_file(tmp_path, shard):
+    touch(tmp_path / "decoy.safetensors")
+    index = tmp_path / "diffusion_pytorch_model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"a": "part-1.safetensors"}}))
+    diffusion.safetensors_only(tmp_path)
+    index.write_text(json.dumps({"weight_map": {"a": "part-1.safetensors", "b": shard}}))
+    with pytest.raises(RpcError) as e:
+        diffusion.safetensors_only(tmp_path)
+    assert e.value.code == MODEL_LOAD_FAILED and Path(shard).name in e.value.message
+
+
+@pytest.mark.parametrize("part", [".", "text_encoder", "unet"])
+def test_an_adapter_config_cannot_swap_the_model(loads, tmp_path, part):
+    root = diffusers_folder(tmp_path / "sd")
+    (root / part / "adapter_config.json").write_text('{"base_model_name_or_path": "someone/repo"}')
+    with pytest.raises(RpcError, match="adapter_config") as e:
+        DiffusionAdapter("mine", str(root), {}, no_progress)
+    assert e.value.code == MODEL_LOAD_FAILED
+    assert loads == []
 
 
 @pytest.mark.parametrize("model", ["someone/repo", "stabilityai/sd-turbo"])

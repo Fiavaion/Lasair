@@ -29,6 +29,7 @@ All platforms.
 
 ## Examples
 
+- [Live AI](../../../examples/ai-live.lasair/) — `style_picture`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `gradient`
 - [ComfyUI Invert](../../../examples/comfy-invert.lasair/) — `ramp`
 - [Deep output](../../../examples/deep-output.lasair/) — `dusk`

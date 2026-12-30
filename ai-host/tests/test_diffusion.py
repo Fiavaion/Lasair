@@ -113,11 +113,9 @@ def test_similarity_filter_skips_a_static_input(sd):
 
 
 @needs_weights
-def test_lora_without_peft_is_unsupported(sd):
-    import importlib.util
-
-    if importlib.util.find_spec("peft") is not None:
-        pytest.skip("peft is installed")
+def test_lora_without_peft_is_unsupported(sd, monkeypatch):
+    # A host whose extras were installed before peft was one of them.
+    monkeypatch.setattr("lsr_ai_host.adapters.diffusion.installed", lambda module: module != "peft")
     with pytest.raises(RpcError) as e:
         sd.process(sd.new_state(), make_frame(), {"lora": [{"path": "/nope.safetensors", "weight": 1}]})
     assert e.value.code == UNSUPPORTED

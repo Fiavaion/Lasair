@@ -2,7 +2,7 @@
 
 AI · version 1 · cook budget 400 µs
 
-Img2img diffusion of the input, live (StreamDiffusion-class: stream batch, residual CFG, similarity filter, tiny VAE), with a blend of up to four prompts. Runs asynchronously on an AI Host; the Output Governor keeps the output at the project frame rate.
+Img2img diffusion of the input, live (StreamDiffusion-class: stream batch, residual CFG, similarity filter, tiny VAE), with a blend of up to four prompts. A `control` picture can steer its shapes (ControlNet) and a `style` picture its look (IP-Adapter). Runs asynchronously on an AI Host; the Output Governor keeps the output at the project frame rate.
 
 Cooks every frame (time-dependent).
 
@@ -17,6 +17,7 @@ Cooks every frame (time-dependent).
 | `prompt3` | Dat | optional |
 | `prompt4` | Dat | optional |
 | `negative` | Dat | optional |
+| `style` | Img | optional |
 
 ## Outputs
 
@@ -53,8 +54,12 @@ Cooks every frame (time-dependent).
 | `rcfg` | Residual CFG | menu | `"self"` | `none`, `self`, `onetime` | Residual classifier-free guidance (StreamDiffusion): `self` derives the negative from the input at no extra cost; `onetime` runs one negative pass at the first step. |
 | `delta` | Delta | float | `1.0` | 0 – 2 | Residual CFG's scale of the virtual residual noise. |
 | `similarity` | Similarity Skip | float | `0.0` | 0 – 1 | Stochastic similarity filter threshold: when consecutive inputs are this similar the host may reuse its last result, saving GPU time on static scenes; 0 turns it off. |
-| `lora` | LoRA | path | `""` |  | A LoRA weights file applied on top of the model. |
+| `lora` | LoRA | path | `""` |  | A LoRA weights file (`.safetensors`) applied on top of the model, for the family of the Model. A relative path starts at the project folder. |
 | `lora_weight` | LoRA Weight | float | `1.0` | 0 – 2 | Strength of the LoRA. |
+| `controlnet` | ControlNet | string | `""` |  | The ControlNet model that makes the result follow the picture wired into `control`: a model id from the model manager, or a path to a diffusers ControlNet folder with safetensors weights. It must be made for the family of the Model (a ControlNet for SD 1.5 needs an SD 1.5 model) and for the kind of picture wired in: edges from Control Prep, a depth map from Depth, a skeleton from Pose. Changing it reloads the model. Empty: `control` is not used. |
+| `control_strength` | Control Strength | float | `1.0` | 0 – 2 | How closely the result follows the `control` picture; 0 turns the ControlNet off. |
+| `style_model` | Style Model | string | `""` |  | The IP-Adapter model that gives the result the look of the picture wired into `style`: a model id from the model manager, or a path to a folder with safetensors weights. It must be made for the family of the Model. Changing it reloads the model. Empty: `style` is not used. |
+| `style_strength` | Style Strength | float | `0.6` | 0 – 2 | How much of the `style` picture's look the result takes, beside the prompts; 0 turns it off. |
 
 ## Platforms
 

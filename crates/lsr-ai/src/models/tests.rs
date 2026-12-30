@@ -13,6 +13,10 @@ fn the_catalogue_parses_and_every_entry_is_pinned_and_classed() {
     for id in [
         "sd-turbo",
         "sdxl-turbo",
+        "lcm-dreamshaper-v7",
+        "control-sd15-canny",
+        "control-sd15-depth",
+        "ip-adapter-sd15",
         "taesd",
         "taesdxl",
         "depth-anything-v2-small",

@@ -243,7 +243,10 @@ fn shows(e: &mut Engine, node: NodeId, want: [f64; 3], what: &str) {
 /// others.
 #[test]
 fn the_prompt_input_is_where_the_cook_reads_it() {
-    use lsr_ops_ai::schemas::{Kind, negative_input_index, prompt_input_index, schema};
+    use lsr_ops_ai::schemas::{
+        Kind, control_input_index, negative_input_index, prompt_input_index, schema,
+        style_input_index,
+    };
     for (type_id, kind) in [
         ("ai.diffusion", Kind::Diffusion),
         ("ai.video_model", Kind::Video),
@@ -260,18 +263,21 @@ fn the_prompt_input_is_where_the_cook_reads_it() {
             assert_eq!(first.map(|f| f + i), at(name), "{type_id} {name}");
         }
         assert_eq!(negative_input_index(kind), at("negative"), "{type_id}");
+        assert_eq!(control_input_index(kind), at("control"), "{type_id}");
+        assert_eq!(style_input_index(kind), at("style"), "{type_id}");
     }
     assert_eq!(prompt_input_index(Kind::Diffusion), Some(2));
     assert_eq!(prompt_input_index(Kind::Video), Some(1));
 }
 
-/// A network saved before prompts 2 to 4 and the negative had inputs loads
-/// with the wires it was saved with, and saves as the same text.
+/// A network saved before prompts 2 to 4 and the negative had inputs, and one
+/// saved before `style` was one, load with the wires they were saved with,
+/// and save as the same text.
 #[test]
 fn an_older_project_keeps_its_wires() {
     let old = r#"# Lasair network. Node IDs are stable: inputs and bindings refer to them.
 format = 1
-next_id = 6
+next_id = 7
 
 [[node]]
 id = 0
@@ -315,6 +321,17 @@ name = "clip1"
 type = "ai.prompt"
 pos = [0.0, 0.0]
 inputs.image = { node = 0, output = "out" }
+
+[[node]]
+id = 6
+name = "diffusion2"
+type = "ai.diffusion"
+pos = [0.0, 0.0]
+inputs.control = { node = 1, output = "out" }
+inputs.image = { node = 0, output = "out" }
+inputs.negative = { node = 2, output = "text" }
+inputs.prompt = { node = 2, output = "text" }
+inputs.prompt4 = { node = 2, output = "text" }
 "#;
     let mut reg = Registry::default();
     lsr_ops_img::register(&mut reg);
@@ -336,6 +353,16 @@ inputs.image = { node = 0, output = "out" }
     assert_eq!(wires(3), [w("control", 1), w("image", 0), w("prompt", 2)]);
     assert_eq!(wires(4), [w("image", 0), w("prompt", 2)]);
     assert_eq!(wires(5), [w("image", 0)]);
+    assert_eq!(
+        wires(6),
+        [
+            w("control", 1),
+            w("image", 0),
+            w("negative", 2),
+            w("prompt", 2),
+            w("prompt4", 2)
+        ]
+    );
     assert_eq!(lsr_format::network_to_string(&net).unwrap(), old);
 }
 

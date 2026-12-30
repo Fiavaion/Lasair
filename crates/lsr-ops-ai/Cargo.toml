@@ -40,3 +40,8 @@ workspace = true
 [[test]]
 name = "pt9"
 harness = false
+
+# The same, for its shared-memory half.
+[[test]]
+name = "extra_images"
+harness = false

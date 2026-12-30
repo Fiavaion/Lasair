@@ -129,7 +129,8 @@ Capabilities { vendor: "nvidia"|"amd"|"intel"|"apple"|"cpu",
                runtimes: [str],                    // "torch-cuda","torch-mps","tensorrt","onnxruntime-coreml","onnxruntime-cpu","cpu-reference",...
                transports: ["shm","inline"],
                adapters: [str],                    // adapter kinds this host can run, see below
-               models: [str] }                     // model ids loadable without a path (built-ins)
+               models: [str],                      // model ids loadable without a path (built-ins)
+               features?: [str] }                  // optional parts of the protocol: "aux-inline"; absent = []
 
 Health       { uptime_s, frames_processed, loaded_models: [str], queue_depth: int, gpu_mem_mb: int|null }
 
@@ -139,9 +140,10 @@ ModelInfo    { model_id, load_ms, adapter, device: str }
 FrameSubmit  { seq: u64, timestamp_us: u64, model_id: str,
                width: u32, height: u32,
                input_slot: u32|null, output_slot: u32|null,   // shm only
-               aux: { <name>: slot },                          // shm: extra inputs (e.g. "control")
+               aux?: { <name>: slot },                         // shm: extra images, see below
+               aux_payload?: [str],                            // inline, rgba8: extra images in the payload, see below
                params: object,                                  // per-adapter, see below
-               payload?: bytes }                                // inline: input pixels follow (codec from session)
+               payload?: bytes }                                // inline: input pixels follow (codec from session), then the extra images
 FrameResult  { seq, width, height, output_slot: u32|null, host_ms: f64,
                skipped: bool,           // the similarity filter reused the previous output
                cost_s?: f64,            // optional: seconds a metered cloud service billed since the previous result
@@ -162,7 +164,30 @@ Adapters without speech support answer `UNSUPPORTED`.
 
 Pixels are RGBA8, unpremultiplied, rows top to bottom, tightly packed
 (`width * 4` bytes a row). On `inline` with codec `jpeg` the payload is a JPEG
-(alpha is 255 on return). Aux inputs on `inline` are not supported in v1.
+(alpha is 255 on return).
+
+### Extra images
+
+A frame can bring extra images beside its input: `control` (ControlNet) and
+`style` (IP-Adapter). Each has the frame's `width` and `height` and is RGBA8
+like the input, and belongs to the same frame. An adapter that does not use
+one ignores it.
+
+- **`shm`:** `aux` names each image's slot in the ring. The slot carries the
+  frame's `seq` like the input slot; one that holds another `seq` is
+  `BAD_SLOT`. A non-empty `aux_payload` is `INVALID_PARAMS` here.
+- **`inline`, codec `rgba8`:** `aux_payload` names the images that follow the
+  input in the payload, in that order, each exactly `width * height * 4`
+  bytes; the key is absent when there are none. A payload of another length
+  or a repeated name is `INVALID_PARAMS` (-32602). With codec `jpeg` a
+  non-empty `aux_payload` is `UNSUPPORTED`.
+
+A host that reads `aux_payload` lists `"aux-inline"` in
+`Capabilities.features`. The engine sends extra images on the socket only to
+such a host. An older one would take the slots on `shm` and ignore them, so
+the engine sends it the frame without extra images on either transport, and
+the node's status says so. (Both keys were added to v2 on 2026-12-30; the version string
+stays `2.0`, since a host or engine without them works as before.)
 
 ### Error codes
 
@@ -181,9 +206,9 @@ Pixels are RGBA8, unpremultiplied, rows top to bottom, tightly packed
 
 | Adapter | Model ids | `FrameSubmit.params` |
 |---|---|---|
-| `builtin` | `builtin.invert`, `builtin.echo`, `builtin.stt_echo` | – (`echo` returns its input; `stt_echo` answers `audio.transcribe` with `"<n> samples at <rate> Hz, peak <p>"`; used by tests) |
+| `builtin` | `builtin.invert`, `builtin.echo`, `builtin.stt_echo` (the Rust reference host also has `builtin.prompts` and `builtin.extras`) | – (`echo` returns its input; `stt_echo` answers `audio.transcribe` with `"<n> samples at <rate> Hz, peak <p>"`; used by tests) |
 | `stt.whisper` | `whisper-base`, `whisper-small` (path = the model folder; the adapter never downloads) | `audio.transcribe` only: `language: str` (ISO code, empty = detect), `task: "transcribe"\|"translate"`, `prompt: str` (initial prompt), `beam_size: int` (1–10), `vad: bool` (faster-whisper's VAD filter). Load options `device`, `compute_type` (default `auto`). Needs the `stt` extra (faster-whisper, CTranslate2: MIT). |
-| `diffusion.sd` | e.g. `sd-turbo` (path = the model folder) | `prompts: [{text, weight}]`, `negative: str`, `seed: int`, `strength: f32` (0–1), `steps: int` (1–4), `guidance: f32`, `rcfg: "none"\|"self"\|"onetime"`, `delta: f32`, `similarity: f32` (0 = off, else η), `lora: [{path, weight}]` |
+| `diffusion.sd` | e.g. `sd-turbo` (path = the model folder) | `prompts: [{text, weight}]`, `negative: str`, `seed: int`, `strength: f32` (0–1), `steps: int` (1–4), `guidance: f32`, `rcfg: "none"\|"self"\|"onetime"`, `delta: f32`, `similarity: f32` (0 = off, else η), `lora: [{path, weight}]`, `control_scale: f32` (0–2, default 1), `style_scale: f32` (0–2, default 0.6). Load options `controlnet`, `ip_adapter`: see [below](#controlnet-and-ip-adapter) |
 | `onnx` | any (path = the `.onnx` file) | `task: "generic"\|"depth"\|"segment"\|"pose"\|"flow"\|"background"\|"upscale"`, `input: {name, layout, mean, std, size}` (generic only) |
 | `video.v2v` | per model; `decart/lucy-2.6` with the `cloud` extra (`options.api_key` only when `DECART_API_KEY` is not set on the host) | `prompts`, `seed` (Decart: one prompt, the highest-weight text) |
 
@@ -193,6 +218,29 @@ rate instead of the time between results. Older engines ignore it.
 
 `prompts` is the Prompt Blend (FR-A4): the host encodes each distinct text once,
 caches the embedding and uses the weighted sum (weights normalised to sum 1).
+
+### ControlNet and IP-Adapter
+
+`diffusion.sd` takes two more models as load options (`ModelLoad.options`):
+
+- `controlnet: str` conditions the result on the frame's `control` image;
+- `ip_adapter: str` conditions it on the frame's `style` image.
+
+Each is a catalogue id, which the host resolves in its own models folder, or a
+path on the host's disk; empty or absent means none. They are weights, so
+changing one reloads the model. The host loads safetensors only and never
+fetches a model. It refuses two files that would lead a loader elsewhere: a
+safetensors shard index that names anything but `.safetensors` files of its
+own folder, and an `adapter_config.json` in a model's folders. A model with a
+zero-SNR noise schedule (`rescale_betas_zero_snr`) is refused too.
+
+A `lora` path is a `.safetensors` file, or a folder with exactly one, on the
+host's disk, in the diffusers or the kohya layout. Its U-Net part is applied;
+its text encoder part is not. One that fits no part of the model is refused.
+
+The ControlNet runs on a frame only when `controlnet` is loaded, the frame has
+a `control` image and `control_scale` is above 0; the IP-Adapter likewise with
+`ip_adapter`, `style` and `style_scale`.
 
 ## Timing and liveness
 

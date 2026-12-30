@@ -69,6 +69,77 @@ files = [
 ]
 
 [[model]]
+id = "lcm-dreamshaper-v7"
+name = "LCM Dreamshaper v7 (SD 1.5)"
+adapter = "diffusion.sd"
+task = "Text-to-image and image-to-image in 1–4 steps, 512×512; takes a ControlNet and a style image"
+vram_mb = 5000
+platforms = "Apple silicon and NVIDIA"
+main = "unet/diffusion_pytorch_model.safetensors"
+licence = { id = "MIT AND LicenseRef-CreativeML-OpenRAIL-M", class = "restricted", url = "https://huggingface.co/SimianLuo/LCM_Dreamshaper_v7/blob/a85df6a8bd976cdd08b4fd8f3b73f229c9e54df5/README.md" }
+source = { repo = "SimianLuo/LCM_Dreamshaper_v7", revision = "a85df6a8bd976cdd08b4fd8f3b73f229c9e54df5" }
+files = [
+    { path = "model_index.json", size = 588, sha256 = "2aeb4bb750106785be3484592f1572ff40b0b5229b4db58bfff0a3bed5ae9bc8" },
+    { path = "scheduler/scheduler_config.json", size = 539, sha256 = "53b92058338ac5bee0713c90078f5ae113fe4372ee4d0b728dc5ca6b02f10482" },
+    { path = "text_encoder/config.json", size = 610, sha256 = "52ecba4b372628a36c2f81ebb44168c4684c916e8379ecf7165d61746c326794" },
+    { path = "text_encoder/model.safetensors", size = 492265168, sha256 = "66262104f5099c84ad0e6ec156acae57b2292caebd4d7b8699327fa745145b76" },
+    { path = "tokenizer/merges.txt", size = 524619, sha256 = "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a" },
+    { path = "tokenizer/special_tokens_map.json", size = 133, sha256 = "92e1e31d71a7f63cd75b4dfa1469377bd2cd6b8292cf70b3ff5b7082b0edc1c9" },
+    { path = "tokenizer/tokenizer_config.json", size = 765, sha256 = "47c69084af647bc277b858faaa9871175a95eb4d36cd98a6d04039305613ceff" },
+    { path = "tokenizer/vocab.json", size = 1059962, sha256 = "e089ad92ba36837a0d31433e555c8f45fe601ab5c221d4f607ded32d9f7a4349" },
+    { path = "unet/config.json", size = 1734, sha256 = "49af23f70a2c86813bf1840421207a5269f27b0cd00f26585957e18595cfb816" },
+    { path = "unet/diffusion_pytorch_model.safetensors", size = 3438495328, sha256 = "7be468469c513f8614a73423aa009581295fbd8c903703450632b2275c0145a9" },
+    { path = "vae/config.json", size = 651, sha256 = "227351a7b39cccf60b28d965af26cc0204a80a84a59f367df57b9ad5bdd27c59" },
+    { path = "vae/diffusion_pytorch_model.safetensors", size = 334643268, sha256 = "6bb865b3478d73053007b8a76f114010e26f1a1d2ea02dc0261464caa4289c2d" },
+]
+
+[[model]]
+id = "control-sd15-canny"
+name = "ControlNet 1.1 Canny (SD 1.5, fp16)"
+adapter = "diffusion.sd"
+task = "Follows edges: wire Control Prep into the Diffusion node's control input"
+vram_mb = 1000
+platforms = "With an SD 1.5 model such as lcm-dreamshaper-v7"
+main = "diffusion_pytorch_model.fp16.safetensors"
+licence = { id = "LicenseRef-OpenRAIL", class = "restricted", url = "https://huggingface.co/lllyasviel/control_v11p_sd15_canny/blob/115a470d547982438f70198e353a921996e2e819/README.md" }
+source = { repo = "lllyasviel/control_v11p_sd15_canny", revision = "115a470d547982438f70198e353a921996e2e819" }
+files = [
+    { path = "config.json", size = 996, sha256 = "8f13c37bac4c495785d6b5edcd604c013776690794d2dddff7579bbc70960801" },
+    { path = "diffusion_pytorch_model.fp16.safetensors", size = 722598642, sha256 = "9ed3a7f834aca0d2b26f9c7f186b3ee29465de1d13e152459e8c9cbb25a0c0bc" },
+]
+
+[[model]]
+id = "control-sd15-depth"
+name = "ControlNet 1.1 Depth (SD 1.5, fp16)"
+adapter = "diffusion.sd"
+task = "Follows depth: wire Depth into the Diffusion node's control input"
+vram_mb = 1000
+platforms = "With an SD 1.5 model such as lcm-dreamshaper-v7"
+main = "diffusion_pytorch_model.fp16.safetensors"
+licence = { id = "LicenseRef-OpenRAIL", class = "restricted", url = "https://huggingface.co/lllyasviel/control_v11f1p_sd15_depth/blob/539f99181d33db39cf1af2e517cd8056785f0a87/README.md" }
+source = { repo = "lllyasviel/control_v11f1p_sd15_depth", revision = "539f99181d33db39cf1af2e517cd8056785f0a87" }
+files = [
+    { path = "config.json", size = 945, sha256 = "ee789f6b46cd8c443c80ffb81e5c05e14b8b3cbec9e861829bfa3d2a6d3ee16f" },
+    { path = "diffusion_pytorch_model.fp16.safetensors", size = 722598642, sha256 = "838f3e848cb93231d41084d858d117416ab32907a5c8c80c421a131d101ba1ef" },
+]
+
+[[model]]
+id = "ip-adapter-sd15"
+name = "IP-Adapter (SD 1.5)"
+adapter = "diffusion.sd"
+task = "Takes the look of a picture: wire one into the Diffusion node's style input"
+vram_mb = 2600
+platforms = "With an SD 1.5 model such as lcm-dreamshaper-v7"
+main = "models/ip-adapter_sd15.safetensors"
+licence = { id = "Apache-2.0", class = "commercial-safe", url = "https://huggingface.co/h94/IP-Adapter/blob/018e402774aeeddd60609b4ecdb7e298259dc729/README.md" }
+source = { repo = "h94/IP-Adapter", revision = "018e402774aeeddd60609b4ecdb7e298259dc729" }
+files = [
+    { path = "models/image_encoder/config.json", size = 560, sha256 = "625d37b31afbf2f0792a87846b3654ee23f20568409e35b78a1f795b04e1a7a1" },
+    { path = "models/image_encoder/model.safetensors", size = 2528373448, sha256 = "6ca9667da1ca9e0b0f75e46bb030f7e011f44f86cbfb8d5a36590fcd7507b030" },
+    { path = "models/ip-adapter_sd15.safetensors", size = 44642768, sha256 = "289b45f16d043d0bf542e45831f971dcdaabe18b656f11e86d9dfba7e9ee3369" },
+]
+
+[[model]]
 id = "taesd"
 name = "TAESD (tiny autoencoder for SD 1.x/2.x)"
 adapter = "diffusion.vae"

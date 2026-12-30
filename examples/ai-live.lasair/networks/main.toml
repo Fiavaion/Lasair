@@ -1,6 +1,6 @@
 # Lasair network. Node IDs are stable: inputs and bindings refer to them.
 format = 1
-next_id = 23
+next_id = 25
 
 [[node]]
 id = 0
@@ -13,7 +13,7 @@ id = 1
 name = "edges"
 type = "ai.control_prep"
 pos = [220.0, 160.0]
-inputs.image = { node = 0, output = "out" }
+inputs.image = { node = 24, output = "out" }
 
 [[node]]
 id = 2
@@ -25,6 +25,7 @@ inputs.image = { node = 0, output = "out" }
 inputs.negative = { node = 15, output = "text" }
 inputs.prompt = { node = 12, output = "text" }
 inputs.prompt2 = { node = 14, output = "text" }
+inputs.style = { node = 23, output = "out" }
 params.prompt1 = "a watercolour painting of a stormy sea"
 params.prompt2 = "a neon city at night, rain"
 params.route = "local → lan:studio"
@@ -188,3 +189,18 @@ pos = [1100.0, 640.0]
 inputs.image = { node = 21, output = "out" }
 params.prompts_from = "deck"
 params.route = "local → lan:studio"
+
+[[node]]
+id = 23
+name = "style_picture"
+type = "img.ramp"
+pos = [220.0, 320.0]
+params.colour_a = [0.95, 0.35, 0.1, 1.0]
+params.colour_b = [0.1, 0.2, 0.6, 1.0]
+
+[[node]]
+id = 24
+name = "outlines"
+type = "img.threshold"
+pos = [0.0, 160.0]
+inputs.in = { node = 0, output = "out" }

@@ -53,6 +53,7 @@ fn main() {
             input_slot: Some(0),
             output_slot: Some(1),
             aux: Default::default(),
+            aux_payload: vec![],
             params: serde_json::Value::Null,
         };
         let t = Instant::now();

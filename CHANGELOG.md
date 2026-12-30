@@ -38,6 +38,9 @@ version follows (PRD A89).
 - AI Hosts run models on this Mac or on other machines on your network; diffusion, vision,
   video models, speech to text and chat. Models are downloaded on request, never bundled,
   each with its licence shown. Sovereign mode keeps everything on your network.
+- **Diffusion** follows the shapes of a picture (ControlNet) and borrows the look of another
+  (IP-Adapter) on SD 1.5 models, blends up to four prompts, takes every prompt by wire,
+  and applies a LoRA.
 - ComfyUI workflows import as operators. Cloud models are opt-in with a spending cap.
 - The **Assistant** builds and changes patches from a description, with in-show cues and Show
   Lock; agents such as Claude Code can drive Lasair over MCP.

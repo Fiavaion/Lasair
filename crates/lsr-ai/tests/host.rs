@@ -30,6 +30,7 @@ fn submit(seq: u64, w: u32, h: u32) -> FrameSubmit {
         input_slot: None,
         output_slot: None,
         aux: Default::default(),
+        aux_payload: vec![],
         params: serde_json::Value::Null,
     }
 }

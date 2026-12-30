@@ -18,6 +18,7 @@ diffusion = [
     "transformers>=4.46",
     "safetensors>=0.4",
     "accelerate>=1.0",
+    "peft>=0.17",
     "numpy>=2.0",
     "pillow>=11",
 ]
@@ -30,6 +31,7 @@ diffusion-cuda = [
     "transformers>=4.46",
     "safetensors>=0.4",
     "accelerate>=1.0",
+    "peft>=0.17",
     "numpy>=2.0",
     "pillow>=11",
 ]

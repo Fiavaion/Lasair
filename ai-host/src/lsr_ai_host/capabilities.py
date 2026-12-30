@@ -114,6 +114,7 @@ def detect() -> dict:
         "vram_mb": max(vrams) if vrams else None,
         "runtimes": runtimes,
         "transports": ["shm", "inline"],
+        "features": ["aux-inline"],  # reads `aux_payload` in `frame.submit`
         "adapters": available_kinds(),
         "models": list(BUILTIN_MODELS),
     }

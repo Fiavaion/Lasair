@@ -17,7 +17,6 @@ from . import capabilities
 from .server import connect, is_loopback, listen, split_addr, watch_parent
 from .session import HostContext, HostLogHandler
 
-
 # Anyone who reaches the port sees the host's proof of the token and can test
 # guesses offline at GPU speed, so a LAN token must be long and random. 16
 # characters of a random token are 64 bits even as hex (96 as base64): out of

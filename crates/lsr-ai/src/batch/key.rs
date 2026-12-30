@@ -103,7 +103,7 @@ pub fn key_text(k: &KeyInput<'_>) -> String {
                     .unwrap_or_default(),
             };
             let _ = writeln!(s, "  {name} = {value}");
-            if name == "model"
+            if matches!(name, "model" | "controlnet" | "style_model")
                 && let Some(m) = k
                     .net
                     .param_value(k.registry, id, name)
@@ -183,6 +183,8 @@ mod tests {
                 ParamSchema::string("prompts_from", "Prompts From", ""),
                 ParamSchema::string("route", "Route", "local"),
                 ParamSchema::string("model", "Model", "m1"),
+                ParamSchema::string("controlnet", "ControlNet", ""),
+                ParamSchema::string("style_model", "Style Model", ""),
             ],
         ))
         .unwrap();
@@ -311,6 +313,11 @@ mod tests {
         assert_ne!(key(&base, &reg, &pinned), k0);
         let other = BTreeMap::from([("m2".to_owned(), "ab".repeat(32))]);
         assert_eq!(key(&base, &reg, &other), k0);
+        for param in ["controlnet", "style_model"] {
+            let mut n = base.clone();
+            set(&mut n, &reg, 2, param, json!("m2"));
+            assert_ne!(key(&n, &reg, &other), key(&n, &reg, &none), "{param}");
+        }
     }
 
     #[test]

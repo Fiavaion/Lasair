@@ -1,11 +1,12 @@
 import importlib.util
 import time
+from typing import ClassVar
 
 import pytest
 from conftest import Client, RpcFailure, SlowAdapter, hello, open_inline, open_shm, pixels
 
 from lsr_ai_host import PROTOCOL_VERSION
-from lsr_ai_host.adapters import video
+from lsr_ai_host.adapters import Adapter, register, video
 from lsr_ai_host.adapters.builtin import invert
 from lsr_ai_host.errors import (
     BAD_SLOT,
@@ -17,7 +18,23 @@ from lsr_ai_host.errors import (
     UNSUPPORTED,
     VERSION_MISMATCH,
 )
+from lsr_ai_host.frames import Frame
 from lsr_ai_host.models import CACHE, MAX_QUEUED
+
+
+class AuxAdapter(Adapter):
+    """Returns the image `params.pick` names: an extra image, or the frame itself."""
+
+    kind = "test.aux"
+    frames: ClassVar[list] = []
+
+    def process(self, state, frame, params):
+        AuxAdapter.frames.append(frame)
+        image = frame.aux.get(params.get("pick"), frame)
+        return Frame(frame.width, frame.height, bytes(image.data)), False
+
+
+register("test.aux", lambda: AuxAdapter)
 
 
 def submit_shm(c: Client, ring, seq, model="builtin.invert", w=4, h=2, inp=0, out=1, params=None, data=None):
@@ -234,6 +251,55 @@ def test_inline_rgba8_and_codec_negotiation(host):
     )
 
 
+def test_inline_extra_images(host):
+    AuxAdapter.frames.clear()
+    c = Client(host.addr)
+    open_inline(c)
+    c.call("model.load", {"model_id": "aux", "adapter": "test.aux"})
+    c.call("model.load", {"model_id": "builtin.echo"})
+    base = {"seq": 1, "model_id": "aux", "width": 3, "height": 5}
+    a, b, d = (pixels(3, 5, i) for i in (1, 2, 3))
+    names = ["style", "control"]  # the payload follows the order of the list
+    for pick, want in (("", a), ("style", b), ("control", d)):
+        request = {**base, "aux_payload": names, "params": {"pick": pick}}
+        assert c.call("frame.submit", request, a + b + d)[1] == want
+    assert c.call("frame.submit", {**base, "aux_payload": []}, a)[1] == a
+    # An adapter that does not use them ignores them, even when it returns its input as it came.
+    assert c.call("frame.submit", {**base, "model_id": "builtin.echo", "aux_payload": names}, a + b + d)[1] == a
+    # Like views into the ring, the images are let go of once the frame is answered.
+    c.call("model.unload", {"model_id": "aux"})  # waits for the worker
+    for f in (AuxAdapter.frames[0], *AuxAdapter.frames[0].aux.values()):
+        with pytest.raises(ValueError, match="released"):
+            bytes(f.data)
+
+
+def test_inline_extra_image_errors(host, ring_path):
+    c = Client(host.addr)
+    open_inline(c)
+    c.call("model.load", {"model_id": "builtin.echo"})
+    base = {"seq": 1, "model_id": "builtin.echo", "width": 3, "height": 5}
+    one = pixels(3, 5)
+    for names, payload in (
+        (["control"], one),  # missing image
+        ([], one * 2),  # an image nobody named
+        (["control"], one * 2 + b"x"),
+        (["control", "control"], one * 3),
+        ([1], one * 2),
+        ("control", one * 2),
+    ):
+        assert error_code(c, c.send("frame.submit", {**base, "aux_payload": names}, payload)) == INVALID_PARAMS
+    assert error_code(c, c.send("frame.submit", {**base, "aux": {"control": 1}}, one)) == UNSUPPORTED
+    assert c.call("frame.submit", base, one)[1] == one  # the session goes on
+    s = Client(host.addr)
+    ring = open_shm(s, ring_path)
+    s.call("model.load", {"model_id": "builtin.echo"})
+    ring.write(0, 1, pixels(4, 2))
+    request = {"seq": 1, "model_id": "builtin.echo", "width": 4, "height": 2, "input_slot": 0, "output_slot": 1}
+    assert error_code(s, s.send("frame.submit", {**request, "aux_payload": ["control"]})) == INVALID_PARAMS
+    s.call("session.close")
+    ring.close()
+
+
 @pytest.mark.skipif(importlib.util.find_spec("PIL") is None, reason="needs Pillow")
 def test_inline_jpeg_codec(host):
     import io
@@ -251,6 +317,8 @@ def test_inline_jpeg_codec(host):
     assert img.size == (16, 8)
     r, g, b = img.convert("RGB").getpixel((8, 4))
     assert abs(r - 200) < 8 and abs(g - 40) < 8 and abs(b - 90) < 8
+    request = {"seq": 2, "model_id": "builtin.echo", "width": 16, "height": 8, "aux_payload": ["control"]}
+    assert error_code(c, c.send("frame.submit", request, buf.getvalue() * 2)) == UNSUPPORTED
 
 
 def test_capabilities_shape(host):
@@ -259,6 +327,7 @@ def test_capabilities_shape(host):
     caps = c.call("host.capabilities")
     assert caps["vendor"] in {"nvidia", "amd", "intel", "apple", "cpu"}
     assert caps["transports"] == ["shm", "inline"]
+    assert caps["features"] == ["aux-inline"]
     assert "cpu-reference" in caps["runtimes"]
     assert {"builtin.invert", "builtin.echo"} <= set(caps["models"])
     assert ("video.v2v" in caps["adapters"]) == bool(video.BACKENDS)  # only with a backend installed

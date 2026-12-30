@@ -109,6 +109,21 @@ pub fn negative_input_index(kind: Kind) -> Option<usize> {
     }
 }
 
+/// Where the `control` image is among the operator's inputs.
+pub fn control_input_index(kind: Kind) -> Option<usize> {
+    // After `image`.
+    (kind == Kind::Diffusion).then_some(1)
+}
+
+/// Where the `style` image is among the operator's inputs: after the texts,
+/// whose places are fixed.
+pub fn style_input_index(kind: Kind) -> Option<usize> {
+    match kind {
+        Kind::Diffusion => negative_input_index(kind).map(|i| i + 1),
+        Kind::Video | Kind::Model | Kind::Vision(_) => None,
+    }
+}
+
 fn prompt_params() -> Vec<ParamSchema> {
     let mut v = vec![ParamSchema::string("prompts_from", "Prompts From", "").help(
         "The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). A text wired into one of this node's own text inputs still wins over what the deck gives. Empty: the prompts below.",
@@ -168,19 +183,28 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 ParamSchema::menu("rcfg", "Residual CFG", &["none", "self", "onetime"], "self").help("Residual classifier-free guidance (StreamDiffusion): `self` derives the negative from the input at no extra cost; `onetime` runs one negative pass at the first step."),
                 ParamSchema::float("delta", "Delta", 1.0, Some(0.0), Some(2.0)).help("Residual CFG's scale of the virtual residual noise."),
                 ParamSchema::float("similarity", "Similarity Skip", 0.0, Some(0.0), Some(1.0)).help("Stochastic similarity filter threshold: when consecutive inputs are this similar the host may reuse its last result, saving GPU time on static scenes; 0 turns it off."),
-                ParamSchema::path("lora", "LoRA").help("A LoRA weights file applied on top of the model."),
+                ParamSchema::path("lora", "LoRA").help("A LoRA weights file (`.safetensors`) applied on top of the model, for the family of the Model. A relative path starts at the project folder."),
                 ParamSchema::float("lora_weight", "LoRA Weight", 1.0, Some(0.0), Some(2.0)).help("Strength of the LoRA."),
+                ParamSchema::string("controlnet", "ControlNet", "").help(
+                    "The ControlNet model that makes the result follow the picture wired into `control`: a model id from the model manager, or a path to a diffusers ControlNet folder with safetensors weights. It must be made for the family of the Model (a ControlNet for SD 1.5 needs an SD 1.5 model) and for the kind of picture wired in: edges from Control Prep, a depth map from Depth, a skeleton from Pose. Changing it reloads the model. Empty: `control` is not used.",
+                ),
+                ParamSchema::float("control_strength", "Control Strength", 1.0, Some(0.0), Some(2.0)).help("How closely the result follows the `control` picture; 0 turns the ControlNet off."),
+                ParamSchema::string("style_model", "Style Model", "").help(
+                    "The IP-Adapter model that gives the result the look of the picture wired into `style`: a model id from the model manager, or a path to a folder with safetensors weights. It must be made for the family of the Model. Changing it reloads the model. Empty: `style` is not used.",
+                ),
+                ParamSchema::float("style_strength", "Style Strength", 0.6, Some(0.0), Some(2.0)).help("How much of the `style` picture's look the result takes, beside the prompts; 0 turns it off."),
             ]);
             inputs.push(img("control", true));
             inputs.extend(PROMPT_INPUTS.map(text_input));
             inputs.push(text_input("negative"));
+            inputs.push(img("style", true));
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),
                 fallback: Fallback::RouteRemote {
                     explanation: "Real-time diffusion runs locally on Windows with an NVIDIA GPU. Elsewhere the node routes to a LAN or cloud host on its route, or runs here at interactive rates.".into(),
                 },
             });
-            ("Img2img diffusion of the input, live (StreamDiffusion-class: stream batch, residual CFG, similarity filter, tiny VAE), with a blend of up to four prompts. Runs asynchronously on an AI Host; the Output Governor keeps the output at the project frame rate.".into(), 400)
+            ("Img2img diffusion of the input, live (StreamDiffusion-class: stream batch, residual CFG, similarity filter, tiny VAE), with a blend of up to four prompts. A `control` picture can steer its shapes (ControlNet) and a `style` picture its look (IP-Adapter). Runs asynchronously on an AI Host; the Output Governor keeps the output at the project frame rate.".into(), 400)
         }
         Kind::Model => {
             params = common("local", 512);

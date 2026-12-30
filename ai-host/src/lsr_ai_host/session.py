@@ -38,7 +38,7 @@ from .errors import (
     VERSION_MISMATCH,
     RpcError,
 )
-from .frames import Frame, decode, encode, negotiate_codec
+from .frames import Frame, decode_with_aux, encode, negotiate_codec
 from .framing import FramingError, encode_message, read_message
 from .models import CACHE, Job, SharedModel
 from .ring import FrameRing
@@ -465,10 +465,13 @@ class Session:
         aux = p.get("aux") or {}
         if not isinstance(aux, dict):
             raise RpcError(INVALID_PARAMS, "aux must be an object")
+        aux_payload = p.get("aux_payload") or []
         output_slot = None
         if self.transport == "shm":
             if payload is not None:
                 raise RpcError(INVALID_REQUEST, "the shm transport takes no payload")
+            if aux_payload:
+                raise RpcError(INVALID_PARAMS, "aux_payload is for the inline transport; use aux slots")
             input_slot, output_slot = _uint(p, "input_slot"), _uint(p, "output_slot")
             frame = Frame(width, height, self._slot(input_slot, seq, width, height))
             self._slot_index(output_slot)
@@ -480,8 +483,8 @@ class Session:
             if payload is None:
                 raise RpcError(INVALID_PARAMS, "the inline transport needs a payload")
             if aux:
-                raise RpcError(UNSUPPORTED, "aux inputs are not supported on the inline transport")
-            frame = decode(self.codec, payload, width, height)
+                raise RpcError(UNSUPPORTED, "the inline transport has no aux slots; use aux_payload")
+            frame = decode_with_aux(self.codec, payload, width, height, aux_payload)
         job = Job(self, request_id, model_id, seq, frame, params, output_slot)
         if not loaded.shared.submit(job):
             self._release_input(job)

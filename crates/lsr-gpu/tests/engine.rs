@@ -143,6 +143,7 @@ fn engine() -> Option<Engine> {
         help: String::new(),
         suggest: None,
         multiline: false,
+        internal: false,
     };
     reg.register(schema("img.fill", vec![], vec![colour.clone()], false))
         .unwrap();

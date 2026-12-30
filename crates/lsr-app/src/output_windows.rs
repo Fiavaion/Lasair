@@ -276,6 +276,11 @@ pub fn frame(ctx: &egui::Context) -> gate::ThenPaints {
     then_paints
 }
 
+/// The window beside the editor's opens: not covered, as far as is known.
+pub(crate) fn extra_opens() {
+    EXTRA_COVERED.store(false, Ordering::Relaxed);
+}
+
 /// Has eframe call `painting` when it paints the window `ctx` draws now.
 pub(crate) fn paint_mark(ctx: &egui::Context, painting: Painting) {
     // On the lowest layer, so that all eframe draws comes after it. A
@@ -291,6 +296,8 @@ pub(crate) fn paint_mark(ctx: &egui::Context, painting: Painting) {
 /// then gets no picture to draw into and does not wait for one: it ends
 /// the frame by submitting what it uploaded, without drawing.
 static COVERED: AtomicBool = AtomicBool::new(false);
+/// The same of the window beside it ([`Painting::Extra`]).
+static EXTRA_COVERED: AtomicBool = AtomicBool::new(false);
 
 /// Draws nothing. eframe calls it at the two points of its painting the
 /// gate needs to know: after the frame's uploads, before the wait for the
@@ -299,7 +306,7 @@ pub(crate) enum Painting {
     /// The editor's window.
     Editor,
     /// A window beside it, painted within the editor's frame
-    /// (`panel_window.rs`). Covered or not is not known of it.
+    /// (`panel_window.rs`).
     Extra,
 }
 
@@ -313,7 +320,11 @@ impl eframe::egui_wgpu::CallbackTrait for Painting {
     ) -> Vec<wgpu::CommandBuffer> {
         // A covered window has no wait and no drawing, so `paint` is not
         // called: the section stays for the submit that ends the frame.
-        if matches!(self, Self::Extra) || !COVERED.load(Ordering::Relaxed) {
+        let covered = match self {
+            Self::Editor => &COVERED,
+            Self::Extra => &EXTRA_COVERED,
+        };
+        if !covered.load(Ordering::Relaxed) {
             gate::waits();
         }
         Vec::new()
@@ -555,10 +566,10 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if !self.output_event(id, &event) {
-            if let WindowEvent::Occluded(covered) = &event
-                && self.hub.lock().editor.is_none_or(|editor| editor == id)
-            {
-                COVERED.store(*covered, Ordering::Relaxed);
+            if let WindowEvent::Occluded(covered) = &event {
+                let editors = self.hub.lock().editor.is_none_or(|editor| editor == id);
+                let of = if editors { &COVERED } else { &EXTRA_COVERED };
+                of.store(*covered, Ordering::Relaxed);
             }
             if configures(&mut self.resizing, id, &event) {
                 gate::configures(PATIENCE);

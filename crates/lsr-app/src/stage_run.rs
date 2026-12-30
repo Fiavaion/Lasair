@@ -233,6 +233,9 @@ impl StageRun {
                 follow_live(engine, &mut model.1);
             }
         }
+        if let Some(deck) = model.1.deck() {
+            self.launcher.frame(now(engine, deck, time), time);
+        }
         // In the order sent; each sees what the one before launched.
         for i in 0..self.pending.len() {
             let Some(deck) = model.1.deck() else { continue };

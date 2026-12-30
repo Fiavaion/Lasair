@@ -83,6 +83,30 @@ fn float() -> ParamKind {
     }
 }
 
+/// A CC button held while the controller is unplugged and let go before it
+/// is back is heard at its next press.
+#[test]
+fn a_reconnected_controller_holds_no_buttons() {
+    let hub = ControlHub::default();
+    hub.set_pads(Some(("Pads", None)));
+    let press = |hub: &ControlHub| {
+        let cc = Message::Control {
+            channel: 1,
+            controller: 104,
+            value: 127,
+        };
+        let mut out = Vec::new();
+        hub.push_midi("My Pads", cc);
+        hub.drain_pads(&mut out);
+        out.iter().filter(|e| e.pressed).count()
+    };
+    assert_eq!(press(&hub), 1);
+    hub.pads_connected("Another input");
+    assert_eq!(press(&hub), 0, "still held");
+    hub.pads_connected("My Pads");
+    assert_eq!(press(&hub), 1);
+}
+
 #[test]
 fn curves_shape_the_unit_range() {
     for c in [

@@ -226,7 +226,9 @@ impl Switcher {
         let dt = self.last_time.map_or(0.0, |t| (time - t).max(0.0));
         self.last_time = Some(time);
         let beats = match (clock, self.last_pos) {
-            // A clock that jumps back (reset) does not rewind a transition.
+            // A clock that jumps back (reset) does not rewind a transition,
+            // and one that is set further on does not end it.
+            (Some(c), Some(p)) if lsr_stage::leapt(c.pos - p, dt) => 0.0,
             (Some(c), Some(p)) => (c.pos - p).max(0.0),
             (Some(_), None) => 0.0,
             (None, _) => dt * DEFAULT_BPM / 60.0,
@@ -679,6 +681,15 @@ mod tests {
         assert!((s.progress - 0.5).abs() < 1e-9, "{}", s.progress);
         assert!(!s.step(&settings(1, 1, 2.0, 0), clock(2.5), 1.0));
         assert_eq!((s.from, s.progress), (None, 1.0));
+        // Half-way through, the clock is set 600 beats on (Start/Stop Sync
+        // lets go): the fade goes on from there.
+        s.step(&settings(0, 1, 2.0, 0), clock(2.5), 1.0);
+        s.step(&settings(0, 1, 2.0, 0), clock(3.5), 1.5);
+        assert!(s.step(&settings(0, 1, 2.0, 0), clock(603.5), 1.52));
+        assert!((s.progress - 0.5).abs() < 1e-9, "{}", s.progress);
+        assert!(!s.step(&settings(0, 1, 2.0, 0), clock(604.5), 2.0));
+        s.step(&settings(1, 0, 2.0, 0), clock(2.5), 2.0);
+        s.last_time = Some(1.0);
 
         // Seconds ignore the clock.
         let mut set = settings(2, 2, 0.5, 0);

@@ -25,7 +25,7 @@
 pub mod ai;
 pub mod handover;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
 use lsr_core::pack::is_inner;
@@ -354,7 +354,7 @@ pub struct Layer {
     /// Problems reading the layer's `slots` parameter.
     pub warnings: Vec<String>,
     /// Its effects: the nodes between it and its mixer, in the order the
-    /// picture passes them.
+    /// picture passes them. Empty until [`Stage::find_chains`].
     pub chain: Vec<NodeId>,
 }
 
@@ -403,7 +403,8 @@ pub struct Group {
     pub input: usize,
     /// The group's level: its mixer's `master`.
     pub level: f64,
-    /// Its effects: the nodes between its mixer and the deck's.
+    /// Its effects: the nodes between its mixer and the deck's. Empty
+    /// until [`Stage::find_chains`].
     pub chain: Vec<NodeId>,
 }
 
@@ -426,7 +427,8 @@ pub struct Deck {
     pub master: f64,
     pub autopilot: Autopilot,
     /// The deck's effects: the nodes its picture passes after its mixer,
-    /// as far as there is one way to go ([`deck_chain`]).
+    /// as far as there is one way to go. Empty until
+    /// [`Stage::find_chains`].
     pub chain: Vec<NodeId>,
 }
 
@@ -579,51 +581,51 @@ fn find_layer<'a>(
 /// short. What else is wired into an effect (a mask, a clock) is not on it.
 fn effects(net: &Network, source: NodeId, layer: NodeId) -> Vec<NodeId> {
     // Each node with the one after it towards the mixer.
-    let mut reached: Vec<(NodeId, usize)> = vec![(source, 0)];
-    let mut at = 0;
-    while let Some(&(id, _)) = reached.get(at) {
+    let mut after: BTreeMap<NodeId, Option<NodeId>> = BTreeMap::from([(source, None)]);
+    let mut todo = VecDeque::from([source]);
+    while let Some(id) = todo.pop_front() {
         if id == layer {
-            let mut chain = Vec::new();
-            while at > 0 {
-                at = reached[at].1;
-                chain.push(reached[at].0);
-            }
-            return chain;
+            return std::iter::successors(after[&id], |n| after[n]).collect();
         }
         for (_, from) in net.inputs_of(id) {
-            if !reached.iter().any(|(n, _)| *n == from.node) {
-                reached.push((from.node, at));
-            }
+            after.entry(from.node).or_insert_with(|| {
+                todo.push_back(from.node);
+                Some(id)
+            });
         }
-        at += 1;
     }
     Vec::new()
 }
 
 /// The nodes the picture of `mixer` passes, in order: the one node that
 /// reads it, the one that reads that, and so on. It ends where nothing or
-/// more than one node reads the picture, before another mixer, and before
-/// a node that gives no picture on (an output window, a recorder).
+/// more than one node reads the picture, before another mixer or a layer
+/// (this deck is a clip there), and before a node that gives no picture on
+/// (an output window, a recorder).
 fn deck_chain(net: &Network, reg: &Registry, mixer: NodeId) -> Vec<NodeId> {
+    // The node that reads each node's outputs; `None`: more than one does.
+    let mut readers: BTreeMap<NodeId, Option<NodeId>> = BTreeMap::new();
+    for wire in net.wires() {
+        let reader = readers.entry(wire.from.node).or_insert(Some(wire.to.node));
+        if *reader != Some(wire.to.node) {
+            *reader = None;
+        }
+    }
+    let effect = |n: &Node| {
+        n.type_id != MIXER
+            && n.type_id != LAYER
+            && reg
+                .get(&n.type_id)
+                .is_some_and(|s| !s.sink && s.outputs.iter().any(|o| o.wire == WireType::Img))
+    };
     let mut chain: Vec<NodeId> = Vec::new();
     let mut at = mixer;
-    while chain.len() < MAX_UPSTREAM {
-        let mut readers = net.wires().filter(|w| w.from.node == at).map(|w| w.to.node);
-        let Some(next) = readers.next() else { break };
-        if readers.any(|n| n != next) || next == mixer || chain.contains(&next) {
-            break;
-        }
-        let effect = net.node(next).is_some_and(|n| {
-            n.type_id != MIXER
-                && reg
-                    .get(&n.type_id)
-                    .is_some_and(|s| !s.sink && s.outputs.iter().any(|o| o.wire == WireType::Img))
-        });
-        if !effect {
-            break;
-        }
-        chain.push(next);
-        at = next;
+    while let Some(Some(next)) = readers.get(&at)
+        && !chain.contains(next)
+        && net.node(*next).is_some_and(effect)
+    {
+        chain.push(*next);
+        at = *next;
     }
     chain
 }
@@ -646,6 +648,30 @@ impl Stage {
             deck.grouped = groups.contains(&deck.mixer);
         }
         Self { decks }
+    }
+
+    /// Finds the effects of the deck the Stage shows ([`Deck::chain`] and
+    /// those of its layers and groups), for the tab that lists them:
+    /// [`Self::read`] leaves them out, as the show reads a stage at every
+    /// edit and has no use for them.
+    pub fn find_chains(&mut self, net: &Network, reg: &Registry) {
+        let Some(shown) = self.deck().map(|d| d.mixer) else {
+            return;
+        };
+        let Some(deck) = self.decks.iter_mut().find(|d| d.mixer == shown) else {
+            return;
+        };
+        let way = |mixer: NodeId, input: usize, to: NodeId| {
+            source(net, mixer, &format!("layer{input}"))
+                .map_or_else(Vec::new, |src| effects(net, src, to))
+        };
+        for l in &mut deck.layers {
+            l.chain = way(l.mixer, l.mixer_input, l.node);
+        }
+        for g in &mut deck.groups {
+            g.chain = way(shown, g.input, g.mixer);
+        }
+        deck.chain = deck_chain(net, reg, shown);
     }
 
     /// The deck the Stage shows: the one marked `stage`, else the first
@@ -735,9 +761,7 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             continue;
         };
         if found.type_id == LAYER {
-            let mut layer = read_layer(net, reg, found, (id, input), input, None);
-            layer.chain = effects(net, src, found.id);
-            layers.push(layer);
+            layers.push(read_layer(net, reg, found, (id, input), input, None));
             continue;
         }
         // A mixer: a group, unless it is this deck (through a feedback).
@@ -750,7 +774,7 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             name: found.name.clone(),
             input,
             level: float(net, reg, found.id, "master"),
-            chain: effects(net, src, found.id),
+            chain: Vec::new(),
         });
         for inner in 0..SLOTS {
             let Some(src) = source(net, found.id, &format!("layer{inner}")) else {
@@ -758,11 +782,9 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             };
             // A mixer further up is an effect of that layer: groups do
             // not nest.
-            if let Some(node) = find_layer(net, src, own, false, &mut seen, &mut todo) {
+            if let Some(layer) = find_layer(net, src, own, false, &mut seen, &mut todo) {
                 let at = (found.id, inner);
-                let mut layer = read_layer(net, reg, node, at, input, Some(group));
-                layer.chain = effects(net, src, node.id);
-                layers.push(layer);
+                layers.push(read_layer(net, reg, layer, at, input, Some(group)));
             }
         }
     }
@@ -793,7 +815,7 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
         crossfader: float(net, reg, id, "crossfader"),
         master: float(net, reg, id, "master"),
         autopilot: Autopilot { mode, after },
-        chain: deck_chain(net, reg, id),
+        chain: Vec::new(),
     }
 }
 
@@ -929,6 +951,21 @@ pub struct Launcher {
     rng: u64,
     /// The beat position last seen ([`Self::clock`]).
     seen: Option<f64>,
+    /// The show's time at the last [`Self::frame`], and how long that
+    /// frame was, in seconds.
+    last: Option<(f64, f64)>,
+}
+
+/// The fastest tempo a beat position is taken to run at (a Beat goes to
+/// 999 BPM).
+const FASTEST_BPM: f64 = 1000.0;
+
+/// Whether a beat position that moved by `beats` in `seconds` did not run
+/// there but was set there: a Beat held by Start/Stop Sync that is let go
+/// far on in its session, a Link session joined, a new song position. What
+/// waits a number of beats waits on, as it does when a clock jumps back.
+pub fn leapt(beats: f64, seconds: f64) -> bool {
+    beats > seconds * FASTEST_BPM / 60.0 + 0.5
 }
 
 impl Launcher {
@@ -941,15 +978,38 @@ impl Launcher {
         if let Some(seen) = self.seen
             && now < seen
         {
-            let back = seen - now;
-            for at in self.returns.iter_mut().filter_map(|r| r.at.as_mut()) {
-                *at -= back;
-            }
-            if let Some((_, since)) = &mut self.autopilot {
-                *since -= back;
-            }
+            self.moved(now - seen);
         }
         self.seen = Some(now);
+    }
+
+    /// The clock was set `by` beats on (or back): so is all that waits.
+    fn moved(&mut self, by: f64) {
+        for at in self.returns.iter_mut().filter_map(|r| r.at.as_mut()) {
+            *at += by;
+        }
+        if let Some((_, since)) = &mut self.autopilot {
+            *since += by;
+        }
+    }
+
+    /// A frame of the show starts at `time` seconds with the clock at beat
+    /// `now`; call before its presses and [`Self::tick`]. Takes in a clock
+    /// that jumped on ([`leapt`]), as [`Self::clock`] does one that jumped
+    /// back: a one-shot must not return, nor the autopilot launch, because
+    /// the clock was set.
+    pub fn frame(&mut self, now: f64, time: f64) {
+        let (before, previous) = self.last.unwrap_or((time, 0.0));
+        let dt = (time - before).max(0.0);
+        self.last = Some((time, dt));
+        // The position was read at the frame before: after a slow frame
+        // the beats that went by in it show one frame later.
+        if let Some(seen) = self.seen
+            && leapt(now - seen, dt + previous)
+        {
+            self.moved(now - seen);
+            self.seen = Some(now);
+        }
     }
 
     /// A clip pressed at beat position `now`: what its launch mode does.
@@ -1329,7 +1389,8 @@ mod tests {
         // Input 2: a generator, with no layer above it.
         let lone = f.node("img.noise", "lone", &[]);
         f.wire(lone, mixer, "layer2");
-        let stage = Stage::read(&f.net, &f.reg);
+        let mut stage = Stage::read(&f.net, &f.reg);
+        stage.find_chains(&f.net, &f.reg);
         let deck = stage.deck().unwrap();
         assert_eq!(
             deck.layers
@@ -1347,17 +1408,31 @@ mod tests {
     #[test]
     fn the_decks_effects_are_the_nodes_after_its_mixer() {
         let (mut f, [mixer, ..]) = two_layers();
-        assert_eq!(f.deck().chain, []);
-        assert_eq!(f.deck().layers[0].chain, []);
-        assert_eq!(f.deck().layers[1].chain.len(), 1);
+        let chains = |f: &Fixture| {
+            let mut stage = Stage::read(&f.net, &f.reg);
+            stage.find_chains(&f.net, &f.reg);
+            stage.deck().unwrap().clone()
+        };
+        assert_eq!(chains(&f).chain, []);
+        assert_eq!(chains(&f).layers[0].chain, []);
+        assert_eq!(chains(&f).layers[1].chain.len(), 1);
         let [grade, soft, left, right] =
             ["grade", "soft", "left", "right"].map(|n| f.node("img.level", n, &[]));
         f.wire(mixer, grade, "in");
         f.wire(grade, soft, "in");
         f.wire(soft, left, "in");
-        assert_eq!(f.deck().chain, [grade, soft, left]);
+        assert_eq!(chains(&f).chain, [grade, soft, left]);
         f.wire(soft, right, "in");
-        assert_eq!(f.deck().chain, [grade, soft], "two go on from there");
+        assert_eq!(chains(&f).chain, [grade, soft], "two go on from there");
+
+        // A clip of another deck's layer: that layer is no effect of it.
+        let (mut f, [mixer, ..]) = two_layers();
+        let grade = f.node("img.level", "grade", &[]);
+        let host = f.node("img.layer", "host", &[]);
+        f.wire(mixer, grade, "in");
+        f.wire(grade, host, "clip0");
+        f.set(mixer, "stage", json!(true));
+        assert_eq!(chains(&f).chain, [grade]);
     }
 
     /// A cooked network, with the nodes of Packs in it (their IDs say
@@ -1536,7 +1611,8 @@ mod tests {
         f.wire(fx, deck, "layer1");
         f.wire(titles, deck, "layer2");
 
-        let stage = Stage::read(&f.net, &f.reg);
+        let mut stage = Stage::read(&f.net, &f.reg);
+        stage.find_chains(&f.net, &f.reg);
         let d = stage.deck().unwrap();
         assert_eq!(d.mixer, deck, "a group is not the deck shown");
         let order: Vec<_> = d
@@ -1892,6 +1968,54 @@ mod tests {
         f.apply(launch.press(&deck.layers[0], 1, 10.0));
         assert!(launch.tick(&f.deck(), 11.9).is_empty());
         assert!(!launch.tick(&f.deck(), 12.0).is_empty());
+    }
+
+    /// A Beat held by Start/Stop Sync is let go at the session's position,
+    /// hundreds of beats on: what waited goes on waiting.
+    #[test]
+    fn a_clock_that_leaps_on_fires_nothing() {
+        let (mut f, [mixer, ..]) = two_layers();
+        let mut launch = Launcher::default();
+        let mut time = 0.0;
+        // Frames of 1/60 s, the clock at `now` in each.
+        let mut frame = |launch: &mut Launcher, f: &Fixture, now: f64| {
+            time += 1.0 / 60.0;
+            launch.frame(now, time);
+            launch.tick(&f.deck(), now)
+        };
+        for _ in 0..30 {
+            assert!(frame(&mut launch, &f, 100.0).is_empty());
+        }
+        let deck = f.deck();
+        // One-shot (slot 1, 2 beats).
+        f.apply(launch.press(&deck.layers[0], 1, 100.0));
+        assert!(frame(&mut launch, &f, 700.0).is_empty(), "let go");
+        assert!(frame(&mut launch, &f, 700.1).is_empty());
+        assert!(launch.tick(&f.deck(), 701.9).is_empty());
+        assert!(!launch.tick(&f.deck(), 702.0).is_empty());
+
+        // The autopilot, every four beats, held from its start.
+        let mut launch = Launcher::default();
+        f.set(mixer, "autopilot", json!("next"));
+        f.set(mixer, "autopilot_beats", json!(4));
+        assert!(frame(&mut launch, &f, 0.0).is_empty());
+        assert!(frame(&mut launch, &f, 700.0).is_empty(), "let go");
+        assert!(!launch.tick(&f.deck(), 704.0).is_empty());
+    }
+
+    /// Beats that went by in a frame that took long are beats all the
+    /// same, though they are read a frame later.
+    #[test]
+    fn beats_of_a_slow_frame_count() {
+        let (mut f, _) = two_layers();
+        let mut launch = Launcher::default();
+        launch.frame(100.0, 10.0);
+        let deck = f.deck();
+        f.apply(launch.press(&deck.layers[0], 1, 100.0));
+        launch.frame(100.0, 13.0);
+        assert!(launch.tick(&f.deck(), 100.0).is_empty());
+        launch.frame(106.0, 13.02);
+        assert!(!launch.tick(&f.deck(), 106.0).is_empty());
     }
 
     #[test]

@@ -305,7 +305,10 @@ impl StagePanel {
             Some(m) if m.0 == rev => m,
             _ => {
                 self.release_edited(engine);
-                (rev, Stage::read(engine.network(), engine.registry()))
+                let (net, reg) = (engine.network(), engine.registry());
+                let mut stage = Stage::read(net, reg);
+                stage.find_chains(net, reg);
+                (rev, stage)
             }
         };
         follow_live(engine, &mut model.1);

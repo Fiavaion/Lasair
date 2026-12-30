@@ -12,7 +12,7 @@
 use egui::{ViewportBuilder, ViewportId};
 use lsr_gpu::gate::editor as gate;
 
-use crate::output_windows::{PATIENCE, Painting, TURN, paint_mark};
+use crate::output_windows::{PATIENCE, Painting, TURN, extra_opens, paint_mark};
 use crate::panel::PanelView;
 use crate::session::Session;
 use crate::settings::WindowGeometry;
@@ -70,13 +70,18 @@ impl PanelWindow {
             .opened
             .get_or_insert_with(|| builder(kept, main, ctx.zoom_factor()))
             .clone();
+        // However this ends, the gate is free again (egui panics if the
+        // system gives no window, and the show would wait for ever).
+        let _free = Free;
         if opening {
             // eframe makes the window and configures its surface first.
+            extra_opens();
             gate::configures(PATIENCE);
         }
         let (mut place, mut close) = (kept, false);
         ctx.show_viewport_immediate(Self::id(), builder, |ui, class| {
             gate::done();
+            paint_mark(ui.ctx(), Painting::Extra);
             draw(ui, engine.as_deref_mut(), view);
             if class == egui::ViewportClass::EmbeddedWindow {
                 return;
@@ -95,15 +100,22 @@ impl PanelWindow {
             });
             // eframe paints when this returns: a section for the uploads,
             // up to the wait for the display, and one for the drawing.
-            paint_mark(ui.ctx(), Painting::Extra);
             gate::draws(TURN);
         });
-        gate::done();
         if close && !kiosk {
             self.open = false;
             self.opened = None;
         }
         place
+    }
+}
+
+/// Lets go of the gate when dropped.
+struct Free;
+
+impl Drop for Free {
+    fn drop(&mut self) {
+        gate::done();
     }
 }
 

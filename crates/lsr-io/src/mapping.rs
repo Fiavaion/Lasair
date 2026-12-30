@@ -557,6 +557,20 @@ impl ControlHub {
         }
     }
 
+    /// The input named `device` opens (again): if it is the pads', none of
+    /// its CC buttons counts as held.
+    fn pads_connected(&self, device: &str) {
+        let lower = device.to_lowercase();
+        let mut st = self.lock();
+        if st
+            .pads
+            .as_ref()
+            .is_some_and(|(p, _)| lower.contains(p.as_str()))
+        {
+            st.pad_ccs = [0; 16];
+        }
+    }
+
     /// Moves the pad presses and releases received since the last call into `out`
     /// (cleared first), oldest first. Allocates nothing once `out` has
     /// room for them.
@@ -775,6 +789,8 @@ fn run_midi(name: &str, hub: ControlHub, stop: &Receiver<()>) -> Result<(), Stri
         .find(|p| input.port_name(p).is_ok_and(|n| n == name))
         .ok_or_else(|| format!("no MIDI input named {name:?}"))?;
     let device = name.to_owned();
+    // Buttons let go while it was unplugged were not heard.
+    hub.pads_connected(name);
     let _connection = input
         .connect(
             &port,

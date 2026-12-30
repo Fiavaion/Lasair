@@ -108,6 +108,9 @@ active item, so moving with the arrows is announced. Nodes scrolled off the canv
 list; selecting one with the arrows brings it on screen. The output preview is read as "Output
 preview" with its keys. Nothing is built for screen readers while none is running.
 
+The Panel in its own window (**View > Panel Window**) is not read: only the editor's window is.
+Use the same Panel in the Viewer or in perform mode with a screen reader.
+
 ## Errors
 
 A node in error has a red outline and a "!" mark on its header (at far zoom, at its corner), so

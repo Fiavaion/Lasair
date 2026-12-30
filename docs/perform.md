@@ -103,6 +103,8 @@ editor. Put it on a second screen and play there while the patch stays in front 
 with its close button or from the menu. Lasair opens it where you left it, or where the system
 puts it if that screen is gone.
 
+Open it before the show starts: opening a window can cost the picture a frame or two, once.
+
 A widget is one control wherever it is drawn: move it in the window and it moves in the Viewer.
 The editor's keys (Save, Undo) work in the editor's window only, and so does a node that reads
 the keyboard ([Input Devices](operators/sig/input.md)).
@@ -119,6 +121,8 @@ close then, as nothing in a kiosk could open it again.
 
 ## Limits
 
+- Screen readers do not read the Panel window; they read the same Panel in the Viewer and in
+  perform mode.
 - A Panel is drawn with the app's own look. There are no colours, fonts or sizes per widget,
   and widgets are placed by the layout, not freely.
 - Widgets inside a Pack are not drawn by a Panel outside it.

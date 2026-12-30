@@ -1,7 +1,10 @@
 name: Release
 
-# FR-H5: installers for Windows (setup .exe and MSI), macOS (DMG) and Linux
-# (AppImage, best-effort). Each bundles CPython from python-build-standalone
+# FR-H5: installers for macOS (DMG), Windows (setup .exe and MSI) and Linux
+# (AppImage, best-effort), and the optional Ableton Link plugin as a download
+# of its own (GPL, with its source; PRD A115, A116). Until the Windows port
+# (PRD A89) the Windows job is best-effort like Linux: a release is the Mac's.
+# Each installer bundles CPython from python-build-standalone
 # (packaging/python-runtime.env, PRD A68), so no job installs a Python; the
 # Windows setup also carries the VC++ runtime.
 # Runs only for a version tag (v1.2.3) or by hand; never on
@@ -89,9 +92,12 @@ jobs:
           path: dist/*.dmg
 
   windows:
-    name: Windows setup and MSI
+    name: Windows setup and MSI (best-effort until the port)
     needs: ci
     runs-on: windows-latest
+    # PRD A89: Windows blocks nothing until the port. Make this required again
+    # then (and in ci.yml).
+    continue-on-error: true
     env:
       HAS_CERT: ${{ secrets.WINDOWS_CERTIFICATE_PFX != '' }}
     steps:
@@ -157,22 +163,60 @@ jobs:
           name: installer-linux
           path: dist/*.AppImage
 
+  link-plugin:
+    name: Ableton Link plugin (macOS)
+    needs: ci
+    runs-on: macos-latest
+    env:
+      LSR_LINK_REQUIRED: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master as of 2026-11-14
+        with:
+          toolchain: "1.97.0"
+      - name: Build the plugin with its licences and source
+        env:
+          LSR_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+        run: |
+          packaging/link/build-plugin.sh link-plugin
+          mkdir -p dist
+          name="Lasair-Link-plugin-${LSR_VERSION#v}-macos-$(uname -m)"
+          mv link-plugin "$name"
+          ditto -c -k --keepParent "$name" "dist/$name.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: installer-link-plugin
+          path: dist/*.zip
+
   publish:
     name: Draft release
     # Tags only; a run started by hand stops at the artefacts above.
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [ci, macos, windows, linux]
-    # The Linux job is best-effort: publish without it if it failed.
+    needs: [ci, macos, windows, linux, link-plugin]
+    # The Windows (until the port) and Linux jobs are best-effort: publish
+    # without them if they failed.
     runs-on: ubuntu-latest
     # The only job that writes: it creates the draft release.
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: CHANGELOG.md
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           pattern: installer-*
           merge-multiple: true
+      - name: Release notes from CHANGELOG.md
+        run: |
+          # The section of this version: from its heading to the next.
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '/^## /{p = index($0, "[" v "]") > 0; next} p' CHANGELOG.md > notes.md
+          if ! test -s notes.md; then
+            echo "::warning::CHANGELOG.md has no section [$v]: write the draft's notes by hand"
+            echo "Installers for $GITHUB_REF_NAME. See docs/install.md." > notes.md
+          fi
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Draft a GitHub release
@@ -181,4 +225,4 @@ jobs:
         run: |
           gh release create "${{ github.ref_name }}" dist/* \
             --repo "${{ github.repository }}" --draft --title "Lasair ${{ github.ref_name }}" \
-            --notes "Installers for ${{ github.ref_name }}. See docs/install.md."
+            --notes-file notes.md

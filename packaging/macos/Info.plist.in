@@ -49,6 +49,13 @@
 	<string>Video In operators show a camera in the patch.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>OSC, OSCQuery, Art-Net/sACN, Ableton Link and LAN AI Hosts talk to devices on your network.</string>
+	<!-- macOS 15 asks before an app browses or announces these on the local
+	     network: OSCQuery announces both (crates/lsr-io/src/oscquery.rs). -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_oscjson._tcp</string>
+		<string>_osc._udp</string>
+	</array>
 	<key>NSHumanReadableCopyright</key>
 	<string>The Lasair Contributors. MIT OR Apache-2.0.</string>
 </dict>

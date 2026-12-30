@@ -95,6 +95,33 @@ fn xdg_config_dir(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
     )
 }
 
+/// The app's log folder: `~/Library/Logs/Lasair` on macOS (where Console
+/// shows it), `%LOCALAPPDATA%\Lasair\Logs` on Windows, else
+/// `$XDG_STATE_HOME/lasair/logs` (or `~/.local/state/lasair/logs`). The
+/// app's log and its crash reports go here, and nowhere else: nothing is
+/// sent anywhere (no telemetry).
+pub fn logs_dir() -> Option<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    if cfg!(windows) {
+        var("LOCALAPPDATA")
+            .or_else(|| var("USERPROFILE").map(|h| h.join("AppData").join("Local")))
+            .map(|d| d.join("Lasair").join("Logs"))
+    } else if cfg!(target_os = "macos") {
+        Some(var("HOME")?.join("Library/Logs/Lasair"))
+    } else {
+        Some(
+            var("XDG_STATE_HOME")
+                .filter(|p| p.is_absolute())
+                .or_else(|| var("HOME").map(|h| h.join(".local/state")))?
+                .join("lasair/logs"),
+        )
+    }
+}
+
 #[cfg(test)]
 mod config_tests {
     use super::*;

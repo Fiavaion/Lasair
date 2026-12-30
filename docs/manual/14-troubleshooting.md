@@ -8,6 +8,21 @@ Where to look first:
 - **The Platform tab** shows your operating system, GPU and graphics backend.
 - **`lasair check --gpu <project>`** loads a project and cooks every node outside the app.
   It names what fails.
+- **The log** has the app's warnings: `lasair.log`, and the log before it, `lasair.previous.log`,
+  in `~/Library/Logs/Lasair` on macOS (`%LOCALAPPDATA%\Lasair\Logs` on Windows,
+  `~/.local/state/lasair/logs` on Linux).
+
+## If Lasair quits unexpectedly
+
+At the next start Lasair offers a report of what happened. Unsaved work is offered when you open
+the project again ([chapter 10](10-shows-reliability.md#autosave-and-recovery)). **Show the report** opens its folder. The report is a text file, `crash-<time>-<number>.txt`,
+in the log folder: the error, where it happened, and the last lines of the log. **It stays on your
+computer. Lasair never sends it.** To help fix the fault, read the report (it can contain
+file and folder names), then attach it to an issue on the project's page and say what you were
+doing.
+
+A crash in the graphics driver or in a camera or sensor library can end Lasair before it can write
+a report. macOS keeps its own: open Console and look under **Crash Reports**.
 
 ## Building and starting
 
@@ -136,12 +151,13 @@ loads and cooks without it. Check the `server` parameter (default `127.0.0.1:818
 
 **Is it free?** Yes. Lasair is open source under the MIT or Apache-2.0 licence, at your option.
 
-**Does it collect data about me?** No telemetry is added. AI features only connect to the
+**Does it collect data about me?** No. There is no telemetry, and crash reports stay on your computer. AI features only connect to the
 internet if you turn Sovereign mode off or choose to download a model.
 
-**Does it work on Windows and on macOS?** Yes. Features land on both together. A few features
-belong to one platform (Spout on Windows, Syphon on macOS, real-time local diffusion on a
-Windows PC with an NVIDIA GPU) and each has a fallback. Linux is best-effort.
+**Does it work on Windows and on macOS?** The first release is for Macs with Apple silicon
+(macOS 13 or later). The Windows version follows. A few features belong to one platform (Spout
+on Windows, Syphon on macOS, real-time local diffusion on a Windows PC with an NVIDIA GPU) and
+each has a fallback. Linux is best-effort.
 
 **Where are AI models stored, and are they in my project?** In a per-user folder, never in the
 project or in an exported show.

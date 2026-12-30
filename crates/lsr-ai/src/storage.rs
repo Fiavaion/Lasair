@@ -7,7 +7,8 @@
 //! | `models`   | model files and licence acceptances   | `~/Library/Caches/Lasair/{models,accepted.toml}`; `%LOCALAPPDATA%\Lasair\...`; `~/.cache/lasair/...` |
 //! | `settings` | host tokens, cloud keys               | `hosts.toml`, `secrets.toml` beside `accepted.toml`         |
 //! | `settings` | interface, Learn progress, trusted Python operators, autosaved untitled projects | `ui.toml`, `learn.toml`, `allowed-python-ops.txt`, `autosave/` in `~/Library/Application Support/Lasair`; `%APPDATA%\Lasair`; `~/.config/lasair` |
-//! | `cache`    | the assistant's retrieval index (`lasair agent --assist full`) | `assistant-index/` beside `accepted.toml`; logs go to stderr and other caches stay in memory or in a project's `.cache/` |
+//! | `cache`    | the assistant's retrieval index (`lasair agent --assist full`) | `assistant-index/` beside `accepted.toml`; other caches stay in memory or in a project's `.cache/` |
+//! | `cache`    | the app's log and crash reports       | `~/Library/Logs/Lasair`; `%LOCALAPPDATA%\Lasair\Logs`; `~/.local/state/lasair/logs` |
 //!
 //! Only these paths are removed, never the folders around them unless they
 //! are left empty. Models that other tools manage (Ollama's `~/.ollama`,
@@ -117,6 +118,9 @@ pub struct Storage {
     pub settings: PathBuf,
     /// The settings folder (`ui.toml` and others).
     pub config: Option<PathBuf>,
+    /// The log folder: the app's log and crash reports
+    /// (`lsr_core::user_data::logs_dir`).
+    pub logs: Option<PathBuf>,
 }
 
 /// Files and folders in the settings folder, as their owners name them
@@ -138,6 +142,7 @@ impl Storage {
             models_chosen: std::env::var_os("LSR_MODELS_DIR").is_some_and(|v| !v.is_empty()),
             settings: models::settings_dir(),
             config: config_dir(),
+            logs: lsr_core::user_data::logs_dir(),
         }
     }
 
@@ -170,6 +175,13 @@ impl Storage {
             "assistant retrieval index".to_owned(),
             assistant_index_dir_in(&self.settings),
         ));
+        if let Some(logs) = &self.logs {
+            out.push((
+                Kind::Cache,
+                "logs and crash reports".to_owned(),
+                logs.clone(),
+            ));
+        }
         out.push((Kind::Settings, "host tokens".to_owned(), store.hosts_path()));
         out.push((
             Kind::Settings,
@@ -211,6 +223,11 @@ impl Storage {
             lsr_core::user_data::mark_removed(&self.settings);
             if let Some(config) = &self.config {
                 lsr_core::user_data::mark_removed(config);
+            }
+            // With the caches too it is an uninstall: no crash report
+            // brings the log folder back.
+            if let (true, Some(logs)) = (kinds.contains(&Kind::Cache), &self.logs) {
+                lsr_core::user_data::mark_removed(logs);
             }
         }
         let mut out = Removal::default();
@@ -368,6 +385,7 @@ mod tests {
             models_chosen: false,
             settings: root.join("cache/Lasair"),
             config: Some(root.join("data/Lasair")),
+            logs: Some(root.join("logs/Lasair")),
         };
         write(&s.packages.join("python3.13/site-packages/a.py"), 100);
         write(&s.packages.join("python3.13/extras.txt"), 7);
@@ -383,6 +401,9 @@ mod tests {
             9,
         );
         write(&root.join("cache/ollama/model.gguf"), 5);
+        write(&root.join("logs/Lasair/lasair.log"), 6);
+        write(&root.join("logs/Lasair/crash-1-2.txt"), 2);
+        write(&root.join("logs/other.log"), 5);
         s
     }
 
@@ -403,6 +424,7 @@ mod tests {
                 (Kind::Packages, "AI Host packages", 107),
                 (Kind::Models, "model files", 1000),
                 (Kind::Models, "licence acceptances", 10),
+                (Kind::Cache, "logs and crash reports", 8),
                 (Kind::Settings, "host tokens", 20),
                 (Kind::Settings, "cloud keys", 30),
                 (Kind::Settings, "interface settings", 40),
@@ -418,7 +440,7 @@ mod tests {
         let s = layout(&root);
         let r = s.remove_everything_but_models();
         assert!(r.failed.is_empty(), "{:?}", r.failed);
-        assert_eq!(r.freed(), 107 + 20 + 30 + 40 + 59);
+        assert_eq!(r.freed(), 107 + 8 + 20 + 30 + 40 + 59);
         assert_eq!(
             kinds(&s.list()),
             [
@@ -426,6 +448,10 @@ mod tests {
                 (Kind::Models, "licence acceptances", 10),
             ]
         );
+        // The log folder goes, not what is beside it, and does not return.
+        assert!(!root.join("logs/Lasair").exists());
+        assert!(root.join("logs/other.log").is_file());
+        assert!(lsr_core::user_data::was_removed(&root.join("logs/Lasair")));
         // The data folder is empty, so it goes; the cache folder keeps the
         // models.
         assert!(!root.join("data/Lasair").exists());
@@ -463,6 +489,7 @@ mod tests {
             models_chosen: true,
             settings: root.join("app"),
             config: None,
+            logs: None,
         };
         assert_eq!(
             kinds(&s.list()),
@@ -513,6 +540,7 @@ mod tests {
             models_chosen: true,
             settings: root.join("app"),
             config: None,
+            logs: None,
         };
         write(&s.settings.join("hosts.toml"), 20);
         assert_eq!(kinds(&s.list()), [(Kind::Settings, "host tokens", 20)]);

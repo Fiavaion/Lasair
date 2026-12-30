@@ -95,6 +95,8 @@ pub struct LasairApp {
     title: String,
     /// The user confirmed quitting with unsaved changes.
     quitting: bool,
+    /// A crash report of an earlier session, to offer once (`crash_log`).
+    crash_report: Option<std::path::PathBuf>,
     /// Perform mode (FR-P6): the project's Panel alone on the screen.
     perform: Option<Perform>,
     /// What was asked for while a take of the Stage ran, and whether the
@@ -363,6 +365,10 @@ impl LasairApp {
             since: Instant::now(),
             was_fullscreen: shell.kiosk,
         });
+        // Not in unattended runs or a kiosk: there nobody would answer.
+        let crash_report = (!unattended && !shell.kiosk)
+            .then(crate::crash_log::pending_report)
+            .flatten();
         Self {
             shell,
             dock,
@@ -403,6 +409,7 @@ impl LasairApp {
             project,
             title: String::new(),
             quitting: false,
+            crash_report,
             perform,
             held: None,
             deferred: None,
@@ -498,6 +505,7 @@ impl eframe::App for LasairApp {
         self.layout.finish(&self.settings);
         self.quit_stop.last_attempt(crate::quit_stop::EXIT_WAIT);
         lsr_ai::supervisor::Supervisor::global().shutdown();
+        crate::crash_log::clean_exit();
         // A show test that was closed before its end did not pass: without
         // this the app would end as a clean quit does, with status 0.
         if self.show_test.as_ref().is_some_and(|t| !t.done()) {
@@ -550,6 +558,7 @@ impl eframe::App for LasairApp {
         self.python_frame(ui.ctx());
         self.writes_frame(ui.ctx());
         self.autosave_frame(ui.ctx());
+        self.crash_report_frame(ui.ctx());
         self.kernels_frame();
         if !self.shell.kiosk && self.perform.is_none() {
             egui::Panel::top("menu_bar").show(ui, |ui| {
@@ -1428,6 +1437,49 @@ impl LasairApp {
             lsr_core::writes::refuse(paths);
         }
         self.project.write_ask = false;
+    }
+
+    /// Offers the crash report of an earlier session, once (no telemetry:
+    /// it stays on this computer unless the user sends it).
+    fn crash_report_frame(&mut self, ctx: &egui::Context) {
+        // One question at a time, and not over perform mode.
+        let p = &self.project;
+        if self.perform.is_some()
+            || p.python_ask
+            || p.write_ask
+            || p.confirm.is_some()
+            || self.autosave.offer.is_some()
+        {
+            return;
+        }
+        let Some(path) = &self.crash_report else {
+            return;
+        };
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("crash_report")).show(ctx, |ui| {
+            ui.heading("Lasair quit unexpectedly last time");
+            ui.label(
+                "A report of what happened was saved on this computer. Nothing was sent \
+                 anywhere. To help fix it, read the report and attach it to an issue on the \
+                 project's page.",
+            );
+            ui.weak(path.display().to_string());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Show the report").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Close").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        let Some(show) = answer else { return };
+        if show {
+            crate::crash_log::reveal(path);
+        }
+        crate::crash_log::report_seen(path);
+        self.crash_report = None;
     }
 
     /// Autosave (`crate::autosave`), the recent projects, and the offer to

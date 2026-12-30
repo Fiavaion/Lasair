@@ -1,6 +1,11 @@
 # Handoff: continuing M1 locally
 
-> **2026-12-10 (newest; read this first):** Mark: "do the smaller gaps - no technical debt, I want this app released on mac first before we build the pc version". Four phases built, each with its gate, one review fixed in one pass, and a local commit. **Nothing is pushed**: local commits `ca99c49` (10-bit/HDR, the phase before) to `2796c65`.
+> **2026-12-30 (newest; read this first):** Mark, before signing: "make sure that everything is as developed as it possibly can be". He chose six phases and an NDI plugin, run as a chain, committed locally (PRD A116); Apple silicon only; the Link plugin a separate download. Then signing (his credentials and version), then the Windows port. **Nothing is pushed** since `cde0473`.
+> - **Phase 1, release groundwork: done** (`docs/milestones/M6.md`): log file and crash reports, `CHANGELOG.md`, release workflow, M0's stale rows.
+> - **The time-outs of 9 December are explained:** `target/debug/deps` has 828,842 files, and macOS reads the whole folder a program runs from. Not a permission prompt, not a fault in Lasair. `cargo clean` cures it (142 GB; Mark's to approve). Until then, copy those test programs to an empty folder.
+> - **Next, phase 2, AI:** no IP-Adapter was found for SD-Turbo's family (SD 2.1), and the ControlNets checked for it are pickle files, which the host refuses; SD 1.5 has both. By reading, `sdxl-turbo` in the catalogue cannot run: the adapter has no SDXL conditioning.
+
+> **2026-12-10:** Mark: "do the smaller gaps - no technical debt, I want this app released on mac first before we build the pc version". Four phases built, each with its gate, one review fixed in one pass, and a local commit. **Nothing is pushed**: local commits `ca99c49` (10-bit/HDR, the phase before) to `2796c65`.
 > - `7706245`: **16-bit recording and renders** (A112 (5)). ProRes keeps 10 bits from a 16-bit project, and PNGs are 16-bit. FFmpeg 9's 256/255 gain on 16-bit RGB is measured and taken out, so white is legal white.
 > - `a9f8065`: **HAP encoder** (A113). HAP, HAP Alpha and HAP Q are compressed on the GPU and muxed by FFmpeg. Record gets a codec menu. 1080p renders faster than ProRes; FFmpeg decodes our files at 44 to 49 dB PSNR.
 > - `3692b24`: **Pad grid** (A114). A controller's pads launch, stop and light the Stage's clips (`[pad_grid]` in `mappings.toml`, Mappings window); `stage-deck` has one.

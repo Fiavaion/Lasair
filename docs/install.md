@@ -435,15 +435,17 @@ What it removes, by platform:
 | `packages` | `~/Library/Application Support/Lasair/ai-host` | `%LOCALAPPDATA%\Lasair\ai-host` | `~/.local/share/lasair/ai-host` |
 | `models` | `~/Library/Caches/Lasair/models`, `accepted.toml` | `%LOCALAPPDATA%\Lasair\models`, `accepted.toml` | `~/.cache/lasair/models`, `accepted.toml` |
 | `settings` | `hosts.toml`, `ai-approvals.toml`, `secrets.toml` beside `accepted.toml`; `ui.toml`, `learn.toml`, `allowed-python-ops.txt`, `autosave/` in `~/Library/Application Support/Lasair` | the same beside `accepted.toml`; the rest in `%APPDATA%\Lasair` | the same beside `accepted.toml`; the rest in `~/.config/lasair` |
-| `cache` | `assistant-index/` beside `accepted.toml` (the assistant's retrieval index, only after `lasair agent --assist full`); logs go to the terminal; a project's caches stay in its `.cache/` | the same | the same |
+| `cache` | `assistant-index/` beside `accepted.toml` (the assistant's retrieval index, only after `lasair agent --assist full`); the app's log and crash reports in `~/Library/Logs/Lasair`; a project's caches stay in its `.cache/` | the same index; logs in `%LOCALAPPDATA%\Lasair\Logs` | the same index; logs in `~/.local/state/lasair/logs` |
 
 The folders around them are removed only when nothing else is left in them.
 
 ## Release builds in CI
 
-`.github/workflows/release.yml` builds all three on a version tag (`git tag v1.0.0 && git push
-origin v1.0.0`), signs where the secrets are set, and drafts a GitHub release with the
-installers and `SHA256SUMS.txt`. Started by hand (Actions > Release > Run workflow) it is a dry
+`.github/workflows/release.yml` builds the installers and the Ableton Link plugin's own
+download on a version tag (`git tag v1.0.0 && git push origin v1.0.0`), signs the installers where
+the secrets are set, and drafts a GitHub release with them and `SHA256SUMS.txt`. The release's text
+is the version's section of `CHANGELOG.md`: rename `[Unreleased]` to the version before tagging.
+The Windows (until the port) and Linux installers are best-effort: the release goes ahead without them. Started by hand (Actions > Release > Run workflow) it is a dry
 run: it builds unsigned installers and keeps them as workflow artefacts only; publishing happens
 only for a tag. It never runs on ordinary pushes. GitHub offers Run workflow (and `gh workflow run
 release.yml --ref <branch>`) only once the workflow file is on the default branch. The secrets are

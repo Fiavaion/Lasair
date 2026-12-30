@@ -293,6 +293,7 @@ mod tests {
             models_chosen: false,
             settings: root.join("cache"),
             config: None,
+            logs: None,
         };
         for f in [
             s.packages.join("site-packages/a.py"),

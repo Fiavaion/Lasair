@@ -309,6 +309,8 @@ jobs:
     name: AI Host (${{ matrix.os }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
+    # Like the other Windows jobs (top of this file): not required until the port.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:

@@ -11,6 +11,7 @@ mod canvas;
 mod channels;
 mod clip_pictures;
 mod control_run;
+mod crash_log;
 mod dat_view;
 mod diff_view;
 mod dock;
@@ -61,7 +62,9 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let launched = std::time::Instant::now();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    // The log (terminal and ~/Library/Logs/Lasair/lasair.log) and crash
+    // reports, on this computer only. Test runs leave the user's log alone.
+    crash_log::init(std::env::args().any(|a| a == "--smoke" || a == "--show-test"));
     // An optional project folder first, then smoke-mode flags.
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let open = (!args.is_empty() && !args[0].starts_with('-'))
@@ -222,6 +225,10 @@ fn main() -> ExitCode {
     // Share workers stop Syphon/Spout and release the GPU on their own
     // threads; exiting under them can trap on macOS, so give them a moment.
     lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(2));
+    // Again after `on_exit`: the show and the windows end after it.
+    if result.is_ok() {
+        crash_log::clean_exit();
+    }
     match result {
         Ok(()) if started.load(std::sync::atomic::Ordering::SeqCst) => ExitCode::SUCCESS,
         // A show test that could not start ends with 2, not with the 1 of

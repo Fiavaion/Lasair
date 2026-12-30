@@ -1,0 +1,57 @@
+# Changelog
+
+What changes in each release of Lasair, newest first. The release workflow takes a version's
+notes from its section here (`.github/workflows/release.yml`).
+
+## [Unreleased]
+
+The first release: Lasair for Macs with Apple silicon (macOS 13 or later). The Windows
+version follows (PRD A89).
+
+### Make
+- **Patch**: a node canvas with 217 operators in eight families: images (IMG), signals (SIG),
+  points (PNT), meshes (MSH), materials (MAT), text and tables (DAT), compositing and panels
+  (CMP) and AI. Parameters take expressions and follow channels; undo covers every edit.
+- **Your own operators**: a kernel language for points and images, WGSL shaders and compute,
+  ISF shaders (all 327 of the public collection import), Python operators, and Packs:
+  patches reused as operators, with their own parameters.
+- **Images at 8 or 16 bits** a channel (`depth = 16` in `project.toml`) for smooth gradients
+  and values above white.
+
+### Perform
+- **Stage**: decks of layers and clips with launch modes, quantised launches, transitions,
+  groups, a crossfader, an autopilot, and clip pictures. A **pad grid** plays it from a
+  controller's pads and lights them.
+- **Timeline**: keyframes, markers and cues with conditions, timecode chase, and recording the
+  Stage's launches and faders into tracks.
+- **Panels**: build an interface for a patch from sliders, buttons, pads and fields, and play
+  it in perform mode.
+- **Clock**: tap tempo, MIDI clock in and out, following beats in sound, and **Ableton Link**
+  through an optional plugin (a separate download, GPL; docs/link.md).
+- **Control**: MIDI and OSC learn, OSCQuery, DMX and pixel mapping (Art-Net, sACN).
+- **Outputs**: projector windows with slices, warps, masks and soft edges; 10-bit, and HDR on
+  displays with headroom. Picture sharing with other apps through Syphon.
+- **Record** the viewed picture to ProRes (10-bit from a 16-bit project), H.264, H.265 or HAP
+  (HAP, HAP Alpha, HAP Q), and render offline to PNG sequences or movies (`lasair render`).
+
+### AI
+- AI Hosts run models on this Mac or on other machines on your network; diffusion, vision,
+  video models, speech to text and chat. Models are downloaded on request, never bundled,
+  each with its licence shown. Sovereign mode keeps everything on your network.
+- ComfyUI workflows import as operators. Cloud models are opt-in with a spending cap.
+- The **Assistant** builds and changes patches from a description, with in-show cues and Show
+  Lock; agents such as Claude Code can drive Lasair over MCP.
+
+### Work with others
+- Projects are folders of text files: readable diffs, three-way merge with a conflict panel,
+  and a Git merge driver. Batch Graph makes many variations at once into a media bin.
+
+### Learn
+- Ten Learn quests in the app, a 14-chapter manual, 73 example projects, and a reference page
+  for every operator.
+
+### Known limits
+- Apple silicon only; no Intel build.
+- Performance targets that name an NVIDIA RTX card, and Windows-only capabilities (real-time
+  diffusion on NVIDIA, Kinect capture, Spout), wait for the Windows version.
+- No automatic updates: download new releases from the project's release page.

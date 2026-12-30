@@ -285,6 +285,11 @@ impl QuitStop {
         }
     }
 
+    /// Whether there are billed pods that a close would stop first.
+    pub fn has_running(&self) -> bool {
+        !self.stopper.running().is_empty()
+    }
+
     /// A close was asked for. Returns whether to cancel it (pods are
     /// being stopped, or the user has not chosen yet).
     pub fn close_requested(&mut self, now: Instant) -> bool {

@@ -286,6 +286,7 @@ impl LasairApp {
         } else {
             crate::autosave::Autosave::user(open.is_none())
         };
+        let started_with_project = open.is_some();
         if let (Some(engine), Some(dir)) = (engine.as_mut(), open) {
             viewed = project.run(engine, Action::OpenDir(dir));
             if shell.allow_python && project.dir.is_some() {
@@ -308,6 +309,7 @@ impl LasairApp {
         // Smoke runs use the defaults and leave the user's settings alone.
         let settings = std::mem::take(&mut shell.settings);
         cc.egui_ctx.set_zoom_factor(settings.scale);
+        crate::theme::readable_text(&cc.egui_ctx);
 
         // The layout is kept between runs, except in shows and smoke runs.
         let keep_layout = !unattended && !shell.kiosk;
@@ -379,7 +381,13 @@ impl LasairApp {
         if let Some(window) = cc.winit_window() {
             shell.outputs.editor_window(window.id());
         }
-        // Not in unattended runs or a kiosk: there nobody would answer.
+        // Not in unattended runs, a kiosk or perform mode: there nobody
+        // would answer.
+        let greet = !unattended
+            && !shell.kiosk
+            && !shell.perform
+            && !started_with_project
+            && !settings.welcomed;
         let crash_report = (!unattended && !shell.kiosk)
             .then(crate::crash_log::pending_report)
             .flatten();
@@ -433,7 +441,7 @@ impl LasairApp {
             accessibility: false,
             autosave,
             recent_open: None,
-            help: Default::default(),
+            help: crate::help::Help::new(greet),
             settings_window: Default::default(),
             frame_stats: Default::default(),
             quit_stop,
@@ -573,8 +581,10 @@ impl eframe::App for LasairApp {
         self.panels.ai_hosts.frame(ai, opened, &mut self.settings);
         self.python_frame(ui.ctx());
         self.writes_frame(ui.ctx());
+        self.app_events_frame(ui.ctx());
         self.autosave_frame(ui.ctx());
         self.crash_report_frame(ui.ctx());
+        self.welcome_frame(ui.ctx());
         self.kernels_frame();
         if !self.shell.kiosk && self.perform.is_none() {
             egui::Panel::top("menu_bar").show(ui, |ui| {
@@ -624,7 +634,9 @@ impl eframe::App for LasairApp {
                             Tab::Stage,
                             Tab::Outputs,
                             Tab::Timeline,
+                            Tab::Operators,
                             Tab::Viewer,
+                            Tab::Parameters,
                             Tab::Platform,
                         ] {
                             if ui.button(tab_title(tab)).clicked() {
@@ -697,7 +709,7 @@ impl eframe::App for LasairApp {
                             .on_hover_text("Quests that teach Lasair and check your progress")
                             .clicked()
                         {
-                            self.dock.open(Area::Right, Tab::Learn);
+                            self.dock.open(Area::LeftLower, Tab::Learn);
                         }
                         if ui
                             .button("Diff")
@@ -718,7 +730,7 @@ impl eframe::App for LasairApp {
                             .on_hover_text("Build or change the patch from a prompt, or explain it")
                             .clicked()
                         {
-                            self.dock.open(Area::Right, Tab::Assistant);
+                            self.dock.open(Area::RightLower, Tab::Assistant);
                         }
                         if ui
                             .button(tab_title(Tab::Textport))
@@ -1513,6 +1525,66 @@ impl LasairApp {
         }
         crate::crash_log::report_seen(path);
         self.crash_report = None;
+    }
+
+    /// What the system asked of the app: a project to open, or to quit
+    /// (`lsr_interop::app_events`), which goes the way of closing the
+    /// window, with its questions.
+    fn app_events_frame(&mut self, ctx: &egui::Context) {
+        use lsr_interop::app_events;
+        if let Some(dir) = app_events::take_opened()
+            && !self.shell.kiosk
+        {
+            self.help.welcome = false;
+            self.request(Action::OpenDir(dir));
+        }
+        if app_events::take_quit() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let loses = self
+            .panels
+            .engine
+            .as_ref()
+            .is_some_and(|e| self.project.dirty(e) || e.taking());
+        app_events::set_may_quit(!loses && !self.quit_stop.has_running());
+    }
+
+    /// The welcome (`crate::welcome`): at the first start, or from the Help
+    /// menu.
+    fn welcome_frame(&mut self, ctx: &egui::Context) {
+        // One question at a time, and not over perform mode.
+        let p = &self.project;
+        if !self.help.welcome
+            || self.perform.is_some()
+            || p.python_ask
+            || p.write_ask
+            || p.confirm.is_some()
+            || self.autosave.offer.is_some()
+            || self.crash_report.is_some()
+        {
+            return;
+        }
+        let quest = self.panels.learn.first();
+        let Some(choice) = crate::welcome::show(ctx, (&quest.title, quest.minutes)) else {
+            return;
+        };
+        self.help.welcome = false;
+        if !self.settings.welcomed {
+            self.settings.welcomed = true;
+            self.settings.save();
+        }
+        match choice {
+            crate::welcome::Choice::Quest => {
+                // What the steps name, in front.
+                for tab in [Tab::Operators, Tab::Patch, Tab::Viewer, Tab::Parameters] {
+                    self.dock.focus(|t| *t == tab);
+                }
+                self.dock.open(Area::LeftLower, Tab::Learn);
+                self.panels.learn.start_first();
+            }
+            crate::welcome::Choice::Examples => self.dock.open(Area::Left, Tab::Palette),
+            crate::welcome::Choice::Look => {}
+        }
     }
 
     /// Autosave (`crate::autosave`), the recent projects, and the offer to

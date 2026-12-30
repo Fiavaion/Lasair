@@ -115,13 +115,30 @@ pub const SHORTCUTS: &[Row] = &[
 pub struct Help {
     shortcuts: bool,
     about: bool,
+    /// The welcome is open, or waits for questions that come first.
+    pub welcome: bool,
     /// Where the installed notices file is, found when About first opens.
     notices: Option<Option<PathBuf>>,
 }
 
 impl Help {
+    /// With the welcome open or not.
+    pub fn new(welcome: bool) -> Self {
+        Self {
+            welcome,
+            ..Self::default()
+        }
+    }
+
     /// The menu's items.
     pub fn menu(&mut self, ui: &mut Ui) {
+        if ui
+            .button("Welcome")
+            .on_hover_text("The first lesson, and the examples")
+            .clicked()
+        {
+            self.welcome = true;
+        }
         if ui
             .button("Manual")
             .on_hover_text(format!(

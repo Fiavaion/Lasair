@@ -194,6 +194,12 @@ impl Storage {
             store.secrets_path(),
         ));
         if let Some(config) = &self.config {
+            // `lsr-app::examples`.
+            out.push((
+                Kind::Cache,
+                "copies of opened examples".to_owned(),
+                config.join("examples"),
+            ));
             for (file, what) in CONFIG_FILES {
                 out.push((Kind::Settings, what.to_owned(), config.join(file)));
             }

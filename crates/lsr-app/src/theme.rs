@@ -1,7 +1,8 @@
 //! Named colours for what the app paints itself (the Patch canvas, wires,
 //! comments, the output mapping editor, and the coloured text and marks of
 //! the other views), in a dark and a light set chosen from
-//! `ui.visuals().dark_mode`. Widgets keep egui's own visuals.
+//! `ui.visuals().dark_mode`. Widgets keep egui's own visuals, but for the
+//! colours of plain and weak text ([`readable_text`]).
 //!
 //! Every text colour here is checked against the fill it is drawn on for
 //! WCAG 2 contrast (4.5:1 for normal text) in both sets; see the tests.
@@ -358,6 +359,19 @@ pub fn luminance(c: Color32) -> f32 {
     0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
 }
 
+/// Makes the interface's text readable: egui's weak text, which the help
+/// lines use, has about 3:1 contrast in both modes. Plain text in dark mode
+/// goes up with it, so the two still differ.
+pub fn readable_text(ctx: &egui::Context) {
+    for (mode, plain, weak) in [(egui::Theme::Dark, 185, 138), (egui::Theme::Light, 60, 100)] {
+        ctx.style_mut_of(mode, |style| {
+            let v = &mut style.visuals;
+            v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(plain);
+            v.weak_text_color = Some(Color32::from_gray(weak));
+        });
+    }
+}
+
 /// WCAG 2 contrast ratio of two opaque colours (1 to 21).
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
@@ -510,5 +524,23 @@ mod tests {
         assert_eq!(Theme::for_dark_mode(false).canvas, LIGHT.canvas);
         assert_eq!(DARK.header(OpFamily::Ai), DARK.headers[7]);
         assert_eq!(LIGHT.wire(WireType::Mat), WIRES[4]);
+    }
+
+    /// Labels and help lines on every fill the panels and windows have.
+    #[test]
+    fn interface_text_has_contrast_in_both_modes() {
+        let ctx = egui::Context::default();
+        readable_text(&ctx);
+        for mode in [egui::Theme::Dark, egui::Theme::Light] {
+            let v = ctx.style_of(mode).visuals.clone();
+            for fill in [v.panel_fill, v.window_fill, v.extreme_bg_color] {
+                let (plain, weak) = (
+                    contrast(v.text_color(), fill),
+                    contrast(v.weak_text_color(), fill),
+                );
+                assert!(weak >= 4.5, "{mode:?}: weak text {weak:.2} on {fill:?}");
+                assert!(plain > weak + 1.0, "{mode:?}: {plain:.2} and {weak:.2}");
+            }
+        }
     }
 }

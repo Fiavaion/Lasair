@@ -45,9 +45,9 @@ parameter: [Math](../operators/sig/math.md), [Lag](../operators/sig/lag.md),
 
 ## Expressions: follow a formula
 
-Any number, toggle, vector or colour parameter can follow an expression. Click **=** next to
-the parameter and type. The panel shows the current result. Errors appear at the top of the panel, and while an
-expression fails the parameter uses its stored value.
+Any number, toggle, vector or colour parameter can follow an expression. Click **=** next to the
+parameter and type. The panel shows the current result. Errors appear at the top of the panel, and
+while an expression fails the parameter uses its stored value.
 
 Examples:
 

@@ -256,7 +256,7 @@ impl ModelsPanel {
             "Commercial-safe models only (this project)",
         )
         .on_hover_text(
-            "Hide models whose licence is restricted or non-commercial, and make AI nodes refuse them. Saved in project.toml.",
+            "Hide models whose licence is restricted or non-commercial, and warn when the project uses one. AI nodes still run it. Saved in project.toml.",
         );
         let hidden = cat.len() - models::visible(cat, ai.commercial_safe_only).count();
         if hidden > 0 {

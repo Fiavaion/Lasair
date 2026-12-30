@@ -33,7 +33,7 @@ pub fn schema() -> OperatorSchema {
         summary: "Plays a movie or still image. HAP, HAP Alpha, HAP Q and HAP R are decoded natively and upload as GPU-compressed textures; PNG and JPEG stills load as one frame; other codecs (H.264, HEVC, ProRes, VP9 and more) decode through FFmpeg, with hardware decoding where the platform has it, in builds with FFmpeg. In a 16-bit project (`depth = 16`) files of more than 8 bits a channel keep them.".into(),
         version: 1,
         params: vec![
-            ParamSchema::path("file", "File").help("Path to a `.mov` file (HAP family) or a PNG/JPEG still."),
+            ParamSchema::path("file", "File").help("Path to a movie (HAP family; H.264, HEVC, ProRes and more in builds with FFmpeg) or a PNG/JPEG still."),
             ParamSchema::toggle("play", "Play", true).help("Advance the playhead; off holds the frame at Cue."),
             ParamSchema::toggle("loop", "Loop", true).help("Restart at the end; off holds the last frame."),
             ParamSchema::float("speed", "Speed", 1.0, None, None)

@@ -637,19 +637,11 @@ fn student_finishes_first_patch() {
     });
     s.act(&mut w, |w| {
         let kal = w.by_type("img.kaleidoscope");
+        w.cooked(kal);
+    });
+    s.act(&mut w, |w| {
+        let kal = w.by_type("img.kaleidoscope");
         w.set(kal, "segments", json!(9));
-    });
-    s.act(&mut w, |w| {
-        let (kal, level) = (w.by_type("img.kaleidoscope"), w.add("img.level"));
-        w.wire(kal, level, "in");
-    });
-    s.act(&mut w, |w| {
-        let level = w.by_type("img.level");
-        w.cooked(level);
-    });
-    s.act(&mut w, |w| {
-        let level = w.by_type("img.level");
-        w.set(level, "contrast", json!(1.4));
     });
     s.act(&mut w, |w| {
         w.add("sig.lfo");
@@ -1079,6 +1071,12 @@ fn the_panel_resumes_saves_and_restarts() {
         "nothing open, nothing to check"
     );
     panel.open_quest(0);
+    assert_eq!(
+        panel.wants_tick(0.0),
+        None,
+        "nothing is ticked before the quest has its project"
+    );
+    panel.begin();
     assert_eq!(panel.wants_tick(0.0), Some(false));
 
     let mut w = World::new();
@@ -1110,6 +1108,16 @@ fn the_panel_resumes_saves_and_restarts() {
     w.edit(Edit::RemoveNode { id: noise });
     tick(&mut again, &w, 2.0);
     assert_eq!(again.done, 1);
+
+    // Restarted, it waits again: the open patch would tick it at once.
+    again.begin();
+    again.restart(0);
+    assert_eq!((again.done, again.wants_tick(3.0)), (0, None));
+
+    // The welcome starts it in a new project.
+    again.start_first();
+    assert_eq!(again.take_request(), Some(Request::NewProject));
+    assert_eq!(again.wants_tick(3.0), None);
 
     // Another quest keeps its own count.
     again.open_quest(1);

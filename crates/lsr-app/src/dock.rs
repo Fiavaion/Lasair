@@ -1,6 +1,8 @@
-//! Minimal docking layout: four areas (left, right, bottom, centre), each a
-//! tab group. Tabs are dragged between areas or reordered by dropping them on
-//! another tab; side areas are resizable.
+//! Minimal docking layout: a left and a right column, each with an upper and
+//! a lower area, a bottom and a centre area. Each area is a tab group. Tabs
+//! are dragged between areas or reordered by dropping them on another tab;
+//! all but the centre are resizable. An area without tabs takes no room and
+//! shows as a drop target while a tab is dragged.
 //!
 //! This exists because `egui_dock` and `egui_tiles` do not yet support egui
 //! 0.37 (PRD A5). The API mirrors `egui_dock`'s `DockState` + `TabViewer` so
@@ -8,20 +10,56 @@
 
 use egui::{Id, Sense, Ui};
 
-/// A dock area. Order matters: side panels must be laid out before the centre.
+/// A dock area. The order is that of the settings file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Area {
     Left,
     Right,
     Bottom,
     Center,
+    LeftLower,
+    RightLower,
 }
 
+/// How many areas there are.
+pub const AREAS: usize = 6;
+/// How many of them have a size of their own (all but the centre).
+pub const SIZES: usize = 5;
+
 impl Area {
-    pub const ALL: [Area; 4] = [Area::Left, Area::Right, Area::Bottom, Area::Center];
+    /// The order F6 walks in.
+    pub const ALL: [Area; AREAS] = [
+        Area::Left,
+        Area::LeftLower,
+        Area::Right,
+        Area::RightLower,
+        Area::Bottom,
+        Area::Center,
+    ];
 
     const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Where the area's size is in [`DockState::sizes`].
+    const fn size_index(self) -> Option<usize> {
+        match self {
+            Area::Left => Some(0),
+            Area::Right => Some(1),
+            Area::Bottom => Some(2),
+            Area::LeftLower => Some(3),
+            Area::RightLower => Some(4),
+            Area::Center => None,
+        }
+    }
+
+    /// The area under this one in its column.
+    const fn lower(self) -> Option<Area> {
+        match self {
+            Area::Left => Some(Area::LeftLower),
+            Area::Right => Some(Area::RightLower),
+            _ => None,
+        }
     }
 }
 
@@ -48,8 +86,11 @@ struct Move {
     before: Option<usize>,
 }
 
-/// The left, right and bottom panels' sizes before the user resizes them.
-pub const DEFAULT_SIZES: [f32; 3] = [260.0, 300.0, 220.0];
+/// The widths of the left and right columns and the heights of the bottom,
+/// lower left and lower right areas before the user resizes them.
+pub const DEFAULT_SIZES: [f32; SIZES] = [260.0, 300.0, 220.0, 420.0, 400.0];
+/// The least height the upper area of a column keeps.
+const UPPER_MIN: f32 = 80.0;
 /// The panel sizes a saved layout may set. The user can drag a panel
 /// smaller than is useful; a saved size outside the range is brought into
 /// it, not treated as damage.
@@ -58,14 +99,14 @@ const SIZE_RANGE: std::ops::RangeInclusive<f32> = 20.0..=4000.0;
 /// Tabs per area plus the active tab of each area.
 #[derive(Debug, Clone)]
 pub struct DockState<Tab> {
-    areas: [Vec<Tab>; 4],
-    active: [usize; 4],
+    areas: [Vec<Tab>; AREAS],
+    active: [usize; AREAS],
     /// The active tab button of each area last frame, for F6.
-    tab_ids: [Option<Id>; 4],
-    /// The area F6 moved focus to last.
+    tab_ids: [Option<Id>; AREAS],
+    /// The area F6 moved focus to last, as an index into [`Area::ALL`].
     key_area: usize,
-    /// The left, right and bottom panels' outer sizes, as last drawn.
-    sizes: [f32; 3],
+    /// The areas' outer sizes, as last drawn ([`DEFAULT_SIZES`]).
+    sizes: [f32; SIZES],
     /// Counts changes to the tabs or the active ones (to save the layout).
     revision: u64,
 }
@@ -73,13 +114,20 @@ pub struct DockState<Tab> {
 impl<Tab> DockState<Tab> {
     pub fn new(left: Vec<Tab>, right: Vec<Tab>, bottom: Vec<Tab>, center: Vec<Tab>) -> Self {
         Self {
-            areas: [left, right, bottom, center],
-            active: [0; 4],
-            tab_ids: [None; 4],
-            key_area: Area::Center.index(),
+            areas: [left, right, bottom, center, Vec::new(), Vec::new()],
+            active: [0; AREAS],
+            tab_ids: [None; AREAS],
+            key_area: AREAS - 1,
             sizes: DEFAULT_SIZES,
             revision: 0,
         }
+    }
+
+    /// The same with tabs under the left and the right area.
+    pub fn with_lower(mut self, left: Vec<Tab>, right: Vec<Tab>) -> Self {
+        self.areas[Area::LeftLower.index()] = left;
+        self.areas[Area::RightLower.index()] = right;
+        self
     }
 
     /// Goes up whenever a tab moves, opens or closes, or another becomes
@@ -88,8 +136,8 @@ impl<Tab> DockState<Tab> {
         self.revision
     }
 
-    /// The left, right and bottom panels' sizes, in points.
-    pub fn sizes(&self) -> [f32; 3] {
+    /// The areas' sizes in points, in the order of [`DEFAULT_SIZES`].
+    pub fn sizes(&self) -> [f32; SIZES] {
         self.sizes
     }
 
@@ -116,7 +164,7 @@ impl<Tab> DockState<Tab> {
     where
         Tab: PartialEq,
     {
-        let mut areas: [Vec<Tab>; 4] = Default::default();
+        let mut areas: [Vec<Tab>; AREAS] = Default::default();
         for (tabs, ids) in areas.iter_mut().zip(&layout.areas) {
             for id in ids {
                 let tab = parse(id)?;
@@ -229,15 +277,16 @@ impl<Tab> DockState<Tab> {
     pub fn focus_next_area(&mut self, ctx: &egui::Context, forward: bool) {
         let n = Area::ALL.len();
         for step in 1..=n {
-            let i = if forward {
+            let at = if forward {
                 (self.key_area + step) % n
             } else {
                 (self.key_area + n - step) % n
             };
+            let i = Area::ALL[at].index();
             if !self.areas[i].is_empty()
                 && let Some(id) = self.tab_ids[i]
             {
-                self.key_area = i;
+                self.key_area = at;
                 ctx.memory_mut(|m| m.request_focus(id));
                 return;
             }
@@ -247,56 +296,95 @@ impl<Tab> DockState<Tab> {
     /// Lays out all areas into `ui` (normally the window's root `Ui`).
     pub fn show(&mut self, ui: &mut Ui, viewer: &mut impl TabViewer<Tab = Tab>) {
         let mut pending: Option<Move> = None;
-        self.tab_ids = [None; 4];
+        self.tab_ids = [None; AREAS];
         let dragging = egui::DragAndDrop::has_payload_of_type::<TabRef>(ui.ctx());
 
-        for area in Area::ALL {
-            let empty = self.areas[area.index()].is_empty();
+        // Side panels are laid out before the centre.
+        for area in [Area::Left, Area::Right, Area::Bottom, Area::Center] {
+            let has_tabs = |a: Area| !self.areas[a.index()].is_empty();
+            let empty = !has_tabs(area) && !area.lower().is_some_and(has_tabs);
             if empty && !dragging && area != Area::Center {
                 continue;
             }
-            let sizes = self.sizes;
+            let size = area.size_index().map_or(0.0, |i| self.sizes[i]);
             let mut contents = |ui: &mut Ui| {
-                if let Some(mv) = self.area_ui(ui, area, viewer) {
+                if let Some(mv) = self.column_ui(ui, area, dragging, viewer) {
                     pending = Some(mv);
                 }
             };
-            let drawn = match area {
-                Area::Left => egui::Panel::left("dock_left")
-                    .resizable(true)
-                    .default_size(sizes[0])
-                    .show(ui, &mut contents)
-                    .response
-                    .rect
-                    .width(),
-                Area::Right => egui::Panel::right("dock_right")
-                    .resizable(true)
-                    .default_size(sizes[1])
-                    .show(ui, &mut contents)
-                    .response
-                    .rect
-                    .width(),
-                Area::Bottom => egui::Panel::bottom("dock_bottom")
-                    .resizable(true)
-                    .default_size(sizes[2])
-                    .show(ui, &mut contents)
-                    .response
-                    .rect
-                    .height(),
-                Area::Center => {
+            let panel = match area {
+                Area::Left => egui::Panel::left("dock_left"),
+                Area::Right => egui::Panel::right("dock_right"),
+                Area::Bottom => egui::Panel::bottom("dock_bottom"),
+                _ => {
                     egui::CentralPanel::default().show(ui, &mut contents);
                     continue;
                 }
             };
+            let drawn = panel
+                .resizable(true)
+                .default_size(size)
+                .show(ui, &mut contents)
+                .response
+                .rect
+                .size();
+            let drawn = if area == Area::Bottom {
+                drawn.y
+            } else {
+                drawn.x
+            };
             // An empty area shown only as a drop target keeps its size.
-            if !empty && drawn > 0.0 {
-                self.sizes[area.index()] = drawn;
+            if let Some(i) = area.size_index()
+                && !empty
+                && drawn > 0.0
+            {
+                self.sizes[i] = drawn;
             }
         }
 
         if let Some(mv) = pending {
             self.apply(mv);
         }
+    }
+
+    /// An area and, in a side column, the one under it.
+    fn column_ui(
+        &mut self,
+        ui: &mut Ui,
+        area: Area,
+        dragging: bool,
+        viewer: &mut impl TabViewer<Tab = Tab>,
+    ) -> Option<Move> {
+        let has_tabs = |a: Area| !self.areas[a.index()].is_empty();
+        let Some(lower) = area.lower().filter(|l| dragging || has_tabs(*l)) else {
+            return self.area_ui(ui, area, viewer);
+        };
+        if !dragging && !has_tabs(area) {
+            return self.area_ui(ui, lower, viewer);
+        }
+        let keep = has_tabs(area) && has_tabs(lower);
+        let i = lower.size_index()?;
+        let most = (ui.available_height() - UPPER_MIN).max(UPPER_MIN);
+        let below = egui::Panel::bottom(Id::unique(("dock_lower", i)))
+            .resizable(true)
+            .default_size(self.sizes[i])
+            .size_range(UPPER_MIN..=most)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                top: 4,
+                ..Default::default()
+            }))
+            .show(ui, |ui| {
+                // Its height is the user's, not that of what it shows now.
+                ui.set_min_height(ui.available_height());
+                self.area_ui(ui, lower, viewer)
+            });
+        if keep {
+            self.sizes[i] = below.response.rect.height();
+        }
+        let above = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.area_ui(ui, area, viewer));
+        below.inner.or(above.inner)
     }
 
     fn area_ui(
@@ -497,12 +585,59 @@ mod tests {
         // An active index past the end is pulled back, not refused, and so
         // is a panel dragged smaller than is useful (the user can do that).
         let mut l = good.clone();
-        l.active = [9, 9, 9, 9];
-        l.sizes = [5.0, 300.0, 90_000.0];
+        l.active = [9; AREAS];
+        l.sizes = [5.0, 300.0, 90_000.0, 420.0, 400.0];
         let s = DockState::from_layout(&l, parse, &[]).unwrap();
-        assert_eq!(s.sizes(), [20.0, 300.0, 4000.0]);
+        assert_eq!(s.sizes(), [20.0, 300.0, 4000.0, 420.0, 400.0]);
         assert_eq!(s.active(Area::Center), Some(&"f"));
         assert_eq!(s.active(Area::Bottom), None);
+    }
+
+    struct Rects(std::collections::BTreeMap<&'static str, egui::Rect>);
+
+    impl TabViewer for Rects {
+        type Tab = &'static str;
+        fn title(&self, tab: &Self::Tab) -> String {
+            (*tab).to_owned()
+        }
+        fn ui(&mut self, ui: &mut Ui, tab: &mut Self::Tab) {
+            self.0.insert(tab, ui.max_rect());
+        }
+    }
+
+    /// The lower area of a column is under the upper one, both are drawn,
+    /// and a column with only a lower area gives it the whole height.
+    #[test]
+    fn a_side_column_shows_two_areas_at_once() {
+        let shown = |s: &mut DockState<&'static str>| {
+            let ctx = egui::Context::default();
+            let mut rects = Rects(Default::default());
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1200.0, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                rects.0.clear();
+                ctx.run_ui(input, |ui| s.show(ui, &mut rects))
+                    .textures_delta
+                    .clear();
+            }
+            rects.0
+        };
+        let mut s =
+            DockState::new(vec!["a"], vec!["c"], vec![], vec!["d"]).with_lower(vec![], vec!["e"]);
+        let r = shown(&mut s);
+        assert_eq!(r.len(), 4, "{r:?}");
+        assert!(r["c"].bottom() < r["e"].top(), "{r:?}");
+        assert!((r["c"].left() - r["e"].left()).abs() < 1.0, "{r:?}");
+        assert!(r["c"].height() > 200.0 && r["e"].height() > 200.0, "{r:?}");
+        assert!(r["d"].right() < r["e"].left(), "{r:?}");
+        assert!(s.close(|t| *t == "c"));
+        let r = shown(&mut s);
+        assert!(r["e"].height() > 700.0, "{r:?}");
     }
 
     #[test]

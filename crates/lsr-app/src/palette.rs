@@ -80,7 +80,7 @@ impl Shelf {
 /// this was built from. It is the one with `packs`: a build folder has an
 /// `examples` of its own. Not the working folder: a project folder has a
 /// `packs` too.
-fn shipped() -> Option<PathBuf> {
+pub fn shipped() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     shipped_from(exe.as_deref(), &source)

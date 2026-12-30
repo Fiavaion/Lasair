@@ -58,7 +58,8 @@ version follows (PRD A89).
   and a Git merge driver. Batch Graph makes many variations at once into a media bin.
 
 ### Learn
-- Ten Learn quests in the app, a 14-chapter manual, 73 example projects, and a reference page
+- A **welcome** at the first start leads into a nine-minute lesson, one of ten Learn quests that
+  tick themselves as you work. A 14-chapter manual, 73 example projects, and a reference page
   for every operator.
 
 ### Known limits

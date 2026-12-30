@@ -536,6 +536,8 @@ pub struct PatchEditor {
     editing: Option<CommentEdit>,
     /// Frame the whole patch on the next draw (after opening a project).
     fit: bool,
+    /// The canvas size it was last framed for.
+    fitted: Vec2,
     /// Badge text, reused between nodes and frames (`crate::ai_badges`).
     badge: String,
     /// Draw each wire's type at its middle (a per-user setting).
@@ -754,7 +756,13 @@ impl PatchEditor {
             && let Some(bounds) = Self::bounds(engine)
         {
             self.view.fit(rect.size(), bounds);
-            self.fit = false;
+            // At the start the panels around the canvas find their sizes
+            // over the first frames: fit until it stays as it is.
+            self.fit = self.fit && self.fitted != rect.size();
+            self.fitted = rect.size();
+            if self.fit {
+                ui.ctx().request_repaint();
+            }
         }
         let shift = ui.input(|i| i.modifiers.shift);
         let boxing = matches!(self.drag, Some(Drag::Select { .. }));

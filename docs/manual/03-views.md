@@ -7,6 +7,11 @@ mode** shows an interface of your own in place of the editor.
 
 Open any view from the **View** menu.
 
+**Arranging the window.** Drag a tab to another panel to move it. The left and right sides can each
+show two panels, one above the other: while you drag a tab, the free places say "Drop a tab
+here". Drag the lines between panels to resize them. **File, Settings, Reset window layout** puts
+everything back.
+
 ## Patch: the node canvas
 
 The Patch is where you build. You added nodes, wired them and changed parameters in
@@ -72,6 +77,9 @@ two) shows the layer. A Mixer that is a group is not offered as a deck of its ow
 turn on its **Stage Deck**.
 
 ### Playing the Stage
+
+You can launch clips with the mouse, or from the pads of a MIDI controller
+([chapter 7](07-live-io.md#a-pad-grid-for-the-stage)).
 
 | Control | What it does |
 |---|---|
@@ -264,14 +272,16 @@ covered in [chapter 7](07-live-io.md#outputs-projectors-and-mapping).
 You can build an interface for a patch out of nodes and show it alone on the screen.
 
 1. Add a **Panel** (CMP) and some widgets: **Button**, **Slider**, **XY Pad**, **Field**,
-   **List**. Wire each widget into the Panel.
+   **List**. Wire each widget into the Panel. A Panel takes up to 64: each time you wire one in,
+   the next free input appears.
 2. Make parameters follow the widgets' channels, as they follow any channel
    ([chapter 5](05-expressions-bindings.md)).
 3. Select the Panel: the Viewer shows the interface, and you can use it there.
 4. Choose **View > Perform Mode** (Ctrl/Cmd+Shift+P). The window goes full screen and shows
    only the Panel. **Esc** comes back.
 5. Or choose **View > Panel Window**: the Panel opens in a window of its own, for a second
-   screen, and the editor stays.
+   screen, and the editor stays. Open it before the show starts, as opening a window can cost
+   the picture a frame or two.
 
 Moving a widget is not an edit: there is no undo step, and **Save** stores where the widgets
 are. A MIDI or OSC mapping to a widget's Value moves it on screen. Full reference:

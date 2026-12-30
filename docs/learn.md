@@ -10,13 +10,19 @@ Open it from **View, Learn**. The panel lists the quests with their progress; ch
 its steps. The current step is open, with its text and, if the author wrote one, a **hint** behind
 a checkbox. Finished steps collapse to a tick, later steps stay greyed. **Start in a new project**
 asks for an empty project (you are asked first if you have unsaved work); a quest that starts from
-an example project shows **Open the example project** instead.
+an example project shows **Open the example project** instead. Until one of them is pressed, or
+**Use the open project**, no step is checked: the patch that happens to be open could tick steps
+nobody did.
+
+The first time Lasair starts, its **welcome** offers the first quest, the examples, or a look
+around. It is not shown when Lasair is started with a project, in perform mode or in a show.
+**Help, Welcome** opens it again.
 
 ## The shipped quests
 
 | Quest | Steps | Minutes | Teaches |
 |---|---|---|---|
-| Your first patch | 8 | 12 | Nodes, wires, parameters, the viewer, binding a parameter to a signal |
+| Your first patch | 6 | 9 | Nodes, wires, parameters, the viewer, binding a parameter to a signal |
 | Make a picture follow sound | 10 | 20 | Audio file, spectrum, a feedback loop, binding to a band |
 | Your first clip deck | 7 | 15 | Mixer, layers, clips, launching from the Stage, transitions |
 | Write a Kernel | 8 | 20 | The Kernel DSL for points and for pixels |
@@ -37,7 +43,7 @@ Progress is per user, not per project, in `learn.toml` in the app's config folde
 format = 1
 
 [steps]
-"01-first-patch" = 8
+"01-first-patch" = 6
 "02-audio-reactive" = 3
 ```
 
@@ -56,7 +62,7 @@ program with `include_str!`; a test fails if the folder and the list disagree).
 ```toml
 title = "Your first patch"          # required
 summary = "One or two sentences."   # required
-minutes = 12                        # 1 to 240
+minutes = 9                         # 1 to 240
 prerequisites = ["first-patch"]     # slugs of earlier quests (advice, not a lock)
 start = "examples/pack-beat-flash.lasair"   # optional example project to open
 

@@ -11,13 +11,16 @@ compare ([chapter 11](11-collaboration.md)).
 
 | File or folder | What it holds |
 |---|---|
-| `project.toml` | Name, description, resolution, AI settings |
+| `project.toml` | Name, description, resolution, [bit depth](07-live-io.md#16-bit-images-and-hdr), AI settings |
 | `networks/main.toml` | The patch: nodes, wires, parameters |
 | `timeline.toml` | The Timeline (only if you used it) |
 | `mappings.toml` | MIDI and OSC mappings (only if you made any) |
 | `agent.toml` | Show Lock settings (only if you made one) |
 | `media/` | Movies, sounds and images the project uses |
 | `kernels/`, `ops/`, `fixtures/`, `batch/`, `comfy/`, `packs/` | Your kernels, Python operators, DMX fixture types, batch wedges, imported ComfyUI workflows, and the Packs the project uses |
+
+The Finder may show the folder as one file: right-click it and choose **Show Package Contents** to
+look inside.
 
 Use **File, Save** (Cmd/Ctrl+S), **Save As** (Cmd/Ctrl+Shift+S), **Open Project** (Cmd/Ctrl+O)
 and **New Project** (Cmd/Ctrl+N). The app asks first before it replaces a project that has unsaved work.
@@ -39,8 +42,7 @@ main window's size, place and (on Windows and Linux) maximised state. It is writ
 after you stop moving things, and restored the next time Lasair starts. If the saved place is
 on a screen that is no longer connected, the window opens on the main screen; if the saved
 panels do not fit this version of Lasair, you get the default layout. **Reset window layout**
-in Settings puts both back as a new user has them. Kiosk mode and smoke runs neither read nor
-write the layout.
+in Settings puts both back as a new user has them. Kiosk mode neither reads nor writes the layout.
 
 ### Help
 
@@ -118,10 +120,11 @@ the settings folder. Look inside it or delete it yourself.
 
 If you open the same project in a second Lasair window, only the first window autosaves it.
 The second says that the project is open in another Lasair window and does not autosave.
-Projects that use Packs, kiosk mode and smoke runs do not autosave either. After **Remove app
+Kiosk mode does not autosave either. After **Remove app
 data** in the Storage window, untitled work is not autosaved until you restart Lasair.
 
-Two checks you can run on a project from a terminal:
+Checks you can run on a project from a terminal
+([chapter 13](13-command-line.md) says how to run `lasair`):
 
 ```sh
 lasair check examples/stage-deck.lasair          # loads, validates, is in canonical form
@@ -178,7 +181,12 @@ Viewer, with no menu and no editor panels. Output windows from Window nodes open
 
 If the installation has a screen people use, add `--perform`: the app shows the project's
 Panel in place of the Viewer, with the cursor
-([chapter 3](03-views.md#perform-mode-your-own-interface)).
+([chapter 3](03-views.md#perform-mode-your-own-interface)). Or add `--panel-window`: the Viewer
+fills one screen and the Panel opens in a window of its own, for the operator's screen.
+
+Nobody can answer a question in a kiosk. If the project has Python of its own, add
+`--allow-python-ops`; if it writes files outside its folder, add `--allow-file-writes`. Do so only
+for projects you trust.
 
 `lasair run` is the **supervisor**. It starts the app and watches it. It restarts the app if:
 
@@ -191,7 +199,7 @@ times in a row (10 by default), the supervisor gives up. The wait between restar
 time, from 1 second up to 60. A run that lasts a minute counts as healthy. Every launch, failure
 and restart is logged with a time in `<project>/.cache/restarts.log`.
 
-Options: `--max-restarts`, `--restart-delay`, `--heartbeat-timeout` and `--startup-grace`
+More options: `--max-restarts`, `--restart-delay`, `--heartbeat-timeout` and `--startup-grace`
 (chapter 13). Details and limits: [`docs/run.md`](../run.md). The supervisor cannot see a hang
 inside a background worker (the picture keeps drawing and the heartbeat continues), or a window
 the system has stopped drawing.

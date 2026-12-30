@@ -40,6 +40,14 @@ pub struct LearnPanel {
     open: Option<usize>,
     /// Steps of the open quest that are done.
     done: usize,
+    /// The open quest has not begun: nothing is checked until the student
+    /// has the project it starts from, or says to use the open one. A patch
+    /// that happens to have the nodes would tick the steps by itself.
+    waiting: bool,
+    /// The project was asked for; the quest begins when one has opened.
+    asked: bool,
+    /// [`ProjectState::opened`] at the last frame.
+    opened: u64,
     show_hint: bool,
     last_tick: f64,
     request: Option<Request>,
@@ -71,6 +79,9 @@ impl LearnPanel {
             progress,
             open: None,
             done: 0,
+            waiting: false,
+            asked: false,
+            opened: 0,
             show_hint: false,
             last_tick: f64::NEG_INFINITY,
             request: None,
@@ -85,6 +96,7 @@ impl LearnPanel {
     /// The step the open quest waits on, if a quest is open and unfinished.
     fn current(&self) -> Option<&quest::Step> {
         self.open
+            .filter(|_| !self.waiting)
             .and_then(|q| self.quests.get(q))
             .and_then(|q| q.steps.get(self.done))
     }
@@ -121,6 +133,12 @@ impl LearnPanel {
     /// Reads the project, never writes it, and does nothing while no quest
     /// is open.
     pub fn frame(&mut self, now: f64, engine: &Session, project: &ProjectState) {
+        if project.opened != self.opened {
+            self.opened = project.opened;
+            if std::mem::take(&mut self.asked) {
+                self.begin();
+            }
+        }
         let Some(need_stage) = self.wants_tick(now) else {
             return;
         };
@@ -154,9 +172,58 @@ impl LearnPanel {
     fn open_quest(&mut self, index: usize) {
         self.open = Some(index);
         self.done = self.progress.done(&self.quests[index].id);
+        self.waiting = self.done == 0;
+        self.asked = false;
         self.show_hint = false;
         self.last_tick = f64::NEG_INFINITY;
         self.note = None;
+    }
+
+    /// The open quest's steps are checked from here on.
+    fn begin(&mut self) {
+        self.waiting = false;
+        self.last_tick = f64::NEG_INFINITY;
+    }
+
+    /// The first quest, in its new project, from its first step: what the
+    /// welcome starts.
+    pub fn start_first(&mut self) {
+        self.open_quest(0);
+        self.restart(0);
+        self.ask_project(0);
+    }
+
+    /// The first quest, for the welcome to announce.
+    pub fn first(&self) -> &Quest {
+        &self.quests[0]
+    }
+
+    fn restart(&mut self, index: usize) {
+        self.done = 0;
+        self.waiting = true;
+        self.show_hint = false;
+        if self.progress.set(&self.quests[index].id, 0) {
+            let _ = self.progress.save();
+        }
+    }
+
+    /// Asks the app for the project the quest starts from.
+    fn ask_project(&mut self, index: usize) {
+        self.note = None;
+        self.request = Some(match &self.quests[index].start {
+            Some(rel) => match resolve_example(rel) {
+                Some(p) => Request::OpenExample(p),
+                None => {
+                    self.note = Some(format!(
+                        "Could not find {rel}. Open it with File, Open Project, then press Use \
+                         the open project."
+                    ));
+                    return;
+                }
+            },
+            None => Request::NewProject,
+        });
+        self.asked = self.waiting;
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -258,30 +325,22 @@ impl LearnPanel {
                 ),
             };
             if ui.button(label).on_hover_text(tip).clicked() {
-                self.note = None;
-                self.request = Some(match &quest.start {
-                    Some(rel) => match resolve_example(rel) {
-                        Some(p) => Request::OpenExample(p),
-                        None => {
-                            self.note = Some(format!(
-                                "Could not find {rel}. Open it with File, Open Project."
-                            ));
-                            return;
-                        }
-                    },
-                    None => Request::NewProject,
-                });
+                self.ask_project(index);
             }
-            if ui
+            if self.waiting {
+                if ui
+                    .button("Use the open project")
+                    .on_hover_text("Steps the open project already meets are ticked at once")
+                    .clicked()
+                {
+                    self.begin();
+                }
+            } else if ui
                 .button("Restart quest")
                 .on_hover_text("Forget your progress in this quest")
                 .clicked()
             {
-                self.done = 0;
-                self.show_hint = false;
-                self.last_tick = f64::NEG_INFINITY;
-                self.progress.set(&quest.id, 0);
-                let _ = self.progress.save();
+                self.restart(index);
             }
         });
         if let Some(note) = &self.note {
@@ -295,7 +354,7 @@ impl LearnPanel {
                     mark(ui, Mark::Done);
                     ui.label(format!("{n}. {}", step.title));
                 });
-            } else if i == self.done {
+            } else if i == self.done && !self.waiting {
                 ui.horizontal(|ui| {
                     mark(ui, Mark::Now);
                     ui.label(RichText::new(format!("{n}. {}", step.title)).strong());

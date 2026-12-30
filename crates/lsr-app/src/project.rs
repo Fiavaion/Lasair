@@ -242,54 +242,79 @@ impl ProjectState {
             }
             Action::Open => {
                 if self.dialog.is_none() {
-                    let pick = rfd::AsyncFileDialog::new()
-                        .set_title("Open project (a .lasair folder)")
-                        .pick_folder();
+                    let dialog =
+                        rfd::AsyncFileDialog::new().set_title("Open project (a .lasair folder)");
+                    // Where Lasair is installed macOS shows a project as
+                    // one file, which a folder dialog does not let through.
+                    #[cfg(target_os = "macos")]
+                    let pick = dialog.pick_file_or_folder();
+                    #[cfg(not(target_os = "macos"))]
+                    let pick = dialog.pick_folder();
                     self.dialog = Some(Dialog::Open(spawn(pick)));
                 }
                 None
             }
-            Action::OpenDir(dir) => match open(engine, &dir) {
-                Ok(Opened {
-                    project: meta,
-                    view,
-                    python,
-                    kernels,
-                    comfy,
-                }) => {
-                    self.saved = engine.network().clone();
-                    self.saved_packs = engine.packs().clone();
-                    self.net_dirty.set(None);
-                    self.message = Some((format!("Opened {}", dir.display()), false));
-                    if let Some(e) = comfy.errors().first() {
-                        self.message = Some((e.to_string(), true));
+            Action::OpenDir(dir) => {
+                let dir = project_folder(dir);
+                let example = match crate::examples::copy_of(&dir) {
+                    Ok(copy) => copy,
+                    Err(e) => {
+                        let text = format!("{}: could not copy the example: {e}", dir.display());
+                        self.message = Some((text, true));
+                        return None;
                     }
-                    if let Some(e) = kernels.errors().first() {
-                        self.message = Some((e.to_string(), true));
+                };
+                match open(engine, example.as_deref().unwrap_or(&dir)) {
+                    Ok(Opened {
+                        project: meta,
+                        view,
+                        python,
+                        kernels,
+                        comfy,
+                    }) => {
+                        self.saved = engine.network().clone();
+                        self.saved_packs = engine.packs().clone();
+                        self.net_dirty.set(None);
+                        self.message = Some((
+                            match &example {
+                                Some(_) => {
+                                    "Opened a copy of the example. Save asks where to keep it."
+                                        .to_owned()
+                                }
+                                None => format!("Opened {}", dir.display()),
+                            },
+                            false,
+                        ));
+                        if let Some(e) = comfy.errors().first() {
+                            self.message = Some((e.to_string(), true));
+                        }
+                        if let Some(e) = kernels.errors().first() {
+                            self.message = Some((e.to_string(), true));
+                        }
+                        if let Some(e) = python.errors().first() {
+                            self.message = Some((e.to_string(), true));
+                        }
+                        // Script DATs and Python expressions are project Python
+                        // too: they ask as well. Kept even without any, so a
+                        // Python expression typed later can be allowed.
+                        self.python_ask = must_ask(Some(&python), &blocked_python(engine));
+                        self.python = Some(python);
+                        self.saved_mappings = meta.mappings.clone();
+                        self.saved_timeline = meta.timeline.clone();
+                        self.saved_ai = (meta.ai.clone(), meta.models.clone());
+                        self.kernels = (!kernels.is_empty()).then_some(kernels);
+                        self.comfy = (!comfy.is_empty()).then_some(comfy);
+                        self.meta = meta;
+                        self.dir = example.is_none().then_some(dir);
+                        self.opened += 1;
+                        view
                     }
-                    if let Some(e) = python.errors().first() {
-                        self.message = Some((e.to_string(), true));
+                    Err(e) => {
+                        self.message = Some((e, true));
+                        None
                     }
-                    // Script DATs and Python expressions are project Python
-                    // too: they ask as well. Kept even without any, so a
-                    // Python expression typed later can be allowed.
-                    self.python_ask = must_ask(Some(&python), &blocked_python(engine));
-                    self.python = Some(python);
-                    self.saved_mappings = meta.mappings.clone();
-                    self.saved_timeline = meta.timeline.clone();
-                    self.saved_ai = (meta.ai.clone(), meta.models.clone());
-                    self.kernels = (!kernels.is_empty()).then_some(kernels);
-                    self.comfy = (!comfy.is_empty()).then_some(comfy);
-                    self.meta = meta;
-                    self.dir = Some(dir);
-                    self.opened += 1;
-                    view
                 }
-                Err(e) => {
-                    self.message = Some((e, true));
-                    None
-                }
-            },
+            }
             // The caller closes the window.
             Action::Quit => None,
         }
@@ -364,6 +389,39 @@ impl ProjectState {
             }
             Err(e) => self.message = Some((e, true)),
         }
+    }
+
+    /// After a Save As that took the project's operators along: from here
+    /// on the files in the new folder are the project's, and changes to
+    /// them reload. They are the same files, so what was allowed stays
+    /// allowed.
+    fn follow_operators(&mut self, engine: &mut Session, dir: &Path) {
+        let mut python = lsr_py::ops::PythonOps::open(dir);
+        if self
+            .python
+            .as_ref()
+            .is_some_and(|old| old.is_allowed() && old.hash() == python.hash())
+        {
+            python.allow();
+        }
+        let mut kernels = lsr_ops_pnt::project::ProjectKernels::open(dir);
+        let comfy = lsr_ops_ai::comfy::ProjectComfy::open(dir);
+        engine.extend(|r, l| {
+            python.register(r, l);
+            kernels.register(r, l);
+            comfy.register(r, l);
+        });
+        for watched in [
+            (!python.is_empty()).then(|| python.watch()),
+            Some(kernels.watch()),
+        ] {
+            if let Some(Err(e)) = watched {
+                log::warn!("{}: operators will not hot-reload: {e}", dir.display());
+            }
+        }
+        self.python = Some(python);
+        self.kernels = (!kernels.is_empty()).then_some(kernels);
+        self.comfy = (!comfy.is_empty()).then_some(comfy);
     }
 
     /// Asks for a ComfyUI workflow (API format) and imports it into the
@@ -458,80 +516,110 @@ impl ProjectState {
             return None;
         };
         if open {
-            self.run(engine, Action::OpenDir(path))
+            return self.run(engine, Action::OpenDir(path));
+        }
+        self.save_new(engine, path, store);
+        None
+    }
+
+    /// Saves to the new folder `path`, which becomes the project's.
+    fn save_new(
+        &mut self,
+        engine: &mut Session,
+        path: PathBuf,
+        store: impl FnOnce(&Session) -> Vec<Edit>,
+    ) {
+        // A project is a folder named `<name>.lasair`.
+        let dir = if path.extension().is_some_and(|e| e == lsr_format::EXTENSION) {
+            path
         } else {
-            // A project is a folder named `<name>.lasair`.
-            let dir = if path.extension().is_some_and(|e| e == lsr_format::EXTENSION) {
-                path
-            } else {
-                path.with_extension(lsr_format::EXTENSION)
-            };
-            if !can_hold_project(&dir) {
+            path.with_extension(lsr_format::EXTENSION)
+        };
+        if !can_hold_project(&dir) {
+            self.after_save = None;
+            self.message = Some((
+                format!(
+                    "{} already holds other files: choose a new name or an existing project",
+                    dir.display()
+                ),
+                true,
+            ));
+            return;
+        }
+        if self.dir.is_none() || self.meta.name == "Untitled" {
+            self.meta.name = dir
+                .file_stem()
+                .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+        }
+        // Relative paths were relative to the old folder: make them
+        // absolute before moving, so they still find their files.
+        let mut left = Vec::new();
+        let from = engine
+            .project_dir()
+            .filter(|from| *from != dir)
+            .map(Path::to_owned);
+        // An example's copy is not the user's folder: its media goes
+        // along, and the paths stay as they are.
+        let example = from.as_deref().is_some_and(crate::examples::is_copy);
+        let mut operators = false;
+        if let Some(from) = &from {
+            match crate::examples::take_along(from, &dir, example) {
+                Ok(any) => operators = any,
+                Err(e) => {
+                    self.after_save = None;
+                    self.message = Some((format!("{}: {e}", dir.display()), true));
+                    return;
+                }
+            }
+        }
+        if example {
+            engine.set_project_dir(Some(dir.clone()));
+        } else if engine.project_dir() != Some(dir.as_path()) {
+            let edits = absolute_paths(engine);
+            if !edits.is_empty()
+                && let Err(e) = engine.edit("Save As: absolute media paths", edits)
+            {
                 self.after_save = None;
-                self.message = Some((
-                    format!(
-                        "{} already holds other files: choose a new name or an existing project",
-                        dir.display()
-                    ),
-                    true,
-                ));
-                return None;
+                self.message = Some((e.to_string(), true));
+                return;
             }
-            if self.dir.is_none() || self.meta.name == "Untitled" {
-                self.meta.name = dir
-                    .file_stem()
-                    .map_or_else(|| "Untitled".into(), |s| s.to_string_lossy().into_owned());
+            // The same inside the project's Packs.
+            let (packs, locked) = absolute_pack_paths(engine);
+            left = locked;
+            if !packs.is_empty()
+                && let Err(e) =
+                    engine.change_project("Save As: absolute media paths in Packs", |_, set, _| {
+                        for def in packs {
+                            set.insert(def);
+                        }
+                        Ok(())
+                    })
+            {
+                self.after_save = None;
+                self.message = Some((e, true));
+                return;
             }
-            // Relative paths were relative to the old folder: make them
-            // absolute before moving, so they still find their files.
-            let mut left = Vec::new();
-            if engine.project_dir() != Some(dir.as_path()) {
-                let edits = absolute_paths(engine);
-                if !edits.is_empty()
-                    && let Err(e) = engine.edit("Save As: absolute media paths", edits)
-                {
-                    self.after_save = None;
-                    self.message = Some((e.to_string(), true));
-                    return None;
-                }
-                // The same inside the project's Packs.
-                let (packs, locked) = absolute_pack_paths(engine);
-                left = locked;
-                if !packs.is_empty()
-                    && let Err(e) = engine.change_project(
-                        "Save As: absolute media paths in Packs",
-                        |_, set, _| {
-                            for def in packs {
-                                set.insert(def);
-                            }
-                            Ok(())
-                        },
-                    )
-                {
-                    self.after_save = None;
-                    self.message = Some((e, true));
-                    return None;
-                }
-                engine.set_project_dir(Some(dir.clone()));
-            }
-            let store = store(engine);
-            self.save_to(engine, &dir, store);
-            if !left.is_empty() && self.message.as_ref().is_some_and(|m| !m.1) {
-                self.message = Some((
-                    format!(
-                        "Saved. Media paths inside the locked Pack {} are relative to the \
+            engine.set_project_dir(Some(dir.clone()));
+        }
+        let store = store(engine);
+        self.save_to(engine, &dir, store);
+        if operators && self.dir.as_deref() == Some(dir.as_path()) {
+            self.follow_operators(engine, &dir);
+        }
+        if !left.is_empty() && self.message.as_ref().is_some_and(|m| !m.1) {
+            self.message = Some((
+                format!(
+                    "Saved. Media paths inside the locked Pack {} are relative to the \
                          project folder and were left as they are: they now look in {}",
-                        left.join(", "),
-                        dir.display()
-                    ),
-                    true,
-                ));
-            }
-            if self.dir.as_deref() != Some(dir.as_path()) || self.dirty(engine) {
-                // Not saved: stay in the project.
-                self.after_save = None;
-            }
-            None
+                    left.join(", "),
+                    dir.display()
+                ),
+                true,
+            ));
+        }
+        if self.dir.as_deref() != Some(dir.as_path()) || self.dirty(engine) {
+            // Not saved: stay in the project.
+            self.after_save = None;
         }
     }
 }
@@ -776,6 +864,14 @@ pub fn open(engine: &mut Session, dir: &Path) -> Result<Opened, String> {
         kernels,
         comfy,
     })
+}
+
+/// The project folder a user means by `path`: a file in it stands for it.
+fn project_folder(path: PathBuf) -> PathBuf {
+    match path.parent() {
+        Some(dir) if path.file_name().is_some_and(|n| n == "project.toml") => dir.to_owned(),
+        _ => path,
+    }
 }
 
 /// Whether a project may be saved to `dir`: it does not exist, is empty or
@@ -1115,6 +1211,31 @@ pub(crate) mod tests {
         save(&e, &meta, &second, &[]).unwrap();
         assert_eq!(Path::new(&saved_file(&second, "inside")), inside);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A project saved elsewhere has its own operators with it: the new
+    /// folder opens, and its files are the ones that are watched.
+    #[test]
+    fn save_as_takes_the_projects_operators_along() {
+        let _flag = python_flag();
+        let Some(mut e) = engine() else { return };
+        let example =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python-ops.lasair");
+        let mut state = ProjectState::untitled(&Network::default());
+        state.run(&mut e, Action::OpenDir(example.join("project.toml")));
+        assert_eq!(state.dir.as_deref(), Some(example.as_path()), "its folder");
+        let root = std::env::temp_dir().join(format!("lsr-save-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let to = root.join("mine.lasair");
+        state.save_new(&mut e, to.clone(), |_| Vec::new());
+        assert_eq!(state.message.as_ref().map(|m| m.1), Some(false));
+        assert_eq!(state.dir.as_deref(), Some(to.as_path()));
+        let watched = state.python.as_ref().unwrap().dir().to_owned();
+        assert!(watched.starts_with(&to), "{}", watched.display());
+        let Some(mut fresh) = engine() else { return };
+        open(&mut fresh, &to).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Opening a project with Python operators loads its patch and

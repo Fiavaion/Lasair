@@ -57,6 +57,14 @@ pub fn editor(ctx: &egui::Context) {
     }
 }
 
+/// [`editor`] for one who has no context: nothing before the first call
+/// of `editor`, when a frame is on its way anyway.
+pub fn again() {
+    if let Some(ctx) = EDITOR.get().and_then(|editor| editor.ctx.get()) {
+        editor(ctx);
+    }
+}
+
 /// On the main thread, for each of the event loop's user events: whether
 /// it was a message of [`editor`]'s, which is answered here and is not
 /// eframe's to see.

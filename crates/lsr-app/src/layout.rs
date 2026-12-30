@@ -70,14 +70,16 @@ fn parse_tab(id: &str) -> Option<Tab> {
         .copied()
 }
 
-/// The layout a new user sees.
+/// The layout a new user sees: the picture stays in sight above the
+/// parameters that change it.
 pub fn default_dock() -> DockState<Tab> {
     DockState::new(
         vec![Tab::Operators, Tab::Palette, Tab::Platform],
-        vec![Tab::Viewer, Tab::Parameters],
+        vec![Tab::Viewer],
         vec![Tab::Timeline],
         vec![Tab::Patch, Tab::Stage, Tab::Outputs],
     )
+    .with_lower(Vec::new(), vec![Tab::Parameters])
 }
 
 /// The saved dock, or the default one when there is none or it is not
@@ -180,7 +182,7 @@ pub fn keep_on_screen(cc: &eframe::CreationContext<'_>, zoom: f32) {
 pub struct LayoutKeeper {
     on: bool,
     revision: u64,
-    sizes: [f32; 3],
+    sizes: [f32; crate::dock::SIZES],
     /// When the layout last changed, while that change is not written.
     changed: Option<Instant>,
 }

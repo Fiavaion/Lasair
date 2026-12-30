@@ -123,7 +123,29 @@ readers read it. A node whose operator runs in a reduced form on this machine al
 The canvas, nodes, comments, the output editor's handles and the coloured text of the other views
 follow the interface's dark or light mode, from one set of named colours
 (`crates/lsr-app/src/theme.rs`). Every text colour there is tested against the fill it is drawn on
-for at least 4.5:1 contrast in both sets. The light set has not yet been checked by eye.
+for at least 4.5:1 contrast in both sets, and so are the plain and the grey help text of the panels
+and windows. Text of controls that are switched off is fainter. The light set has not yet been
+checked by eye.
+
+## What is met, and what is not known
+
+Lasair is made with the Web Content Accessibility Guidelines (WCAG) 2.2, level AA, as its measure,
+as far as they apply to a desktop program. This is the project's own account: nobody outside it has
+audited Lasair, and no one who works with a screen reader every day has tried it.
+
+| | State |
+|---|---|
+| Text contrast of 4.5:1, marks and wires of 3:1 | Met, tested on every change |
+| Not by colour alone (wires, errors, badges) | Met |
+| Larger text and controls, to 500% | Met; a very large scale needs a large window |
+| Everything by keyboard | Mostly: [Still needs a mouse](#still-needs-a-mouse) lists the rest |
+| Focus that can be seen | Met |
+| Screen readers | Partly: the canvas, controls and output preview are read; the Stage grid, the Timeline and the Panel in its own window have not been checked with one |
+| No flashing by itself | Lasair's own interface does not flash. What you make can: test a strobe with care, and warn your audience |
+| Less motion | The interface has no moving decoration. It does not read the system's Reduce Motion setting |
+
+If something stops you, please open an issue on the project's page and say what you use
+(screen reader, switch, scale).
 
 ## Wire colours
 

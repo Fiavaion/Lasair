@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+use crate::dock::{AREAS, DEFAULT_SIZES, SIZES};
+
 const FILE: &str = "ui.toml";
 /// How many project folders File > Open Recent lists.
 pub const RECENT_MAX: usize = 10;
@@ -47,6 +49,8 @@ pub struct UiSettings {
     /// A stepped mouse wheel pans the canvases instead of zooming them: for
     /// touchpads that report wheel steps (most on Windows).
     pub wheel_pans: bool,
+    /// The welcome was shown (`crate::welcome`).
+    pub welcomed: bool,
     /// The main window as last left; `None` opens it at the default size.
     pub window: Option<WindowGeometry>,
     /// The Panel window as last left (`crate::panel_window`).
@@ -68,18 +72,30 @@ pub struct WindowGeometry {
     pub maximized: bool,
 }
 
-/// The dock's tabs by area (left, right, bottom, centre) as tab ids, the
-/// active tab of each, and the left, right and bottom panel sizes. Which
+/// The dock's tabs by area (left, right, bottom, centre, lower left, lower
+/// right) as tab ids, the active tab of each, and the sizes of all but the
+/// centre. Which
 /// ids are known is the app's business (`crate::layout`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DockLayout {
-    pub areas: [Vec<String>; 4],
-    pub active: [usize; 4],
-    pub sizes: [f32; 3],
+    pub areas: [Vec<String>; AREAS],
+    pub active: [usize; AREAS],
+    pub sizes: [f32; SIZES],
 }
 
-/// The `[dock]` keys of the four areas, in [`DockLayout::areas`] order.
-const AREAS: [&str; 4] = ["left", "right", "bottom", "center"];
+/// The `[dock]` keys of the areas, in [`DockLayout::areas`] order.
+const AREA_KEYS: [&str; AREAS] = [
+    "left",
+    "right",
+    "bottom",
+    "center",
+    "left_lower",
+    "right_lower",
+];
+/// A file from before the side columns had a lower area has this many areas
+/// and sizes.
+const OLD_AREAS: usize = 4;
+const OLD_SIZES: usize = 3;
 /// The largest window or panel size kept, in points: anything bigger is
 /// a damaged file.
 const MAX_EXTENT: f64 = 100_000.0;
@@ -93,6 +109,7 @@ impl Default for UiSettings {
             recent: Vec::new(),
             osc_local: false,
             wheel_pans: false,
+            welcomed: false,
             window: None,
             panel_window: None,
             dock: None,
@@ -133,21 +150,28 @@ fn read_window(t: &Table) -> Option<WindowGeometry> {
 }
 
 fn read_dock(t: &Table) -> Option<DockLayout> {
-    let mut d = DockLayout::default();
-    for (i, key) in AREAS.iter().enumerate() {
-        for v in t.get(key)?.as_array()? {
+    let mut d = DockLayout {
+        sizes: DEFAULT_SIZES,
+        ..Default::default()
+    };
+    for (i, key) in AREA_KEYS.iter().enumerate() {
+        let tabs = match t.get(key) {
+            None if i >= OLD_AREAS => continue,
+            tabs => tabs?.as_array()?,
+        };
+        for v in tabs {
             d.areas[i].push(v.as_str()?.to_owned());
         }
     }
     let active = t.get("active")?.as_array()?;
-    if active.len() != 4 {
+    if ![OLD_AREAS, AREAS].contains(&active.len()) {
         return None;
     }
     for (slot, v) in d.active.iter_mut().zip(active) {
         *slot = usize::try_from(v.as_integer()?).ok()?;
     }
     let sizes = t.get("sizes")?.as_array()?;
-    if sizes.len() != 3 {
+    if ![OLD_SIZES, SIZES].contains(&sizes.len()) {
         return None;
     }
     for (slot, v) in d.sizes.iter_mut().zip(sizes) {
@@ -190,6 +214,9 @@ impl UiSettings {
                 if let Some(v) = doc.get("wheel_pans").and_then(|v| v.as_bool()) {
                     s.wheel_pans = v;
                 }
+                if let Some(v) = doc.get("welcomed").and_then(|v| v.as_bool()) {
+                    s.welcomed = v;
+                }
                 let recent = doc.get("recent").and_then(|v| v.as_array());
                 for dir in recent.into_iter().flatten().filter_map(|v| v.as_str()) {
                     let dir = PathBuf::from(dir);
@@ -227,6 +254,7 @@ impl UiSettings {
         doc["wire_labels"] = value(self.wire_labels);
         doc["osc_local"] = value(self.osc_local);
         doc["wheel_pans"] = value(self.wheel_pans);
+        doc["welcomed"] = value(self.welcomed);
         if let Some(on) = self.ai_assist {
             doc["ai_assist"] = value(on);
         }
@@ -256,7 +284,7 @@ impl UiSettings {
         }
         if let Some(d) = &self.dock {
             let mut t = Table::new();
-            for (key, tabs) in AREAS.iter().zip(&d.areas) {
+            for (key, tabs) in AREA_KEYS.iter().zip(&d.areas) {
                 t[*key] = value(tabs.iter().map(String::as_str).collect::<Array>());
             }
             t["active"] = value(d.active.iter().map(|&i| i as i64).collect::<Array>());
@@ -471,9 +499,11 @@ mod tests {
                     tabs(&["viewer", "parameters", "platform"]),
                     vec![],
                     tabs(&["patch", "stage", "outputs", "timeline"]),
+                    tabs(&["learn"]),
+                    vec![],
                 ],
-                active: [0, 2, 0, 1],
-                sizes: [240.0, 410.0, 220.0],
+                active: [0, 2, 0, 1, 0, 0],
+                sizes: [240.0, 410.0, 220.0, 300.0, 350.0],
             },
         )
     }
@@ -489,6 +519,7 @@ mod tests {
         s.wire_labels = true;
         s.osc_local = true;
         s.wheel_pans = true;
+        s.welcomed = true;
         s.ai_assist = Some(false);
         s.recent = vec![std::env::temp_dir().join("a.lasair")];
         s.window = Some(window);
@@ -557,11 +588,14 @@ mod tests {
             assert!(s.dock.is_some(), "the dock is not affected by {to}");
         }
         for (from, to) in [
-            ("active = [0, 2, 0, 1]", "active = [0, 2]"),
-            ("active = [0, 2, 0, 1]", "active = [0, -2, 0, 1]"),
-            ("sizes = [240.0, 410.0, 220.0]", "sizes = \"big\""),
+            ("active = [0, 2, 0, 1, 0, 0]", "active = [0, 2]"),
+            ("active = [0, 2, 0, 1, 0, 0]", "active = [0, -2, 0, 1]"),
             (
-                "sizes = [240.0, 410.0, 220.0]",
+                "sizes = [240.0, 410.0, 220.0, 300.0, 350.0]",
+                "sizes = \"big\"",
+            ),
+            (
+                "sizes = [240.0, 410.0, 220.0, 300.0, 350.0]",
                 "sizes = [240.0, 0.0, 220.0]",
             ),
             ("left = [\"operators\"]", "left = [3]"),
@@ -576,6 +610,25 @@ mod tests {
         std::fs::write(&path, "scale = 2.0\nwindow = 3\ndock = \"x\"\n").unwrap();
         let s = UiSettings::load(path.clone());
         assert_eq!((s.scale, s.window, s.dock), (2.0, None, None));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// A layout from before the side columns had a lower area keeps its
+    /// tabs and sizes.
+    #[test]
+    fn a_layout_without_lower_areas_still_loads() {
+        let path = temp("four-areas");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "[dock]\nleft = [\"operators\"]\nright = [\"viewer\", \"parameters\"]\n\
+                    bottom = []\ncenter = [\"patch\"]\nactive = [0, 1, 0, 0]\n\
+                    sizes = [240.0, 410.0, 200.0]\n";
+        std::fs::write(&path, text).unwrap();
+        let dock = UiSettings::load(path.clone()).dock.expect("kept");
+        assert_eq!(dock.areas[1], ["viewer", "parameters"]);
+        assert!(dock.areas[4].is_empty() && dock.areas[5].is_empty());
+        assert_eq!(dock.active, [0, 1, 0, 0, 0, 0]);
+        assert_eq!(dock.sizes[..3], [240.0, 410.0, 200.0]);
+        assert_eq!(dock.sizes[3..], DEFAULT_SIZES[3..]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

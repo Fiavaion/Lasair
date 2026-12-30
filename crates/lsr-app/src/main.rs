@@ -15,6 +15,7 @@ mod crash_log;
 mod dat_view;
 mod diff_view;
 mod dock;
+mod examples;
 mod frame_stats;
 mod generated;
 mod heartbeat;
@@ -58,6 +59,7 @@ mod theme;
 mod timeline;
 mod viewer;
 mod wake;
+mod welcome;
 mod wires;
 
 use std::process::ExitCode;
@@ -213,6 +215,10 @@ fn main() -> ExitCode {
         };
     // Other threads wake the editor through the event loop (`wake.rs`).
     wake::install(event_loop.create_proxy());
+    // Not in smoke runs and show tests, which end as they always did.
+    if smoke.is_none() && show_test.is_none() {
+        lsr_interop::app_events::install(wake::again);
+    }
     // eframe reports a window or GPU that would not start only to the log.
     let testing = show_test.is_some();
     let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -221,6 +227,8 @@ fn main() -> ExitCode {
         "Lasair",
         options,
         Box::new(move |cc| {
+            // Started by a project double-clicked in the Finder.
+            let open = open.or_else(lsr_interop::app_events::take_opened);
             let app = app::LasairApp::new(cc, smoke, show_test, open, oscquery, shell);
             created.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(Box::new(app))

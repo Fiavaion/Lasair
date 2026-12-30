@@ -55,7 +55,7 @@ pub fn layer_schema() -> OperatorSchema {
         &inputs,
         vec![
             ParamSchema::int("target", "Target", -1, Some(-1), Some(SLOTS as i64 - 1))
-                .help("The clip slot to play; −1 plays nothing. Launching a clip sets this (an undoable edit); the layer switches when quantise allows."),
+                .help("The clip slot to play; −1 plays nothing. Launching a clip sets this while the show runs, and saving the project keeps it; the layer switches when quantise allows."),
             ParamSchema::menu("transition", "Transition", TRANSITIONS, "cut")
                 .help("How the layer changes clip: `cut` at once, `fade` through the blend, `wipe` from left to right. A clip may have its own (Slots)."),
             ParamSchema::float("transition_length", "Transition Length", 1.0, Some(0.0), None)

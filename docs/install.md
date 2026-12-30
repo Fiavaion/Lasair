@@ -189,7 +189,8 @@ libraries torch needs, comes from PyPI. Every file is still hash-pinned in
 Open the DMG and drag Lasair to Applications. The DMG also has an Examples folder.
 
 An unsigned build (no identity set, the default) is signed ad hoc: the first launch is blocked
-by Gatekeeper; Control-click the app > Open, or `xattr -dr com.apple.quarantine
+by Gatekeeper. Choose System Settings > Privacy & Security > Open Anyway (on macOS 14 and
+earlier also Control-click the app > Open), or `xattr -dr com.apple.quarantine
 /Applications/Lasair.app`. Signed and notarised builds open normally.
 
 The CLI is inside the bundle: `/Applications/Lasair.app/Contents/MacOS/lasair` (link it onto

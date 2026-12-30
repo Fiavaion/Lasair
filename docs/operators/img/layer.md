@@ -36,7 +36,7 @@ A Stage layer: plays the clip wired into slot `target` and switches to a new tar
 
 | Name | Label | Type | Default | Range / options | Description |
 |---|---|---|---|---|---|
-| `target` | Target | int | `-1` | -1 – 15 | The clip slot to play; −1 plays nothing. Launching a clip sets this (an undoable edit); the layer switches when quantise allows. |
+| `target` | Target | int | `-1` | -1 – 15 | The clip slot to play; −1 plays nothing. Launching a clip sets this while the show runs, and saving the project keeps it; the layer switches when quantise allows. |
 | `transition` | Transition | menu | `"cut"` | `cut`, `fade`, `wipe` | How the layer changes clip: `cut` at once, `fade` through the blend, `wipe` from left to right. A clip may have its own (Slots). |
 | `transition_length` | Transition Length | float | `1.0` | ≥ 0 | Length of a fade or wipe, in Transition Unit; 0 cuts. |
 | `transition_unit` | Transition Unit | menu | `"beats"` | `beats`, `seconds` | Beats follow the clock input's tempo (120 BPM without a clock); seconds are wall-clock (frame time offline). |

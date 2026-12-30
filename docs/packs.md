@@ -76,6 +76,9 @@ inner node). Renaming an instance changes its inner flat names, which resets the
   path get a copy. An unlocked Pack further out is changed where it is, like any edit inside it,
   so every instance of that Pack has the copy inside. Node IDs do not change: the same nodes cook
   under the same IDs and names, and mappings, timeline tracks and node state go on.
+- An unlocked Pack that a locked one contains is locked too, in every instance, for as long as
+  the project has the locked one, also when no instance of that is left. Unlock gives an
+  instance its own copy.
 - `PackSet::relock` returns an unlocked copy's instance to the Pack it came from, keeping its
   values by the update rule below.
 

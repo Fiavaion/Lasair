@@ -242,7 +242,7 @@ fn unlock_text(packs: &[&lsr_core::pack::PackDef]) -> (String, String) {
         format!("Unlock this and {count} around it"),
         format!(
             "A locked Pack cannot change, so what is around this one gets its own editable copy \
-             too: {}. Other instances stay as they are.",
+             too: {}. Other instances of the locked Packs stay as they are.",
             names.join(", ")
         ),
     )

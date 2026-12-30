@@ -207,9 +207,9 @@ jobs:
           echo "FFMPEG_DIR=$dir" >> "$GITHUB_ENV"
           echo "$dir\bin" >> "$GITHUB_PATH"
       - name: Clippy
-        run: cargo clippy -p lsr-io -p lsr-ops-img --all-targets --features lsr-io/ffmpeg -- -D warnings
+        run: cargo clippy -p lsr-io -p lsr-ops-img --all-targets --features lsr-ops-img/ffmpeg -- -D warnings
       - name: Test
-        run: cargo test -p lsr-io -p lsr-ops-img --features lsr-io/ffmpeg --no-fail-fast
+        run: cargo test -p lsr-io -p lsr-ops-img --features lsr-ops-img/ffmpeg --no-fail-fast
       - name: Decoder in use (software or hardware)
         run: cargo test -p lsr-io --features ffmpeg --test ffmpeg -- --nocapture
 

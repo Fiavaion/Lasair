@@ -204,7 +204,11 @@ impl MakePack {
                                     .checkbox(
                                         &mut on,
                                         crate::params::label(
-                                            &crate::params::names(ui.ctx(), engine, *id),
+                                            &crate::params::names(
+                                                ui.ctx(),
+                                                engine,
+                                                engine.cooked_id(*id),
+                                            ),
                                             p,
                                         ),
                                     )
@@ -528,5 +532,46 @@ mod tests {
         assert!(s.redo().unwrap());
         assert_eq!(s.depth(), 2);
         assert_eq!(s.inside().unwrap().name, "deep_local1");
+    }
+
+    /// Inside a Pack the window shows the names of the Pack's own shaders,
+    /// not those of a project node with the same ID.
+    #[test]
+    fn inside_a_pack_parameters_have_the_packs_names() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        let add = |s: &mut Session, name: &str, param: &str| {
+            let id = s.alloc_id();
+            let mut node = Node::new(id, "img.compute", name);
+            let code = format!(
+                "#bind output dst\n#bind param p1 {param} f32\nfn kernel(id: vec2u) {{}}\n"
+            );
+            node.params
+                .insert("code".into(), Param::constant(json!(code)));
+            s.edit("add", [Edit::AddNode { node }]).unwrap();
+            id
+        };
+        let inner = add(&mut s, "sim", "speed");
+        let (pack, _) = make(&mut s, &BTreeSet::from([inner]), "sims", "", &[]).unwrap();
+        // A project node for every ID a node of the Pack may have.
+        while add(&mut s, "other", "rate").0 < inner.0 + 2 {}
+        assert!(s.enter(pack));
+        let inside: BTreeSet<NodeId> = s.canvas().nodes().map(|n| n.id).collect();
+        let mut window = MakePack {
+            selection: inside,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut texts = String::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                window.form(ui, &s);
+            });
+            out.textures_delta.clear();
+            texts = format!("{:?}", out.shapes);
+        }
+        assert!(texts.contains("speed"), "its own name");
+        assert!(!texts.contains("rate\""), "not the project node's");
     }
 }

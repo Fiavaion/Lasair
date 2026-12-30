@@ -136,7 +136,7 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
   Pack change every instance of it, and each is an undo step.
 - **A Pack inside a locked Pack** can be unlocked too. The locked Pack around it cannot change,
   so it gets its own copy in the same step. The button then says "Unlock this and the Pack
-  around it", and its tooltip names what is copied. Other instances stay as they are.
+  around it", and its tooltip names what is copied. Other instances of the locked Packs stay as they are.
 - **When something inside a Pack fails**, its node shows the error mark. Go inside to follow the
   mark to the node that failed, however deep it is.
 - When the library has a newer version of a Pack than the project's copy, its nodes say

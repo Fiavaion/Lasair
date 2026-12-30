@@ -540,3 +540,75 @@ fn a_hap_recording_cut_short_still_plays() {
         "{packets} frames in the cut HAP file"
     );
 }
+
+/// Movies of real sizes stay inside their frame and look the same decoded
+/// in hardware and in software. The conversion works in slices, one per
+/// core, and FFmpeg's fast path for the hardware's NV12 frames on ARM writes
+/// two rows at a time: a slice of odd height wrote past the end of the frame
+/// and crashed. Which size does it depends on the number of cores.
+#[test]
+fn movies_of_real_sizes_stay_inside_their_frame() {
+    const GUARD: usize = 1 << 16;
+    if let Err(e) = encoder_for(Codec::H264) {
+        eprintln!("skipping: {e}");
+        return;
+    }
+    for (width, height) in [
+        (640u32, 360u32),
+        (1280, 720),
+        (1920, 1080),
+        (1920, 1200),
+        (2560, 1440),
+        (3840, 2160),
+    ] {
+        let path = out(&format!("size-{height}-{width}.mp4"));
+        let mut rec = Recorder::start(Settings {
+            path: path.clone(),
+            width,
+            height,
+            fps: (30, 1),
+            codec: Codec::H264,
+            bitrate: Some(40_000_000),
+            half: false,
+        })
+        .unwrap();
+        if let Err(e) = rec.wait_open() {
+            eprintln!("skipping: {e}");
+            return;
+        }
+        let frame: Vec<u8> = (0..height)
+            .flat_map(|y| {
+                (0..width).flat_map(move |x| {
+                    let (r, g) = (x * 255 / (width - 1), y * 255 / (height - 1));
+                    [r as u8, g as u8, 90, 255]
+                })
+            })
+            .collect();
+        for _ in 0..3 {
+            rec.push_wait(&frame).unwrap();
+        }
+        rec.finish().unwrap();
+
+        let decoded = [false, true].map(|hardware| {
+            let mut d = Decoder::open(&path, hardware, false).unwrap();
+            // Room for a guard after the frame, already written.
+            let mut rgba = vec![0xA5; frame.len() + GUARD];
+            d.frame(1, &mut rgba).unwrap();
+            assert_eq!(rgba.len(), frame.len());
+            assert!(rgba.capacity() >= frame.len() + GUARD);
+            // SAFETY: inside the capacity, and written above.
+            let guard =
+                unsafe { std::slice::from_raw_parts(rgba.as_ptr().add(frame.len()), GUARD) };
+            assert!(
+                guard.iter().all(|b| *b == 0xA5),
+                "{width}x{height} (hardware {hardware}): wrote past the frame"
+            );
+            rgba
+        });
+        std::fs::remove_file(&path).unwrap();
+        let (_, max) = diff(&decoded[0], &decoded[1], false);
+        assert!(max <= 8, "{width}x{height}: hardware differs by {max}");
+        let (mean, _) = diff(&decoded[1], &frame, false);
+        assert!(mean < 3.0, "{width}x{height}: off by {mean}");
+    }
+}

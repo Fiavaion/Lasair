@@ -107,6 +107,12 @@ What 16 bits change elsewhere:
 - **Opening another project** with a different depth makes the operators again: a feedback
   picture starts afresh.
 
+**What deep movies cost.** A movie of more than 8 bits in a 16-bit project, and an HDR one in
+either, is held as half floats: a 3840×2160 frame is 66 MB, and Movie In keeps a few, so allow
+330 to 400 MB for each 4K clip that plays. Sending one such frame to the GPU took 5.7 ms
+against 3.2 at 8 bits (Apple M5 Pro). One or two at a time are fine; for more, use smaller
+clips or HAP.
+
 **HDR movies in.** Movie In reads HDR clips (HLG, as phones record them, and PQ) as the
 project's colours, at either depth: HDR reference white (203 cd/m²) comes in at 1 and
 highlights lie above it, up to about 2 for 1000 cd/m². An 8-bit project clips them to white.

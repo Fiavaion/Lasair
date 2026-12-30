@@ -160,7 +160,8 @@ names, the downlevel limits test) is written to be extended rather than copied:
 
 ## Not done
 
-- A "Generated WGSL" view in the app, and a user-written `@compute` entry point (above).
+- A user-written `@compute` entry point (above). The "Generated WGSL" view was built since
+  (2026-12-30, PRD A120).
 - Trained Neural CA models (above); a `#bind` for Neural CA (it has its own fixed shaders).
 - `.gitattributes` has no rule for `.json`, so `coral.json` may check out with CRLF on Windows;
   the parser and the golden test accept both.

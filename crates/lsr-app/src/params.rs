@@ -280,8 +280,7 @@ pub fn ui(
                         None
                     }
                     None => {
-                        let (new, busy) = ui
-                            .horizontal(|ui| {
+                        let (new, busy) = strip(ui, p.multiline, |ui| {
                                 let out = widget(ui, p, &current);
                                 if bindable
                                     && ui
@@ -297,8 +296,7 @@ pub fn ui(
                                     set_expr = Some(Some(expr_seed(&current)));
                                 }
                                 out
-                            })
-                            .inner;
+                            });
                         active |= busy;
                         new
                     }
@@ -591,6 +589,18 @@ fn bind_widget(
     (chosen.as_ref() != current).then_some(chosen)
 }
 
+/// Widgets side by side in a grid cell. `ui.horizontal` starts one line high
+/// in the middle of its row, so a `tall` widget would hang over the rows
+/// below: it gets the row's whole height.
+fn strip<R>(ui: &mut Ui, tall: bool, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !tall {
+        return ui.horizontal(add).inner;
+    }
+    let size = ui.available_size().max(ui.spacing().interact_size);
+    let layout = egui::Layout::left_to_right(egui::Align::Min);
+    ui.allocate_ui_with_layout(size, layout, add).inner
+}
+
 /// Draws the widget for one parameter. Returns the new value if the user
 /// changed it, and whether the widget is mid-gesture (dragged or focused).
 fn widget(ui: &mut Ui, p: &ParamSchema, v: &Value) -> (Option<Value>, bool) {
@@ -685,44 +695,42 @@ fn widget(ui: &mut Ui, p: &ParamSchema, v: &Value) -> (Option<Value>, bool) {
             let mut s = ui
                 .data(|d| d.get_temp::<String>(id))
                 .unwrap_or_else(|| stored.to_owned());
-            let (r, picked) = ui
-                .horizontal(|ui| {
-                    let r = if p.multiline {
-                        // Enter adds a line; Ctrl/Cmd+Enter or leaving commits.
-                        ui.add(
-                            egui::TextEdit::multiline(&mut s)
-                                .code_editor()
-                                .desired_rows(4)
-                                .desired_width(260.0),
-                        )
-                    } else {
-                        ui.add_sized([180.0, 18.0], egui::TextEdit::singleline(&mut s))
-                    };
-                    // Offered values (device names), listed in the background.
-                    let mut picked = None;
-                    if let Some(key) = &p.suggest {
-                        ui.menu_button("…", |ui| {
-                            ui.set_min_width(260.0);
-                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                            let options = crate::suggest::list(key);
-                            if options.is_empty() {
-                                ui.weak("Looking…");
+            let (r, picked) = strip(ui, p.multiline, |ui| {
+                let r = if p.multiline {
+                    // Enter adds a line; Ctrl/Cmd+Enter or leaving commits.
+                    ui.add(
+                        egui::TextEdit::multiline(&mut s)
+                            .code_editor()
+                            .desired_rows(4)
+                            .desired_width(260.0),
+                    )
+                } else {
+                    ui.add_sized([180.0, 18.0], egui::TextEdit::singleline(&mut s))
+                };
+                // Offered values (device names), listed in the background.
+                let mut picked = None;
+                if let Some(key) = &p.suggest {
+                    ui.menu_button("…", |ui| {
+                        ui.set_min_width(260.0);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let options = crate::suggest::list(key);
+                        if options.is_empty() {
+                            ui.weak("Looking…");
+                        }
+                        for o in options {
+                            let r = ui.selectable_label(o == stored, &o);
+                            if r.clicked() {
+                                picked = Some(o.clone());
+                                ui.close();
                             }
-                            for o in options {
-                                let r = ui.selectable_label(o == stored, &o);
-                                if r.clicked() {
-                                    picked = Some(o.clone());
-                                    ui.close();
-                                }
-                                r.on_hover_text(o);
-                            }
-                        })
-                        .response
-                        .on_hover_text("Choose from the available devices");
-                    }
-                    (r, picked)
-                })
-                .inner;
+                            r.on_hover_text(o);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Choose from the available devices");
+                }
+                (r, picked)
+            });
             if let Some(o) = picked {
                 ui.data_mut(|d| d.remove::<String>(id));
                 return (Some(json!(o)), false);
@@ -991,5 +999,46 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         assert_eq!(label(&names(&ctx, &e, node), &p1), "glow");
+    }
+
+    /// A long script pushes the rows below it down.
+    #[test]
+    fn a_tall_editor_does_not_cover_the_next_rows() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let node = compute(&mut e);
+        let code = "#bind output dst\nfn kernel(id: vec2u) {}\n".to_owned() + &"// x\n".repeat(30);
+        set(&mut e, node, "code", &code);
+        let mut control = crate::mappings::Control::new(false);
+        let mut generated = crate::generated::Generated::default();
+        let ctx = egui::Context::default();
+        let (mut code, mut file) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        // The first pass has no sizes yet.
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 1500.0),
+                )),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| {
+                super::ui(ui, &mut e, node, &mut control, &mut generated);
+            });
+            full.textures_delta.clear();
+            for s in &full.shapes {
+                if let egui::Shape::Text(t) = &s.shape {
+                    match t.galley.text() {
+                        "File" => file = t.visual_bounding_rect(),
+                        s if s.starts_with("#bind") => code = t.visual_bounding_rect(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(code.height() > 300.0, "{code:?}");
+        assert!(code.bottom() <= file.top(), "{code:?} {file:?}");
+        assert!(file.top() - code.bottom() < 40.0, "{code:?} {file:?}");
     }
 }

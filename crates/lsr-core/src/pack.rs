@@ -947,10 +947,9 @@ impl PackSet {
     /// parameters, sockets, help, version), keeping the change only if every
     /// Pack is still valid. Returns the previous definition.
     pub fn redefine(&mut self, def: PackDef, base: &Registry) -> Result<PackDef, PackError> {
-        let old = self
-            .defs
-            .get(&def.name)
-            .ok_or_else(|| PackError::Unknown(def.name.clone()))?;
+        if !self.defs.contains_key(&def.name) {
+            return Err(PackError::Unknown(def.name));
+        }
         if self.is_locked(&def.name) {
             return Err(PackError::Locked(def.name));
         }

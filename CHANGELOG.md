@@ -14,9 +14,14 @@ version follows (PRD A89).
   (CMP) and AI. Parameters take expressions and follow channels; undo covers every edit.
 - **Your own operators**: a kernel language for points and images, WGSL shaders and compute,
   ISF shaders (all 327 of the public collection import), Python operators, and Packs:
-  patches reused as operators, with their own parameters.
+  patches reused as operators, with their own parameters, one inside another as deep as you
+  need. Compute shaders show the names you give their parameters, and the whole module Lasair
+  makes from your code.
+- **Expressions** follow time, channels and other parameters, and the pass of a loop
+  (`iteration`).
 - **Images at 8 or 16 bits** a channel (`depth = 16` in `project.toml`) for smooth gradients
-  and values above white.
+  and values above white. 16-bit PNGs, 10-bit movies and HDR clips from phones and cameras
+  come in at their depth.
 
 ### Perform
 - **Stage**: decks of layers and clips with launch modes, quantised launches, transitions,
@@ -30,11 +35,12 @@ version follows (PRD A89).
 - **Clock**: tap tempo, MIDI clock in and out, following beats in sound, and **Ableton Link**
   through an optional plugin (a separate download, GPL; docs/link.md), with its start and
   stop if you want them.
-- **Control**: MIDI and OSC learn, OSCQuery, DMX and pixel mapping (Art-Net, sACN).
+- **Control**: MIDI and OSC learn, OSCQuery, DMX and pixel mapping (Art-Net, sACN), with 16-bit
+  channels.
 - **Outputs**: projector windows with slices, warps, masks and soft edges; 10-bit, and HDR on
   displays with headroom. Picture sharing with other apps through Syphon.
 - **Record** the viewed picture to ProRes (10-bit from a 16-bit project), H.264, H.265 or HAP
-  (HAP, HAP Alpha, HAP Q), and render offline to PNG sequences or movies (`lasair render`).
+  (HAP, HAP Alpha, HAP Q), or in HDR to ProRes or H.265, and render offline to PNG sequences or movies (`lasair render`).
 
 ### AI
 - AI Hosts run models on this Mac or on other machines on your network; diffusion, vision,

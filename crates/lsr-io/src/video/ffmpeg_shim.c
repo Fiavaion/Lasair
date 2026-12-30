@@ -364,7 +364,13 @@ static struct SwsContext *make_sws(int sw, int sh, enum AVPixelFormat src, int c
     av_opt_set_int(sws, "dsth", h, 0);
     av_opt_set_int(sws, "dst_format", dst, 0);
     av_opt_set_int(sws, "sws_flags", SWS_BICUBIC, 0);
-    av_opt_set_int(sws, "threads", 0, 0);
+    /* One slice for each core, but not from NV12 or NV21 (8-bit frames from
+     * hardware): on ARM their fast path to RGBA writes two rows at a time and
+     * does not tell the slicer, so a slice of odd height would end one row
+     * past its part, the last one past the frame. That path is fast enough
+     * on one core. */
+    int one = src == AV_PIX_FMT_NV12 || src == AV_PIX_FMT_NV21;
+    av_opt_set_int(sws, "threads", one, 0);
     if (sws_init_context(sws, NULL, NULL) < 0) {
         sws_freeContext(sws);
         return NULL;

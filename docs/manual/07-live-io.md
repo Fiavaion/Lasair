@@ -96,12 +96,14 @@ Lasair sends DMX512 over Ethernet, as Art-Net or sACN. Two nodes do it:
 
 The patch file is a short text file that says where each fixture lives on the picture, which
 universe and address it uses, and what type of fixture it is. Built-in fixture types include
-`rgb`, `rgbw`, `pixel-grb` (WS2812), `pixel-rgbw` and `moving-head`. You can add your own
+`rgb`, `rgbw`, `pixel-grb` (WS2812), `pixel-rgbw`, `moving-head` and `moving-head-16`. You can add your own
 in the project's `fixtures/` folder. Full guide: [`docs/dmx.md`](../dmx.md). The Learn quest
 [Drive lights over DMX](../../learn/quests/08-dmx.toml) takes about 20 minutes. Example:
 [`pixel-map`](../../examples/pixel-map.lasair/).
 
-DMX trails the picture by one or two frames. Values are 8-bit. You can test without lights: any
+DMX trails the picture by one or two frames. Values are 8-bit unless the fixture type lists
+fine channels (such as `pan_fine`), which make them 16-bit; for smooth fades from a picture,
+use them in a 16-bit project. **16-bit** on DMX Out does the same for channels. You can test without lights: any
 Art-Net or sACN monitor on the network, or on your own computer with Host `127.0.0.1`, shows
 the output.
 

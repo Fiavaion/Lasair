@@ -5,6 +5,7 @@
 use lsr_core::registry::ParamSchema;
 use lsr_gpu::engine::{SigCtx, SigOp};
 use lsr_io::dmx::{DmxSender, Protocol};
+use lsr_io::fixture::split16;
 
 use crate::Def;
 use crate::ops::sig;
@@ -60,11 +61,19 @@ impl SigOp for DmxOut {
             return Err("DMX out is not open".into());
         };
         let start = (p.i64("start").clamp(1, 512) - 1) as usize;
-        let count = input.len().min(512 - start);
+        // Slots per channel: a 16-bit one takes a coarse and a fine slot.
+        let wide = p.bool("sixteen_bit");
+        let each = if wide { 2 } else { 1 };
+        let count = input.len().min((512 - start) / each);
         self.slots.clear();
-        self.slots.resize(start + count, 0);
+        self.slots.resize(start + count * each, 0);
         for c in 0..count {
-            self.slots[start + c] = (input.last(c).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let v = input.last(c);
+            if wide {
+                self.slots[start + 2 * c..][..2].copy_from_slice(&split16(v));
+            } else {
+                self.slots[start + c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
         }
         sender.publish(&self.slots);
         match sender.error() {
@@ -92,6 +101,8 @@ pub static DEFS4: &[Def] = &[Def {
                     .help("Art-Net port address (0–32767) or sACN universe (1–63999)."),
                 ParamSchema::int("start", "Start", 1, Some(1), Some(512))
                     .help("DMX slot (channel) for the first input channel."),
+                ParamSchema::toggle("sixteen_bit", "16-bit", false)
+                    .help("Each input channel takes two slots, coarse then fine, for 16-bit pan, tilt and dimmers. Leave it off for channels from Pixel Map or Pixel Out: those are slots already."),
             ],
             false,
         );
@@ -116,6 +127,21 @@ mod tests {
 
     #[test]
     fn dmx_out_sends_scaled_slots_from_start() {
+        // Slots 1–2 unused, then 255, 128, 0 (clamped); padded to even.
+        assert_eq!(sent(3, false), [0, 0, 255, 128, 0, 0]);
+    }
+
+    #[test]
+    fn sixteen_bit_channels_take_a_coarse_and_a_fine_slot() {
+        assert_eq!(sent(3, true), [0, 0, 255, 255, 128, 0, 0, 0]);
+        // A pair that would be cut at slot 512 is left out, not halved.
+        let slots = sent(510, true);
+        assert_eq!(slots.len(), 512);
+        assert_eq!(&slots[508..], [0, 255, 255, 0]);
+    }
+
+    /// The slots a receiver gets for channels 1, 0.5 and -1.
+    fn sent(start: i64, wide: bool) -> Vec<u8> {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let port = rx.local_addr().unwrap().port();
@@ -143,7 +169,8 @@ mod tests {
             ("host", json!("127.0.0.1")),
             ("port", json!(port)),
             ("universe", json!(5)),
-            ("start", json!(3)),
+            ("start", json!(start)),
+            ("sixteen_bit", json!(wide)),
         ] {
             net.apply(
                 &reg,
@@ -176,7 +203,6 @@ mod tests {
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(&buf[..8], b"Art-Net\0");
         assert_eq!((buf[14], buf[15]), (5, 0), "universe 5");
-        // Slots 1–2 unused, then 255, 128, 0 (clamped); padded to even.
-        assert_eq!(&buf[18..n], &[0, 0, 255, 128, 0, 0]);
+        buf[18..n].to_vec()
     }
 }

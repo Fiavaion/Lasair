@@ -5,7 +5,8 @@
 //! selected nodes to promote: those become the parameters of the Pack
 //! node. The rest (sockets from the wires that cross the selection,
 //! parameters that follow something outside it) is worked out by
-//! `lsr_core::pack::make_pack`.
+//! `lsr_core::pack::make_pack`. Inside an unlocked Pack the new one is
+//! nested in it (`PackSet::make_pack_inside`).
 
 use std::collections::BTreeSet;
 
@@ -16,9 +17,21 @@ use lsr_core::pack::{ParamTarget, make_pack, valid_pack_name};
 use crate::patch::PatchEditor;
 use crate::session::Session;
 
-/// Replaces `selection` with an instance of a new Pack `name` made of
-/// it, promoting `promote`. Returns the instance and what the user should
-/// know (references from outside that no longer resolve).
+/// Why Make Pack cannot be used where the canvas is now, if it cannot.
+pub fn refusal(engine: &Session, selection: &BTreeSet<NodeId>) -> Option<&'static str> {
+    if engine.inside().is_some_and(|def| def.locked) {
+        Some("This Pack is locked. Unlock it first, with the button above the canvas.")
+    } else if selection.is_empty() {
+        Some("Select the nodes to make a Pack of first.")
+    } else {
+        None
+    }
+}
+
+/// Replaces `selection`, nodes of the canvas, with an instance of a new
+/// Pack `name` made of it, promoting `promote`. Returns the instance and
+/// what the user should know (references from outside that no longer
+/// resolve).
 pub fn make(
     engine: &mut Session,
     selection: &BTreeSet<NodeId>,
@@ -26,9 +39,20 @@ pub fn make(
     label: &str,
     promote: &[ParamTarget],
 ) -> Result<(NodeId, Vec<String>), String> {
+    let holder = engine.inside().map(|def| def.name.clone());
     engine.change_project(&format!("make Pack {name}"), |net, packs, base| {
         if packs.get(name).is_some() {
             return Err(format!("this project already has a Pack named `{name}`"));
+        }
+        if let Some(holder) = holder {
+            let made = packs
+                .make_pack_inside(&holder, base, selection, name, promote)
+                .map_err(|e| e.to_string())?;
+            if let Some(mut def) = packs.remove(name) {
+                def.label = label.trim().to_owned();
+                packs.insert(def);
+            }
+            return Ok(made);
         }
         let registry = packs.register(base).map_err(|e| e.to_string())?;
         let id = net.alloc_id();
@@ -51,6 +75,9 @@ pub struct MakePack {
     open: bool,
     /// The nodes it was opened for.
     selection: BTreeSet<NodeId>,
+    /// [`Session::scope_serial`] then: the IDs mean other nodes once the
+    /// canvas is in another network.
+    scope: u64,
     name: String,
     label: String,
     /// The parameters ticked.
@@ -67,6 +94,7 @@ impl MakePack {
         *self = Self {
             open: true,
             selection: selection.clone(),
+            scope: engine.scope_serial(),
             name: free.unwrap_or_default(),
             ..Self::default()
         };
@@ -83,6 +111,7 @@ impl MakePack {
         let Some(engine) = engine else {
             return;
         };
+        self.open &= self.scope == engine.scope_serial();
         if !self.open {
             return;
         }
@@ -116,7 +145,7 @@ impl MakePack {
 
     /// The window's contents. True when the user asked for the Pack.
     fn form(&mut self, ui: &mut Ui, engine: &Session) -> bool {
-        let net = engine.network();
+        let net = engine.canvas();
         let count = self
             .selection
             .iter()
@@ -312,5 +341,182 @@ mod tests {
         assert!(s.redo().unwrap());
         assert_eq!(s.network().len(), 2);
         assert!(s.packs().get("soften").is_some());
+    }
+
+    /// Every file of a project folder with its bytes.
+    fn files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dirs = vec![dir.to_owned()];
+        while let Some(at) = dirs.pop() {
+            for entry in std::fs::read_dir(at).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let name = path.strip_prefix(dir).unwrap().to_owned();
+                    out.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    /// Cooks both nodes until the first fails or not, as asked: shaders
+    /// compile in the background.
+    fn cook_until(s: &mut Session, nodes: [NodeId; 2], fails: bool) {
+        for frame in 0..500 {
+            // A frame with a failed node is an error of the cook too.
+            let _ = s.cook_frame_with(Some(nodes[0]), &nodes[1..], f64::from(frame) / 60.0);
+            if s.error(nodes[0]).is_some() == fails {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("still {:?} after five seconds", s.error(nodes[0]));
+    }
+
+    /// A shader and a Level in a Pack, twice; inside it the shader becomes
+    /// a Pack of its own. Its error shows on the nested instance's node.
+    /// With both locked, Unlock deep inside copies both for this instance
+    /// alone. Each is one undo step, which keeps the canvas's place, and
+    /// the project saves and loads byte for byte.
+    #[test]
+    fn a_pack_is_made_inside_another_and_unlocked_there() {
+        let Some(mut s) = crate::project::tests::engine() else {
+            return;
+        };
+        let (shader, level) = (s.alloc_id(), s.alloc_id());
+        let add = |id, ty: &str, name: &str| Edit::AddNode {
+            node: Node::new(id, ty, name),
+        };
+        let wire = Wire::new(Endpoint::new(shader, "out"), Endpoint::new(level, "in"));
+        let code = |text: &str| Edit::SetParam {
+            node: shader,
+            param: "code".into(),
+            value: Some(Param::constant(json!(text))),
+        };
+        s.edit(
+            "build",
+            [
+                add(shader, "img.wgsl", "shader1"),
+                add(level, "img.level", "level1"),
+                Edit::Connect { wire },
+                code("this is no shader"),
+            ],
+        )
+        .unwrap();
+        let both = BTreeSet::from([shader, level]);
+        assert!(refusal(&s, &BTreeSet::new()).is_some());
+        assert_eq!(refusal(&s, &both), None);
+        let promote = [ParamTarget::new(shader, "p1")];
+        let (outer, _) = make(&mut s, &both, "outer", "Outer", &promote).unwrap();
+        let twin = s.alloc_id();
+        s.edit("add", [add(twin, "cmp.pack_outer", "twin1")])
+            .unwrap();
+
+        // Inside it, the shader becomes a Pack; the window is about the
+        // canvas it was opened on.
+        let mut window = MakePack::default();
+        let mut patch = PatchEditor::default();
+        let ctx = egui::Context::default();
+        let mut draw = |window: &mut MakePack, s: &mut Session| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                window.window(ui.ctx(), Some(&mut *s), &mut patch);
+            })
+            .textures_delta
+            .clear();
+        };
+        window.open_for(&s, &BTreeSet::from([outer]));
+        assert!(s.enter(outer));
+        draw(&mut window, &mut s);
+        assert!(!window.open, "its nodes are not on this canvas");
+        let inside = s.canvas().node_by_name("shader1").unwrap().id;
+        let selection = BTreeSet::from([inside]);
+        window.open_for(&s, &selection);
+        draw(&mut window, &mut s);
+        assert!(window.open);
+        let before = (s.network().clone(), s.packs().clone());
+        let (deep, warnings) = make(&mut s, &selection, "deep", "Deep", &[]).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!((s.depth(), s.canvas().len()), (1, 2));
+        assert_eq!(s.inside().unwrap().name, "outer");
+        assert_eq!(s.packs().get("deep").unwrap().display_label(), "Deep");
+        assert_eq!(s.network(), &before.0, "only the Pack changed");
+
+        // The failure inside shows on the nested node, and on the one
+        // around it outside; the Level beside it has none.
+        cook_until(&mut s, [outer, twin], true);
+        let level = s.canvas().node_by_name("level1").unwrap().id;
+        assert!(s.error(s.cooked_id(deep)).is_some());
+        assert_eq!(s.error(s.cooked_id(level)), None);
+        assert!(s.error(outer).is_some());
+
+        // One undo gives the nodes back, also from inside the new Pack.
+        assert!(s.enter(deep));
+        assert!(s.undo().unwrap());
+        assert_eq!((s.network(), s.packs()), (&before.0, &before.1));
+        assert_eq!((s.depth(), s.inside().unwrap().name.as_str()), (1, "outer"));
+        assert!(s.redo().unwrap());
+        assert_eq!((s.depth(), s.canvas().len()), (1, 2));
+
+        // The same project with both Packs locked.
+        let (net, mut packs) = (s.network().clone(), s.packs().clone());
+        for name in ["outer", "deep"] {
+            let mut def = packs.remove(name).unwrap();
+            def.locked = true;
+            packs.insert(def);
+        }
+        s.load_project(net.clone(), packs.clone()).unwrap();
+        assert!(s.enter(outer) && s.enter(deep));
+        assert!(refusal(&s, &selection).unwrap().contains("locked"));
+        assert!(make(&mut s, &selection, "no", "", &[]).is_err());
+        let names =
+            |s: &Session| -> Vec<String> { s.unlocks().iter().map(|d| d.name.clone()).collect() };
+        assert_eq!(names(&s), ["outer", "deep"]);
+        let expansion = s.expansion();
+        let cooked = s.cooked_network().clone();
+        s.unlock_entered().unwrap();
+        assert_eq!(s.history().undo_label(), Some("unlock deep"));
+        assert_eq!((s.depth(), names(&s).len()), (2, 0));
+        assert_eq!(s.inside().unwrap().name, "deep_local1");
+        assert_eq!(s.network().node(twin), net.node(twin), "still locked");
+        // Mappings, tracks and results go on: they name the same nodes.
+        assert_eq!(s.expansion(), expansion);
+        assert_eq!(s.cooked_network(), &cooked);
+
+        // An edit there mends this instance and leaves the twin.
+        let id = s.canvas().nodes().next().unwrap().id;
+        let mended = Edit::SetParam {
+            node: id,
+            param: "code".into(),
+            value: None,
+        };
+        cook_until(&mut s, [outer, twin], true);
+        s.edit_here("mend", [mended]).unwrap();
+        cook_until(&mut s, [outer, twin], false);
+        cook_until(&mut s, [twin, outer], true);
+        assert_eq!(s.error(outer), None);
+
+        // Saved, loaded and saved again: the same bytes (rule 8).
+        let tmp = std::env::temp_dir().join(format!("lsr-nested-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut project = lsr_format::Project::with_main("nested", s.network().clone());
+        project.packs = s.packs().clone();
+        lsr_format::save(&tmp.join("a"), &project).unwrap();
+        let loaded = lsr_format::load(&tmp.join("a")).unwrap();
+        assert_eq!(loaded.packs, *s.packs());
+        assert_eq!(loaded.networks[lsr_format::MAIN], *s.network());
+        lsr_format::save(&tmp.join("b"), &loaded).unwrap();
+        assert_eq!(files(&tmp.join("a")), files(&tmp.join("b")));
+        std::fs::remove_dir_all(&tmp).unwrap();
+
+        // Undone, the canvas is in the locked Packs at the same place.
+        assert!(s.undo().unwrap());
+        assert!(s.undo().unwrap());
+        assert_eq!((s.network(), s.packs()), (&net, &packs));
+        assert_eq!((s.depth(), s.inside().unwrap().name.as_str()), (2, "deep"));
+        assert!(s.redo().unwrap());
+        assert_eq!(s.depth(), 2);
+        assert_eq!(s.inside().unwrap().name, "deep_local1");
     }
 }

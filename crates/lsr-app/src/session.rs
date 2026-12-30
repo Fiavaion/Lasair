@@ -88,6 +88,10 @@ struct Whole {
     /// A later step with the same key merges into this one while it is the
     /// newest and unsealed (a drag inside a Pack).
     merge: Option<String>,
+    /// An unlock: instances went to copies of their Packs with the same
+    /// nodes, so a canvas inside one stays there when this is undone or
+    /// redone.
+    unlock: bool,
 }
 
 /// A parameter inside a Pack that a translated document names, and the
@@ -570,6 +574,7 @@ impl Session {
                 net: std::mem::replace(&mut self.doc.net, net),
                 packs: std::mem::replace(&mut self.doc.packs, packs),
                 merge: merge.map(str::to_owned),
+                unlock: false,
             });
             if self.doc.whole_undo.len() > WHOLE_LIMIT {
                 let dropped = self.doc.whole_undo.remove(0);
@@ -630,6 +635,7 @@ impl Session {
         std::mem::swap(&mut step.net, &mut self.doc.net);
         std::mem::swap(&mut step.packs, &mut self.doc.packs);
         step.merge = None;
+        let path = step.unlock.then(|| self.scope_path.clone());
         if undoing {
             self.doc.whole_redo.push(step);
         } else {
@@ -637,6 +643,7 @@ impl Session {
         }
         self.doc.history.seal();
         self.expanded(expanded, &before);
+        self.enter_again(path.as_deref().unwrap_or_default());
         Ok(true)
     }
 
@@ -700,6 +707,16 @@ impl Session {
         self.scope.push(Level { instance, pack });
         self.scope_moved();
         true
+    }
+
+    /// Goes back inside the instances of `path` that a change of their
+    /// Packs made the canvas leave ([`Self::fix_scope`]).
+    fn enter_again(&mut self, path: &[NodeId]) {
+        for instance in path.iter().skip(self.depth()) {
+            if !self.enter(*instance) {
+                break;
+            }
+        }
     }
 
     /// Leaves Packs until the canvas is `depth` deep (0: the project's
@@ -836,29 +853,34 @@ impl Session {
         }
     }
 
+    /// The Packs [`Self::unlock_entered`] would copy, outermost first and
+    /// the one the canvas is inside last. Empty unless that one is locked.
+    pub fn unlocks(&self) -> Vec<&PackDef> {
+        if !self.inside().is_some_and(|def| def.locked) {
+            return Vec::new();
+        }
+        self.doc
+            .packs
+            .unlocks(&self.doc.net, &self.scope_path)
+            .unwrap_or_default()
+    }
+
     /// Gives the instance the canvas is inside its own unlocked copy of a
-    /// locked Pack, and stays inside it. Only for an instance in the
-    /// project's own network.
+    /// locked Pack, and stays inside it. A locked Pack around it is copied
+    /// too, in the same step ([`PackSet::unlock`]).
     pub fn unlock_entered(&mut self) -> Result<(), String> {
-        let [level] = self.scope.as_slice() else {
-            return Err(
-                "Unlock works on a Pack in the project's own network: leave to the \
-                        Pack around this one, unlock that, and edit this one from there."
-                    .into(),
-            );
+        let Some(level) = self.scope.last() else {
+            return Err("Go inside a Pack to unlock it.".into());
         };
-        let instance = level.instance;
         let label = format!("unlock {}", level.pack);
+        let path = self.scope_path.clone();
         self.change_project(&label, |net, packs, base| {
-            let (_, edits) = packs.unlock(net, instance).map_err(|e| e.to_string())?;
-            let registry = packs.register(base).map_err(|e| e.to_string())?;
-            for edit in edits {
-                net.apply(&registry, edit).map_err(|e| e.to_string())?;
-            }
-            Ok(())
+            packs.unlock(net, &path, base).map_err(|e| e.to_string())
         })?;
-        // The instance is of the copy now, which ended the visit.
-        self.enter(instance);
+        if let Some(step) = self.doc.whole_undo.last_mut() {
+            step.unlock = true;
+        }
+        self.enter_again(&path);
         Ok(())
     }
 
@@ -2026,11 +2048,12 @@ pub(crate) mod tests {
         follows(&mut s);
 
         // Undoing the second instance and then the unlock: the copy is
-        // gone, and the canvas is back in the project's network.
+        // gone, and the canvas is inside the locked Pack as before it.
         assert!(s.undo().unwrap());
         assert_eq!(s.depth(), 1);
         assert!(s.undo().unwrap());
-        assert_eq!(s.depth(), 0);
+        assert_eq!(s.depth(), 1);
+        assert_eq!(s.inside().unwrap().name, "beat_flash");
         assert_eq!((s.network(), s.packs()), (&before.0, &before.1));
         follows(&mut s);
         // The unlock, the twin, the new node and the two moves.
@@ -2038,6 +2061,7 @@ pub(crate) mod tests {
             assert!(s.redo().unwrap());
         }
         assert!(!s.history().can_redo());
+        assert_eq!(s.inside().unwrap().name, copy);
         assert_eq!(s.packs().get(&copy).unwrap().network.len(), 6);
         follows(&mut s);
     }

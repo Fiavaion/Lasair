@@ -20,13 +20,14 @@
 //!   order is deterministic.
 //! - **Lock/unlock:** instances of a locked Pack cannot be edited inside
 //!   ([`PackSet::edit`]); [`PackSet::unlock`] gives one instance its own
-//!   editable copy.
+//!   editable copy, wherever it is.
 //! - **Update in place:** [`PackSet::update`] replaces a definition across
 //!   every instance, with a report of promoted-parameter changes and of what
 //!   happened to each instance's values (see [`fit_instance`] for the rule).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
 
 use serde_json::Value;
@@ -947,40 +948,152 @@ impl PackSet {
         Ok(old)
     }
 
-    /// Gives instance `instance` of a locked Pack its own editable copy
-    /// (`<name>_local<n>`, unlocked, remembering what it was copied from).
-    /// Returns the copy's name and the edits that switch the instance to it;
-    /// register the Packs again ([`Self::register`]) before applying them.
-    pub fn unlock(
-        &mut self,
-        net: &Network,
-        instance: NodeId,
-    ) -> Result<(String, Vec<Edit>), PackError> {
+    /// The Pack that node `instance` of `net` is an instance of.
+    fn of_instance(&self, net: &Network, instance: NodeId) -> Result<&PackDef, PackError> {
         let node = net
             .node(instance)
             .ok_or_else(|| PackError::Network(format!("no node {instance}")))?;
-        let def = self
-            .for_type(&node.type_id)
-            .ok_or_else(|| PackError::Network(format!("{} is not a Pack instance", node.name)))?;
-        if !def.locked {
+        self.for_type(&node.type_id)
+            .ok_or_else(|| PackError::Network(format!("{} is not a Pack instance", node.name)))
+    }
+
+    /// The Packs [`Self::unlock`] would copy for the instance at `path`,
+    /// outermost first: the first locked one on the way there and every one
+    /// inside it. Empty if none is locked.
+    pub fn unlocks(&self, net: &Network, path: &[NodeId]) -> Result<Vec<&PackDef>, PackError> {
+        let mut net = net;
+        let mut out: Vec<&PackDef> = Vec::new();
+        for instance in path {
+            let def = self.of_instance(net, *instance)?;
+            if def.locked || !out.is_empty() {
+                out.push(def);
+            }
+            net = &def.network;
+        }
+        Ok(out)
+    }
+
+    /// Gives an instance of a locked Pack its own editable copy
+    /// (`<name>_local<n>`, unlocked, remembering what it was copied from).
+    /// `path` leads to the instance from `net`: the instances around it,
+    /// outermost first, then itself.
+    ///
+    /// The instance is changed in the network that holds it, so that must
+    /// not be a locked Pack's: from the first locked Pack on the way, every
+    /// Pack gets a copy (one that is not locked too, as the locked Pack
+    /// around it holds it). An unlocked Pack outside those is changed where
+    /// it is, as by any edit inside it. Node IDs stay, so what cooks is the
+    /// same under the same IDs. Returns the copies' names, outermost first;
+    /// on an error nothing changes.
+    pub fn unlock(
+        &mut self,
+        net: &mut Network,
+        path: &[NodeId],
+        base: &Registry,
+    ) -> Result<Vec<String>, PackError> {
+        let count = self.unlocks(net, path)?.len();
+        let mut packs = self.clone();
+        let mut top = net.clone();
+        let mut names = Vec::with_capacity(count);
+        // The Pack that holds the next instance; `None`: `net` itself.
+        let mut holder: Option<String> = None;
+        for (i, instance) in path.iter().enumerate() {
+            let around = holder.as_ref().map_or(&top, |h| &packs.defs[h].network);
+            let def = packs.of_instance(around, *instance)?;
+            if i + 1 == path.len() && !def.locked {
+                return Err(PackError::Invalid {
+                    pack: def.name.clone(),
+                    message: "is not locked".into(),
+                });
+            }
+            if i < path.len() - count {
+                holder = Some(def.name.clone());
+                continue;
+            }
+            let mut stem = def.name.clone();
+            stem.truncate(MAX_NAME_LEN - "_local999".len());
+            let name = (1..)
+                .map(|n| format!("{stem}_local{n}"))
+                .find(|n| !packs.defs.contains_key(n))
+                .expect("a free name exists");
+            let copy = PackDef {
+                name: name.clone(),
+                locked: false,
+                derived_from: Some(def.reference()),
+                ..def.clone()
+            };
+            let params = around
+                .node(*instance)
+                .map_or_else(BTreeMap::new, |n| n.params.clone());
+            let edits = retype(around, *instance, &type_id(&name), params, None);
+            packs.insert(copy);
+            let registry = packs.register(base)?;
+            let around = match &holder {
+                None => &mut top,
+                Some(h) => &mut packs.defs.get_mut(h).expect("visited").network,
+            };
+            transact(around, &registry, edits).map_err(|e| PackError::Network(e.to_string()))?;
+            names.push(name.clone());
+            holder = Some(name);
+        }
+        *self = packs;
+        *net = top;
+        Ok(names)
+    }
+
+    /// [`make_pack`] inside unlocked Pack `holder`: the selected nodes of
+    /// its network become a new Pack `name` nested in it. Sockets and
+    /// promoted parameters of `holder` that used a selected node use the
+    /// instance instead, so its own instances are as they were. Returns the
+    /// instance's ID in `holder` and the warnings; on an error nothing
+    /// changes.
+    pub fn make_pack_inside(
+        &mut self,
+        holder: &str,
+        base: &Registry,
+        selection: &BTreeSet<NodeId>,
+        name: &str,
+        promote: &[ParamTarget],
+    ) -> Result<(NodeId, Vec<String>), PackError> {
+        let mut def = self
+            .get(holder)
+            .ok_or_else(|| PackError::Unknown(holder.into()))?
+            .clone();
+        if def.locked {
+            return Err(PackError::Locked(holder.into()));
+        }
+        if self.defs.contains_key(name) {
             return Err(PackError::Invalid {
-                pack: def.name.clone(),
-                message: "is not locked".into(),
+                pack: name.into(),
+                message: "a Pack of that name exists".into(),
             });
         }
-        let mut base = def.name.clone();
-        base.truncate(MAX_NAME_LEN - "_local999".len());
-        let name = (1..)
-            .map(|n| format!("{base}_local{n}"))
-            .find(|n| !self.defs.contains_key(n))
-            .expect("a free name exists");
-        let mut copy = def.clone();
-        copy.derived_from = Some(def.reference());
-        copy.name = name.clone();
-        copy.locked = false;
-        self.insert(copy);
-        let edits = retype(net, instance, &type_id(&name), node.params.clone(), None);
-        Ok((name, edits))
+        let registry = self.register(base)?;
+        let instance = def.network.alloc_id();
+        let around = Around {
+            params: &mut def.params,
+            inputs: &mut def.inputs,
+            outputs: &mut def.outputs,
+        };
+        let made = make_pack_in(
+            &def.network,
+            around,
+            &registry,
+            selection,
+            name,
+            promote,
+            instance,
+        )?;
+        let mut packs = self.clone();
+        packs.insert(made.def);
+        let registry = packs.register(base)?;
+        transact(&mut def.network, &registry, made.edits).map_err(|source| PackError::Graph {
+            pack: holder.into(),
+            source,
+        })?;
+        packs.redefine(def, base)?;
+        *self = packs;
+        Ok((instance, made.warnings))
     }
 
     /// Returns an unlocked copy's instance to the Pack it was copied from
@@ -995,9 +1108,7 @@ impl PackSet {
         let node = net
             .node(instance)
             .ok_or_else(|| PackError::Network(format!("no node {instance}")))?;
-        let def = self
-            .for_type(&node.type_id)
-            .ok_or_else(|| PackError::Network(format!("{} is not a Pack instance", node.name)))?;
+        let def = self.of_instance(net, instance)?;
         let origin = def
             .derived_from
             .as_ref()
@@ -1538,9 +1649,11 @@ pub struct Flat {
     paths: BTreeMap<NodeId, String>,
     /// Inner node → the top-level instance it is in.
     instances: BTreeMap<NodeId, NodeId>,
-    /// Top-level instance → the flat nodes inside it, at any depth, in
-    /// the order they were expanded.
-    members: BTreeMap<NodeId, Vec<NodeId>>,
+    /// The flat nodes in the order they were expanded.
+    expanded: Vec<NodeId>,
+    /// Instance, at any depth, by its [`cooked_id`] → where in `expanded`
+    /// the nodes inside it are: one run, whatever they are nested in.
+    members: BTreeMap<NodeId, Range<usize>>,
     /// Top-level instance output → the flat endpoint that provides it.
     outputs: BTreeMap<(NodeId, String), Endpoint>,
     /// Instance, at any depth, by its [`cooked_id`] → the flat node behind
@@ -1596,9 +1709,11 @@ impl Flat {
         self.instances.get(&id).copied()
     }
 
-    /// The flat nodes inside top-level instance `instance`, at any depth.
+    /// The flat nodes inside `instance`, at any depth. An instance that is
+    /// itself inside a Pack is named by its [`cooked_id`].
     pub fn inside(&self, instance: NodeId) -> impl Iterator<Item = NodeId> + '_ {
-        self.members.get(&instance).into_iter().flatten().copied()
+        let run = self.members.get(&instance).cloned().unwrap_or_default();
+        self.expanded[run].iter().copied()
     }
 
     /// The flat parameters that took the value of promoted parameter
@@ -1796,6 +1911,7 @@ impl Flattener<'_> {
                 }
                 let prefix = format!("{prefix}{}{SCOPE_SEP}", node.name);
                 let display = format!("{display}{}/", node.name);
+                let first = self.flat.expanded.len();
                 self.walk(
                     &def.network,
                     &child,
@@ -1804,6 +1920,9 @@ impl Flattener<'_> {
                     &child_over,
                     depth + 1,
                 )?;
+                self.flat
+                    .members
+                    .insert(cooked_id(path, node.id), first..self.flat.expanded.len());
                 continue;
             }
             let id = if path.is_empty() {
@@ -1828,8 +1947,8 @@ impl Flattener<'_> {
                     .paths
                     .insert(id, format!("{display}{}", node.name));
                 self.flat.instances.insert(id, top);
-                self.flat.members.entry(top).or_default().push(id);
             }
+            self.flat.expanded.push(id);
             let default = |name: &str| {
                 self.registry
                     .get(&node.type_id)
@@ -2093,6 +2212,32 @@ pub fn make_pack(
     promote: &[ParamTarget],
     instance: NodeId,
 ) -> Result<MadePack, PackError> {
+    let around = Around {
+        params: &mut Vec::new(),
+        inputs: &mut Vec::new(),
+        outputs: &mut Vec::new(),
+    };
+    make_pack_in(net, around, registry, selection, name, promote, instance)
+}
+
+/// The interface of the Pack whose network a new one is made in: it is
+/// moved from the selected nodes to the instance that replaces them. Empty
+/// for a project's own network.
+struct Around<'a> {
+    params: &'a mut Vec<PromotedParam>,
+    inputs: &'a mut Vec<PackInput>,
+    outputs: &'a mut Vec<PackOutput>,
+}
+
+fn make_pack_in(
+    net: &Network,
+    around: Around<'_>,
+    registry: &Registry,
+    selection: &BTreeSet<NodeId>,
+    name: &str,
+    promote: &[ParamTarget],
+    instance: NodeId,
+) -> Result<MadePack, PackError> {
     if !valid_pack_name(name) {
         return Err(PackError::InvalidName(name.into()));
     }
@@ -2224,6 +2369,26 @@ pub fn make_pack(
             targets: targets.clone(),
         });
     }
+    // An input of the Pack around that feeds selected nodes feeds one input
+    // of the instance.
+    for outer in around.inputs.iter_mut() {
+        let (selected, mut kept): (Vec<Endpoint>, Vec<Endpoint>) = outer
+            .targets
+            .drain(..)
+            .partition(|t| map.contains_key(&t.node));
+        if !selected.is_empty() {
+            let name = unique(&outer.name, &|n| inputs.iter().any(|i| i.name == n));
+            kept.push(Endpoint::new(instance, name.clone()));
+            inputs.push(PackInput {
+                name,
+                targets: selected
+                    .into_iter()
+                    .map(|t| Endpoint::new(map[&t.node], t.socket))
+                    .collect(),
+            });
+        }
+        outer.targets = kept;
+    }
 
     // Outside bindings to selected nodes.
     let mut rebinds = Vec::new();
@@ -2258,6 +2423,12 @@ pub fn make_pack(
     for (source, dests) in &outward {
         let name = add_output(source.clone(), &mut outputs);
         outer_outputs.push((name, dests.clone()));
+    }
+    for outer in around.outputs.iter_mut() {
+        if let Some(id) = map.get(&outer.source.node) {
+            let source = Endpoint::new(*id, outer.source.socket.clone());
+            outer.source = Endpoint::new(instance, add_output(source, &mut outputs));
+        }
     }
     if outputs.is_empty() {
         let read: BTreeSet<NodeId> = inner.wires().map(|w| w.from.node).collect();
@@ -2329,6 +2500,16 @@ pub fn make_pack(
     for (id, pname, p) in &auto {
         let promoted = promote_one(*id, pname, &mut params)?;
         overrides.push((promoted, p.clone()));
+    }
+    // What a promoted parameter of the Pack around drives in the selection
+    // is promoted too, for it to drive from there.
+    for outer in around.params.iter_mut() {
+        for t in &mut outer.targets {
+            if map.contains_key(&t.node) {
+                let promoted = promote_one(t.node, &t.param, &mut params)?;
+                *t = ParamTarget::new(instance, promoted);
+            }
+        }
     }
 
     let def = PackDef {

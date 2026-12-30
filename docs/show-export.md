@@ -38,7 +38,16 @@ lasair verify-show dist/opening.lasair --gpu     # on the receiving machine
      project, or by another copied file) becomes `name-2.ext`, `name-3.ext`, ... A `.gltf`
      file goes to `media/<stem>/` with the buffers and images it loads, keeping their
      relative layout;
-   - **missing**: the export stops and lists every missing file with its node and parameter;
+   - a **numbered sequence** (`$F` or `$F4` in Point File In's File and Sensor In's
+     Recording): every file the pattern names, whatever its frame number. Inside the project
+     it stays where it is. From outside it goes to `media/<folder name>/`, a folder of its
+     own (`-2`, `-3`, ... if the name is taken), and the parameter becomes the pattern there:
+     `/caches/sim/fluid.$F4.lsrpc` → `media/sim/fluid.$F4.lsrpc`. Only names the node itself
+     would open are taken: `$F4` needs at least four digits, and folders below are not
+     searched. The export prints each sequence with its number of files, size and first and
+     last frame. In other operators `$F` is an ordinary part of a file name;
+   - **links** are followed: the bundle holds the file, not the link;
+   - **missing** (for a sequence: no file matches): the export stops and lists every missing file with its node and parameter;
    - a **folder** where a file is expected stops the export.
 
    Mesh File Out's `file` names a file the node *writes*: it is not copied; a path outside
@@ -94,11 +103,13 @@ machine needs it:
 - every path parameter is relative, uses `/`, has no `..` or drive letter, and names a file
   that exists in the bundle **with exactly that case** in every folder and file name (a
   project made on Windows or macOS, whose file systems ignore case, would otherwise break on
-  a case-sensitive one);
+  a case-sensitive one); for a `$F` sequence, at least one file must match the pattern, and
+  every match must have that exact case;
 - every file is listed in `bundle.toml` with a matching SHA-256, and every listed file is
   there (a copy that lost or changed a file is caught);
 - `lasair check` passes, with `--gpu` cooking every node for 30 frames; platform-flagged
-  nodes are reported, not failed.
+  nodes are reported, not failed. A sequence must have files for the frames those nodes ask
+  for, as in any `lasair check --gpu`.
 
 ## Not covered
 

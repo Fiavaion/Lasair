@@ -27,6 +27,7 @@ Sink: requested every frame even when nothing downstream is viewed, because it h
 | `port` | Port | int | `0` | 0 – 65535 | UDP port; 0 for the protocol's standard port. |
 | `universe` | Universe | int | `1` | 0 – 63999 | Art-Net port address (0–32767) or sACN universe (1–63999). |
 | `start` | Start | int | `1` | 1 – 512 | DMX slot (channel) for the first input channel. |
+| `sixteen_bit` | 16-bit | toggle | `false` |  | Each input channel takes two slots, coarse then fine, for 16-bit pan, tilt and dimmers. Leave it off for channels from Pixel Map or Pixel Out: those are slots already. |
 
 ## Platforms
 

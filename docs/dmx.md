@@ -47,12 +47,29 @@ pixel; an LED strip or matrix is a pixel type repeated `count` times by the patc
 | `pan`, `tilt` | The patch's `pan` / `tilt` (0–1, default 0.5): a fixed position. |
 | `open` | Full (shutter open, strobe off on most fixtures). |
 | `none` | 0 (unused channels, strobe, macros). |
+| `dimmer_fine`, `red_fine`, `green_fine`, `blue_fine`, `white_fine`, `amber_fine`, `pan_fine`, `tilt_fine` | The low byte of a 16-bit value (below). |
 
-Alpha is ignored. Values are 8-bit, `round(v × 255)`; there are no 16-bit (fine) channels yet.
+Alpha is ignored. A role on its own is 8-bit, `round(v × 255)`.
+
+**16-bit (fine) channels.** List a role and its `_fine` role to send that value in 16 bits,
+`round(v × 65535)`: the high byte goes to the plain role's slot and the low byte to the fine
+one. The two can stand anywhere in the list, in either order. A fine role without its plain
+role is an error that names both. Averaging and white extraction happen in floating point,
+before the value is split into bytes.
+
+How fine the steps are depends on where the value comes from:
+
+| Source | Steps |
+|---|---|
+| `pan`, `tilt` in the patch | All 65,536. |
+| Pixel Map, 8-bit project (the default) | 256 levels in the image, so a `point` moves in the same steps as an 8-bit channel. A region that averages different texels falls between them (up to 16 texels, so up to 4 more bits). |
+| Pixel Map, 16-bit project (`depth = 16` in `project.toml`) | Half floats: 1,024 steps from half to full (each 32 of the 65,536), and finer steps the darker the value. Best for slow fades. |
+| Pixel Out | The point attribute's 32-bit floats: all 65,536. |
 
 **Built-in types:** `dimmer`, `rgb`, `drgb` (dimmer + RGB), `rgbw`, `drgbw`, `rgbwa`,
 `pixel-rgb`, `pixel-grb` (WS2812), `pixel-rgbw` (SK6812), `moving-head` (pan, tilt, dimmer,
-RGB, shutter).
+RGB, shutter), `moving-head-16` (the same in 16 bits: pan, tilt, dimmer, red, green and blue,
+each coarse then fine, then shutter; 13 channels).
 
 **Project types** live in the project's `fixtures/` folder as `<id>.toml` and take precedence
 over a built-in of the same ID:
@@ -61,6 +78,12 @@ over a built-in of the same ID:
 # fixtures/led-bar.toml
 name = "LED bar, dimmer + RGB + strobe"
 channels = ["dimmer", "red", "green", "blue", "none"]
+```
+
+```toml
+# fixtures/wash.toml: 16-bit pan and tilt, 8-bit colour
+name = "Wash light"
+channels = ["pan", "pan_fine", "tilt", "tilt_fine", "dimmer", "red", "green", "blue"]
 ```
 
 ## The patch
@@ -119,8 +142,16 @@ show on the node; the channels go empty until the patch is fixed.
 
 Pixel Map outputs one channel per slot, `u<universe>_<slot>` (0–1), from slot 1 to the
 highest patched slot of each universe, universes in ascending order. **Channels Of**
-(`universe`) limits them to one universe: wire that into DMX Out (Start 1) to send it.
-**Send** (`artnet`, `sacn`) sends every patched universe directly to **Host** (empty:
+(`universe`) limits them to one universe: wire that into DMX Out (Start 1) to send it. A
+16-bit value is two of these channels, its coarse and its fine slot, so leave DMX Out's
+**16-bit** off for them.
+
+DMX Out sends each input channel in one slot. With **16-bit** (`sixteen_bit`) on, each takes
+two, coarse then fine, from the start slot: use it to drive pan, tilt or a dimmer smoothly
+from an LFO or a fader. It applies to every channel of the node. A pair that would run past
+slot 512 is not sent.
+
+Pixel Map's **Send** (`artnet`, `sacn`) sends every patched universe directly to **Host** (empty:
 broadcast for Art-Net, the universe's multicast group for sACN) on **Port** (0: the
 standard port).
 

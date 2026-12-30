@@ -11,6 +11,9 @@
 //! channels = ["dimmer", "red", "green", "blue", "white"]
 //! ```
 //!
+//! A role followed by `_fine` is the low byte of a 16-bit value, whose high
+//! byte goes to the plain role's slot (`["pan", "pan_fine", ...]`).
+//!
 //! An LED strip is a fixture type whose `channels` are one pixel's
 //! (`["green", "red", "blue"]` for WS2812); the patch gives the pixel
 //! count. A **patch** places fixtures:
@@ -59,10 +62,20 @@ pub enum Role {
     Open,
     /// Always 0.
     None,
+    /// The low bytes of the roles above, for 16-bit fixtures: with one in
+    /// the list, the coarse role's slot carries the high byte.
+    DimmerFine,
+    RedFine,
+    GreenFine,
+    BlueFine,
+    WhiteFine,
+    AmberFine,
+    PanFine,
+    TiltFine,
 }
 
 impl Role {
-    pub const NAMES: [(&'static str, Role); 10] = [
+    pub const NAMES: [(&'static str, Role); 18] = [
         ("dimmer", Role::Dimmer),
         ("red", Role::Red),
         ("green", Role::Green),
@@ -73,6 +86,14 @@ impl Role {
         ("tilt", Role::Tilt),
         ("open", Role::Open),
         ("none", Role::None),
+        ("dimmer_fine", Role::DimmerFine),
+        ("red_fine", Role::RedFine),
+        ("green_fine", Role::GreenFine),
+        ("blue_fine", Role::BlueFine),
+        ("white_fine", Role::WhiteFine),
+        ("amber_fine", Role::AmberFine),
+        ("pan_fine", Role::PanFine),
+        ("tilt_fine", Role::TiltFine),
     ];
 
     pub fn parse(name: &str) -> Option<Role> {
@@ -87,6 +108,21 @@ impl Role {
             .iter()
             .find(|(_, r)| *r == self)
             .map_or("none", |(n, _)| n)
+    }
+
+    /// The role whose low byte a fine role carries; `None` for the others.
+    pub fn coarse(self) -> Option<Role> {
+        Some(match self {
+            Role::DimmerFine => Role::Dimmer,
+            Role::RedFine => Role::Red,
+            Role::GreenFine => Role::Green,
+            Role::BlueFine => Role::Blue,
+            Role::WhiteFine => Role::White,
+            Role::AmberFine => Role::Amber,
+            Role::PanFine => Role::Pan,
+            Role::TiltFine => Role::Tilt,
+            _ => return None,
+        })
     }
 
     fn is_colour(self) -> bool {
@@ -134,6 +170,14 @@ pub const BUILTIN: &[(&str, &str, &[Role])] = {
             "moving-head",
             "Generic moving head: pan, tilt, dimmer, RGB, shutter",
             &[Pan, Tilt, Dimmer, Red, Green, Blue, Open],
+        ),
+        (
+            "moving-head-16",
+            "Generic 16-bit moving head: pan, tilt, dimmer, RGB (each coarse, fine), shutter",
+            &[
+                Pan, PanFine, Tilt, TiltFine, Dimmer, DimmerFine, Red, RedFine, Green, GreenFine,
+                Blue, BlueFine, Open,
+            ],
         ),
     ]
 };
@@ -191,6 +235,17 @@ pub fn parse_fixture(text: &str) -> Result<FixtureType, String> {
     }
     if channels.is_empty() || channels.len() > SLOTS {
         return Err(format!("`channels` must list 1 to {SLOTS} roles"));
+    }
+    for role in &channels {
+        if let Some(coarse) = role.coarse()
+            && !channels.contains(&coarse)
+        {
+            return Err(format!(
+                "`{}` is the low byte of `{}`, which `channels` does not list",
+                role.name(),
+                coarse.name()
+            ));
+        }
     }
     Ok(FixtureType { name, channels })
 }
@@ -446,6 +501,23 @@ pub fn load_patch(text: &str, fixtures_dir: &Path) -> Result<Patch, String> {
     })
 }
 
+/// The two DMX slots of a 16-bit value (0–1): `round(value × 65535)`, high
+/// byte (coarse) first.
+pub fn split16(value: f32) -> [u8; 2] {
+    ((value.clamp(0.0, 1.0) * 65_535.0).round() as u16).to_be_bytes()
+}
+
+/// How a slot carries its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// All of it, in 8 bits.
+    Whole,
+    /// The high byte of 16 bits.
+    High,
+    /// The low byte of 16 bits.
+    Low,
+}
+
 /// One DMX slot written from one sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Write {
@@ -454,7 +526,9 @@ struct Write {
     /// Slot index, 0-based.
     slot: u16,
     sample: u32,
+    /// What it carries; never a fine role (see `part`).
     role: Role,
+    part: Part,
     /// The fixture has colour channels (dimmer at full) and a white channel
     /// (white extraction).
     colour: bool,
@@ -481,8 +555,8 @@ impl Mapping {
     /// universes); two fixtures writing the same slot are an error.
     pub fn new(patch: &Patch) -> Result<Self, String> {
         let mut cells = Vec::new();
-        // (universe, slot) pairs, checked for overlaps.
-        let mut raw: Vec<(u16, u16, u32, Role, bool, bool, f32)> = Vec::new();
+        // Each write with its universe's number; its index is set below.
+        let mut raw: Vec<(u16, Write)> = Vec::new();
         for f in &patch.fixtures {
             let n = f.fixture.channels.len();
             if n > SLOTS {
@@ -503,7 +577,13 @@ impl Mapping {
                 }
                 let sample = cells.len() as u32;
                 cells.push(cell(&f.region, i, f.count));
-                for (c, role) in f.fixture.channels.iter().enumerate() {
+                for (c, listed) in f.fixture.channels.iter().enumerate() {
+                    let fine = |r: &Role| r.coarse() == Some(*listed);
+                    let (role, part) = match listed.coarse() {
+                        Some(coarse) => (coarse, Part::Low),
+                        None if f.fixture.channels.iter().any(fine) => (*listed, Part::High),
+                        None => (*listed, Part::Whole),
+                    };
                     let fixed = match role {
                         Role::Pan => f.pan,
                         Role::Tilt => f.tilt,
@@ -511,18 +591,22 @@ impl Mapping {
                     };
                     raw.push((
                         universe,
-                        (slot + c) as u16,
-                        sample,
-                        *role,
-                        colour,
-                        white,
-                        fixed,
+                        Write {
+                            universe: 0,
+                            slot: (slot + c) as u16,
+                            sample,
+                            role,
+                            part,
+                            colour,
+                            white,
+                            fixed,
+                        },
                     ));
                 }
                 slot += n;
             }
         }
-        let mut seen: Vec<(u16, u16)> = raw.iter().map(|w| (w.0, w.1)).collect();
+        let mut seen: Vec<(u16, u16)> = raw.iter().map(|(u, w)| (*u, w.slot)).collect();
         seen.sort_unstable();
         if let Some(w) = seen.windows(2).find(|w| w[0] == w[1]) {
             return Err(format!(
@@ -541,14 +625,9 @@ impl Mapping {
         universes.sort_unstable();
         let writes = raw
             .into_iter()
-            .map(|(u, slot, sample, role, colour, white, fixed)| Write {
+            .map(|(u, w)| Write {
                 universe: universes.iter().position(|(x, _)| *x == u).unwrap_or(0) as u16,
-                slot,
-                sample,
-                role,
-                colour,
-                white,
-                fixed,
+                ..w
             })
             .collect();
         Ok(Self {
@@ -570,7 +649,11 @@ impl Mapping {
                 .get_mut(usize::from(w.universe))
                 .and_then(|u| u.get_mut(usize::from(w.slot)))
             {
-                *slot = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+                *slot = match w.part {
+                    Part::Whole => (value.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    Part::High => split16(value)[0],
+                    Part::Low => split16(value)[1],
+                };
             }
         }
     }
@@ -589,6 +672,15 @@ fn role_value(w: &Write, c: [f32; 4]) -> f32 {
         Role::Amber | Role::None => 0.0,
         Role::Pan | Role::Tilt => w.fixed,
         Role::Open => 1.0,
+        // Laid out as their coarse role.
+        Role::DimmerFine
+        | Role::RedFine
+        | Role::GreenFine
+        | Role::BlueFine
+        | Role::WhiteFine
+        | Role::AmberFine
+        | Role::PanFine
+        | Role::TiltFine => 0.0,
     }
 }
 
@@ -715,6 +807,123 @@ snake = true
         assert_eq!(out[0][5], 150);
         // pan .25, tilt .5, dimmer, r, g, b, open.
         assert_eq!(&out[0][6..13], &[64, 128, 255, 255, 128, 64, 255]);
+    }
+
+    /// One pixel of `channels` at (0, 0), filled from `colour`.
+    fn bytes(channels: &[Role], colour: [f32; 4]) -> Vec<u8> {
+        let patch = parse_patch(
+            "[[fixture]]\nid = \"a\"\ntype = \"x\"\npoint = [0, 0]\npan = 0.3\ntilt = 0.7\n",
+            |_| {
+                Ok(FixtureType {
+                    name: "X".into(),
+                    channels: channels.to_vec(),
+                })
+            },
+        )
+        .unwrap();
+        let m = Mapping::new(&patch).unwrap();
+        let mut out = vec![vec![0u8; m.universes[0].1]];
+        m.fill(&[colour], &mut out);
+        out.remove(0)
+    }
+
+    #[test]
+    fn fine_roles_carry_the_low_byte_wherever_they_stand() {
+        use Role::*;
+        let word = |hi: u8, lo: u8| u16::from_be_bytes([hi, lo]);
+        let want = |v: f32| (v * 65_535.0).round() as u16;
+        // White (0.1) is taken out before the split; the pairs are apart
+        // and in either order, next to an 8-bit green.
+        let c = [0.7301, 0.4007, 0.1, 1.0];
+        let b = bytes(
+            &[
+                RedFine, White, Pan, Green, Red, TiltFine, PanFine, WhiteFine, Tilt, Blue,
+            ],
+            c,
+        );
+        assert_eq!(word(b[4], b[0]), want(c[0] - c[2]));
+        assert_eq!(word(b[1], b[7]), want(c[2]));
+        assert_eq!(word(b[2], b[6]), want(0.3));
+        assert_eq!(word(b[8], b[5]), want(0.7));
+        assert_eq!(
+            b[3],
+            ((c[1] - c[2]) * 255.0).round() as u8,
+            "green is 8-bit"
+        );
+        assert_eq!(b[9], 0);
+        // Dimmer-only fixtures dim in 16 bits; both ends are exact.
+        let b = bytes(&[Dimmer, DimmerFine], [0.5, 0.5, 0.5, 1.0]);
+        assert!(word(b[0], b[1]).abs_diff(32_768) <= 1, "{b:?}");
+        assert_eq!(bytes(&[Red, RedFine], [2.0; 4]), [255, 255]);
+        assert_eq!(bytes(&[Red, RedFine], [-1.0; 4]), [0, 0]);
+        // The built-in 16-bit head: pan, tilt, dimmer, r, g, b, shutter.
+        let head = builtin("moving-head-16").unwrap().channels;
+        let b = bytes(&head, [1.0, 0.0, 0.25, 1.0]);
+        assert_eq!(b.len(), 13);
+        assert_eq!(word(b[0], b[1]), want(0.3));
+        assert_eq!(word(b[2], b[3]), want(0.7));
+        assert_eq!(&b[4..10], &[255, 255, 255, 255, 0, 0]);
+        assert_eq!(word(b[10], b[11]), want(0.25));
+        assert_eq!(b[12], 255);
+    }
+
+    #[test]
+    fn types_without_fine_roles_send_the_same_bytes_as_before() {
+        // The mapping before fine roles, written out.
+        fn before(channels: &[Role], c: [f32; 4]) -> Vec<u8> {
+            let [r, g, b, _] = c;
+            let has = |x: &Role| channels.contains(x);
+            let colour = [Role::Red, Role::Green, Role::Blue, Role::White];
+            let w = if has(&Role::White) {
+                r.min(g).min(b)
+            } else {
+                0.0
+            };
+            let value = |role: &Role| match role {
+                Role::Dimmer if colour.iter().any(has) => 1.0,
+                Role::Dimmer => 0.2126 * r + 0.7152 * g + 0.0722 * b,
+                Role::Red => r - w,
+                Role::Green => g - w,
+                Role::Blue => b - w,
+                Role::White => w,
+                Role::Pan => 0.3,
+                Role::Tilt => 0.7,
+                Role::Open => 1.0,
+                _ => 0.0,
+            };
+            channels
+                .iter()
+                .map(|x| (value(x) * 255.0_f32).round() as u8)
+                .collect()
+        }
+        let coarse = BUILTIN
+            .iter()
+            .filter(|(_, _, ch)| ch.iter().all(|r| r.coarse().is_none()));
+        let mut types = 0;
+        for (id, _, channels) in coarse {
+            types += 1;
+            for i in 0..=1000 {
+                let v = i as f32 / 1000.0;
+                let c = [v, 1.0 - v, v * v, 1.0];
+                assert_eq!(bytes(channels, c), before(channels, c), "{id} at {c:?}");
+            }
+        }
+        assert_eq!(types, 10, "the built-ins that were there are unchanged");
+    }
+
+    #[test]
+    fn a_fine_role_needs_its_coarse_one() {
+        let ok = "name = \"X\"\nchannels = [\"pan_fine\", \"pan\"]\n";
+        assert_eq!(
+            parse_fixture(ok).unwrap().channels,
+            [Role::PanFine, Role::Pan]
+        );
+        let e = parse_fixture("name = \"X\"\nchannels = [\"red\", \"pan_fine\"]\n").unwrap_err();
+        assert!(e.contains("`pan_fine`") && e.contains("`pan`"), "{e}");
+        // Every role is found by its own name.
+        for (name, role) in Role::NAMES {
+            assert_eq!((Role::parse(name), role.name()), (Some(role), name));
+        }
     }
 
     #[test]

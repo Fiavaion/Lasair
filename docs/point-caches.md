@@ -36,9 +36,10 @@ written as `id`.
 expression, for example `frame + 1`, or `int(time * 24) % 120 + 1` to loop 120 frames at 24
 fps. A missing frame is a node error.
 
-**Show bundles.** `lasair export-show` copies single files; it does not yet expand `$F`
-sequences, so a project that plays one reports the pattern as missing. Keep sequences inside
-the project folder and copy the folder.
+**Show bundles.** `lasair export-show` carries sequences: every file that matches the pattern
+is copied into the bundle, and the parameter points at the pattern's new place
+([show export](show-export.md)). This covers Point File In and Sensor In's Recording. A
+pattern that no file matches is reported as missing.
 
 ## The `.lsrpc` format
 

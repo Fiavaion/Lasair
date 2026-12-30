@@ -146,7 +146,9 @@ lasair verify-show dist/opening.lasair --gpu     # run this on the receiving com
 What it does:
 
 - Loads and checks the project first. The original is never changed.
-- Copies every file named by a node from outside the project into `media/`.
+- Copies every file named by a node from outside the project into `media/`. For a numbered
+  point sequence (`$F` in the file name) it copies every frame, and prints how many files and
+  how large.
 - **Stops and lists every missing file** (with its node and parameter) rather than making a
   broken bundle.
 - Writes `bundle.toml` listing every file with a SHA-256 fingerprint and every node that

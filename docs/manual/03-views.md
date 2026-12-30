@@ -173,8 +173,14 @@ behind a Switch is read all the time, so it runs on whatever its setting.
 What to know:
 
 - Legato moves movies only. A generator or a simulation keeps the show's time.
-- A movie wired into two clips follows the clip launched last. While one of them is on
-  screen the movie never waits for the other.
+- All of this holds on every deck of the project and in its groups, not only on the deck the
+  Stage shows, and showing another deck neither restarts nor moves a movie. A deck inside a
+  Pack is left out: its movies only notice being hidden.
+- A deck that nothing shows or reads does not run. When it is shown again, a movie that
+  restarts On Launch is where it would have been since its clip was launched; if the clip was
+  never launched (the project opened with it), the movie starts at its Cue.
+- A movie wired into two clips, of one deck or of two, follows the clip launched last. While
+  one of them is on screen the movie never waits for the other.
 - A clip pressed again while it fades out restarts one frame after its launch.
 - Pressing the clip that already plays does not restart it.
 - On a layer whose Target follows a channel or an expression every clip is read all the

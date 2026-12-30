@@ -84,7 +84,8 @@ pub struct StageRun {
     feeds: ClipFeeds,
     /// The live `target` set on each layer launched on.
     launched: Vec<(NodeId, Value)>,
-    /// What tells the clips' movies of their launch (PRD A97).
+    /// What tells the clips' movies of their launch, on every deck (PRD
+    /// A97).
     handover: Handover,
     /// What it told this frame (keeps its capacity).
     told: Vec<(NodeId, Tell)>,
@@ -206,7 +207,7 @@ impl StageRun {
                 self.told.clear();
                 let told = &mut self.told;
                 self.handover
-                    .read(engine.network(), stage.deck(), |m, t| told.push((m, t)));
+                    .read(engine.network(), &stage, |m, t| told.push((m, t)));
                 tell(engine, &self.told);
                 (rev, stage)
             }
@@ -249,18 +250,19 @@ impl StageRun {
             }
         }
         // The clips' movies learn what the layers did in the frame before
-        // and what was launched in this one.
-        if let Some(deck) = model.1.deck() {
-            self.told.clear();
-            let told = &mut self.told;
-            self.handover.frame(
-                deck,
-                time,
-                |layer| engine.status(layer).and_then(LayerStatus::parse),
-                |m, t| told.push((m, t)),
-            );
-            tell(engine, &self.told);
-        }
+        // and what was launched in this one, on every deck.
+        self.told.clear();
+        let told = &mut self.told;
+        self.handover.frame(
+            &model.1,
+            time,
+            |layer| {
+                let status = engine.status(layer).and_then(LayerStatus::parse)?;
+                Some((status, engine.stat(layer).map_or(0, |s| s.cooks)))
+            },
+            |m, t| told.push((m, t)),
+        );
+        tell(engine, &self.told);
         let beat = model.1.deck().map_or(time * 2.0, |d| now(engine, d, time));
         self.feeds.frame(engine, &model.1, beat);
         self.model = Some(model);
@@ -295,5 +297,206 @@ impl StageRun {
                 value: value.clone(),
                 resting: self.launcher.resting(*layer),
             }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lsr_core::graph::{Edit, Param};
+
+    use super::*;
+    use crate::session::Session;
+    use crate::stage::tests::{count, node, wire};
+
+    /// Two decks, "one" (which the Stage shows) and "two", which has a
+    /// group. The layers, "x" of deck one, "y" of deck two and "z" of the
+    /// group, each with a constant and a movie of their own as clips 0 and
+    /// 1; y and z with `params`.
+    struct Decks {
+        mixers: [NodeId; 2],
+        layers: [NodeId; 3],
+        movies: [NodeId; 3],
+    }
+
+    fn decks(e: &mut Session, params: &[(&str, Value)]) -> Decks {
+        let clock = node(e, "sig.beat", "clock", &[]);
+        let one = node(e, "img.mixer", "one", &[("stage", json!(true))]);
+        let two = node(e, "img.mixer", "two", &[]);
+        let group = node(e, "img.mixer", "group", &[]);
+        wire(e, group, two, "layer1");
+        let mut movies = Vec::new();
+        let layers = [("x", one), ("y", two), ("z", group)].map(|(name, mixer)| {
+            let layer = node(e, "img.layer", name, &[("target", json!(0))]);
+            let still = node(e, "img.constant", &format!("still_{name}"), &[]);
+            let movie = node(e, "img.movie_in", &format!("movie_{name}"), &[]);
+            wire(e, clock, layer, "clock");
+            wire(e, still, layer, "clip0");
+            wire(e, movie, layer, "clip1");
+            wire(e, layer, mixer, "layer0");
+            movies.push(movie);
+            layer
+        });
+        for layer in &layers[1..] {
+            for (param, value) in params {
+                set(e, *layer, param, value.clone());
+            }
+        }
+        Decks {
+            mixers: [one, two],
+            layers,
+            movies: movies.try_into().unwrap(),
+        }
+    }
+
+    fn set(e: &mut Session, node: NodeId, param: &str, value: Value) {
+        let edit = Edit::SetParam {
+            node,
+            param: param.into(),
+            value: Some(Param::constant(value)),
+        };
+        e.edit("set", [edit]).unwrap();
+    }
+
+    fn at(frame: u32) -> f64 {
+        f64::from(frame) / 60.0
+    }
+
+    fn launched(e: &Session, movie: NodeId) -> Option<Value> {
+        e.engine().live_values().get(movie, LAUNCHED).cloned()
+    }
+
+    fn playing(e: &Session, layer: NodeId) -> Option<usize> {
+        e.status(layer).and_then(LayerStatus::parse)?.playing
+    }
+
+    /// PRD A97: a clip launched at 1.3 s on a deck the Stage does not show,
+    /// and one in a group under it, on layers with `params`. Checks in every
+    /// frame what their movies are told: `queued` until the layer has
+    /// switched, then `place` of the frame it switched in, which is given
+    /// back.
+    fn launch_on_another_deck(
+        params: &[(&str, Value)],
+        queued: f64,
+        place: impl Fn(u32) -> f64,
+    ) -> Option<u32> {
+        let mut e = crate::project::tests::engine()?;
+        let d = decks(&mut e, params);
+        let two = Some(d.mixers[1]);
+        for f in 0..78 {
+            e.cook_frame_with(two, &[], at(f)).unwrap();
+        }
+        for i in [1, 2] {
+            assert_eq!(launched(&e, d.movies[i]), None);
+            let target = Some(&json!(1));
+            e.engine_mut().set_live(d.layers[i], "target", target);
+        }
+        let mut switched = [None; 3];
+        for f in 78..100 {
+            e.cook_frame_with(two, &[], at(f)).unwrap();
+            for i in [1, 2] {
+                let told = launched(&e, d.movies[i]).and_then(|v| v.as_f64());
+                let want = switched[i].map_or(queued, &place);
+                assert_eq!(told, Some(want), "layer {i}, frame {f}");
+                if switched[i].is_none() && playing(&e, d.layers[i]) == Some(1) {
+                    switched[i] = Some(f);
+                }
+            }
+        }
+        assert_eq!(launched(&e, d.movies[0]), None, "the Stage's deck");
+        assert_eq!(switched[1], switched[2]);
+        Some(switched[1].expect("the clip was launched"))
+    }
+
+    #[test]
+    fn a_launch_on_another_deck_is_told_to_its_movies() {
+        if let Some(f) = launch_on_another_deck(&[], WAIT, at) {
+            assert_eq!(f, 78, "at once");
+        }
+    }
+
+    #[test]
+    fn a_quantised_launch_on_another_deck_is_told_on_its_beat() {
+        let params = [("quantise", json!("beat"))];
+        if let Some(f) = launch_on_another_deck(&params, WAIT, at) {
+            // At 120 BPM the beat after 1.3 s is at 1.5 s.
+            assert!((89..=91).contains(&f), "in frame {f}");
+        }
+    }
+
+    /// With Quantise too: the layer's place in time, here that of its
+    /// first frame, is told at the press.
+    #[test]
+    fn a_legato_launch_on_another_deck_keeps_the_place_in_time() {
+        let params = [("legato", json!(true)), ("quantise", json!("beat"))];
+        launch_on_another_deck(&params, at(0), |_| at(0));
+    }
+
+    /// Which deck the Stage shows changes nothing for a movie that plays,
+    /// on the deck it leaves or on the one it goes to.
+    #[test]
+    fn showing_another_deck_leaves_the_movies_alone() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let d = decks(&mut e, &[]);
+        let run = |e: &mut Session, frames: std::ops::Range<u32>| {
+            for f in frames {
+                e.cook_frame_with(None, &d.mixers, at(f)).unwrap();
+            }
+        };
+        run(&mut e, 0..10);
+        for (i, f) in [(0, 10), (1, 20), (2, 30)] {
+            let target = Some(&json!(1));
+            e.engine_mut().set_live(d.layers[i], "target", target);
+            run(&mut e, f..f + 10);
+        }
+        let told = |e: &Session| d.movies.map(|m| launched(e, m));
+        let want = [10, 20, 30].map(|f| Some(json!(at(f))));
+        assert_eq!(told(&e), want);
+        for (shown, f) in [(1, 40), (0, 50)] {
+            for (i, mixer) in d.mixers.into_iter().enumerate() {
+                set(&mut e, mixer, "stage", json!(i == shown));
+            }
+            for f in f..f + 10 {
+                run(&mut e, f..f + 1);
+                assert_eq!(told(&e), want, "frame {f}");
+            }
+        }
+    }
+
+    /// Rule 2: with two decks and a group, a movie playing on each and one
+    /// queued, a steady frame allocates nothing.
+    #[test]
+    fn steady_frames_of_several_decks_allocate_nothing() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let d = decks(&mut e, &[]);
+        let mut run = StageRun::default();
+        let mut frames = |e: &mut Session, frames: std::ops::Range<u32>| {
+            for f in frames {
+                assert_eq!(run.frame(e.engine_mut(), at(f)), Some(d.mixers[0]));
+            }
+        };
+        for f in 0..10 {
+            e.cook_frame_with(None, &d.mixers, at(f)).unwrap();
+        }
+        frames(&mut e, 10..20);
+        for layer in d.layers {
+            e.engine_mut().set_live(layer, "target", Some(&json!(1)));
+        }
+        frames(&mut e, 20..30);
+        for movie in d.movies {
+            assert_eq!(launched(&e, movie), Some(json!(WAIT)));
+        }
+        let n = count(|| frames(&mut e, 30..150));
+        assert_eq!(n, 0, "allocations in 120 frames with clips queued");
+        for f in 150..153 {
+            e.cook_frame_with(None, &d.mixers, at(f)).unwrap();
+        }
+        frames(&mut e, 153..160);
+        assert!(d.layers.iter().all(|l| playing(&e, *l) == Some(1)));
+        let n = count(|| frames(&mut e, 160..280));
+        assert_eq!(n, 0, "allocations in 120 frames with movies playing");
     }
 }

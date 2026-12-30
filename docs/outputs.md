@@ -94,12 +94,24 @@ What 16 bits change elsewhere:
 - **Recording and renders keep the depth.** Record and `lasair render` hand a movie encoder
   the 16-bit floats: ProRes keeps 10 bits (a brightened dark gradient decoded with 411 levels
   across a row against 109 from an 8-bit project); H.264 and H.265 are 8 bits. A PNG sequence
-  is 16 bits a channel. Values are clamped to 0 to 1 in all of them.
-- **8-bit readers.** ComfyUI's inputs, Python IMG operators and Batch Graph results work in 8
-  bits: the picture is converted, each channel clamped to 0 to 1. Sharing (Syphon, Spout)
-  sends 8 bits, as before.
+  is 16 bits a channel. Values are clamped to 0 to 1 in all of these; the two HDR codecs keep
+  what is above (`prores-hq-hdr` and `h265-hdr`, [`docs/render.md`](render.md)).
+- **Files come in at their depth.** Movie In reads a 16-bit PNG, and a movie of more than 8
+  bits (ProRes, 10-bit HEVC), without rounding it to 8.
+- **Python IMG operators** that return floats keep their precision, and values above 1
+  ([`docs/python-ops.md`](python-ops.md)). **Batch Graph** results are 16-bit PNGs, clamped to
+  0 to 1.
+- **What stays 8-bit.** Sharing over Syphon and Spout sends 8 bits. So do the images that go to
+  AI models and to ComfyUI, whose own Load Image node reads 8 bits, and the images that come
+  back. The picture is converted, each channel clamped to 0 to 1.
 - **Opening another project** with a different depth makes the operators again: a feedback
   picture starts afresh.
+
+**HDR movies in.** Movie In reads HDR clips (HLG, as phones record them, and PQ) as the
+project's colours, at either depth: HDR reference white (203 cd/m²) comes in at 1 and
+highlights lie above it, up to about 2 for 1000 cd/m². An 8-bit project clips them to white.
+Colours outside BT.709 are clipped to it. **HDR Source** set to `as_stored` gives the values as
+they are in the file, which look flat and grey: what Lasair showed before it read HDR.
 
 Example: [`deep-output`](../examples/deep-output.lasair/).
 
@@ -113,7 +125,7 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 
 - **HDR on Windows** waits for the port (PRD A89): the choice of surface is portable, but
   it has been tried only on macOS (Metal). The editor's viewer shows a 16-bit image
-  clamped to 0 to 1, and recordings are SDR: values above 1 are clipped.
+  clamped to 0 to 1.
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).
 - **Frame rate.** The show cooks and presents on a thread of its own (PRD A78), so an

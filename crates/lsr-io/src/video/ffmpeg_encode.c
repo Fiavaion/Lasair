@@ -13,7 +13,9 @@
  *
  * Frames are converted from full-range RGBA to the encoder's YUV format
  * with the BT.709 matrix at limited range, and the stream is tagged
- * BT.709 so decoders convert back with the same matrix.
+ * BT.709 so decoders convert back with the same matrix. An HDR stream
+ * (`hdr`) is 10-bit, and its frames hold PQ values with BT.2020 primaries
+ * already: only the matrix and the tags differ here.
  *
  * Not thread-safe: one thread per handle.
  */
@@ -88,11 +90,19 @@ static const enum AVPixelFormat *pixel_formats(const AVCodec *codec, AVCodecCont
 #endif
 }
 
-static enum AVPixelFormat choose_format(const AVCodec *codec, AVCodecContext *ctx, int alpha) {
+static enum AVPixelFormat choose_format(const AVCodec *codec, AVCodecContext *ctx, int alpha,
+                                        int hdr) {
     if (!strcmp(codec->name, "prores_ks"))
         return alpha ? AV_PIX_FMT_YUVA444P10LE : AV_PIX_FMT_YUV422P10LE;
     const enum AVPixelFormat *fmts = pixel_formats(codec, ctx);
-    if (!fmts) return AV_PIX_FMT_YUV420P;
+    if (!fmts) return hdr ? AV_PIX_FMT_NONE : AV_PIX_FMT_YUV420P;
+    if (hdr) {
+        /* 10 bits or nothing: PQ in 8 shows steps everywhere. */
+        for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == AV_PIX_FMT_P010LE) return *p;
+        }
+        return AV_PIX_FMT_NONE;
+    }
     const enum AVPixelFormat preferred[] = {AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P};
     for (size_t i = 0; i < sizeof preferred / sizeof preferred[0]; i++) {
         for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
@@ -106,19 +116,21 @@ static enum AVPixelFormat choose_format(const AVCodec *codec, AVCodecContext *ct
     return AV_PIX_FMT_NONE;
 }
 
-/* The colour description of the caller's RGB frames: full range, sRGB. */
-static void describe_rgb(AVFrame *f) {
-    f->color_primaries = AVCOL_PRI_BT709;
-    f->color_trc = AVCOL_TRC_IEC61966_2_1;
+/* The colour description of the caller's RGB frames: full range, sRGB (or
+ * PQ with BT.2020 primaries). */
+static void describe_rgb(AVFrame *f, int hdr) {
+    f->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    f->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_IEC61966_2_1;
     f->colorspace = AVCOL_SPC_RGB;
     f->color_range = AVCOL_RANGE_JPEG;
 }
 
-/* The colour description of the encoder's YUV frames: BT.709, limited. */
-static void describe_yuv(AVFrame *f) {
-    f->color_primaries = AVCOL_PRI_BT709;
-    f->color_trc = AVCOL_TRC_BT709;
-    f->colorspace = AVCOL_SPC_BT709;
+/* The colour description of the encoder's YUV frames: BT.709 (or BT.2020
+ * and PQ), limited. */
+static void describe_yuv(AVFrame *f, int hdr) {
+    f->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    f->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
+    f->colorspace = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
     f->color_range = AVCOL_RANGE_MPEG;
 }
 
@@ -127,7 +139,7 @@ static void describe_yuv(AVFrame *f) {
  * sws_scale_frame (without them it converted RGBA to 10-bit 4:2:2 with
  * the wrong matrix); older versions use the details set here. */
 static struct SwsContext *make_sws(int width, int height, enum AVPixelFormat in_fmt,
-                                   enum AVPixelFormat out_fmt) {
+                                   enum AVPixelFormat out_fmt, int hdr) {
     struct SwsContext *sws = sws_alloc_context();
     if (!sws) return NULL;
     av_opt_set_int(sws, "srcw", width, 0);
@@ -137,8 +149,8 @@ static struct SwsContext *make_sws(int width, int height, enum AVPixelFormat in_
     av_opt_set_int(sws, "dsth", height, 0);
     av_opt_set_int(sws, "dst_format", out_fmt, 0);
     av_opt_set_int(sws, "sws_flags", SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, 0);
-    sws_setColorspaceDetails(sws, sws_getCoefficients(SWS_CS_ITU709), 1,
-                             sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16);
+    const int *matrix = sws_getCoefficients(hdr ? SWS_CS_BT2020 : SWS_CS_ITU709);
+    sws_setColorspaceDetails(sws, matrix, 1, matrix, 0, 0, 1 << 16, 1 << 16);
     if (sws_init_context(sws, NULL, NULL) < 0) {
         sws_freeContext(sws);
         return NULL;
@@ -148,17 +160,17 @@ static struct SwsContext *make_sws(int width, int height, enum AVPixelFormat in_
 
 /* The luma of the first pixel of a 2x2 frame of `in_fmt`, all of whose
  * channels are `level` (0 or 1), converted to `out_fmt`; -1 on failure. */
-static int luma_of(enum AVPixelFormat in_fmt, enum AVPixelFormat out_fmt, int level) {
+static int luma_of(enum AVPixelFormat in_fmt, enum AVPixelFormat out_fmt, int level, int hdr) {
     int y = -1;
-    struct SwsContext *sws = make_sws(2, 2, in_fmt, out_fmt);
+    struct SwsContext *sws = make_sws(2, 2, in_fmt, out_fmt, hdr);
     AVFrame *src = av_frame_alloc(), *dst = av_frame_alloc();
     if (!sws || !src || !dst) goto done;
     src->format = in_fmt;
     src->width = src->height = 2;
-    describe_rgb(src);
+    describe_rgb(src, hdr);
     dst->format = out_fmt;
     dst->width = dst->height = 2;
-    describe_yuv(dst);
+    describe_yuv(dst, hdr);
     if (av_frame_get_buffer(src, 0) < 0 || av_frame_get_buffer(dst, 0) < 0) goto done;
     for (int row = 0; row < 2; row++) {
         uint8_t *p = src->data[0] + row * src->linesize[0];
@@ -189,17 +201,17 @@ done:
  * white lands 3 codes above legal white in 10 bits. Measured here rather
  * than assumed, so a version without the offset gets 1. 1 also when it
  * cannot be measured. */
-double lsr_encoder_half_gain(const char *name, int profile) {
+double lsr_encoder_half_gain(const char *name, int profile, int hdr) {
     enum AVPixelFormat half = input_format(1);
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     if (!codec || half == AV_PIX_FMT_NONE) return 1.0;
     AVCodecContext *ctx = avcodec_alloc_context3(codec);
     if (!ctx) return 1.0;
-    enum AVPixelFormat out = choose_format(codec, ctx, profile >= 4);
+    enum AVPixelFormat out = choose_format(codec, ctx, profile >= 4, hdr);
     avcodec_free_context(&ctx);
     if (out == AV_PIX_FMT_NONE) return 1.0;
-    int w8 = luma_of(AV_PIX_FMT_RGBA, out, 1), b8 = luma_of(AV_PIX_FMT_RGBA, out, 0);
-    int wh = luma_of(half, out, 1), bh = luma_of(half, out, 0);
+    int w8 = luma_of(AV_PIX_FMT_RGBA, out, 1, hdr), b8 = luma_of(AV_PIX_FMT_RGBA, out, 0, hdr);
+    int wh = luma_of(half, out, 1, hdr), bh = luma_of(half, out, 0, hdr);
     if (w8 < 0 || b8 < 0 || wh < 0 || bh < 0 || wh <= bh || w8 <= b8) return 1.0;
     return (double)(w8 - b8) / (double)(wh - bh);
 }
@@ -240,7 +252,7 @@ static void make_recoverable(AVFormatContext *fmt) {
  * H.265 encoders. NULL with a message in `err` on failure. */
 lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int height,
                               int fps_num, int fps_den, int profile, int64_t bitrate, int half,
-                              char *err, int errlen) {
+                              int hdr, char *err, int errlen) {
     av_log_set_level(AV_LOG_FATAL);
     const enum AVPixelFormat in_fmt = input_format(half);
     if (in_fmt == AV_PIX_FMT_NONE || !sws_isSupportedInput(in_fmt)) {
@@ -288,14 +300,17 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     c->time_base = (AVRational){fps_den, fps_num};
     c->framerate = (AVRational){fps_num, fps_den};
     c->sample_aspect_ratio = (AVRational){1, 1};
-    c->pix_fmt = choose_format(codec, c, profile >= 4);
+    c->pix_fmt = choose_format(codec, c, profile >= 4, hdr);
     if (c->pix_fmt == AV_PIX_FMT_NONE) {
-        set_err(err, errlen, "the encoder takes no software pixel format", 0);
+        set_err(err, errlen,
+                hdr ? "the encoder takes no 10-bit frames"
+                    : "the encoder takes no software pixel format",
+                0);
         goto fail;
     }
-    c->color_primaries = AVCOL_PRI_BT709;
-    c->color_trc = AVCOL_TRC_BT709;
-    c->colorspace = AVCOL_SPC_BT709;
+    c->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    c->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
+    c->colorspace = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
     c->color_range = AVCOL_RANGE_MPEG;
     c->thread_count = 0;
     AVDictionary *opts = NULL;
@@ -328,12 +343,12 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     if (codec->id == AV_CODEC_ID_HEVC) e->st->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
 
     e->frame->format = c->pix_fmt;
-    describe_yuv(e->frame);
+    describe_yuv(e->frame, hdr);
     e->rgba->format = in_fmt;
     e->rgba->width = width;
     e->rgba->height = height;
     e->rgba->linesize[0] = width * e->texel;
-    describe_rgb(e->rgba);
+    describe_rgb(e->rgba, hdr);
     e->frame->width = width;
     e->frame->height = height;
     r = av_frame_get_buffer(e->frame, 0);
@@ -341,7 +356,7 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
         set_err(err, errlen, "frame buffer", r);
         goto fail;
     }
-    e->sws = make_sws(width, height, in_fmt, c->pix_fmt);
+    e->sws = make_sws(width, height, in_fmt, c->pix_fmt, hdr);
     if (!e->sws) {
         set_err(err, errlen, "no conversion to the encoder's pixel format", 0);
         goto fail;

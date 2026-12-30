@@ -9,7 +9,9 @@
  * (no decoding) to learn every frame's presentation time and the keyframes,
  * so frames can be addressed by index: sequential requests decode forward,
  * others seek to the nearest keyframe before the target. Frames come out
- * as straight RGBA8, converted with the stream's colour matrix and range.
+ * as straight RGBA8, converted with the stream's colour matrix and range,
+ * or as RGBA with 16 bits a channel (little-endian, 0 to 65535) when the
+ * stream has more than 8 and the caller asked, or the stream is HDR.
  * Hardware decoding (VideoToolbox, D3D11VA, VAAPI) is used when the
  * platform and codec support it; frames are copied back to the CPU.
  *
@@ -20,6 +22,7 @@
 #include <libavformat/avformat.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 #include <stdint.h>
@@ -37,6 +40,10 @@ typedef struct lsr_video {
     AVFrame *frame;
     AVFrame *sw_frame;
     struct SwsContext *sws;
+    /* What `sws` converts from. */
+    int sws_w, sws_h, sws_fmt, sws_cs, sws_full;
+    /* The value white comes out with in a deep frame. */
+    int white;
     /* Presentation times (stream time base), sorted, and keyframe flags. */
     int64_t *pts;
     uint8_t *key;
@@ -47,6 +54,12 @@ typedef struct lsr_video {
     /* Output size, fixed at open: frames of another size are scaled to it. */
     int width, height;
     int eof;
+    /* Frames come out with 16 bits a channel. */
+    int deep;
+    /* 0 SDR, 1 PQ (SMPTE ST 2084), 2 HLG. */
+    int transfer;
+    /* Describes the caller's buffer to swscale. */
+    AVFrame *out;
     char codec[128];
     char hw_name[32];
 } lsr_video;
@@ -118,6 +131,7 @@ void lsr_video_close(lsr_video *v) {
     sws_freeContext(v->sws);
     av_frame_free(&v->frame);
     av_frame_free(&v->sw_frame);
+    av_frame_free(&v->out);
     av_packet_free(&v->pkt);
     avcodec_free_context(&v->dec);
     av_buffer_unref(&v->hw_device);
@@ -204,7 +218,15 @@ static int scan(lsr_video *v, char *err, int errlen) {
     return 0;
 }
 
-lsr_video *lsr_video_open(const char *path, int hardware, char *err, int errlen) {
+/* Whether the stream has more than 8 bits a channel. */
+static int more_than_8_bits(const AVCodecParameters *par) {
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)par->format);
+    return d ? d->comp[0].depth > 8 : par->bits_per_raw_sample > 8;
+}
+
+/* With `deep`, a stream of more than 8 bits a channel comes out with 16
+ * (an HDR one always does: its curve needs them). */
+lsr_video *lsr_video_open(const char *path, int hardware, int deep, char *err, int errlen) {
     /* Errors come back as messages; FFmpeg's own log stays quiet. */
     av_log_set_level(AV_LOG_FATAL);
     lsr_video *v = calloc(1, sizeof *v);
@@ -213,6 +235,8 @@ lsr_video *lsr_video_open(const char *path, int hardware, char *err, int errlen)
         return NULL;
     }
     v->hw_format = AV_PIX_FMT_NONE;
+    v->sws_fmt = AV_PIX_FMT_NONE;
+    v->white = 65535;
     /* Local files only: a path such as `http://...`, `concat:...` or
      * `subfile:...` must not make FFmpeg fetch or read anything else.
      * Nested opens (an HLS playlist's segments, say) inherit the list. */
@@ -248,7 +272,8 @@ lsr_video *lsr_video_open(const char *path, int hardware, char *err, int errlen)
     v->pkt = av_packet_alloc();
     v->frame = av_frame_alloc();
     v->sw_frame = av_frame_alloc();
-    if (!v->dec || !v->pkt || !v->frame || !v->sw_frame) {
+    v->out = av_frame_alloc();
+    if (!v->dec || !v->pkt || !v->frame || !v->sw_frame || !v->out) {
         set_err(err, errlen, "out of memory", 0);
         goto fail;
     }
@@ -257,6 +282,9 @@ lsr_video *lsr_video_open(const char *path, int hardware, char *err, int errlen)
         set_err(err, errlen, "decoder parameters", r);
         goto fail;
     }
+    if (st->codecpar->color_trc == AVCOL_TRC_SMPTE2084) v->transfer = 1;
+    if (st->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67) v->transfer = 2;
+    v->deep = (deep || v->transfer) && more_than_8_bits(st->codecpar);
     v->dec->thread_count = 0;
     v->dec->pkt_timebase = st->time_base;
     if (hardware) try_hardware(v, codec);
@@ -292,13 +320,16 @@ fail:
 }
 
 void lsr_video_info(const lsr_video *v, int *width, int *height, int64_t *frames,
-                    const double **times, const char **codec, const char **hw) {
+                    const double **times, const char **codec, const char **hw, int *deep,
+                    int *transfer) {
     *width = v->width;
     *height = v->height;
     *frames = v->count;
     *times = v->times;
     *codec = v->codec;
     *hw = v->hw_name;
+    *deep = v->deep;
+    *transfer = v->transfer;
 }
 
 static int64_t index_of(const lsr_video *v, int64_t t) {
@@ -313,27 +344,136 @@ static int64_t index_of(const lsr_video *v, int64_t t) {
     return lo;
 }
 
+/* The frames' memory is the caller's: nothing to free. */
+static void keep(void *opaque, uint8_t *data) {
+    (void)opaque;
+    (void)data;
+}
+
+/* A conversion from YUV (or RGB) `src` with matrix `cs` to full-range RGBA
+ * `dst`, on every core: swscale works in slices with its frame interface.
+ * One thread is too slow for 4K at 30 frames a second. */
+static struct SwsContext *make_sws(int sw, int sh, enum AVPixelFormat src, int cs, int full,
+                                   int w, int h, enum AVPixelFormat dst) {
+    struct SwsContext *sws = sws_alloc_context();
+    if (!sws) return NULL;
+    av_opt_set_int(sws, "srcw", sw, 0);
+    av_opt_set_int(sws, "srch", sh, 0);
+    av_opt_set_int(sws, "src_format", src, 0);
+    av_opt_set_int(sws, "dstw", w, 0);
+    av_opt_set_int(sws, "dsth", h, 0);
+    av_opt_set_int(sws, "dst_format", dst, 0);
+    av_opt_set_int(sws, "sws_flags", SWS_BICUBIC, 0);
+    av_opt_set_int(sws, "threads", 0, 0);
+    if (sws_init_context(sws, NULL, NULL) < 0) {
+        sws_freeContext(sws);
+        return NULL;
+    }
+    /* After the threads' own contexts exist, or it does not reach them. */
+    sws_setColorspaceDetails(sws, sws_getCoefficients(cs), full, sws_getCoefficients(cs), 1, 0,
+                             1 << 16, 1 << 16);
+    return sws;
+}
+
+/* FFmpeg 8 and later take the matrix and range from the frames. The curve
+ * and primaries say the same on both sides, so they are kept. */
+static void describe(AVFrame *yuv, int cs, int full, AVFrame *rgb) {
+    yuv->colorspace = (enum AVColorSpace)cs;
+    yuv->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+    rgb->color_primaries = yuv->color_primaries;
+    rgb->color_trc = yuv->color_trc;
+    rgb->colorspace = AVCOL_SPC_RGB;
+    rgb->color_range = AVCOL_RANGE_JPEG;
+}
+
+/* The value white of pixel format `fmt` comes out with at 16 bits: 65535,
+ * or a little less where swscale's gain is 255/256 (FFmpeg 9). Measured
+ * with a white 8-bit picture sent through `fmt`; 65535 if it cannot be. */
+static int measure_white(enum AVPixelFormat fmt) {
+    int white = 65535;
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(fmt);
+    if (!d || (d->flags & AV_PIX_FMT_FLAG_RGB) || !sws_isSupportedOutput(fmt)) return white;
+    struct SwsContext *in = NULL, *out = NULL;
+    AVFrame *f[3] = {av_frame_alloc(), av_frame_alloc(), av_frame_alloc()};
+    if (!f[0] || !f[1] || !f[2]) goto done;
+    const enum AVPixelFormat fmts[3] = {AV_PIX_FMT_RGBA, fmt, AV_PIX_FMT_RGBA64LE};
+    for (int i = 0; i < 3; i++) {
+        f[i]->format = fmts[i];
+        f[i]->width = f[i]->height = 16;
+        if (av_frame_get_buffer(f[i], 0) < 0) goto done;
+    }
+    for (int y = 0; y < 16; y++) memset(f[0]->data[0] + y * f[0]->linesize[0], 255, 16 * 4);
+    describe(f[1], SWS_CS_ITU709, 0, f[0]);
+    describe(f[1], SWS_CS_ITU709, 0, f[2]);
+    in = sws_alloc_context();
+    if (!in) goto done;
+    av_opt_set_int(in, "srcw", 16, 0);
+    av_opt_set_int(in, "srch", 16, 0);
+    av_opt_set_int(in, "src_format", AV_PIX_FMT_RGBA, 0);
+    av_opt_set_int(in, "dstw", 16, 0);
+    av_opt_set_int(in, "dsth", 16, 0);
+    av_opt_set_int(in, "dst_format", fmt, 0);
+    av_opt_set_int(in, "sws_flags", SWS_BICUBIC, 0);
+    const int *cs = sws_getCoefficients(SWS_CS_ITU709);
+    sws_setColorspaceDetails(in, cs, 1, cs, 0, 0, 1 << 16, 1 << 16);
+    out = make_sws(16, 16, fmt, SWS_CS_ITU709, 0, 16, 16, AV_PIX_FMT_RGBA64LE);
+    if (sws_init_context(in, NULL, NULL) < 0 || !out) goto done;
+    if (sws_scale_frame(in, f[1], f[0]) < 0 || sws_scale_frame(out, f[2], f[1]) < 0) goto done;
+    const uint8_t *p = f[2]->data[0] + 8 * f[2]->linesize[0] + 8 * 8;
+    int got = p[2] | p[3] << 8; /* green */
+    /* Anything else than a small offset is not this. */
+    if (got > 64000) white = got;
+done:
+    sws_freeContext(in);
+    sws_freeContext(out);
+    for (int i = 0; i < 3; i++) av_frame_free(&f[i]);
+    return white;
+}
+
 static int convert(lsr_video *v, AVFrame *f, uint8_t *rgba, char *err, int errlen) {
     int w = v->width, h = v->height;
-    v->sws = sws_getCachedContext(v->sws, f->width, f->height, (enum AVPixelFormat)f->format, w,
-                                  h, AV_PIX_FMT_RGBA, SWS_BICUBIC, NULL, NULL, NULL);
-    if (!v->sws) {
-        set_err(err, errlen, "no conversion from this pixel format", 0);
-        return -1;
-    }
+    const enum AVPixelFormat fmt = (enum AVPixelFormat)f->format;
+    const enum AVPixelFormat out = v->deep ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
+    /* The stream's own matrix, else by its height. */
     int cs = f->colorspace == AVCOL_SPC_UNSPECIFIED
                  ? (h >= 720 ? SWS_CS_ITU709 : SWS_CS_ITU601)
                  : (int)f->colorspace;
     int full = f->color_range == AVCOL_RANGE_JPEG;
-    int *inv, in_full, *table, out_full, brightness, contrast, saturation;
-    if (sws_getColorspaceDetails(v->sws, &inv, &in_full, &table, &out_full, &brightness,
-                                 &contrast, &saturation) >= 0) {
-        sws_setColorspaceDetails(v->sws, sws_getCoefficients(cs), full, table, 1, brightness,
-                                 contrast, saturation);
+    if (!v->sws || v->sws_w != f->width || v->sws_h != f->height || v->sws_fmt != fmt ||
+        v->sws_cs != cs || v->sws_full != full) {
+        sws_freeContext(v->sws);
+        v->sws = make_sws(f->width, f->height, fmt, cs, full, w, h, out);
+        if (!v->sws) {
+            set_err(err, errlen, "no conversion from this pixel format", 0);
+            return -1;
+        }
+        if (v->deep && v->sws_fmt != fmt) v->white = measure_white(fmt);
+        v->sws_w = f->width;
+        v->sws_h = f->height;
+        v->sws_fmt = fmt;
+        v->sws_cs = cs;
+        v->sws_full = full;
     }
-    uint8_t *dst[4] = {rgba, NULL, NULL, NULL};
-    int stride[4] = {w * 4, 0, 0, 0};
-    sws_scale(v->sws, (const uint8_t *const *)f->data, f->linesize, 0, f->height, dst, stride);
+    AVFrame *o = v->out;
+    o->format = out;
+    o->width = w;
+    o->height = h;
+    describe(f, cs, full, o);
+    /* The caller's memory; swscale writes to a frame that has a buffer. */
+    int texel = v->deep ? 8 : 4;
+    o->buf[0] = av_buffer_create(rgba, (size_t)w * (size_t)h * (size_t)texel, keep, NULL, 0);
+    if (!o->buf[0]) {
+        set_err(err, errlen, "out of memory", 0);
+        return -1;
+    }
+    o->data[0] = rgba;
+    o->linesize[0] = w * texel;
+    int r = sws_scale_frame(v->sws, o, f);
+    av_frame_unref(o);
+    if (r < 0) {
+        set_err(err, errlen, "converting the frame", r);
+        return -1;
+    }
     return 0;
 }
 
@@ -361,6 +501,8 @@ static int decode_to(lsr_video *v, int64_t index, uint8_t *rgba, char *err, int 
                 }
                 v->sw_frame->colorspace = f->colorspace;
                 v->sw_frame->color_range = f->color_range;
+                v->sw_frame->color_primaries = f->color_primaries;
+                v->sw_frame->color_trc = f->color_trc;
                 f = v->sw_frame;
             }
             r = convert(v, f, rgba, err, errlen);
@@ -402,7 +544,7 @@ static int decode_to(lsr_video *v, int64_t index, uint8_t *rgba, char *err, int 
 }
 
 /* Decodes frame `index` (0-based, display order) into `rgba` (width x height
- * x 4 bytes). Returns 0 on success, -1 with a message in `err`. */
+ * x 4 bytes, or x 8 for a deep stream). Returns 0 on success, -1 with a message in `err`. */
 int lsr_video_frame(lsr_video *v, int64_t index, uint8_t *rgba, char *err, int errlen) {
     if (index < 0 || index >= v->count) {
         set_err(err, errlen, "frame out of range", 0);
@@ -429,6 +571,10 @@ int lsr_video_frame(lsr_video *v, int64_t index, uint8_t *rgba, char *err, int e
     }
     return r < 0 ? -1 : 0;
 }
+
+/* The value white comes out with in a deep frame (65535, or a little less):
+ * known once a frame was decoded. */
+int lsr_video_white(const lsr_video *v) { return v->white; }
 
 /* libavcodec's version, as AV_VERSION_INT. */
 unsigned lsr_video_avcodec_version(void) { return avcodec_version(); }

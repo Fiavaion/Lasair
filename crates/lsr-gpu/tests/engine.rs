@@ -386,6 +386,29 @@ fn a_capture_of_half_floats_hands_over_eight_bits() {
         rows += 1;
     });
     assert_eq!(rows, 4);
+
+    // For HDR recording: PQ, white at 203 cd/m² and light above it kept.
+    set_colour(&mut e, fill, [1.0, 1.0, 1.0, 1.0]);
+    e.cook(&[fill], 1.0).unwrap();
+    let white = e.result(fill).unwrap().clone();
+    set_colour(&mut e, fill, [1.3533, 1.3533, 1.3533, 1.0]);
+    for (tex, signal) in [(Some(white), 0.5807), (None, 0.6542)] {
+        // Twice white's light is 406 cd/m².
+        let tex = tex.unwrap_or_else(|| {
+            e.cook(&[fill], 2.0).unwrap();
+            e.result(fill).unwrap().clone()
+        });
+        let mut pq = lsr_gpu::capture::Capture::pq(&device, &queue, 64, 4, 2, 1.0);
+        pq.copy(&device, &queue, &tex);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        pq.poll(&device, |row, _| {
+            for c in row[..6].chunks(2) {
+                let v = lsr_interop::readback::half_to_f32(u16::from_le_bytes([c[0], c[1]]));
+                assert!((v - signal).abs() < 2e-3, "{v}, not {signal}");
+            }
+            assert_eq!(row[6..8], [0x00, 0x3c]);
+        });
+    }
 }
 
 #[test]

@@ -23,6 +23,9 @@ pub enum HapFormat {
     Bc4,
     /// Uncompressed straight RGBA8 (still images).
     Rgba8,
+    /// Uncompressed straight RGBA in half floats (little-endian): stills
+    /// and movies of more than 8 bits a channel.
+    Rgba16F,
 }
 
 impl HapFormat {
@@ -32,6 +35,7 @@ impl HapFormat {
             Self::Bc1 | Self::Bc4 => 8,
             Self::Bc3 | Self::YCoCgBc3 | Self::Bc7 => 16,
             Self::Rgba8 => 64,
+            Self::Rgba16F => 128,
         }
     }
 
@@ -196,7 +200,7 @@ impl HapFormat {
             Self::YCoCgBc3 => 0xF,
             Self::Bc7 => 0xC,
             Self::Bc4 => 0x1,
-            Self::Rgba8 => return None,
+            Self::Rgba8 | Self::Rgba16F => return None,
         })
     }
 
@@ -208,7 +212,7 @@ impl HapFormat {
             Self::YCoCgBc3 => *b"HapY",
             Self::Bc7 => *b"Hap7",
             Self::Bc4 => *b"HapA",
-            Self::Rgba8 => return None,
+            Self::Rgba8 | Self::Rgba16F => return None,
         })
     }
 }

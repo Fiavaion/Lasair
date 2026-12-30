@@ -221,7 +221,12 @@ impl RecordRun {
                                 format,
                             )
                         } else if half {
-                            Capture::half(
+                            let capture = if codec.hdr() {
+                                Capture::pq
+                            } else {
+                                Capture::half
+                            };
+                            capture(
                                 device,
                                 queue,
                                 texture.width(),
@@ -341,9 +346,13 @@ impl Default for RecordPanel {
 }
 
 /// What the Record menu offers, and a line on each.
-const CODECS: [(Codec, &str); 8] = [
+const CODECS: [(Codec, &str); 10] = [
     (Codec::ProRes422, "10-bit, for editing"),
     (Codec::ProRes422Hq, "10-bit, higher bit rate"),
+    (
+        Codec::ProRes422HqHdr,
+        "HDR (PQ), 10-bit; needs a 16-bit project",
+    ),
     (Codec::ProRes4444, "with alpha"),
     (Codec::Hap, "plays back cheaply in VJ software and Movie In"),
     (Codec::HapAlpha, "HAP with alpha"),
@@ -353,6 +362,10 @@ const CODECS: [(Codec, &str); 8] = [
     ),
     (Codec::H264, "small files, hardware encoder (.mp4)"),
     (Codec::H265, "smaller files, hardware encoder (.mp4)"),
+    (
+        Codec::H265Hdr,
+        "HDR (PQ), 10-bit, hardware encoder (.mp4); needs a 16-bit project",
+    ),
 ];
 
 impl std::fmt::Debug for RecordPanel {
@@ -533,6 +546,12 @@ mod tests {
         let (w, h) = (64, 32);
         let tex = texture(&device, w, h);
         // ProRes, and HAP Q through the GPU's block compression.
+        // HDR needs a 16-bit image, and says so.
+        let mut run = RecordRun::default();
+        run.run(RecordCommand::Start("x.mov".into(), Codec::ProRes422HqHdr));
+        run.frame(&device, &queue, Some(&tex));
+        let (msg, error) = run.message.clone().unwrap();
+        assert!(error && msg.contains("depth = 16"), "{msg}");
         for codec in [Codec::ProRes422, Codec::HapQ] {
             let path = std::env::temp_dir().join(format!(
                 "lsr-app-record-{}-{}.mov",

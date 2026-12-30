@@ -70,7 +70,7 @@ fn frame_times_follow_the_sample_table() {
 #[test]
 fn player_decodes_ahead_without_blocking() {
     let start = Instant::now();
-    let player = MoviePlayer::open(data("hap_q.mov"));
+    let player = MoviePlayer::open(data("hap_q.mov"), false);
     assert!(start.elapsed() < Duration::from_millis(50));
     player.request(6);
     let frame = loop {
@@ -108,7 +108,7 @@ fn unsupported_files_report_errors() {
         "not a QuickTime"
     };
     for (file, expect) in [("README.md", not_a_movie), ("missing.mov", "")] {
-        let player = MoviePlayer::open(data(file));
+        let player = MoviePlayer::open(data(file), false);
         let start = Instant::now();
         while player.error().is_none() {
             assert!(

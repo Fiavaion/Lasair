@@ -176,7 +176,9 @@ the resolution to the display's.
 16-bit float: no steps in slow gradients and fades. Each output window then shows 10 bits a
 channel, and with **HDR** on, values above 1 are brighter than white on an HDR or XDR display.
 The Outputs tab says what each window got. Recording and `lasair render` keep the depth: ProRes
-holds 10 bits and PNG sequences 16 (values clamped to 0 to 1).
+holds 10 bits and PNG sequences 16 (values clamped to 0 to 1). To keep values above 1, record or
+render with **ProRes 422 HQ HDR** or **H.265 HDR**. Movie In reads HDR clips from phones and
+cameras in the project's colours, at either depth.
 Details and the cost: [`docs/outputs.md`](../outputs.md), "Bit depth and HDR". Example:
 [`deep-output`](../../examples/deep-output.lasair/).
 

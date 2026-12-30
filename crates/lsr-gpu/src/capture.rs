@@ -9,7 +9,8 @@
 //! 16-bit project's images, PRD A112) is first drawn into an 8-bit texture
 //! of the capture's own on the GPU ([`Capture::from_format`]), clamped to
 //! 0 to 1, or into a 16-bit float texture with a gain ([`Capture::half`]:
-//! Record in a 16-bit project, whose encoder reads half floats), or
+//! Record in a 16-bit project, whose encoder reads half floats), or the
+//! same as PQ ([`Capture::pq`]: HDR recording), or
 //! compressed into HAP's blocks first ([`Capture::blocks`]).
 
 use std::sync::Arc;
@@ -58,6 +59,22 @@ struct Convert {
 const COPY: &str =
     "return clamp(textureSample(in0, samp, uv), vec4f(0.0), vec4f(1.0)) * params.v[0];";
 
+/// The same as PQ with BT.2020 primaries, 1 being 203 cd/m²:
+/// `lsr_io::video::hdr` on the GPU.
+const COPY_PQ: &str = r#"
+    let c = textureSample(in0, samp, uv);
+    let v = max(c.rgb, vec3f(0.0));
+    let light = select(pow((v + 0.055) / 1.055, vec3f(2.4)), v / 12.92, v <= vec3f(0.04045));
+    let wide = vec3f(
+        dot(light, vec3f(0.627404, 0.329283, 0.043313)),
+        dot(light, vec3f(0.069097, 0.919540, 0.011362)),
+        dot(light, vec3f(0.016391, 0.088013, 0.895595)),
+    );
+    let p = pow(clamp(wide * 0.0203, vec3f(0.0), vec3f(1.0)), vec3f(0.1593017578125));
+    let pq = pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), vec3f(78.84375));
+    return vec4f(pq, clamp(c.a, 0.0, 1.0)) * params.v[0];
+"#;
+
 impl Convert {
     fn new(
         device: &wgpu::Device,
@@ -65,6 +82,7 @@ impl Convert {
         (width, height): (u32, u32),
         format: wgpu::TextureFormat,
         gain: f32,
+        body: &str,
     ) -> Self {
         Self {
             pass: crate::fullscreen::FullscreenPass::new(
@@ -73,7 +91,7 @@ impl Convert {
                 format,
                 1,
                 "",
-                COPY,
+                body,
             ),
             target: device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("lsr-capture"),
@@ -160,6 +178,7 @@ impl Capture {
                 (width, height),
                 wgpu::TextureFormat::Rgba8Unorm,
                 1.0,
+                COPY,
             ));
         }
         capture
@@ -177,6 +196,31 @@ impl Capture {
         slots: usize,
         gain: f32,
     ) -> Self {
+        Self::halves(device, queue, (width, height), slots, gain, COPY)
+    }
+
+    /// [`Self::half`] for an HDR codec: the values become PQ with BT.2020
+    /// primaries, 1 being 203 cd/m², then take the gain. Values above 1
+    /// keep their light, to 10,000 cd/m².
+    pub fn pq(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        slots: usize,
+        gain: f32,
+    ) -> Self {
+        Self::halves(device, queue, (width, height), slots, gain, COPY_PQ)
+    }
+
+    fn halves(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        (width, height): (u32, u32),
+        slots: usize,
+        gain: f32,
+        body: &str,
+    ) -> Self {
         let mut capture = Self::sized(device, width, height, slots, 8);
         capture.half = true;
         capture.convert = Some(Convert::new(
@@ -185,6 +229,7 @@ impl Capture {
             (width, height),
             wgpu::TextureFormat::Rgba16Float,
             gain,
+            body,
         ));
         capture
     }

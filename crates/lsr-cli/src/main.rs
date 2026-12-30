@@ -115,7 +115,8 @@ enum Command {
         allow_python_ops: bool,
         /// Movie codec for --out *.mov / *.mp4: prores (422, default for
         /// .mov), prores-hq, prores4444 (with alpha), h264 (default for
-        /// .mp4), h265, hap, hap-alpha, hap-q (.mov). H.264/H.265 use the
+        /// .mp4), h265, prores-hq-hdr and h265-hdr (HDR, from a 16-bit
+        /// project), hap, hap-alpha, hap-q (.mov). H.264/H.265 use the
         /// platform's hardware encoder; HAP is compressed on the GPU.
         #[arg(long)]
         codec: Option<String>,

@@ -42,12 +42,15 @@ pub struct Item {
     pub overrides: Vec<Override>,
 }
 
-/// A cooked image: tightly packed RGBA8, rows top to bottom.
+/// A cooked image: tightly packed RGBA, rows top to bottom.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Image {
     pub width: u32,
     pub height: u32,
+    /// 8 bits a channel, or with `deep` 16 (big-endian, as PNG has them).
     pub rgba: Vec<u8>,
+    /// From a 16-bit project (PRD A112).
+    pub deep: bool,
 }
 
 /// Cooks items on one host slot. Made on the worker's own thread.
@@ -134,7 +137,11 @@ fn encode_png(img: &Image) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, img.width, img.height);
     enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
+    enc.set_depth(if img.deep {
+        png::BitDepth::Sixteen
+    } else {
+        png::BitDepth::Eight
+    });
     enc.write_header()
         .and_then(|mut w| w.write_image_data(&img.rgba))
         .map_err(|e| e.to_string())?;
@@ -411,6 +418,7 @@ mod tests {
                 width: 2,
                 height: 1,
                 rgba: vec![item.index as u8; 8],
+                deep: false,
             })
         }
     }

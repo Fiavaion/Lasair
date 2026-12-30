@@ -83,7 +83,10 @@ The function is called once per cook with one argument, `ctx`:
 A SIG operator returns a dict `{channel name: number}`; the channels keep the dict's order.
 An IMG operator returns its pixels as RGBA, 8 bits per channel, rows from the top: a
 `bytes`/`bytearray` (or any object with the buffer protocol) of `width * height * 4` bytes, or
-a sequence of that many floats from 0 to 1.
+a sequence of that many floats from 0 to 1. A buffer of floats works too (`array.array("f", …)`, a
+numpy `float16`, `float32` or `float64` array): `width * height * 4` of them. In a 16-bit
+project (`depth = 16`, [`docs/outputs.md`](outputs.md)) floats keep their precision and may go
+above 1; in an 8-bit one they are rounded to 8 bits.
 
 Python operators cook on every frame (like Python expressions, they are time-dependent).
 The operator API offers nothing beyond `ctx`: no file, network or process helpers. Your code

@@ -7,7 +7,8 @@
 //! type, its inputs, and every parameter of its schema with its stored
 //! value, expression and binding, or the schema default; the checksums of
 //! the project's pinned models those nodes name; the frame, frame rate and
-//! output size. Node names and canvas positions are left out, and so are
+//! output size, and the bit depth where the project's images are not
+//! 8-bit. Node names and canvas positions are left out, and so are
 //! placement parameters (an AI node's `route`, a ComfyUI node's `server`):
 //! where an item cooks does not change what it is.
 //!
@@ -43,6 +44,8 @@ pub struct KeyInput<'a> {
     pub frame: u64,
     pub fps: f64,
     pub size: [u32; 2],
+    /// The project's images are 16-bit (PRD A112).
+    pub deep: bool,
     /// The project's pinned models: ID → SHA-256.
     pub models: &'a BTreeMap<String, String>,
 }
@@ -122,6 +125,10 @@ pub fn key_text(k: &KeyInput<'_>) -> String {
         "target {} frame {} fps {:?} size {}x{}",
         k.target.0, k.frame, k.fps, k.size[0], k.size[1]
     );
+    // Only where it is not 8, so older bins still match.
+    if k.deep {
+        s.push_str("depth 16\n");
+    }
     s
 }
 
@@ -240,6 +247,7 @@ mod tests {
             frame: 0,
             fps: 60.0,
             size: [64, 64],
+            deep: false,
             models,
         })
     }
@@ -285,7 +293,7 @@ mod tests {
         let mut n = base.clone();
         set(&mut n, &reg, 2, "prompt", json!("a cat"));
         assert_eq!(key(&n, &reg, &none), k0, "a stored default is the default");
-        let k = |frame, size| {
+        let at = |frame, size, deep| {
             cache_key(&KeyInput {
                 net: &base,
                 registry: &reg,
@@ -293,9 +301,13 @@ mod tests {
                 frame,
                 fps: 60.0,
                 size,
+                deep,
                 models: &none,
             })
         };
+        let k = |frame, size| at(frame, size, false);
+        assert_eq!(k(0, [64, 64]), k0);
+        assert_ne!(at(0, [64, 64], true), k0, "a 16-bit project's images");
         assert_ne!(k(1, [64, 64]), k0);
         assert_ne!(k(0, [64, 32]), k0);
 

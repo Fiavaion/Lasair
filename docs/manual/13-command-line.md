@@ -69,7 +69,7 @@ lasair render examples/audio-reactive-feedback.lasair --out renders/arf --range 
 | `--fps <N>` | Frames per second. Default 60 |
 | `--fixed-step` | Accepted for compatibility. The step is always fixed |
 | `--node <NAME>` | The node to render. Default: the last IMG node nothing reads from |
-| `--codec <C>` | For movies: `prores` (default for `.mov`), `prores-hq`, `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`, `hap`, `hap-alpha`, `hap-q` (`.mov`) |
+| `--codec <C>` | For movies: `prores` (default for `.mov`), `prores-hq`, `prores-hq-hdr`, `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`, `h265-hdr`, `hap`, `hap-alpha`, `hap-q` (`.mov`) |
 | `--bitrate <BPS>` | H.264 and H.265 bit rate, bits per second |
 | `--allow-python-ops` | Run the project's Python operators (they are code; chapter 6) |
 

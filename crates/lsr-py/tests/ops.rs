@@ -613,6 +613,80 @@ def floats(ctx):
     assert_eq!(&px[16..20], &[0, 255, 7, 255]);
 }
 
+/// Floats (a list, or a buffer of any float type) keep their precision and
+/// what is above 1 in a 16-bit project, and round to 8 bits in another.
+#[test]
+fn img_operators_output_floats() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"import array
+import struct
+import lasair as lsr
+
+V = [0.5001, 2.0, 0.25, 1.0, -1.0, float("nan"), 0.2, 0.5]
+
+@lsr.op(family="IMG", size=(2, 1))
+def values(ctx):
+    return V
+
+@lsr.op(family="IMG", size=(2, 1))
+def singles(ctx):
+    return array.array("f", V)
+
+@lsr.op(family="IMG", size=(2, 1))
+def doubles(ctx):
+    return array.array("d", V)
+
+@lsr.op(family="IMG", size=(2, 1))
+def halves(ctx):
+    return memoryview(struct.pack("8e", *V)).cast("e")
+
+@lsr.op(family="IMG", size=(2, 1))
+def short(ctx):
+    return array.array("f", V[:4])
+"#;
+    let p = TempProject::new("imgf", &[("deep.py", source)]);
+    let mut ops = PythonOps::open(&p.0);
+    ops.allow();
+    let Some(mut e) = engine(&mut ops) else {
+        return;
+    };
+    e.set_mode(CookMode::Offline { fps: 60.0 });
+    let nodes = ["values", "singles", "doubles", "halves"]
+        .map(|n| add(&mut e, &format!("py.deep.{n}"), &format!("{n}1")));
+    let short = add(&mut e, "py.deep.short", "short1");
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba16Float,
+        // And back: the pixels follow the project's depth.
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        e.set_format(format);
+        for node in nodes {
+            e.cook(&[node], 0.0).unwrap();
+            assert_eq!(e.error(node), None);
+            let tex = e.result(node).unwrap();
+            let raw = lsr_interop::readback::read_raw(e.device(), e.queue(), tex).unwrap();
+            if format == wgpu::TextureFormat::Rgba8Unorm {
+                assert_eq!(raw, [128, 255, 64, 255, 0, 0, 51, 128]);
+                continue;
+            }
+            let got: Vec<f32> = raw
+                .chunks(2)
+                .map(|b| lsr_interop::readback::half_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            for (v, want) in got
+                .iter()
+                .zip([0.5001, 2.0, 0.25, 1.0, -1.0, 0.0, 0.2, 0.5])
+            {
+                assert!((v - want).abs() < 5e-4, "{got:?}");
+            }
+        }
+        e.cook(&[short], 0.0).unwrap();
+        let msg = e.error(short).unwrap();
+        assert!(msg.contains("expected 8 values (2x1 RGBA), got 4"), "{msg}");
+    }
+}
+
 /// Exceptions and bad results show on the node with the file's line.
 #[test]
 fn errors_show_on_the_node_with_the_line() {

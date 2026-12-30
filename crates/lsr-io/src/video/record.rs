@@ -34,12 +34,16 @@ pub enum Codec {
     ProRes422,
     /// ProRes 422 HQ.
     ProRes422Hq,
+    /// ProRes 422 HQ in HDR: PQ, BT.2020 ([`super::hdr`]).
+    ProRes422HqHdr,
     /// ProRes 4444 with alpha.
     ProRes4444,
     /// H.264 on the platform's hardware encoder.
     H264,
     /// H.265 (HEVC) on the platform's hardware encoder.
     H265,
+    /// H.265 in HDR: 10 bits, PQ, BT.2020.
+    H265Hdr,
     /// HAP: RGB in BC1, the smallest and quickest to play.
     Hap,
     /// HAP Alpha: RGBA in BC3.
@@ -50,12 +54,14 @@ pub enum Codec {
 
 impl Codec {
     /// Names accepted on the command line, with their codec.
-    pub const NAMES: [(&'static str, Codec); 8] = [
+    pub const NAMES: [(&'static str, Codec); 10] = [
         ("prores", Codec::ProRes422),
         ("prores-hq", Codec::ProRes422Hq),
+        ("prores-hq-hdr", Codec::ProRes422HqHdr),
         ("prores4444", Codec::ProRes4444),
         ("h264", Codec::H264),
         ("h265", Codec::H265),
+        ("h265-hdr", Codec::H265Hdr),
         ("hap", Codec::Hap),
         ("hap-alpha", Codec::HapAlpha),
         ("hap-q", Codec::HapQ),
@@ -103,19 +109,26 @@ impl Codec {
         match self {
             Codec::ProRes422 => "ProRes 422",
             Codec::ProRes422Hq => "ProRes 422 HQ",
+            Codec::ProRes422HqHdr => "ProRes 422 HQ HDR",
             Codec::ProRes4444 => "ProRes 4444",
             Codec::H264 => "H.264",
             Codec::H265 => "H.265",
+            Codec::H265Hdr => "H.265 HDR",
             Codec::Hap => "HAP",
             Codec::HapAlpha => "HAP Alpha",
             Codec::HapQ => "HAP Q",
         }
     }
 
+    /// Whether it records HDR, which only a 16-bit project's frames hold.
+    pub fn hdr(self) -> bool {
+        matches!(self, Codec::ProRes422HqHdr | Codec::H265Hdr)
+    }
+
     /// The extension a file of this codec takes.
     pub fn extension(self) -> &'static str {
         match self {
-            Codec::H264 | Codec::H265 => "mp4",
+            Codec::H264 | Codec::H265 | Codec::H265Hdr => "mp4",
             _ => "mov",
         }
     }
@@ -125,7 +138,9 @@ impl Codec {
     pub fn encoders(self) -> &'static [&'static str] {
         match self {
             Codec::Hap | Codec::HapAlpha | Codec::HapQ => &[],
-            Codec::ProRes422 | Codec::ProRes422Hq | Codec::ProRes4444 => &["prores_ks"],
+            Codec::ProRes422 | Codec::ProRes422Hq | Codec::ProRes422HqHdr | Codec::ProRes4444 => {
+                &["prores_ks"]
+            }
             Codec::H264 => {
                 if cfg!(target_os = "macos") {
                     &["h264_videotoolbox"]
@@ -135,7 +150,7 @@ impl Codec {
                     &["h264_nvenc"]
                 }
             }
-            Codec::H265 => {
+            Codec::H265 | Codec::H265Hdr => {
                 if cfg!(target_os = "macos") {
                     &["hevc_videotoolbox"]
                 } else if cfg!(windows) {
@@ -151,7 +166,7 @@ impl Codec {
     pub fn profile(self) -> i32 {
         match self {
             Codec::ProRes422 => 2,
-            Codec::ProRes422Hq => 3,
+            Codec::ProRes422Hq | Codec::ProRes422HqHdr => 3,
             Codec::ProRes4444 => 4,
             _ => 0,
         }
@@ -172,7 +187,8 @@ pub struct Settings {
     pub bitrate: Option<u64>,
     /// The frames are RGBA 16-bit floats, 8 bytes a pixel, from a 16-bit
     /// project (PRD A112); else RGBA8. ProRes keeps their 10 bits;
-    /// H.264 and H.265 are 8 bits either way. Values are clamped to 0 to 1.
+    /// H.264 and H.265 are 8 bits either way. Values are clamped to 0 to 1,
+    /// but for the HDR codecs ([`Codec::hdr`]), which need these frames.
     pub half: bool,
 }
 
@@ -250,12 +266,12 @@ fn not_built() -> String {
 }
 
 #[cfg(feature = "ffmpeg")]
-fn measured_gain(encoder: &str, profile: i32) -> f32 {
-    super::ffmpeg::half_gain(encoder, profile) as f32
+fn measured_gain(encoder: &str, codec: Codec) -> f32 {
+    super::ffmpeg::half_gain(encoder, codec.profile(), codec.hdr()) as f32
 }
 
 #[cfg(not(feature = "ffmpeg"))]
-fn measured_gain(_: &str, _: i32) -> f32 {
+fn measured_gain(_: &str, _: Codec) -> f32 {
     1.0
 }
 
@@ -263,49 +279,11 @@ fn measured_gain(_: &str, _: i32) -> f32 {
 /// clamps them to 0 to 1 (NaN to 0); alpha is clamped only.
 pub fn scale_halves(pixels: &mut [u8], gain: f32) {
     for (i, h) in pixels.chunks_exact_mut(2).enumerate() {
-        let v = half_to_f32(u16::from_le_bytes([h[0], h[1]]));
+        let v = crate::half::to_f32(u16::from_le_bytes([h[0], h[1]]));
         let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
         let v = if i % 4 == 3 { v } else { v * gain };
-        h.copy_from_slice(&f32_to_half(v).to_le_bytes());
+        h.copy_from_slice(&crate::half::from_f32(v).to_le_bytes());
     }
-}
-
-fn half_to_f32(h: u16) -> f32 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exp = i32::from((h >> 10) & 0x1f);
-    let frac = f32::from(h & 0x3ff);
-    sign * match exp {
-        0 => frac * 2f32.powi(-24),
-        31 if frac == 0.0 => f32::INFINITY,
-        31 => f32::NAN,
-        _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
-    }
-}
-
-/// A value in 0 to 1 as a half, rounded to the nearest (ties to even).
-fn f32_to_half(v: f32) -> u16 {
-    if v <= 0.0 {
-        return 0;
-    }
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    if exp < -14 {
-        // Subnormal halves: steps of 2^-24.
-        let m = (v * 2f32.powi(24)).round_ties_even() as u16;
-        return m;
-    }
-    let mant = bits & 0x7f_ffff;
-    let mut half_mant = mant >> 13;
-    let rest = mant & 0x1fff;
-    if rest > 0x1000 || (rest == 0x1000 && half_mant & 1 == 1) {
-        half_mant += 1;
-    }
-    let mut e = (exp + 15) as u32;
-    if half_mant == 0x400 {
-        half_mant = 0;
-        e += 1;
-    }
-    ((e << 10) | half_mant) as u16
 }
 
 /// Totals of a finished recording.
@@ -331,6 +309,8 @@ pub struct Recorder {
     /// before encoding ([`Self::half_gain`]).
     half_gain: f32,
     half: bool,
+    /// For an HDR codec, the frames' conversion in [`Self::push_wait`].
+    to_pq: Option<super::hdr::ToPq>,
     pub width: u32,
     pub height: u32,
     dropped: u64,
@@ -353,6 +333,13 @@ impl Recorder {
                 settings.width, settings.height
             ));
         }
+        if settings.codec.hdr() && !settings.half {
+            return Err(format!(
+                "{}: HDR needs a 16-bit project: write `depth = 16` in its project.toml \
+                 (docs/outputs.md)",
+                settings.codec.label()
+            ));
+        }
         let len = settings.frame_len();
         let (tx, rx) = sync_channel::<Vec<u8>>(POOL);
         let (free_tx, free) = sync_channel::<Vec<u8>>(POOL);
@@ -364,10 +351,14 @@ impl Recorder {
         // HAP frames are blocks, whatever the image's depth.
         let half = settings.half && settings.codec.hap().is_none();
         let half_gain = if half {
-            measured_gain(encoder, settings.codec.profile())
+            measured_gain(encoder, settings.codec)
         } else {
             1.0
         };
+        let to_pq = settings
+            .codec
+            .hdr()
+            .then(|| super::hdr::ToPq::new(half_gain));
         let (opened_tx, opened) = sync_channel::<Result<(), String>>(1);
         let (width, height) = (settings.width, settings.height);
         let thread = std::thread::Builder::new()
@@ -382,6 +373,7 @@ impl Recorder {
             encoder,
             half_gain,
             half,
+            to_pq,
             width,
             height,
             dropped: 0,
@@ -439,13 +431,14 @@ impl Recorder {
     /// above legal white. Measured when the recording starts (1 where
     /// there is no offset, and for 8-bit frames). [`Self::push_wait`]
     /// applies it; a caller filling [`Self::try_frame`]'s buffers applies
-    /// it itself (Record does on the GPU).
+    /// it itself (Record does on the GPU, and the PQ of an HDR codec).
     pub fn half_gain(&self) -> f32 {
         self.half_gain
     }
 
     /// Encodes `rgba`, waiting for a free buffer: no frame is dropped. A
-    /// 16-bit float frame is scaled by [`Self::half_gain`] and clamped.
+    /// 16-bit float frame is scaled by [`Self::half_gain`] and clamped, and
+    /// for an HDR codec turned into PQ first.
     pub fn push_wait(&mut self, rgba: &[u8]) -> Result<(), String> {
         let Ok(mut buf) = self.free.recv() else {
             return Err(self.take_error());
@@ -459,7 +452,9 @@ impl Recorder {
             ));
         }
         buf.copy_from_slice(rgba);
-        if self.half {
+        if let Some(to_pq) = &self.to_pq {
+            to_pq.convert(&mut buf);
+        } else if self.half {
             scale_halves(&mut buf, self.half_gain);
         }
         self.submit(buf)
@@ -514,6 +509,7 @@ fn encode_thread(
         s.codec.profile(),
         s.bitrate(),
         s.half,
+        s.codec.hdr(),
     )
     .map_err(|e| format!("{}: {e}", s.path.display()));
     let _ = opened.send(open.as_ref().map(|_| ()).map_err(Clone::clone));
@@ -607,9 +603,9 @@ mod tests {
             2f32.powi(-14),
             3.0 * 2f32.powi(-24),
         ] {
-            assert_eq!(half_to_f32(f32_to_half(v)), v, "{v}");
+            assert_eq!(crate::half::to_f32(crate::half::from_f32(v)), v, "{v}");
         }
-        assert_eq!(f32_to_half(1.0), 0x3c00);
+        assert_eq!(crate::half::from_f32(1.0), 0x3c00);
         // 0.5, 2.0, -1.0 and NaN (as alpha): RGB × 0.5 after clamping.
         let mut px: Vec<u8> = [0x3800u16, 0x4000, 0xbc00, 0x7e00]
             .iter()

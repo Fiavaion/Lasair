@@ -3,7 +3,8 @@
 //! The C shims (`ffmpeg_shim.c`, `ffmpeg_encode.c`) are compiled against
 //! the installed FFmpeg headers and linked to its shared libraries, so no
 //! FFmpeg struct is described by hand here. A [`Decoder`] addresses frames
-//! by index in display order and decodes them to RGBA8; hardware decoding
+//! by index in display order and decodes them to RGBA8, or to RGBA half
+//! floats where the video has more ([`Decoder::deep`]); hardware decoding
 //! is used when the platform supports the codec, with software as the
 //! fallback. An [`Encoder`] writes RGBA8 frames to a `.mov` or `.mp4` with
 //! an encoder named by the caller (only LGPL ones: [`super::record`]).
@@ -21,6 +22,7 @@ unsafe extern "C" {
     fn lsr_video_open(
         path: *const c_char,
         hardware: c_int,
+        deep: c_int,
         err: *mut c_char,
         errlen: c_int,
     ) -> *mut RawVideo;
@@ -33,6 +35,8 @@ unsafe extern "C" {
         times: *mut *const f64,
         codec: *mut *const c_char,
         hw: *mut *const c_char,
+        deep: *mut c_int,
+        transfer: *mut c_int,
     );
     fn lsr_video_frame(
         v: *mut RawVideo,
@@ -41,6 +45,7 @@ unsafe extern "C" {
         err: *mut c_char,
         errlen: c_int,
     ) -> c_int;
+    fn lsr_video_white(v: *const RawVideo) -> c_int;
     fn lsr_video_avcodec_version() -> c_uint;
 }
 
@@ -62,6 +67,12 @@ pub struct Decoder {
     pub codec: String,
     /// The hardware decoder in use (`videotoolbox`, `d3d11va`, …), if any.
     pub hardware: Option<String>,
+    /// Frames come out as half floats, 8 bytes a pixel (else RGBA8).
+    pub deep: bool,
+    /// The curve its values are encoded with.
+    pub transfer: super::Transfer,
+    /// Deep frames' samples to halves, made at the first one.
+    halves: Option<crate::half::Unorm16>,
 }
 
 // SAFETY: the handle is used from one thread at a time (`&mut self`), which
@@ -110,17 +121,19 @@ impl Decoder {
     /// Opens `path`, scanning its video packets for frame times. `hardware`
     /// allows a hardware decoder. Only local files are opened: a URL is
     /// refused here, and the shim allows FFmpeg only its `file` protocol.
-    pub fn open(path: &Path, hardware: bool) -> Result<Self, String> {
+    /// With `deep` a video of more than 8 bits a channel is decoded to half
+    /// floats; an HDR one of more than 8 bits always is.
+    pub fn open(path: &Path, hardware: bool, deep: bool) -> Result<Self, String> {
         // FFmpeg takes UTF-8 paths (converting to wide strings on Windows).
         let text = path
             .to_str()
             .ok_or_else(|| format!("{}: the path is not valid UTF-8", path.display()))?;
         file_only(text, "movies are read from files only")?;
-        Self::open_text(text, hardware)
+        Self::open_text(text, hardware, deep)
     }
 
     /// [`Self::open`] without the URL check: the shim's whitelist alone.
-    fn open_text(text: &str, hardware: bool) -> Result<Self, String> {
+    fn open_text(text: &str, hardware: bool, deep: bool) -> Result<Self, String> {
         let c_path = std::ffi::CString::new(text).map_err(|_| "a NUL in the path".to_owned())?;
         let mut err = [0 as c_char; 512];
         // SAFETY: valid NUL-terminated path; `err` is writable for its length.
@@ -128,12 +141,14 @@ impl Decoder {
             lsr_video_open(
                 c_path.as_ptr(),
                 c_int::from(hardware),
+                c_int::from(deep),
                 err.as_mut_ptr(),
                 err.len() as c_int,
             )
         };
         let raw = NonNull::new(raw).ok_or_else(|| message(&err))?;
         let (mut w, mut h, mut n) = (0, 0, 0i64);
+        let (mut deep, mut transfer) = (0, 0);
         let (mut times, mut codec, mut hw) = (std::ptr::null(), std::ptr::null(), std::ptr::null());
         // SAFETY: `raw` is open; the out-pointers are valid.
         unsafe {
@@ -145,6 +160,8 @@ impl Decoder {
                 &mut times,
                 &mut codec,
                 &mut hw,
+                &mut deep,
+                &mut transfer,
             );
         }
         let count = usize::try_from(n).unwrap_or(0);
@@ -164,6 +181,13 @@ impl Decoder {
             times,
             codec,
             hardware: (!hw.is_empty()).then_some(hw),
+            deep: deep != 0,
+            transfer: match transfer {
+                1 => super::Transfer::Pq,
+                2 => super::Transfer::Hlg,
+                _ => super::Transfer::Sdr,
+            },
+            halves: None,
         })
     }
 
@@ -171,13 +195,15 @@ impl Decoder {
         self.times.len()
     }
 
-    /// Decodes frame `index` into `rgba` (resized to width × height × 4).
+    /// Decodes frame `index` into `rgba`, resized to width × height × 4
+    /// bytes, or × 8 for the half floats of a [`Self::deep`] one.
     pub fn frame(&mut self, index: usize, rgba: &mut Vec<u8>) -> Result<(), String> {
-        let len = self.width as usize * self.height as usize * 4;
+        let texel = if self.deep { 8 } else { 4 };
+        let len = self.width as usize * self.height as usize * texel;
         rgba.resize(len, 0);
         let mut err = [0 as c_char; 512];
         // SAFETY: `rgba` holds width × height × texel bytes, the size the shim
-        // writes (it fixes the output size at open); `err` is writable.
+        // writes (it fixes the output size and depth at open); `err` is writable.
         let r = unsafe {
             lsr_video_frame(
                 self.raw.as_ptr(),
@@ -187,7 +213,19 @@ impl Decoder {
                 err.len() as c_int,
             )
         };
-        if r == 0 { Ok(()) } else { Err(message(&err)) }
+        if r != 0 {
+            return Err(message(&err));
+        }
+        if self.deep {
+            // SAFETY: a plain read of the open handle.
+            let white = unsafe { lsr_video_white(self.raw.as_ptr()) };
+            let white = u16::try_from(white).unwrap_or(u16::MAX);
+            if self.halves.as_ref().is_none_or(|t| t.white() != white) {
+                self.halves = Some(crate::half::Unorm16::new(white));
+            }
+            self.halves.as_ref().expect("made above").convert(rgba);
+        }
+        Ok(())
     }
 }
 
@@ -208,10 +246,11 @@ unsafe extern "C" {
         profile: c_int,
         bitrate: i64,
         half: c_int,
+        hdr: c_int,
         err: *mut c_char,
         errlen: c_int,
     ) -> *mut RawEncoder;
-    fn lsr_encoder_half_gain(name: *const c_char, profile: c_int) -> f64;
+    fn lsr_encoder_half_gain(name: *const c_char, profile: c_int, hdr: c_int) -> f64;
     fn lsr_encoder_push(
         e: *mut RawEncoder,
         rgba: *const u8,
@@ -253,12 +292,12 @@ pub fn encoder_available(name: &str) -> bool {
 /// an 8-bit frame: measured through swscale, which in FFmpeg 9 converts
 /// 16-bit RGB with a gain of 256/255. 1 when there is nothing to correct
 /// or it cannot be measured.
-pub fn half_gain(encoder: &str, profile: i32) -> f64 {
+pub fn half_gain(encoder: &str, profile: i32, hdr: bool) -> f64 {
     let Ok(c) = std::ffi::CString::new(encoder) else {
         return 1.0;
     };
     // SAFETY: a NUL-terminated name; the shim allocates and frees its own.
-    unsafe { lsr_encoder_half_gain(c.as_ptr(), profile) }
+    unsafe { lsr_encoder_half_gain(c.as_ptr(), profile, c_int::from(hdr)) }
 }
 
 /// One video stream written to a file, on the calling thread. Dropping it
@@ -295,7 +334,10 @@ impl Encoder {
     /// `encoder`. `profile` is the ProRes profile for `prores_ks` (2
     /// standard, 3 HQ, 4 4444); `bitrate` (bit/s) is for H.264 and H.265.
     /// With `half` the frames are RGBA 16-bit floats (little-endian, 8
-    /// bytes a pixel; a 16-bit project, PRD A112), else RGBA8.
+    /// bytes a pixel; a 16-bit project, PRD A112), else RGBA8. With `hdr`
+    /// they hold PQ values of BT.2020 primaries ([`super::hdr`]), and the
+    /// file is 10-bit and says so.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         path: &Path,
         encoder: &str,
@@ -304,6 +346,7 @@ impl Encoder {
         profile: i32,
         bitrate: u64,
         half: bool,
+        hdr: bool,
     ) -> Result<Self, String> {
         let text = path
             .to_str()
@@ -326,6 +369,7 @@ impl Encoder {
                 profile,
                 i64::try_from(bitrate).unwrap_or(i64::MAX),
                 c_int::from(half),
+                c_int::from(hdr),
                 err.as_mut_ptr(),
                 err.len() as c_int,
             )
@@ -508,11 +552,11 @@ mod tests {
             format!("subfile:,,start,0,end,0,,:{local}"),
             format!("concat:{local}"),
         ] {
-            assert!(Decoder::open_text(&url, false).is_err(), "{url}");
-            assert!(Decoder::open(std::path::Path::new(&url), false).is_err());
+            assert!(Decoder::open_text(&url, false, false).is_err(), "{url}");
+            assert!(Decoder::open(std::path::Path::new(&url), false, false).is_err());
         }
-        Decoder::open_text(&local, false).unwrap();
-        Decoder::open_text(&format!("file:{local}"), false).unwrap();
+        Decoder::open_text(&local, false, false).unwrap();
+        Decoder::open_text(&format!("file:{local}"), false, false).unwrap();
     }
 
     #[test]
@@ -529,6 +573,7 @@ mod tests {
                 (30, 1),
                 2,
                 0,
+                false,
                 false,
             )
             .unwrap_err();

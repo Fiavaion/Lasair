@@ -2780,6 +2780,7 @@ dependencies = [
  "lsr-format",
  "lsr-gpu",
  "lsr-interop",
+ "lsr-io",
  "lsr-ops-dat",
  "lsr-ops-img",
  "lsr-ops-sig",

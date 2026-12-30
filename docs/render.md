@@ -15,7 +15,7 @@ lasair render examples/audio-reactive-feedback.lasair --out renders/arf --range 
 | `<project>` | Project folder (`*.lasair`). |
 | `--out <dir>` | Folder for the frames, created if missing: `frame_000000.png`, `frame_000001.png`, ... numbered by frame (a render of `10-20` writes `frame_000010.png` to `frame_000019.png`). Existing frames are overwritten. |
 | `--out <file.mov\|file.mp4>` | A movie file instead (FFmpeg builds only; see [Movie files](#movie-files-fr-s10)). |
-| `--codec <name>` | Movie codec: `prores` (ProRes 422, default for `.mov`), `prores-hq`, `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`, `hap`, `hap-alpha` (with alpha), `hap-q` (`.mov`). |
+| `--codec <name>` | Movie codec: `prores` (ProRes 422, default for `.mov`), `prores-hq`, `prores-hq-hdr` (HDR), `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`, `h265-hdr` (HDR), `hap`, `hap-alpha` (with alpha), `hap-q` (`.mov`). |
 | `--bitrate <bit/s>` | H.264/H.265 bit rate; default about 0.15 bit per pixel per frame (25 Mbit/s at 1080p60). |
 | `--range A-B` | Frames `A` (inclusive) to `B` (exclusive). Default `0-60`. |
 | `--fps N` | Frame `i` is at `i / N` seconds. Default 60 (project files have no frame rate yet). |
@@ -43,9 +43,11 @@ lasair render examples/stage-deck.lasair --out renders/deck.mp4 --codec h265 --b
 |---|---|---|---|
 | `prores` | `prores_ks`, profile Standard | `.mov` | 10-bit 4:2:2. Every FFmpeg build has it. |
 | `prores-hq` | `prores_ks`, profile HQ | `.mov` | |
+| `prores-hq-hdr` | `prores_ks`, profile HQ | `.mov` | HDR (below), 10-bit. Needs a 16-bit project. |
 | `prores4444` | `prores_ks`, profile 4444, 16-bit alpha | `.mov` | Keeps the image's alpha. |
 | `h264` | `h264_videotoolbox` (macOS); `h264_nvenc`, then `h264_mf` (Windows) | `.mp4`, `.mov` | Hardware. One keyframe a second, no B-frames. |
 | `h265` | `hevc_videotoolbox` (macOS); `hevc_nvenc`, then `hevc_mf` (Windows) | `.mp4`, `.mov` | Hardware. Tagged `hvc1` for Apple players. |
+| `h265-hdr` | as `h265` | `.mp4`, `.mov` | HDR (below), 10-bit (Main 10). Needs a 16-bit project. |
 | `hap` | Lasair's own (below) | `.mov` | BC1 (`Hap1`). Cheap to play back: Movie In and VJ software decode it on the GPU. |
 | `hap-alpha` | Lasair's own | `.mov` | BC3 (`Hap5`), with alpha. |
 | `hap-q` | Lasair's own | `.mov` | Scaled YCoCg in BC3 (`HapY`): closer to the picture, about three times HAP's size. |
@@ -77,6 +79,13 @@ converted to YUV with the BT.709 matrix at limited range, and the stream is tagg
 players and Lasair's Movie In convert back with the same matrix. HAP stores RGB as it is (HAP Q
 in its own YCoCg, which its decoders undo). Alpha is kept by `prores4444` and `hap-alpha`; the
 other codecs drop it (the colour is written as is, not over black).
+
+**HDR** (PRD A120). `prores-hq-hdr` and `h265-hdr` keep the values above 1 that a 16-bit project
+(`depth = 16`) can hold. The file is 10-bit PQ (SMPTE ST 2084) with BT.2020 primaries and says so
+in its tags: 1 is shown at 203 cd/m², HDR reference white, and light goes up to 10,000 cd/m². It
+carries no mastering display or light-level metadata, which some delivery specifications ask
+for. Movie In reads such a file back to the values recorded. In an 8-bit project the recording
+is refused with a message that says why.
 
 **Determinism.** The PNG path is unchanged and byte-identical across runs (below). Movies are
 encoded from the same frames in order (the renderer waits for the encoder, so no frame is

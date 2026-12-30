@@ -30,6 +30,7 @@ pub mod audio_in;
 pub mod audio_out;
 pub mod dmx;
 pub mod fixture;
+pub mod half;
 pub mod image;
 pub mod input;
 pub mod link;

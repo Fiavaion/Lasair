@@ -13,6 +13,7 @@ pub mod bc;
 #[cfg(feature = "ffmpeg")]
 pub mod ffmpeg;
 pub mod hap;
+pub mod hdr;
 pub mod mov;
 pub mod record;
 
@@ -38,6 +39,21 @@ pub struct MovieInfo {
     pub codec: String,
     /// Start time of each frame in seconds.
     pub times: Vec<f64>,
+    /// The curve its values are encoded with.
+    pub transfer: Transfer,
+}
+
+/// The curve a movie's values are encoded with. The two HDR ones come with
+/// BT.2020 primaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Transfer {
+    /// Shown as they are.
+    #[default]
+    Sdr,
+    /// SMPTE ST 2084: absolute light, to 10,000 cd/m².
+    Pq,
+    /// ARIB STD-B67 (hybrid log-gamma), as phones and broadcasters record.
+    Hlg,
 }
 
 impl MovieInfo {
@@ -77,15 +93,17 @@ impl Drop for MoviePlayer {
 }
 
 impl MoviePlayer {
-    /// Starts opening `path`. Never blocks.
-    pub fn open(path: impl Into<PathBuf>) -> Self {
+    /// Starts opening `path`. Never blocks. With `deep` (a 16-bit project,
+    /// PRD A112) a file of more than 8 bits a channel keeps them: its
+    /// frames are [`HapFormat::Rgba16F`].
+    pub fn open(path: impl Into<PathBuf>, deep: bool) -> Self {
         let shared = Arc::new(Shared::default());
         let thread_shared = shared.clone();
         let path = path.into();
         let spawned = std::thread::Builder::new()
             .name("lsr-movie".into())
             .spawn(move || {
-                if let Err(e) = run(&path, &thread_shared) {
+                if let Err(e) = run(&path, deep, &thread_shared) {
                     log::warn!("movie {}: {e}", path.display());
                     let _ = thread_shared.error.set(e);
                 }
@@ -158,8 +176,16 @@ impl MoviePlayer {
 }
 
 /// A still image: one frame, decoded once.
-fn run_still(path: &std::path::Path, shared: &Shared) -> Result<(), String> {
-    let image = crate::image::load(path)?;
+fn run_still(path: &std::path::Path, deep: bool, shared: &Shared) -> Result<(), String> {
+    let halves = if deep {
+        crate::image::load_deep(path)?
+    } else {
+        None
+    };
+    let (format, image) = match halves {
+        Some(image) => (HapFormat::Rgba16F, image),
+        None => (HapFormat::Rgba8, crate::image::load(path)?),
+    };
     let codec = path
         .extension()
         .and_then(|e| e.to_str())
@@ -173,12 +199,13 @@ fn run_still(path: &std::path::Path, shared: &Shared) -> Result<(), String> {
         rate: 0.0,
         codec,
         times: vec![0.0],
+        transfer: Transfer::Sdr,
     });
     if let Ok(mut cache) = shared.cache.lock() {
         cache.push((
             0,
             Arc::new(HapFrame {
-                format: HapFormat::Rgba8,
+                format,
                 data: image.rgba,
             }),
         ));
@@ -186,16 +213,16 @@ fn run_still(path: &std::path::Path, shared: &Shared) -> Result<(), String> {
     Ok(())
 }
 
-fn run(path: &std::path::Path, shared: &Shared) -> Result<(), String> {
+fn run(path: &std::path::Path, deep: bool, shared: &Shared) -> Result<(), String> {
     if crate::image::is_still(path) {
-        return run_still(path, shared);
+        return run_still(path, deep, shared);
     }
     // HAP natively; anything else (or a container the MOV reader does not
     // know) through FFmpeg.
     let track = match mov::open(path) {
         Ok(track) if track.codec_str().starts_with("Hap") => track,
-        Ok(track) => return run_other(path, shared, &track.codec_str()),
-        Err(e) => return run_other(path, shared, &e.to_string()),
+        Ok(track) => return run_other(path, deep, shared, &track.codec_str()),
+        Err(e) => return run_other(path, deep, shared, &e.to_string()),
     };
     let codec = track.codec_str();
     let scale = f64::from(track.timescale.max(1));
@@ -217,6 +244,7 @@ fn run(path: &std::path::Path, shared: &Shared) -> Result<(), String> {
             .iter()
             .map(|s| s.time as f64 / scale)
             .collect(),
+        transfer: Transfer::Sdr,
     });
     let mut reader = mov::FrameReader::open(path).map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
@@ -278,7 +306,12 @@ fn run(path: &std::path::Path, shared: &Shared) -> Result<(), String> {
 
 /// A movie that is not HAP: FFmpeg when built with it.
 #[cfg(not(feature = "ffmpeg"))]
-fn run_other(_path: &std::path::Path, _shared: &Shared, what: &str) -> Result<(), String> {
+fn run_other(
+    _path: &std::path::Path,
+    _deep: bool,
+    _shared: &Shared,
+    what: &str,
+) -> Result<(), String> {
     Err(format!(
         "{what}: this build plays HAP movies and PNG/JPEG stills; other codecs need FFmpeg \
          (build with the `ffmpeg` feature)"
@@ -287,8 +320,18 @@ fn run_other(_path: &std::path::Path, _shared: &Shared, what: &str) -> Result<()
 
 /// A movie that is not HAP, decoded by FFmpeg to RGBA.
 #[cfg(feature = "ffmpeg")]
-fn run_other(path: &std::path::Path, shared: &Shared, _what: &str) -> Result<(), String> {
-    let mut decoder = ffmpeg::Decoder::open(path, true)?;
+fn run_other(
+    path: &std::path::Path,
+    deep: bool,
+    shared: &Shared,
+    _what: &str,
+) -> Result<(), String> {
+    let mut decoder = ffmpeg::Decoder::open(path, true, deep)?;
+    let format = if decoder.deep {
+        HapFormat::Rgba16F
+    } else {
+        HapFormat::Rgba8
+    };
     let frames = decoder.frames();
     let duration = match decoder.times.as_slice() {
         [.., last] if frames > 1 => last * frames as f64 / (frames - 1) as f64,
@@ -310,6 +353,7 @@ fn run_other(path: &std::path::Path, shared: &Shared, _what: &str) -> Result<(),
         },
         codec,
         times: decoder.times.clone(),
+        transfer: decoder.transfer,
     });
     while !shared.stop.load(Ordering::Relaxed) {
         let wanted = shared
@@ -341,13 +385,7 @@ fn run_other(path: &std::path::Path, shared: &Shared, _what: &str) -> Result<(),
                 .frame(index, &mut data)
                 .map_err(|e| format!("frame {index}: {e}"))?;
             if let Ok(mut cache) = shared.cache.lock() {
-                cache.push((
-                    index,
-                    Arc::new(HapFrame {
-                        format: HapFormat::Rgba8,
-                        data,
-                    }),
-                ));
+                cache.push((index, Arc::new(HapFrame { format, data })));
             }
         }
         let Ok(mut flag) = shared.wake_lock.lock() else {

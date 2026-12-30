@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use lsr_io::half;
 use lsr_io::video::ffmpeg::Decoder;
 use lsr_io::video::record::{Codec, Recorder, Settings, encoder_for};
 
@@ -53,25 +54,6 @@ fn round_trip(codec: Codec, file: &str) -> Option<(String, f64, u8)> {
     round_trip_as(codec, file, false)
 }
 
-/// An `f32` as an IEEE 754 half (round to nearest; finite, normal range
-/// and zero only, which is all a test pattern needs).
-fn half(v: f32) -> u16 {
-    if v == 0.0 {
-        return 0;
-    }
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = bits & 0x7f_ffff;
-    let rounded = (mant + 0x1000) >> 13;
-    let (exp, rounded) = if rounded == 0x400 {
-        (exp + 1, 0)
-    } else {
-        (exp, rounded)
-    };
-    sign | ((exp as u16) << 10) | rounded as u16
-}
-
 /// [`round_trip`], with `halves` the frames sent as RGBA 16-bit floats (a
 /// 16-bit project, PRD A112).
 fn round_trip_as(codec: Codec, file: &str, halves: bool) -> Option<(String, f64, u8)> {
@@ -102,7 +84,7 @@ fn round_trip_as(codec: Codec, file: &str, halves: bool) -> Option<(String, f64,
         if halves {
             let frame: Vec<u8> = pattern(i)
                 .iter()
-                .flat_map(|&b| half(f32::from(b) / 255.0).to_le_bytes())
+                .flat_map(|&b| half::from_f32(f32::from(b) / 255.0).to_le_bytes())
                 .collect();
             rec.push_wait(&frame).unwrap();
         } else {
@@ -112,7 +94,7 @@ fn round_trip_as(codec: Codec, file: &str, halves: bool) -> Option<(String, f64,
     let stats = rec.finish().unwrap();
     assert_eq!((stats.frames, stats.dropped), (u64::from(FRAMES), 0));
 
-    let mut d = Decoder::open(&path, false).unwrap();
+    let mut d = Decoder::open(&path, false, false).unwrap();
     assert_eq!((d.width, d.height), (W, H), "{file}");
     assert_eq!(d.frames(), FRAMES as usize, "{file}: every frame");
     for (i, t) in d.times.iter().enumerate() {
@@ -135,6 +117,20 @@ fn round_trip_as(codec: Codec, file: &str, halves: bool) -> Option<(String, f64,
         codec.name(),
         d.codec
     );
+    // Decoded to half floats (10-bit codecs) it is the same picture.
+    let mut deep = Decoder::open(&path, false, true).unwrap();
+    if deep.deep {
+        for i in 0..FRAMES {
+            deep.frame(i as usize, &mut rgba).unwrap();
+            let eight: Vec<u8> = rgba
+                .chunks_exact(2)
+                .map(|h| half::to_f32(u16::from_le_bytes([h[0], h[1]])))
+                .map(|v| (v * 255.0).round() as u8)
+                .collect();
+            let (m, x) = diff(&eight, &pattern(i), alpha);
+            assert!(m < 2.5 && x <= 8, "{file} as halves: mean {m}, max {x}");
+        }
+    }
     let _ = std::fs::remove_file(&path);
     Some((encoder.to_owned(), mean, max))
 }
@@ -157,9 +153,6 @@ fn prores_round_trips_within_tolerance() {
 /// and come back as the same picture.
 #[test]
 fn prores_takes_half_floats() {
-    assert_eq!(half(1.0), 0x3c00);
-    assert_eq!(half(0.5), 0x3800);
-    assert_eq!(half(-2.0), 0xc000);
     let Some((_, mean, max)) = round_trip_as(Codec::ProRes422Hq, "prores16.mov", true) else {
         return;
     };
@@ -174,12 +167,82 @@ fn prores_takes_half_floats() {
     );
 }
 
+/// An HDR recording holds PQ at 203 cd/m² for 1 and keeps what is above
+/// it; the file says so, in its tags and its 10 bits.
+#[test]
+fn hdr_recordings_keep_light_above_white() {
+    use lsr_io::video::Transfer;
+    use lsr_io::video::hdr::pq;
+    for (codec, file) in [
+        (Codec::ProRes422HqHdr, "hdr.mov"),
+        (Codec::H265Hdr, "hdr.mp4"),
+    ] {
+        let path = out(file);
+        let settings = Settings {
+            path: path.clone(),
+            width: W,
+            height: H,
+            fps: (30, 1),
+            codec,
+            bitrate: Some(8_000_000),
+            half: true,
+        };
+        // An 8-bit project has no HDR to record.
+        let eight = Settings {
+            half: false,
+            ..settings.clone()
+        };
+        let Ok(encoder) = encoder_for(codec) else {
+            continue;
+        };
+        assert!(Recorder::start(eight).unwrap_err().contains("depth = 16"));
+        let mut rec = Recorder::start(settings).unwrap();
+        if let Err(e) = rec.wait_open() {
+            eprintln!("skipping {} ({encoder}): {e}", codec.name());
+            continue;
+        }
+        // Halves: white, then sRGB-encoded greys of 0, 2 and 4 times its light.
+        let quarter = W as usize / 4;
+        let values = [1.0f32, 0.0, 1.353_3, 1.824_8];
+        let mut frame = Vec::new();
+        for _ in 0..H {
+            for x in 0..W as usize {
+                let v = half::from_f32(values[(x / quarter).min(3)]).to_le_bytes();
+                for c in [v, v, v, half::from_f32(1.0).to_le_bytes()] {
+                    frame.extend_from_slice(&c);
+                }
+            }
+        }
+        for _ in 0..4 {
+            rec.push_wait(&frame).unwrap();
+        }
+        rec.finish().unwrap();
+        let mut d = Decoder::open(&path, false, false).unwrap();
+        assert_eq!(d.transfer, Transfer::Pq, "{file}");
+        assert!(d.deep, "{file}: 10 bits");
+        let mut px = Vec::new();
+        d.frame(2, &mut px).unwrap();
+        let row = &px[(H / 2 * W * 8) as usize..];
+        for (i, light) in [1.0, 0.0, 2.0, 4.0].into_iter().enumerate() {
+            for c in row[(i * quarter + quarter / 2) * 8..][..6].chunks(2) {
+                let v = half::to_f32(u16::from_le_bytes([c[0], c[1]]));
+                let want = pq(light);
+                assert!(
+                    (v - want).abs() < 0.006,
+                    "{file}: patch {i}: {v}, not {want}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// White from a 16-bit project lands on legal white, as from an 8-bit one:
 /// FFmpeg 9's swscale converts 16-bit RGB with a gain of 256/255 (Y 943
 /// in 10 bits), which the recorder's measured gain takes out.
 #[test]
 fn half_float_white_is_legal_white() {
-    let gain = lsr_io::video::ffmpeg::half_gain("prores_ks", 3);
+    let gain = lsr_io::video::ffmpeg::half_gain("prores_ks", 3, false);
     assert!((0.99..=1.0).contains(&gain), "gain {gain}");
     eprintln!("half gain for prores_ks: {gain}");
     for halves in [false, true] {
@@ -334,7 +397,7 @@ fn a_recording_cut_short_still_plays() {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let cut = out(&format!("as-on-disk-{file}"));
         std::fs::copy(&path, &cut).unwrap();
-        let mut d = Decoder::open(&cut, false)
+        let mut d = Decoder::open(&cut, false, false)
             .unwrap_or_else(|e| panic!("{file}: the cut file does not open: {e}"));
         let frames = d.frames();
         assert!(
@@ -349,7 +412,7 @@ fn a_recording_cut_short_still_plays() {
 
         let stats = rec.finish().unwrap();
         assert_eq!((stats.frames, stats.dropped), (u64::from(LONG), 0));
-        let d = Decoder::open(&path, false).unwrap();
+        let d = Decoder::open(&path, false, false).unwrap();
         assert_eq!(d.frames(), LONG as usize, "{file}: every frame");
         for (i, t) in d.times.iter().enumerate() {
             assert!(

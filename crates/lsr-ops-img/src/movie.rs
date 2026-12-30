@@ -6,6 +6,10 @@
 //! CPU decodes BC1/BC3/BC4 to RGBA (rule 6); HAP R (BC7) then reports an
 //! error.
 //!
+//! In a 16-bit project (PRD A112) files of more than 8 bits a channel keep
+//! them, uploaded as half floats. HDR movies (PQ, HLG) are turned into the
+//! engine's values in the shader ([`HDR`]).
+//!
 //! Where the movie is in time is [`Transport`]'s business: it knows when
 //! the movie was hidden and what the Stage said about its launch (PRD A97).
 
@@ -13,7 +17,7 @@ use lsr_core::registry::{OpFamily, OperatorSchema, ParamSchema, SocketSchema, Wi
 use lsr_gpu::engine::{CookCtx, GpuOp};
 use lsr_gpu::fullscreen::FullscreenPass;
 use lsr_io::video::hap::{HapFormat, HapFrame};
-use lsr_io::video::{MoviePlayer, bc};
+use lsr_io::video::{MoviePlayer, Transfer, bc};
 
 use crate::stateful::clear;
 
@@ -26,7 +30,7 @@ pub fn schema() -> OperatorSchema {
         type_id: "img.movie_in".into(),
         family: OpFamily::Img,
         label: "Movie In".into(),
-        summary: "Plays a movie or still image. HAP, HAP Alpha, HAP Q and HAP R are decoded natively and upload as GPU-compressed textures; PNG and JPEG stills load as one frame; other codecs (H.264, HEVC, ProRes, VP9 and more) decode through FFmpeg, with hardware decoding where the platform has it, in builds with FFmpeg.".into(),
+        summary: "Plays a movie or still image. HAP, HAP Alpha, HAP Q and HAP R are decoded natively and upload as GPU-compressed textures; PNG and JPEG stills load as one frame; other codecs (H.264, HEVC, ProRes, VP9 and more) decode through FFmpeg, with hardware decoding where the platform has it, in builds with FFmpeg. In a 16-bit project (`depth = 16`) files of more than 8 bits a channel keep them.".into(),
         version: 1,
         params: vec![
             ParamSchema::path("file", "File").help("Path to a `.mov` file (HAP family) or a PNG/JPEG still."),
@@ -40,6 +44,8 @@ pub fn schema() -> OperatorSchema {
                 .help("`native` outputs at the file's resolution; `project` at the project resolution."),
             ParamSchema::menu("on_launch", "On Launch", ON_LAUNCH, "restart")
                 .help("What playback does when the movie is shown again after a time in which nothing read it (its clip is launched on a Stage layer, or it is viewed again): `restart` starts at Cue, `continue` goes on where it stopped, `run_on` plays as if it had never been hidden. Not in `lasair render`, where the position follows the render's time."),
+            ParamSchema::menu("hdr", "HDR Source", HDR_SOURCE, "convert")
+                .help("How an HDR movie (HLG, as phones record it, or PQ) is read: `convert` gives the project's colours, with HDR reference white (203 cd/m²) at 1 and highlights above 1, which an 8-bit project clips to white; `as_stored` shows the values in the file, which look flat and grey. Other movies are not affected."),
             ParamSchema::float("launched", "Launched At", -1.0, None, None)
                 .internal()
                 .help("The Stage's, while the movie is a clip on a layer; leave it at −1. The show's time in seconds at which the clip was launched: a movie that restarts On Launch plays from Cue as of that time (with Legato on the layer, the time of the clip it took over from). A time still to come makes the movie wait: the clip is queued for its beat or bar."),
@@ -59,9 +65,47 @@ pub fn schema() -> OperatorSchema {
     }
 }
 
+const HDR_SOURCE: &[&str] = &["convert", "as_stored"];
+
+/// HDR values to the engine's: sRGB-encoded with BT.709 primaries, HDR
+/// reference white (203 cd/m², ITU-R BT.2408) at 1, highlights above it.
+/// HLG takes its nominal 1000 cd/m² display (system gamma 1.2, BT.2100).
+/// Colours outside BT.709 clip at 0. `lsr_gpu::capture` writes PQ with the
+/// inverse of this.
+const HDR: &str = r#"
+fn pq_light(e: vec3f) -> vec3f {
+    let p = pow(clamp(e, vec3f(0.0), vec3f(1.0)), vec3f(1.0 / 78.84375));
+    let n = max(p - 0.8359375, vec3f(0.0)) / (18.8515625 - 18.6875 * p);
+    return 10000.0 * pow(n, vec3f(1.0 / 0.1593017578125));
+}
+
+fn hlg_light(e: vec3f) -> vec3f {
+    let v = clamp(e, vec3f(0.0), vec3f(1.0));
+    let low = v * v / 3.0;
+    let high = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    let scene = select(high, low, v <= vec3f(0.5));
+    let y = dot(scene, vec3f(0.2627, 0.6780, 0.0593));
+    return 1000.0 * pow(max(y, 1e-6), 0.2) * scene;
+}
+
+fn from_hdr(e: vec3f, hlg: bool) -> vec3f {
+    var light: vec3f;
+    if (hlg) { light = hlg_light(e); } else { light = pq_light(e); }
+    let v = max(vec3f(
+        dot(light, vec3f(1.660491, -0.587641, -0.072850)),
+        dot(light, vec3f(-0.124550, 1.132900, -0.008349)),
+        dot(light, vec3f(-0.018151, -0.100579, 1.118730)),
+    ) / 203.0, vec3f(0.0));
+    return select(1.055 * pow(v, vec3f(1.0 / 2.4)) - 0.055, v * 12.92, v <= vec3f(0.0031308));
+}
+"#;
+
 const BODY: &str = r#"
     let c = textureSample(in0, samp, uv * params.v[0].yz);
     let mode = params.v[0].x;
+    if (params.v[0].w > 0.5) {
+        return vec4f(from_hdr(c.rgb, params.v[0].w > 1.5), c.a);
+    }
     if (mode > 1.5) {
         return vec4f(c.rrr, 1.0);
     }
@@ -186,11 +230,13 @@ pub struct MovieIn {
     shown: Option<usize>,
     upload: Option<Upload>,
     rgba: Vec<u8>,
+    /// The images are 16-bit: deep files keep their depth.
+    deep: bool,
 }
 
 pub fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> Box<dyn GpuOp> {
     Box::new(MovieIn {
-        pass: FullscreenPass::new(device, "img.movie_in", format, 1, "", BODY),
+        pass: FullscreenPass::new(device, "img.movie_in", format, 1, HDR, BODY),
         bc: device
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
@@ -200,6 +246,7 @@ pub fn create(device: &wgpu::Device, format: wgpu::TextureFormat) -> Box<dyn Gpu
         shown: None,
         upload: None,
         rgba: Vec::new(),
+        deep: format == wgpu::TextureFormat::Rgba16Float,
     })
 }
 
@@ -239,6 +286,9 @@ impl MovieIn {
                 h,
                 w * 4,
             )
+        } else if frame.format == HapFormat::Rgba16F {
+            let f = wgpu::TextureFormat::Rgba16Float;
+            (f, 0.0, &frame.data[..], w, h, h, w * 8)
         } else if self.bc {
             let (fmt, mode) = match frame.format {
                 HapFormat::Bc1 => (wgpu::TextureFormat::Bc1RgbaUnorm, 0.0),
@@ -246,7 +296,7 @@ impl MovieIn {
                 HapFormat::YCoCgBc3 => (wgpu::TextureFormat::Bc3RgbaUnorm, 1.0),
                 HapFormat::Bc7 => (wgpu::TextureFormat::Bc7RgbaUnorm, 0.0),
                 HapFormat::Bc4 => (wgpu::TextureFormat::Bc4RUnorm, 2.0),
-                HapFormat::Rgba8 => unreachable!("handled above"),
+                HapFormat::Rgba8 | HapFormat::Rgba16F => unreachable!("handled above"),
             };
             let (bw, bh) = (w.div_ceil(4), h.div_ceil(4));
             let bpr = bw * frame.format.block_bytes() as u32;
@@ -320,7 +370,7 @@ impl GpuOp for MovieIn {
                     player.info().map(|i| (i.width, i.height))
                 }
                 None if !file.is_empty() => {
-                    let probe = MoviePlayer::open(p.resolve(file));
+                    let probe = MoviePlayer::open(p.resolve(file), self.deep);
                     probe.wait_ready(OFFLINE_WAIT);
                     probe.info().map(|i| (i.width, i.height))
                 }
@@ -336,7 +386,7 @@ impl GpuOp for MovieIn {
         let path = p.str("file");
         if path != self.path {
             self.path = path.to_owned();
-            self.player = (!path.is_empty()).then(|| MoviePlayer::open(p.resolve(path)));
+            self.player = (!path.is_empty()).then(|| MoviePlayer::open(p.resolve(path), self.deep));
             self.shown = None;
             self.upload = None;
             self.transport.playing = false;
@@ -376,6 +426,12 @@ impl GpuOp for MovieIn {
         });
         let index = info.frame_at(playhead);
         let (w, h) = (info.width, info.height);
+        let hdr = match info.transfer {
+            _ if p.str("hdr") == "as_stored" => 0.0,
+            Transfer::Sdr => 0.0,
+            Transfer::Pq => 1.0,
+            Transfer::Hlg => 2.0,
+        };
         player.request(index);
         if self.shown != Some(index) {
             // Offline every frame shows the picture for its own time.
@@ -406,7 +462,7 @@ impl GpuOp for MovieIn {
             ctx.queue,
             ctx.encoder,
             &[&upload.texture],
-            &[[upload.mode, upload.uv[0], upload.uv[1], 0.0]],
+            &[[upload.mode, upload.uv[0], upload.uv[1], hdr]],
             ctx.output,
         );
         Ok(())

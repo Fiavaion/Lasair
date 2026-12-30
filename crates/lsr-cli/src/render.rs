@@ -280,6 +280,13 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// A 16-bit project's frame as a PNG's 16-bit samples (big-endian,
+    /// clamped to 0 to 1).
+    pub fn png16(&self) -> Option<Vec<u8>> {
+        let samples = lsr_interop::readback::halves_to_rgba16(self.half.as_deref()?);
+        Some(samples.iter().flat_map(|v| v.to_be_bytes()).collect())
+    }
+
     /// The frame as a PNG: 8 bits a channel, or 16 with [`Self::half`]
     /// (clamped to 0 to 1).
     pub fn write_png(&self, path: &Path) -> Result<()> {
@@ -288,12 +295,7 @@ impl Frame {
         );
         let mut encoder = png::Encoder::new(file, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
-        let deep = self.half.as_deref().map(|h| {
-            lsr_interop::readback::halves_to_rgba16(h)
-                .iter()
-                .flat_map(|v| v.to_be_bytes())
-                .collect::<Vec<u8>>()
-        });
+        let deep = self.png16();
         encoder.set_depth(if deep.is_some() {
             png::BitDepth::Sixteen
         } else {

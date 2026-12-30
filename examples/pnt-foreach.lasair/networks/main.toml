@@ -40,7 +40,7 @@ name = "swirl"
 type = "pnt.twist"
 pos = [660.0, 0.0]
 inputs.in = { node = 2, output = "out" }
-params.angle = { value = 90.0, expr = "180 * sin(time * 0.7)" }
+params.angle = { value = 90.0, expr = "180 * sin(time * 0.7 + iteration * 0.5)" }
 
 [[node]]
 id = 4

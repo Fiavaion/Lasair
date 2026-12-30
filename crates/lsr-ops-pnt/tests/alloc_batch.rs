@@ -212,8 +212,8 @@ fn batch_chains_steady_state_allocations() {
     n.wire(age, solver, "prev");
     let r4 = n.node(&mut e, "img.render_points", &[]);
     n.wire(age, r4, "geo");
-    // 4. For-Each blocks: four pieces with a deformer and colours keyed by
-    // the pass; eight counted passes of an animated wave.
+    // 4. For-Each blocks: four pieces with two deformers and colours that
+    // differ by the pass; eight counted passes of an animated wave.
     let chunks = n.chain(&mut e, column, "pnt.piece", &[("size", json!(2048))]);
     let begin = n.chain(
         &mut e,
@@ -228,12 +228,14 @@ fn batch_chains_steady_state_allocations() {
         &[("key", json!("iteration"))],
     );
     let lean = n.chain(&mut e, tint, "pnt.twist", &[]);
-    n.animate(lean, "angle", "45 * sin(time)");
-    let end = n.chain(&mut e, lean, "pnt.foreach_end", &[]);
+    n.animate(lean, "angle", "45 * sin(time) + 10 * iteration");
+    let spread = n.chain(&mut e, lean, "pnt.transform", &[]);
+    n.animate(spread, "uniform_scale", "1 + iteration / iterations");
+    let end = n.chain(&mut e, spread, "pnt.foreach_end", &[]);
     n.wire(end, begin, "end");
     let begin2 = n.chain(&mut e, sphere, "pnt.foreach", &[("iterations", json!(8))]);
     let ripple = n.chain(&mut e, begin2, "pnt.wave", &[]);
-    n.animate(ripple, "phase", "time * 45");
+    n.animate(ripple, "phase", "time * 45 + 20 * iteration");
     let end2 = n.chain(&mut e, ripple, "pnt.foreach_end", &[]);
     n.wire(end2, begin2, "end");
     let r5 = n.node(&mut e, "img.render_points", &[]);
@@ -262,8 +264,8 @@ fn batch_chains_steady_state_allocations() {
     t += 1.0 / 60.0;
     assert!(e.fused_last_frame() >= 2, "a fused run is part of the test");
     for node in [
-        sys, emit, floor, colour, cut, rand, nrm, links, solver, age, begin, end, begin2, end2, r1,
-        r2, r3, r4, r5, r6,
+        sys, emit, floor, colour, cut, rand, nrm, links, solver, age, begin, lean, spread, end,
+        begin2, ripple, end2, r1, r2, r3, r4, r5, r6,
     ] {
         assert_eq!(e.error(node), None);
     }

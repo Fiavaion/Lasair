@@ -149,6 +149,36 @@ fn python_expressions_arrive_a_frame_late_without_blocking() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(red(&mut e, level, t + 0.1), 64);
+
+    // The pass of a loop is for the native tier: the error says so.
+    edit(
+        &mut e,
+        "expr",
+        [Edit::SetParam {
+            node: level,
+            param: "brightness".into(),
+            value: Some(Param {
+                value: json!(0.25),
+                expr: Some("[0.0, 1.0][iteration]".into()),
+                bind: None,
+            }),
+        }],
+    );
+    loop {
+        t += 1.0 / 60.0;
+        red(&mut e, level, t);
+        if e.error(level)
+            .is_some_and(|m| m.contains("`iteration` works only in a native expression"))
+        {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the error arrives: {:?}",
+            e.error(level)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Offline (FR-H1) the cook waits for the worker: a Python result is

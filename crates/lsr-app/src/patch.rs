@@ -223,6 +223,31 @@ pub fn node_label(
     s
 }
 
+/// The Unlock button and its tooltip, for the Packs it copies
+/// ([`Session::unlocks`]).
+fn unlock_text(packs: &[&lsr_core::pack::PackDef]) -> (String, String) {
+    let around = &packs[..packs.len().saturating_sub(1)];
+    let count = match around.len() {
+        0 => {
+            return (
+                "Unlock".into(),
+                "Give this instance its own editable copy of the Pack".into(),
+            );
+        }
+        1 => "the Pack".into(),
+        n => format!("{n} Packs"),
+    };
+    let names: Vec<&str> = around.iter().map(|def| def.display_label()).collect();
+    (
+        format!("Unlock this and {count} around it"),
+        format!(
+            "A locked Pack cannot change, so what is around this one gets its own editable copy \
+             too: {}. Other instances stay as they are.",
+            names.join(", ")
+        ),
+    )
+}
+
 /// Nodes wholly inside `area` (canvas units): they move with a comment.
 fn contained(net: &Network, reg: &Registry, area: Rect) -> BTreeSet<NodeId> {
     net.nodes()
@@ -634,10 +659,8 @@ impl PatchEditor {
                             "A locked Pack is the same in every project that uses it. Unlock \
                              gives this instance its own copy to edit.",
                         );
-                        unlock = ui
-                            .small_button("Unlock")
-                            .on_hover_text("Give this instance its own editable copy of the Pack")
-                            .clicked();
+                        let (text, hover) = unlock_text(&engine.unlocks());
+                        unlock = ui.small_button(text).on_hover_text(hover).clicked();
                     } else {
                         ui.weak("Edits here change every instance of this Pack.");
                     }
@@ -3122,6 +3145,20 @@ mod tests {
             "dropped where let go"
         );
         assert!(editor.drag.is_none(), "the drag ended");
+    }
+
+    /// The Unlock button says when it copies more than the Pack shown.
+    #[test]
+    fn unlock_says_what_it_copies() {
+        let pack = |name: &str| lsr_core::pack::PackDef::new(name);
+        let (a, b, c) = (pack("shell"), pack("mid"), pack("core"));
+        assert_eq!(unlock_text(&[&c]).0, "Unlock");
+        let (text, hover) = unlock_text(&[&b, &c]);
+        assert_eq!(text, "Unlock this and the Pack around it");
+        assert!(hover.contains("mid") && !hover.contains("core"), "{hover}");
+        let (text, hover) = unlock_text(&[&a, &b, &c]);
+        assert_eq!(text, "Unlock this and 2 Packs around it");
+        assert!(hover.contains("shell, mid"), "{hover}");
     }
 
     /// The canvas inside a Pack: it draws the Pack's nodes with the bar

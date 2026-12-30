@@ -68,9 +68,14 @@ inner node). Renaming an instance changes its inner flat names, which resets the
 - `PackSet::edit(name, edits)` applies edits inside an unlocked Pack as one undoable step; it is
   refused for a locked Pack, and rolled back if the Pack would become invalid (for example,
   removing a node a promoted parameter drives).
-- `PackSet::unlock(network, instance)` copies the locked Pack to `<name>_local<n>` (unlocked,
-  `derived_from = "name@version"`) and returns the edits that switch that one instance to the
-  copy. Other instances are unaffected.
+- `PackSet::unlock(network, path, registry)` copies the locked Pack to `<name>_local<n>`
+  (unlocked, `derived_from = "name@version"`) and switches that one instance to the copy. Other
+  instances are unaffected. `path` leads to the instance through the instances around it. The
+  instance is a node of the Pack around it, and a locked Pack must not change, so **the unlock
+  starts at the outermost locked Pack on the path**: that one and every Pack inside it on the
+  path get a copy. An unlocked Pack further out is changed where it is, like any edit inside it,
+  so every instance of that Pack has the copy inside. Node IDs do not change: the same nodes cook
+  under the same IDs and names, and mappings, timeline tracks and node state go on.
 - `PackSet::relock` returns an unlocked copy's instance to the Pack it came from, keeping its
   values by the update rule below.
 
@@ -117,6 +122,12 @@ new unlocked Pack (0.1.0) and the edits that replace them with one instance, as 
 - outside expressions that named a selected node are reported as warnings.
 
 Flattening the result gives the original graph back (a test checks this).
+
+`PackSet::make_pack_inside(holder, …)` does the same with nodes inside an unlocked Pack: the new
+Pack is nested in it. A socket or promoted parameter of `holder` that used a selected node uses
+the instance instead (the parameters it drives are promoted by the new Pack too), so `holder`
+looks the same from outside and every instance of it cooks as before. The limits on nesting and
+on nodes hold: if the result would pass them, nothing changes.
 
 ## Files
 
@@ -194,8 +205,9 @@ user's view; this is how it works.
   between the two flat networks (`crates/lsr-app/src/session.rs`). The engine never sees a
   `cmp.pack_*` type.
 - **Reading back.** The viewer shows the first output the Pack declares, a binding follows its
-  first SIG output, and an error inside a Pack is reported on the instance. A node inside a Pack
-  is read back under its ID in the flat network (`pack::cooked_id`, `Session::cooked_id`).
+  first SIG output, and an error inside a Pack is reported on the instance, at any depth. A node
+  inside a Pack is read back under its ID in the flat network (`pack::cooked_id`,
+  `Session::cooked_id`).
 - **Palette.** The Palette tab lists the newest version of each Pack in the library (the
   `packs` folder beside the program, and `packs` in the settings folder for your own) and the
   project's own Packs. Add puts an instance in the patch; the first instance of a Pack copies
@@ -203,11 +215,14 @@ user's view; this is how it works.
 - **Undo.** A change to the project's Packs is one undo step that puts back the network and
   the Packs together (`Session::change_project`), in one order with the edit steps.
 - **Make Pack.** Edit, Make Pack from Selection makes a Pack of the selected nodes
-  (`make_pack`), with a window to name it and choose the parameters to promote.
+  (`make_pack`), with a window to name it and choose the parameters to promote. Inside an
+  unlocked Pack the new one is nested in it; inside a locked one the menu item is off and says
+  why.
 - **Inside.** Double-clicking an instance, or Enter with it selected, enters it: the canvas
   shows and edits the Pack's network (`Session::canvas`, `edit_here`). U or Leave goes back
-  up. A locked Pack is read-only; Unlock (`PackSet::unlock`) gives an instance in the project's
-  own network its own copy.
+  up. A locked Pack is read-only; Unlock (`PackSet::unlock`) gives the instance its own copy.
+  When Packs around it are copied too, the button says so and its tooltip names them. It is one
+  undo step, and the canvas stays inside the same instance through it, its undo and its redo.
 - **Unsaved changes.** A change inside a Pack is an unsaved change of the project, like a
   change to the network.
 - **Python.** Python in a Pack, or in a promoted parameter, runs in the nodes inside each
@@ -237,10 +252,8 @@ user's view; this is how it works.
   one that cooks. The Pack must use the input the layer is wired to: if nothing inside leads
   from it to the Pack's output, the tab shows the layer and a launch on it does nothing.
 
-Not yet: Unlock for a Pack nested inside another, Make Pack inside a Pack, an error badge on a
-Pack nested inside the one being looked at, a deck or a layer inside a Pack shown in the Stage
-tab (a cue can launch on it; a deck inside a Pack is never the Stage's deck), Learn or a
-timeline key on a parameter inside a Pack that is not promoted (promote it), OSCQuery
-addresses for promoted parameters (the nodes inside are advertised under their own names,
-`glow1__blur1`), and a merge into an open project that uses Packs is refused (merge the
-folders with `lasair merge`).
+Not yet: a deck or a layer inside a Pack shown in the Stage tab (a cue can launch on it; a deck
+inside a Pack is never the Stage's deck), Learn or a timeline key on a parameter inside a Pack
+that is not promoted (promote it), OSCQuery addresses for promoted parameters (the nodes inside
+are advertised under their own names, `glow1__blur1`), and a merge into an open project that uses
+Packs is refused (merge the folders with `lasair merge`).

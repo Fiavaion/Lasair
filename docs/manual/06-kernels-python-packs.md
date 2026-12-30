@@ -124,13 +124,19 @@ What works today, from [`docs/packs.md`](../packs.md) and [`docs/learn.md`](../l
 - **Edit, Make Pack from Selection** turns the selected nodes into a new Pack of the project
   and one instance of it. You name it and tick the parameters to promote. Wires that crossed
   the selection become the Pack's sockets. One undo gives the nodes back. The Pack is listed
-  under "This project" in the Palette.
+  under "This project" in the Palette. It works inside an unlocked Pack too: the new Pack sits
+  inside that one, which keeps its own parameters and sockets.
 - **Double-click a Pack node to go inside it** (or select it and press Enter; U goes back
   up). The canvas then shows the Pack's own nodes,
   with a bar at the top that leads back (Project, or Leave). The Parameters and Viewer tabs
   work on the nodes inside. A locked Pack can be looked at but not changed. **Unlock** in the
   bar gives that instance its own copy (`<name>_local1`) to edit. Edits inside an unlocked
   Pack change every instance of it, and each is an undo step.
+- **A Pack inside a locked Pack** can be unlocked too. The locked Pack around it cannot change,
+  so it gets its own copy in the same step. The button then says "Unlock this and the Pack
+  around it", and its tooltip names what is copied. Other instances stay as they are.
+- **When something inside a Pack fails**, its node shows the error mark. Go inside to follow the
+  mark to the node that failed, however deep it is.
 - When the library has a newer version of a Pack than the project's copy, its nodes say
   "update" and the Palette offers **Update to …**. A window shows what changes first: the
   interface changes and what happens to each instance's values (kept, clamped or reset). A

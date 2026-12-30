@@ -598,15 +598,17 @@ impl eframe::App for LasairApp {
                                 p.meta_undo.redo(e, &mut self.project);
                             }
                             ui.separator();
+                            let why_not = crate::make_pack::refusal(e, &p.patch.selection);
                             if ui
                                 .add_enabled(
-                                    !p.patch.selection.is_empty() && e.depth() == 0,
+                                    why_not.is_none(),
                                     egui::Button::new("Make Pack from Selection…"),
                                 )
                                 .on_hover_text(
                                     "The selected nodes become one reusable Pack node of this \
                                      project",
                                 )
+                                .on_disabled_hover_text(why_not.unwrap_or_default())
                                 .clicked()
                             {
                                 p.make_pack.open_for(e, &p.patch.selection);

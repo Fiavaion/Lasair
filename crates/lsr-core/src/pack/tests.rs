@@ -788,14 +788,13 @@ fn locked_packs_refuse_inner_edits_and_unlock_gives_a_copy() {
     assert_eq!(err, PackError::Locked("glow".into()));
     assert!(err.to_string().contains("locked"));
 
-    let (copy, edits) = packs.unlock(&net, g).unwrap();
-    assert_eq!(copy, "glow_local1");
+    let mut net2 = net.clone();
+    let copies = packs.unlock(&mut net2, &[g], &base).unwrap();
+    assert_eq!(copies, ["glow_local1"]);
+    let copy = copies[0].clone();
     let d = packs.get(&copy).unwrap();
     assert!(!d.locked);
     assert_eq!(d.derived_from, Some("glow@1.0.0".parse().unwrap()));
-    let reg2 = packs.register(&base).unwrap();
-    let mut net2 = net.clone();
-    let (undo, _) = transact(&mut net2, &reg2, edits).unwrap();
     let n = net2.node(g).unwrap();
     assert_eq!(n.type_id, "cmp.pack_glow_local1");
     assert_eq!(
@@ -842,14 +841,202 @@ fn locked_packs_refuse_inner_edits_and_unlock_gives_a_copy() {
     let mut net3 = net2.clone();
     transact(&mut net3, &reg3, back).unwrap();
     assert_eq!(net3, net);
-    // Undo of the unlock edits also restores the original.
-    transact(&mut net2, &reg3, undo).unwrap();
-    assert_eq!(net2, net);
-    assert!(
-        packs.unlock(&net, NodeId(0)).is_err(),
-        "an LFO is not a Pack"
-    );
+    let before = (packs.clone(), net2.clone());
+    for (path, why) in [
+        (vec![NodeId(0)], "an LFO is not a Pack"),
+        (vec![g], "it is unlocked already"),
+        (vec![g, inner_mix], "a node inside is not a Pack"),
+    ] {
+        assert!(packs.unlock(&mut net2, &path, &base).is_err(), "{why}");
+        assert_eq!((&packs, &net2), (&before.0, &before.1));
+    }
     let _ = reg;
+}
+
+/// A Pack that holds one instance of `inner` and passes on its parameter
+/// `param`, its input and its output.
+fn around(name: &str, inner: &str, param: &str, packs: &PackSet) -> PackDef {
+    let reg = packs.register(&base()).unwrap();
+    let mut network = Network::default();
+    let held = node(&mut network, &reg, &type_id(inner), "held1");
+    PackDef {
+        locked: true,
+        params: vec![PromotedParam {
+            name: "level".into(),
+            label: String::new(),
+            default: json!(0.5),
+            min: None,
+            max: None,
+            help: String::new(),
+            targets: vec![ParamTarget::new(held, param)],
+        }],
+        inputs: vec![PackInput {
+            name: "in".into(),
+            targets: vec![Endpoint::new(held, "in")],
+        }],
+        outputs: vec![PackOutput {
+            name: "out".into(),
+            source: Endpoint::new(held, "out"),
+        }],
+        network,
+        ..PackDef::new(name)
+    }
+}
+
+/// Unlocking deep inside copies from the first locked Pack inwards, an
+/// unlocked one between them too; what cooks does not change, and neither
+/// does any other instance.
+#[test]
+fn unlocking_a_nested_pack_unlocks_the_locked_ones_around_it() {
+    let base = base();
+    let mut packs = set_of([glow()]);
+    packs.insert(PackDef {
+        locked: false,
+        ..around("mid", "glow", "amount", &packs)
+    });
+    packs.insert(around("shell", "mid", "level", &packs));
+    let reg = packs.register(&base).unwrap();
+    let mut net = Network::default();
+    let lfo = node(&mut net, &reg, "sig.lfo", "lfo1");
+    let a = node(&mut net, &reg, "cmp.pack_shell", "a1");
+    let b = node(&mut net, &reg, "cmp.pack_shell", "b1");
+    connect(&mut net, &reg, a, b, "in");
+    let bound = Param::bound(json!(1.0), lfo, "lfo");
+    set(&mut net, &reg, a, "level", bound);
+    let (packs0, net0) = (packs.clone(), net.clone());
+    let flat0 = packs.flatten(&net, &reg).unwrap();
+    let held = NodeId(0);
+
+    let path = [a, held, held];
+    let names = |p: Vec<&PackDef>| p.iter().map(|d| d.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(packs.unlocks(&net, &path).unwrap()),
+        ["shell", "mid", "glow"]
+    );
+    let copies = packs.unlock(&mut net, &path, &base).unwrap();
+    assert_eq!(copies, ["shell_local1", "mid_local1", "glow_local1"]);
+    for old in packs0.iter() {
+        assert_eq!(packs.get(&old.name), Some(old), "the original stays");
+        let copy = packs.get(&format!("{}_local1", old.name)).unwrap();
+        assert!(!copy.locked);
+        assert_eq!(copy.derived_from, Some(old.reference()));
+    }
+    assert_eq!(net.node(a).unwrap().type_id, "cmp.pack_shell_local1");
+    assert_eq!(net.node(b), net0.node(b), "the other instance");
+    let reg = packs.register(&base).unwrap();
+    assert_eq!(
+        packs.flatten(&net, &reg).unwrap(),
+        flat0,
+        "the same nodes under the same IDs, driven alike"
+    );
+
+    // An edit in the innermost copy reaches only the instance unlocked.
+    let extra = Node::new(NodeId(9), "sig.lfo", "extra1");
+    packs
+        .edit("glow_local1", &base, [Edit::AddNode { node: extra }])
+        .unwrap();
+    let reg = packs.register(&base).unwrap();
+    let flat = packs.flatten(&net, &reg).unwrap();
+    let find = |name: &str| flat.network.node_by_name(name);
+    assert!(find("a1__held1__held1__extra1").is_some());
+    assert!(find("b1__held1__held1__extra1").is_none());
+
+    // An unlocked Pack around a locked one is changed where it is.
+    let (mut packs, mut net) = (packs0.clone(), net0.clone());
+    packs.insert(PackDef {
+        locked: false,
+        ..packs0.get("shell").unwrap().clone()
+    });
+    assert_eq!(names(packs.unlocks(&net, &path).unwrap()), ["glow"]);
+    let copies = packs.unlock(&mut net, &path, &base).unwrap();
+    assert_eq!(copies, ["glow_local1"]);
+    assert_eq!(net, net0);
+    let mid = packs.get("mid").unwrap();
+    assert_eq!(
+        mid.network.node(held).unwrap().type_id,
+        "cmp.pack_glow_local1"
+    );
+}
+
+/// Make Pack inside a Pack: what its sockets and promoted parameters used
+/// goes through the nested one, and every instance cooks as before.
+#[test]
+fn make_pack_inside_a_pack_keeps_its_interface() {
+    let base = base();
+    let mut def = glow();
+    // An LFO that is in neither selection.
+    let lfo = node(&mut def.network, &base, "sig.lfo", "lfo1");
+    let mut packs = set_of([def.clone()]);
+    let (gen_, mix) = (NodeId(0), NodeId(1));
+    let all = BTreeSet::from([gen_, mix]);
+    let locked = packs.make_pack_inside("glow", &base, &all, "core", &[]);
+    assert_eq!(locked.unwrap_err(), PackError::Locked("glow".into()));
+
+    def.locked = false;
+    packs.insert(def);
+    let reg = packs.register(&base).unwrap();
+    let mut net = Network::default();
+    let a = node(&mut net, &reg, "cmp.pack_glow", "a1");
+    let b = node(&mut net, &reg, "cmp.pack_glow", "b1");
+    connect(&mut net, &reg, a, b, "in");
+    set(&mut net, &reg, b, "amount", Param::constant(json!(4.0)));
+    set(&mut net, &reg, b, "seed", Param::constant(json!(3.0)));
+    let before = packs.flatten(&net, &reg).unwrap();
+    let schema = reg.get("cmp.pack_glow").unwrap().clone();
+
+    for selection in [all, BTreeSet::from([mix])] {
+        let mut packs = packs.clone();
+        let (core, warnings) = packs
+            .make_pack_inside("glow", &base, &selection, "core", &[])
+            .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let holder = packs.get("glow").unwrap();
+        assert!(holder.network.node(core).is_some() && holder.network.node(mix).is_none());
+        assert!(holder.network.node(lfo).is_some());
+        assert_eq!(holder.params[0].targets[0].node, core);
+        assert_eq!(holder.inputs[0].targets, [Endpoint::new(core, "in")]);
+        assert_eq!(holder.outputs[0].source, Endpoint::new(core, "out"));
+        assert!(!packs.get("core").unwrap().locked);
+        let reg = packs.register(&base).unwrap();
+        assert_eq!(
+            reg.get("cmp.pack_glow"),
+            Some(&schema),
+            "the same from outside"
+        );
+        let flat = packs.flatten(&net, &reg).unwrap();
+        assert_eq!(
+            canon(&flat.network, &|s: &str| s.replace("core1__", "")),
+            canon(&before.network, &|s: &str| s.to_owned())
+        );
+        // The nested instance's nodes, for its error badge.
+        let nested: Vec<String> = flat
+            .inside(cooked_id(&[b], core))
+            .map(|id| flat.display(id))
+            .collect();
+        assert_eq!(nested.len(), selection.len(), "{nested:?}");
+        assert!(nested.iter().all(|n| n.starts_with("b1/core1/")));
+
+        // A name in use or a bad one: everything stays as it was.
+        let before = packs.clone();
+        let rest = BTreeSet::from([lfo]);
+        for name in ["glow", "core", "Bad"] {
+            let refused = packs.make_pack_inside("glow", &base, &rest, name, &[]);
+            assert!(refused.is_err(), "{name}");
+        }
+        assert_eq!(packs, before);
+    }
+}
+
+/// Make Pack at the deepest level a Pack may be at is refused.
+#[test]
+fn make_pack_inside_respects_the_nesting_limit() {
+    let mut packs = chain(MAX_DEPTH);
+    let deepest = format!("p{}", MAX_DEPTH - 1);
+    let before = packs.clone();
+    let all = BTreeSet::from([NodeId(0)]);
+    let refused = packs.make_pack_inside(&deepest, &base(), &all, "deeper", &[]);
+    assert!(matches!(refused, Err(PackError::TooDeep(_))), "{refused:?}");
+    assert_eq!(packs, before);
 }
 
 #[test]
@@ -1008,6 +1195,50 @@ fn update_fixes_instances_inside_other_packs() {
     );
 }
 
+type Canon = (
+    BTreeSet<(String, String, String)>,
+    BTreeSet<(String, String, String, String)>,
+);
+
+/// A network's nodes and wires by name, whatever their IDs.
+fn canon(n: &Network, rename: &dyn Fn(&str) -> String) -> Canon {
+    let name = |id: NodeId| rename(&n.node(id).unwrap().name);
+    let nodes = n
+        .nodes()
+        .map(|x| {
+            (
+                rename(&x.name),
+                x.type_id.clone(),
+                serde_json::to_string(
+                    &x.params
+                        .iter()
+                        .map(|(k, p)| {
+                            (
+                                k.clone(),
+                                p.value.clone(),
+                                p.bind.as_ref().map(|b| name(b.node)),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let wires = n
+        .wires()
+        .map(|w| {
+            (
+                name(w.from.node),
+                w.from.socket,
+                name(w.to.node),
+                w.to.socket,
+            )
+        })
+        .collect();
+    (nodes, wires)
+}
+
 #[test]
 fn make_pack_from_a_selection_cooks_the_same_graph() {
     let reg0 = base();
@@ -1125,43 +1356,6 @@ fn make_pack_from_a_selection_cooks_the_same_graph() {
 
     // The flat graph is the original graph, renamed.
     let flat = packs.flatten(&net, &reg).unwrap();
-    let canon = |n: &Network, rename: &dyn Fn(&str) -> String| {
-        let name = |id: NodeId| rename(&n.node(id).unwrap().name);
-        let nodes: BTreeSet<(String, String, String)> = n
-            .nodes()
-            .map(|x| {
-                (
-                    rename(&x.name),
-                    x.type_id.clone(),
-                    serde_json::to_string(
-                        &x.params
-                            .iter()
-                            .map(|(k, p)| {
-                                (
-                                    k.clone(),
-                                    p.value.clone(),
-                                    p.bind.as_ref().map(|b| name(b.node)),
-                                )
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .unwrap(),
-                )
-            })
-            .collect();
-        let wires: BTreeSet<(String, String, String, String)> = n
-            .wires()
-            .map(|w| {
-                (
-                    name(w.from.node),
-                    w.from.socket,
-                    name(w.to.node),
-                    w.to.socket,
-                )
-            })
-            .collect();
-        (nodes, wires)
-    };
     let strip = |s: &str| s.trim_start_matches("duo1__").to_owned();
     assert_eq!(
         canon(&flat.network, &strip),

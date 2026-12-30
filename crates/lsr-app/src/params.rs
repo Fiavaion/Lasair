@@ -87,6 +87,9 @@ pub fn ui(
         .striped(true)
         .show(ui, |ui| {
             for p in &schema.params {
+                if !shown(engine, node, p) {
+                    continue;
+                }
                 let current = engine
                     .network()
                     .param_value(engine.registry(), node, &p.name)
@@ -281,7 +284,7 @@ pub fn ui(
                 }
             }
         });
-    if schema.params.is_empty() {
+    if !schema.params.iter().any(|p| shown(engine, node, p)) {
         ui.weak("No parameters.");
     }
     if !active && open {
@@ -292,6 +295,17 @@ pub fn ui(
         ui.data_mut(|d| d.insert_temp(open_id, open));
     }
     error
+}
+
+/// Whether the panel has a row for `p`: one that Lasair sets itself
+/// (`ParamSchema::internal`) has one only while the project sets it too,
+/// so that it can be reset.
+fn shown(engine: &Session, node: NodeId, p: &ParamSchema) -> bool {
+    !p.internal
+        || engine
+            .network()
+            .node(node)
+            .is_some_and(|n| n.params.contains_key(&p.name))
 }
 
 /// The network Python of `node`'s `param` as it is now. What the user sets
@@ -641,6 +655,37 @@ mod tests {
     use lsr_core::graph::Node;
 
     use super::*;
+
+    /// A parameter Lasair sets itself has a row only while the project
+    /// sets it too.
+    #[test]
+    fn an_internal_parameter_shows_only_when_the_project_sets_it() {
+        let Some(mut e) = crate::project::tests::engine() else {
+            return;
+        };
+        let movie = e.alloc_id();
+        e.edit(
+            "add",
+            [Edit::AddNode {
+                node: Node::new(movie, "img.movie_in", "movie"),
+            }],
+        )
+        .unwrap();
+        let schema = e.registry().get("img.movie_in").unwrap().clone();
+        let rows = |e: &Session| -> Vec<String> {
+            let rows = schema.params.iter().filter(|p| shown(e, movie, p));
+            rows.map(|p| p.name.clone()).collect()
+        };
+        assert_eq!(rows(&e).len(), schema.params.len() - 1);
+        assert!(!rows(&e).contains(&"launched".to_owned()));
+        let set = Edit::SetParam {
+            node: movie,
+            param: "launched".into(),
+            value: Some(Param::constant(json!(2.0))),
+        };
+        e.edit("set", [set]).unwrap();
+        assert!(rows(&e).contains(&"launched".to_owned()));
+    }
 
     /// A drag in another view (here the Stage's crossfader) stays one undo
     /// step while the Parameters panel shows a node and nothing in it is

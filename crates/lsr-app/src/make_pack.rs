@@ -159,14 +159,16 @@ impl MakePack {
                     let Some(schema) = engine.registry().get(&node.type_id) else {
                         continue;
                     };
-                    if schema.params.is_empty() {
+                    // Lasair sets an internal one itself, on the node.
+                    let params = || schema.params.iter().filter(|p| !p.internal);
+                    if params().next().is_none() {
                         continue;
                     }
                     egui::CollapsingHeader::new(&node.name)
                         .id_salt(("lsr-make-pack-node", id.0))
                         .default_open(self.selection.len() <= 4)
                         .show(ui, |ui| {
-                            for p in &schema.params {
+                            for p in params() {
                                 let key = (*id, p.name.clone());
                                 let mut on = self.promote.contains(&key);
                                 if ui.checkbox(&mut on, &p.label).changed() {

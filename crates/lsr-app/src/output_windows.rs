@@ -100,6 +100,8 @@ struct Hub {
     display_px: Vec<(NodeId, [u32; 2])>,
     /// The refresh rate of the main display, in millihertz.
     display_mhz: Option<u32>,
+    /// The editor's window.
+    editor: Option<WindowId>,
     wake_editor: Option<Waker>,
     wake_show: Option<std::thread::Thread>,
 }
@@ -137,6 +139,11 @@ impl OutputHub {
     }
 
     // The editor's side.
+
+    /// Which window is the editor's, of those eframe has.
+    pub fn editor_window(&self, id: WindowId) {
+        self.lock().editor = Some(id);
+    }
 
     /// The windows wanted now, in the order the first of them paces the
     /// show. Nothing happens while they stay the same.
@@ -249,14 +256,14 @@ pub struct WindowHost<'a> {
 /// How long the editor's thread waits for the show to end its frame
 /// before eframe configures a surface (`lsr_gpu::gate`). A frame of the
 /// show's lasts one refresh of its display.
-const PATIENCE: Duration = Duration::from_millis(100);
+pub(crate) const PATIENCE: Duration = Duration::from_millis(100);
 
 /// How long the editor's thread waits for its turn on the GPU device
 /// before it goes ahead beside the show (`lsr_gpu::gate`). The show has
 /// the turn for its cook, which lasts a millisecond or two in a show that
 /// keeps its rate; a cook that takes longer must not slow the editor
 /// down to the show's rate (PRD A78).
-const TURN: Duration = Duration::from_millis(5);
+pub(crate) const TURN: Duration = Duration::from_millis(5);
 
 /// Starts the editor's frame at the gate; the first call of
 /// `LasairApp::ui`. eframe has configured what it was going to. When the
@@ -265,15 +272,19 @@ const TURN: Duration = Duration::from_millis(5);
 /// middle, which [`Painting`] marks.
 pub fn frame(ctx: &egui::Context) -> gate::ThenPaints {
     let then_paints = gate::frame(TURN);
-    // The first thing in the frame, so that all eframe draws comes after
-    // it. A pixel wide at least, at any zoom: what covers no pixel is not
-    // called.
+    paint_mark(ctx, Painting::Editor);
+    then_paints
+}
+
+/// Has eframe call `painting` when it paints the window `ctx` draws now.
+pub(crate) fn paint_mark(ctx: &egui::Context, painting: Painting) {
+    // On the lowest layer, so that all eframe draws comes after it. A
+    // pixel wide at least, at any zoom: what covers no pixel is not called.
     let side = (1.0 / ctx.pixels_per_point()).max(1.0);
     let mark = egui::Rect::from_min_size(ctx.viewport_rect().min, egui::Vec2::splat(side));
     ctx.layer_painter(egui::LayerId::background()).add(
-        eframe::egui_wgpu::Callback::new_paint_callback(mark, Painting),
+        eframe::egui_wgpu::Callback::new_paint_callback(mark, painting),
     );
-    then_paints
 }
 
 /// The editor's window is covered whole, as the system last said. eframe
@@ -284,7 +295,13 @@ static COVERED: AtomicBool = AtomicBool::new(false);
 /// Draws nothing. eframe calls it at the two points of its painting the
 /// gate needs to know: after the frame's uploads, before the wait for the
 /// display, and at the start of the drawing after that wait.
-struct Painting;
+pub(crate) enum Painting {
+    /// The editor's window.
+    Editor,
+    /// A window beside it, painted within the editor's frame
+    /// (`panel_window.rs`). Covered or not is not known of it.
+    Extra,
+}
 
 impl eframe::egui_wgpu::CallbackTrait for Painting {
     fn finish_prepare(
@@ -296,7 +313,7 @@ impl eframe::egui_wgpu::CallbackTrait for Painting {
     ) -> Vec<wgpu::CommandBuffer> {
         // A covered window has no wait and no drawing, so `paint` is not
         // called: the section stays for the submit that ends the frame.
-        if !COVERED.load(Ordering::Relaxed) {
+        if matches!(self, Self::Extra) || !COVERED.load(Ordering::Relaxed) {
             gate::waits();
         }
         Vec::new()
@@ -538,7 +555,9 @@ impl ApplicationHandler<UserEvent> for WindowHost<'_> {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if !self.output_event(id, &event) {
-            if let WindowEvent::Occluded(covered) = &event {
+            if let WindowEvent::Occluded(covered) = &event
+                && self.hub.lock().editor.is_none_or(|editor| editor == id)
+            {
                 COVERED.store(*covered, Ordering::Relaxed);
             }
             if configures(&mut self.resizing, id, &event) {

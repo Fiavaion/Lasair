@@ -154,6 +154,11 @@ pub struct ParamSchema {
     /// For string parameters: edited as several lines (text, code).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    /// Lasair sets this one itself while the show runs. The Parameters
+    /// panel shows it only when a project sets it all the same; the docs
+    /// page and files have it like any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 impl ParamSchema {
@@ -166,6 +171,7 @@ impl ParamSchema {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         }
     }
 
@@ -251,6 +257,12 @@ impl ParamSchema {
     /// Marks a string parameter as multi-line text.
     pub fn multiline(mut self) -> Self {
         self.multiline = true;
+        self
+    }
+
+    /// Marks a parameter Lasair sets itself (see [`Self::internal`]).
+    pub fn internal(mut self) -> Self {
+        self.internal = true;
         self
     }
 
@@ -642,6 +654,7 @@ mod tests {
                     help: String::new(),
                     suggest: None,
                     multiline: false,
+                    internal: false,
                 },
                 ParamSchema {
                     name: "strength".into(),
@@ -654,6 +667,7 @@ mod tests {
                     help: String::new(),
                     suggest: None,
                     multiline: false,
+                    internal: false,
                 },
             ],
             inputs: vec![SocketSchema {
@@ -803,6 +817,7 @@ mod tests {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         };
         assert!(menu.validate(&json!("add")).is_ok());
         assert!(menu.validate(&json!("mul")).is_err());
@@ -814,6 +829,7 @@ mod tests {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         };
         assert!(v3.validate(&json!([1, 2.5, 3])).is_ok());
         assert!(v3.validate(&json!([1, 2])).is_err());
@@ -828,6 +844,7 @@ mod tests {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         };
         assert!(i.validate(&json!(4)).is_ok());
         assert!(i.validate(&json!(0)).is_err());

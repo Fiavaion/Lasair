@@ -82,6 +82,7 @@ turn on its **Stage Deck**.
 | **side** menu (per layer of the deck, per group) | Puts the layer on side A or B of the crossfader, or on no side. It is the Mixer's `group0`, `group1`, ... for the layer's input, so you do not have to count inputs. One undo step |
 | **blend** menu (per layer, per group) | How the layer is combined with what is below it: `over`, `add`, `multiply`, `screen` and the Mixer's other blends (its `blend0`, `blend1`, ...). One undo step |
 | **Master** | Fades the whole composite to black |
+| **Effects** (per layer, per group, for the deck) | The nodes the picture passes on its way to the Mixer, in order; under the deck's faders, those after its Mixer. Click one to select it and set it in the **Parameters** panel. To add one, wire an image node or a Pack in between in the Patch tab |
 | **level** (per layer, per group) | The layer's opacity in its Mixer; a group's is its Mixer's Master. Drag it, or double-click to type |
 | Autopilot | Shows the Mixer's autopilot mode. Set it on the Mixer: it can launch the next or a random column by itself every N beats or when the longest clip ends |
 | Beat | The deck's clock position |
@@ -263,6 +264,8 @@ You can build an interface for a patch out of nodes and show it alone on the scr
 3. Select the Panel: the Viewer shows the interface, and you can use it there.
 4. Choose **View > Perform Mode** (Ctrl/Cmd+Shift+P). The window goes full screen and shows
    only the Panel. **Esc** comes back.
+5. Or choose **View > Panel Window**: the Panel opens in a window of its own, for a second
+   screen, and the editor stays.
 
 Moving a widget is not an edit: there is no undo step, and **Save** stores where the widgets
 are. A MIDI or OSC mapping to a widget's Value moves it on screen. Full reference:

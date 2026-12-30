@@ -267,6 +267,7 @@ mod tests {
                 })
                 .collect(),
             warnings: Vec::new(),
+            chain: Vec::new(),
         };
         Deck {
             mixer: NodeId(9),
@@ -281,6 +282,7 @@ mod tests {
                 mode: lsr_stage::AutopilotMode::Off,
                 after: lsr_stage::AutopilotAfter::Beats(4),
             },
+            chain: Vec::new(),
         }
     }
 

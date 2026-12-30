@@ -49,6 +49,8 @@ pub struct UiSettings {
     pub wheel_pans: bool,
     /// The main window as last left; `None` opens it at the default size.
     pub window: Option<WindowGeometry>,
+    /// The Panel window as last left (`crate::panel_window`).
+    pub panel_window: Option<WindowGeometry>,
     /// The dock as last left; `None` is the default layout.
     pub dock: Option<DockLayout>,
     /// Where they are kept; `None` keeps them in memory (tests, smoke runs).
@@ -92,6 +94,7 @@ impl Default for UiSettings {
             osc_local: false,
             wheel_pans: false,
             window: None,
+            panel_window: None,
             dock: None,
             path: None,
         }
@@ -194,10 +197,12 @@ impl UiSettings {
                         s.recent.push(dir);
                     }
                 }
-                s.window = doc
-                    .get("window")
-                    .and_then(Item::as_table)
-                    .and_then(read_window);
+                let window = |key: &str| {
+                    let table = doc.get(key).and_then(Item::as_table);
+                    table.and_then(read_window)
+                };
+                s.window = window("window");
+                s.panel_window = window("panel_window");
                 s.dock = doc.get("dock").and_then(Item::as_table).and_then(read_dock);
             }
             Err(e) => log::warn!("settings: {}: {e}; using the defaults", path.display()),
@@ -233,7 +238,12 @@ impl UiSettings {
                 .collect();
             doc["recent"] = value(dirs);
         }
-        if let Some(w) = &self.window {
+        let windows = [
+            ("window", &self.window),
+            ("panel_window", &self.panel_window),
+        ];
+        for (key, w) in windows {
+            let Some(w) = w else { continue };
             let mut t = Table::new();
             t["width"] = value(whole(w.size[0]));
             t["height"] = value(whole(w.size[1]));
@@ -242,7 +252,7 @@ impl UiSettings {
                 t["y"] = value(whole(y));
             }
             t["maximized"] = value(w.maximized);
-            doc["window"] = Item::Table(t);
+            doc[key] = Item::Table(t);
         }
         if let Some(d) = &self.dock {
             let mut t = Table::new();
@@ -482,6 +492,10 @@ mod tests {
         s.ai_assist = Some(false);
         s.recent = vec![std::env::temp_dir().join("a.lasair")];
         s.window = Some(window);
+        s.panel_window = Some(WindowGeometry {
+            size: [640.0, 360.0],
+            ..window
+        });
         s.dock = Some(dock);
         let text = s.to_toml();
         std::fs::write(&path, &text).unwrap();

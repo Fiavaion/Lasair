@@ -1130,6 +1130,7 @@ pub(crate) mod tests {
                 help: String::new(),
                 suggest: None,
                 multiline: false,
+                internal: false,
             }],
             inputs,
             outputs,

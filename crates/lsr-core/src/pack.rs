@@ -439,6 +439,7 @@ impl PackDef {
                 },
                 suggest: first.suggest.clone(),
                 multiline: first.multiline,
+                internal: false,
             };
             schema
                 .validate(&p.default)

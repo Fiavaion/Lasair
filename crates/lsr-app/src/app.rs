@@ -65,6 +65,8 @@ pub struct Shell {
     pub kiosk: bool,
     /// Start in perform mode (`--perform`): the project's Panel alone.
     pub perform: bool,
+    /// Open the Panel's own window (`--panel-window`).
+    pub panel_window: bool,
     /// Beats for the supervisor while the UI draws frames.
     pub heartbeat: Option<crate::heartbeat::Heartbeat>,
     /// `--allow-python-ops` (`lasair run --allow-python-ops`): the opened
@@ -99,6 +101,8 @@ pub struct LasairApp {
     crash_report: Option<std::path::PathBuf>,
     /// Perform mode (FR-P6): the project's Panel alone on the screen.
     perform: Option<Perform>,
+    /// View > Panel Window.
+    panel_window: crate::panel_window::PanelWindow,
     /// What was asked for while a take of the Stage ran, and whether the
     /// take was seen to have ended (`take_frame`).
     held: Option<(Action, bool)>,
@@ -133,6 +137,10 @@ struct Perform {
     /// The window was full screen before, so it stays so afterwards.
     was_fullscreen: bool,
 }
+
+/// What perform mode and the Panel window say without a Panel.
+pub const NO_PANEL: &str = "This project has no Panel. Add a Panel (CMP) to the patch and wire \
+     widgets into it.";
 
 /// How long perform mode says how to leave it.
 const PERFORM_HINT: std::time::Duration = std::time::Duration::from_secs(4);
@@ -365,6 +373,10 @@ impl LasairApp {
             since: Instant::now(),
             was_fullscreen: shell.kiosk,
         });
+        let panel_window = crate::panel_window::PanelWindow::new(shell.panel_window);
+        if let Some(window) = cc.winit_window() {
+            shell.outputs.editor_window(window.id());
+        }
         // Not in unattended runs or a kiosk: there nobody would answer.
         let crash_report = (!unattended && !shell.kiosk)
             .then(crate::crash_log::pending_report)
@@ -411,6 +423,7 @@ impl LasairApp {
             quitting: false,
             crash_report,
             perform,
+            panel_window,
             held: None,
             deferred: None,
             settings,
@@ -626,6 +639,11 @@ impl eframe::App for LasairApp {
                         {
                             self.set_perform(ui.ctx(), true);
                         }
+                        ui.checkbox(&mut self.panel_window.open, "Panel Window")
+                            .on_hover_text(
+                                "The project's Panel in a window of its own, for another \
+                                 screen or beside the editor",
+                            );
                         ui.separator();
                         if ui
                             .button("Accessibility")
@@ -766,6 +784,15 @@ impl eframe::App for LasairApp {
         let now = Instant::now();
         self.layout
             .frame(ui.ctx(), &self.dock, &mut self.settings, now);
+        let place = self.panel_window.show(
+            ui.ctx(),
+            frame.winit_window().map(|w| &**w),
+            self.panels.engine.as_mut(),
+            &mut self.panels.panel,
+            self.settings.panel_window,
+            self.shell.kiosk,
+        );
+        self.layout.panel_window(place, &mut self.settings, now);
         self.feed_input(ui.ctx());
         let p = &mut self.panels;
         if let Some(engine) = &mut p.engine {
@@ -1623,11 +1650,7 @@ impl LasairApp {
             .frame(frame)
             .show(ui, |ui| match (&mut p.engine, panel) {
                 (Some(engine), Some(panel)) => p.panel.ui(ui, engine, panel, true),
-                _ => placeholder(
-                    ui,
-                    "This project has no Panel. Add a Panel (CMP) to the patch and wire \
-                     widgets into it.",
-                ),
+                _ => placeholder(ui, NO_PANEL),
             });
         let left = self
             .perform
@@ -1814,8 +1837,8 @@ impl LasairApp {
         p.panel.frame(engine);
         p.extra.clear();
         p.extra.extend_from_slice(p.outputs.prepare(engine));
-        // In perform mode the Panel cooks, so its readouts are live.
-        if self.perform.is_some() {
+        // While the Panel is shown it cooks, so its readouts are live.
+        if self.perform.is_some() || self.panel_window.open {
             p.extra.extend(lsr_ops_cmp::panel::perform(
                 engine.network(),
                 engine.registry(),
@@ -1926,7 +1949,16 @@ impl TabViewer for Panels {
                 None => placeholder(ui, "No GPU device: the engine is unavailable."),
             },
             Tab::Stage => match &mut self.engine {
-                Some(engine) => self.stage.ui(ui, engine, self.time),
+                Some(engine) => {
+                    self.stage.ui(ui, engine, self.time);
+                    if let Some(id) = self.stage.select.take() {
+                        // A node of the project's own network: out of any
+                        // Pack first.
+                        engine.leave_to(0);
+                        self.patch.follow_scope(engine);
+                        self.patch.select_only(Some(id));
+                    }
+                }
                 None => placeholder(ui, "No GPU device: the engine is unavailable."),
             },
             Tab::Timeline => {
@@ -2200,7 +2232,7 @@ fn palette_groups(registry: &Registry) -> Vec<(String, Vec<&lsr_core::registry::
     groups
 }
 
-fn placeholder(ui: &mut Ui, text: &str) {
+pub(crate) fn placeholder(ui: &mut Ui, text: &str) {
     ui.centered_and_justified(|ui| ui.weak(text));
 }
 

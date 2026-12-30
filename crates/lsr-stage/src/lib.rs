@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lsr_core::graph::{Edit, Network, Node, NodeId, Param};
 use lsr_core::pack::is_inner;
-use lsr_core::registry::Registry;
+use lsr_core::registry::{Registry, WireType};
 use serde_json::{Value, json};
 
 /// Clip slots per layer and layers per deck.
@@ -353,6 +353,9 @@ pub struct Layer {
     pub clips: Vec<Clip>,
     /// Problems reading the layer's `slots` parameter.
     pub warnings: Vec<String>,
+    /// Its effects: the nodes between it and its mixer, in the order the
+    /// picture passes them.
+    pub chain: Vec<NodeId>,
 }
 
 impl Layer {
@@ -400,6 +403,8 @@ pub struct Group {
     pub input: usize,
     /// The group's level: its mixer's `master`.
     pub level: f64,
+    /// Its effects: the nodes between its mixer and the deck's.
+    pub chain: Vec<NodeId>,
 }
 
 /// A deck: an `img.mixer` and the layers wired into it.
@@ -420,6 +425,9 @@ pub struct Deck {
     pub crossfader: f64,
     pub master: f64,
     pub autopilot: Autopilot,
+    /// The deck's effects: the nodes its picture passes after its mixer,
+    /// as far as there is one way to go ([`deck_chain`]).
+    pub chain: Vec<NodeId>,
 }
 
 impl Deck {
@@ -565,6 +573,61 @@ fn find_layer<'a>(
     found.or(if mixers { None } else { mixer })
 }
 
+/// The nodes between `layer` (a layer, or a group's mixer) and the mixer
+/// input its picture reaches through `source`, first the one next to the
+/// layer: the shortest way, by the order of the inputs where two are as
+/// short. What else is wired into an effect (a mask, a clock) is not on it.
+fn effects(net: &Network, source: NodeId, layer: NodeId) -> Vec<NodeId> {
+    // Each node with the one after it towards the mixer.
+    let mut reached: Vec<(NodeId, usize)> = vec![(source, 0)];
+    let mut at = 0;
+    while let Some(&(id, _)) = reached.get(at) {
+        if id == layer {
+            let mut chain = Vec::new();
+            while at > 0 {
+                at = reached[at].1;
+                chain.push(reached[at].0);
+            }
+            return chain;
+        }
+        for (_, from) in net.inputs_of(id) {
+            if !reached.iter().any(|(n, _)| *n == from.node) {
+                reached.push((from.node, at));
+            }
+        }
+        at += 1;
+    }
+    Vec::new()
+}
+
+/// The nodes the picture of `mixer` passes, in order: the one node that
+/// reads it, the one that reads that, and so on. It ends where nothing or
+/// more than one node reads the picture, before another mixer, and before
+/// a node that gives no picture on (an output window, a recorder).
+fn deck_chain(net: &Network, reg: &Registry, mixer: NodeId) -> Vec<NodeId> {
+    let mut chain: Vec<NodeId> = Vec::new();
+    let mut at = mixer;
+    while chain.len() < MAX_UPSTREAM {
+        let mut readers = net.wires().filter(|w| w.from.node == at).map(|w| w.to.node);
+        let Some(next) = readers.next() else { break };
+        if readers.any(|n| n != next) || next == mixer || chain.contains(&next) {
+            break;
+        }
+        let effect = net.node(next).is_some_and(|n| {
+            n.type_id != MIXER
+                && reg
+                    .get(&n.type_id)
+                    .is_some_and(|s| !s.sink && s.outputs.iter().any(|o| o.wire == WireType::Img))
+        });
+        if !effect {
+            break;
+        }
+        chain.push(next);
+        at = next;
+    }
+    chain
+}
+
 impl Stage {
     pub fn read(net: &Network, reg: &Registry) -> Self {
         let mut decks: Vec<Deck> = net
@@ -672,7 +735,9 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             continue;
         };
         if found.type_id == LAYER {
-            layers.push(read_layer(net, reg, found, (id, input), input, None));
+            let mut layer = read_layer(net, reg, found, (id, input), input, None);
+            layer.chain = effects(net, src, found.id);
+            layers.push(layer);
             continue;
         }
         // A mixer: a group, unless it is this deck (through a feedback).
@@ -685,6 +750,7 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             name: found.name.clone(),
             input,
             level: float(net, reg, found.id, "master"),
+            chain: effects(net, src, found.id),
         });
         for inner in 0..SLOTS {
             let Some(src) = source(net, found.id, &format!("layer{inner}")) else {
@@ -692,9 +758,11 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
             };
             // A mixer further up is an effect of that layer: groups do
             // not nest.
-            if let Some(layer) = find_layer(net, src, own, false, &mut seen, &mut todo) {
+            if let Some(node) = find_layer(net, src, own, false, &mut seen, &mut todo) {
                 let at = (found.id, inner);
-                layers.push(read_layer(net, reg, layer, at, input, Some(group)));
+                let mut layer = read_layer(net, reg, node, at, input, Some(group));
+                layer.chain = effects(net, src, node.id);
+                layers.push(layer);
             }
         }
     }
@@ -725,6 +793,7 @@ fn read_deck(net: &Network, reg: &Registry, mixer: &Node) -> Deck {
         crossfader: float(net, reg, id, "crossfader"),
         master: float(net, reg, id, "master"),
         autopilot: Autopilot { mode, after },
+        chain: deck_chain(net, reg, id),
     }
 }
 
@@ -782,6 +851,7 @@ fn read_layer(
             .unwrap_or(false),
         clips,
         warnings,
+        chain: Vec::new(),
     }
 }
 
@@ -1268,6 +1338,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(layers[0], 0)]
         );
+        // Its effects: the short way, without the blur and the grain.
+        assert_eq!(deck.layers[0].chain, [level, glow, textured]);
+    }
+
+    /// The deck's own effects follow its mixer for as long as one node
+    /// reads the picture.
+    #[test]
+    fn the_decks_effects_are_the_nodes_after_its_mixer() {
+        let (mut f, [mixer, ..]) = two_layers();
+        assert_eq!(f.deck().chain, []);
+        assert_eq!(f.deck().layers[0].chain, []);
+        assert_eq!(f.deck().layers[1].chain.len(), 1);
+        let [grade, soft, left, right] =
+            ["grade", "soft", "left", "right"].map(|n| f.node("img.level", n, &[]));
+        f.wire(mixer, grade, "in");
+        f.wire(grade, soft, "in");
+        f.wire(soft, left, "in");
+        assert_eq!(f.deck().chain, [grade, soft, left]);
+        f.wire(soft, right, "in");
+        assert_eq!(f.deck().chain, [grade, soft], "two go on from there");
     }
 
     /// A cooked network, with the nodes of Packs in it (their IDs say
@@ -1470,7 +1560,8 @@ mod tests {
                 mixer: group,
                 name: "accents".into(),
                 input: 1,
-                level: 0.5
+                level: 0.5,
+                chain: vec![fx],
             }]
         );
         let grouped: Vec<_> = d.group_layers(0).map(|l| l.node).collect();

@@ -96,13 +96,32 @@ lasair-app my-show.lasair --perform
 With `--kiosk` as well, the Panel is shown in place of the Viewer, the cursor stays visible and
 Esc does not leave ([`docs/run.md`](run.md)).
 
+## The Panel in a window of its own
+
+**View > Panel Window** opens the same Panel, in the same large widgets, in a window beside the
+editor. Put it on a second screen and play there while the patch stays in front of you. Close it
+with its close button or from the menu. Lasair opens it where you left it, or where the system
+puts it if that screen is gone.
+
+A widget is one control wherever it is drawn: move it in the window and it moves in the Viewer.
+The editor's keys (Save, Undo) work in the editor's window only, and so does a node that reads
+the keyboard ([Input Devices](operators/sig/input.md)).
+
+To open it at the start of a show:
+
+```sh
+lasair run my-show.lasair --panel-window
+lasair run my-show.lasair --kiosk --panel-window
+```
+
+With `--kiosk` the Viewer fills one screen and the Panel window holds the controls. It does not
+close then, as nothing in a kiosk could open it again.
+
 ## Limits
 
 - A Panel is drawn with the app's own look. There are no colours, fonts or sizes per widget,
   and widgets are placed by the layout, not freely.
 - Widgets inside a Pack are not drawn by a Panel outside it.
-- Perform mode takes over the editor's window. It does not open on a second screen while the
-  editor stays on the first.
 - A Field's text reaches other nodes over its `text` output (a DAT wire): wire it into the
   prompt inputs of Diffusion or Video Model, or into the `prompt` input of a Prompt Clip or LLM
   Chat, to type a prompt in perform mode

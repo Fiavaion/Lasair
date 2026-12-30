@@ -167,6 +167,10 @@ enum Command {
         /// --kiosk the Panel is shown in place of the viewer and Esc does not leave it.
         #[arg(long)]
         perform: bool,
+        /// Open the project's Panel in a window of its own, beside the viewer or the
+        /// editor. With --kiosk it does not close.
+        #[arg(long)]
+        panel_window: bool,
         /// Restarts in a row before giving up (a run of a minute resets the count).
         #[arg(long, default_value_t = 10)]
         max_restarts: u32,
@@ -549,6 +553,7 @@ fn main() -> ExitCode {
             project,
             kiosk,
             perform,
+            panel_window,
             max_restarts,
             restart_delay,
             heartbeat_timeout,
@@ -559,6 +564,7 @@ fn main() -> ExitCode {
             &supervise::RunOptions {
                 kiosk,
                 perform,
+                panel_window,
                 max_restarts,
                 restart_delay,
                 heartbeat_timeout,

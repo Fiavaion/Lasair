@@ -75,6 +75,8 @@ pub struct StagePanel {
     /// The tab was drawn since [`Self::frame`] last ran: the show makes
     /// clip pictures only while it is.
     shown: bool,
+    /// An effect pressed in a strip, for the app to select.
+    pub select: Option<NodeId>,
 }
 
 /// The first empty clip slot of the deck's top layer.
@@ -166,6 +168,8 @@ const DRIVEN_HELP: &str = "Follows a channel or an expression: change it in the 
      panel, where the binding is";
 const BLEND_HELP: &str = "How this is combined with what is below it in the Mixer (its Blend \
      for this input)";
+const CHAIN_HELP: &str = "The nodes the picture passes from here to the Mixer, in order. Wire \
+     an image node or a Pack in between in the Patch tab to add one";
 const SIDE_HELP: &str = "The side of the deck's crossfader this is on: A shows at 0, B at 1, \
      both in the middle. With no side the crossfader leaves it alone";
 
@@ -247,6 +251,36 @@ fn strip_combo(
         .response
         .on_hover_text(help);
     chosen.map(|option| strip_edit(node, param, &option))
+}
+
+/// Draws the effects of a strip as buttons, in the order the picture
+/// passes them; gives the one pressed. Nothing without effects.
+fn strip_chain(ui: &mut Ui, engine: &Session, chain: &[NodeId]) -> Option<NodeId> {
+    if chain.is_empty() {
+        return None;
+    }
+    let mut pressed = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        ui.weak("Effects").on_hover_text(CHAIN_HELP);
+        for id in chain {
+            let Some(node) = engine.network().node(*id) else {
+                continue;
+            };
+            let kind = engine
+                .registry()
+                .get(&node.type_id)
+                .map_or(node.type_id.as_str(), |s| s.label.as_str());
+            if ui
+                .small_button(&node.name)
+                .on_hover_text(format!("{kind}: select it, for its parameters"))
+                .clicked()
+            {
+                pressed = Some(*id);
+            }
+        }
+    });
+    pressed
 }
 
 /// The edit a strip's menu makes.
@@ -623,6 +657,9 @@ impl StagePanel {
             ui.separator();
             crate::timeline::record_button(ui, engine);
         });
+        if let Some(id) = strip_chain(ui, engine, &deck.chain) {
+            self.select = Some(id);
+        }
     }
 
     fn grid(&mut self, ui: &mut Ui, engine: &mut Session, deck: &Deck) {
@@ -635,6 +672,7 @@ impl StagePanel {
         let mut edits: Option<(&str, Vec<Edit>)> = None;
         let mut clip_change: Option<ClipChange> = None;
         let mut seal = false;
+        let mut select = None;
         let editing = self.editing;
         egui::Grid::new(("stage-grid", deck.mixer))
             .striped(true)
@@ -711,6 +749,7 @@ impl StagePanel {
                                         edits = Some(("Crossfader side", vec![e]));
                                     }
                                 });
+                                select = select.or(strip_chain(ui, engine, &group.chain));
                             });
                             let (mut v, free) =
                                 fader_shown(engine, group.mixer, "master", group.level);
@@ -810,6 +849,7 @@ impl StagePanel {
                                 }
                             }
                         });
+                        select = select.or(strip_chain(ui, engine, &layer.chain));
                         for w in &layer.warnings {
                             ui.colored_label(ui.visuals().warn_fg_color, w);
                         }
@@ -917,6 +957,9 @@ impl StagePanel {
                     ui.end_row();
                 }
             });
+        if select.is_some() {
+            self.select = select;
+        }
         if !launches.is_empty() {
             self.message = None;
         }

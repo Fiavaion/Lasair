@@ -33,6 +33,7 @@ mod pad_grid;
 mod palette;
 mod panel;
 mod panel_run;
+mod panel_window;
 mod params;
 mod patch;
 mod pictures;
@@ -85,6 +86,12 @@ fn main() -> ExitCode {
         .position(|a| a == "--perform")
         .map(|i| args.remove(i))
         .is_some();
+    // Open the project's Panel in a window of its own (FR-P6).
+    let panel_window = args
+        .iter()
+        .position(|a| a == "--panel-window")
+        .map(|i| args.remove(i))
+        .is_some();
     // Run the opened project's Python without asking (unattended shows,
     // `lasair run --allow-python-ops`; docs/python-ops.md).
     let allow_python = args
@@ -113,7 +120,7 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--perform] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
+    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--perform] [--panel-window] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
     // A show test (docs/show-test.md) takes its options out first.
     let show_test = match show_test::ShowTestArgs::take(&mut args) {
         Ok(test) if test.is_some() && open.is_none() => {
@@ -185,6 +192,7 @@ fn main() -> ExitCode {
     let shell = app::Shell {
         kiosk,
         perform,
+        panel_window,
         heartbeat,
         allow_python,
         settings,

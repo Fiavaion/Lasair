@@ -196,6 +196,19 @@ impl LayoutKeeper {
         }
     }
 
+    /// Keeps where the Panel window is, as [`Self::frame`] does the rest.
+    pub fn panel_window(
+        &mut self,
+        place: Option<WindowGeometry>,
+        settings: &mut UiSettings,
+        now: Instant,
+    ) {
+        if self.on && place != settings.panel_window {
+            settings.panel_window = place;
+            self.changed = Some(now);
+        }
+    }
+
     /// Once per frame, after the dock is drawn.
     pub fn frame(
         &mut self,
@@ -261,6 +274,7 @@ impl LayoutKeeper {
 pub fn reset(ctx: &Context, dock: &mut DockState<Tab>, settings: &mut UiSettings) {
     *dock = default_dock();
     settings.window = None;
+    settings.panel_window = None;
     settings.dock = None;
     settings.save();
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));

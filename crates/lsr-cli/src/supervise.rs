@@ -254,6 +254,8 @@ pub struct RunOptions {
     pub kiosk: bool,
     /// Pass `--perform` to the app: it starts in perform mode.
     pub perform: bool,
+    /// Pass `--panel-window` to the app.
+    pub panel_window: bool,
     pub max_restarts: u32,
     pub restart_delay: f64,
     /// Seconds; 0 turns the heartbeat watch off.
@@ -308,6 +310,9 @@ pub fn run(project: &Path, opts: &RunOptions) -> Result<()> {
         }
         if opts.perform {
             cmd.arg("--perform");
+        }
+        if opts.panel_window {
+            cmd.arg("--panel-window");
         }
         if opts.allow_python_ops {
             cmd.arg("--allow-python-ops");

@@ -383,6 +383,10 @@ fn a_pickle_model_path_is_refused_before_any_host_sees_it() {
     std::fs::write(&onnx, b"x").unwrap();
 
     let mut e = engine_or_skip!();
+    // The engine's first cook sets up the GPU, which can be slow on a shared
+    // machine: a node without a model takes it, so only the checks are timed.
+    let idle = add(&mut e, "ai.diffusion", &[("model", json!(""))]);
+    e.cook(&[idle], 0.0).unwrap();
     let ckpt_s = ckpt.to_string_lossy().into_owned();
     let ai = add(&mut e, "ai.diffusion", &[("model", json!(ckpt_s))]);
     cook_until(&mut e, ai, |err, _| {

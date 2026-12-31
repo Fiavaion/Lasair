@@ -4,18 +4,25 @@ PyTorch's Metal backend has a fast kernel for attention heads of 64 numbers and 
 others: SD 1.5's heads of 40 took 25 ms a block where 64 take 1.5 (torch 2.15, M5 Pro, 4096
 tokens). Zeros at the end of queries, keys and values change no product and no sum, so small heads
 are padded to 64 with the scale of their real size.
+
+A host without PyTorch imports this module too (it still serves the built-in and ONNX models), so
+torch is imported where it is used.
 """
 
 from __future__ import annotations
 
-import torch
-import torch.nn.functional as F
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
 
 FAST_HEAD = 64
 
 
 def attend(q, k, v):
     """Scaled dot-product attention of [B, heads, tokens, head size]."""
+    import torch.nn.functional as F
+
     size = q.shape[-1]
     if q.device.type != "mps" or size >= FAST_HEAD:
         return F.scaled_dot_product_attention(q, k, v)

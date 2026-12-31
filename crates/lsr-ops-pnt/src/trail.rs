@@ -397,7 +397,7 @@ impl GeoOp for Flock {
             device,
             &mut ps,
             &hdr,
-            &[&pos, &built.vals, &built.start, &built.end, &v, &vn],
+            &[&pos, &built.points, &built.start, &built.end, &v, &vn],
         );
         drop(ps);
         g.set_point(out);

@@ -198,7 +198,7 @@ impl GeoOp for Transfer {
             &hdr,
             &[
                 &from_p,
-                &built.vals,
+                &built.points,
                 &built.start,
                 &built.end,
                 &q,
@@ -311,7 +311,15 @@ impl GeoOp for Proximity {
             device,
             &mut ps,
             &hdr,
-            &[&grid_p, &built.vals, &built.start, &built.end, &q, &db, &nb],
+            &[
+                &grid_p,
+                &built.points,
+                &built.start,
+                &built.end,
+                &q,
+                &db,
+                &nb,
+            ],
             Work::Header(&hdr),
         );
         drop(ps);
@@ -436,7 +444,7 @@ impl GeoOp for Neighbours {
             &hdr,
             &[
                 &pos,
-                &built.vals,
+                &built.points,
                 &built.start,
                 &built.end,
                 &b[0],

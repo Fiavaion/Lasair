@@ -315,6 +315,35 @@ fn errors_name_the_node_and_the_server() {
     assert!(e.contains("Export (API)"), "{e}");
 }
 
+/// Replies past their size limit are refused, and the error names it.
+#[test]
+fn oversized_replies_are_refused() {
+    let mock = MockComfy::start();
+    let client = Client::new(&mock.server()).unwrap();
+    let no = AtomicBool::new(false);
+    mock.configure(|c| c.history_padding = 5 << 20);
+    let e = client
+        .run(tint_job(0.5, &PIXELS), &no, &mut |_| {})
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("the JSON reply is larger than the 4 MiB limit"),
+        "{e}"
+    );
+    mock.configure(|c| {
+        c.history_padding = 0;
+        c.view_claims = Some(1 << 30);
+    });
+    let e = client
+        .run(tint_job(0.5, &PIXELS), &no, &mut |_| {})
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("the image reply is larger than the 256 MiB limit"),
+        "{e}"
+    );
+}
+
 /// Sovereign mode (on by default) refuses an internet ComfyUI server before
 /// anything is sent: the client, the import and a node all stop at the
 /// egress gate.

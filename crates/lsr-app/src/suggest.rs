@@ -35,6 +35,7 @@ fn enumerate(key: &str) -> Vec<String> {
             v
         }
         lsr_ops_img::SHARE_SENDERS_KEY => lsr_ops_img::share_senders(),
+        lsr_ops_img::NDI_SOURCES_KEY => lsr_io::ndi::sources(),
         _ => Vec::new(),
     }
 }

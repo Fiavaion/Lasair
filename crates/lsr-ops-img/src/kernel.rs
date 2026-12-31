@@ -296,6 +296,7 @@ pub fn pixels_schema(
         // `@Time` is common; the cost is one draw.
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }
 

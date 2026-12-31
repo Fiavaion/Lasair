@@ -6,8 +6,9 @@
 //! | `packages` | AI Host extras ([`hostenv`])          | `~/Library/Application Support/Lasair/ai-host`; `%LOCALAPPDATA%\Lasair\ai-host`; `~/.local/share/lasair/ai-host` |
 //! | `models`   | model files and licence acceptances   | `~/Library/Caches/Lasair/{models,accepted.toml}`; `%LOCALAPPDATA%\Lasair\...`; `~/.cache/lasair/...` |
 //! | `settings` | host tokens, cloud keys               | `hosts.toml`, `secrets.toml` beside `accepted.toml`         |
-//! | `settings` | interface, Learn progress, trusted Python operators | `ui.toml`, `learn.toml`, `allowed-python-ops.txt` in `~/Library/Application Support/Lasair`; `%APPDATA%\Lasair`; `~/.config/lasair` |
-//! | `cache`    | the assistant's retrieval index (`lasair agent --assist full`) | `assistant-index/` beside `accepted.toml`; logs go to stderr and other caches stay in memory or in a project's `.cache/` |
+//! | `settings` | interface, Learn progress, trusted Python operators, autosaved untitled projects | `ui.toml`, `learn.toml`, `allowed-python-ops.txt`, `autosave/` in `~/Library/Application Support/Lasair`; `%APPDATA%\Lasair`; `~/.config/lasair` |
+//! | `cache`    | the assistant's retrieval index (`lasair agent --assist full`) | `assistant-index/` beside `accepted.toml`; other caches stay in memory or in a project's `.cache/` |
+//! | `cache`    | the app's log and crash reports       | `~/Library/Logs/Lasair`; `%LOCALAPPDATA%\Lasair\Logs`; `~/.local/state/lasair/logs` |
 //!
 //! Only these paths are removed, never the folders around them unless they
 //! are left empty. Models that other tools manage (Ollama's `~/.ollama`,
@@ -117,14 +118,19 @@ pub struct Storage {
     pub settings: PathBuf,
     /// The settings folder (`ui.toml` and others).
     pub config: Option<PathBuf>,
+    /// The log folder: the app's log and crash reports
+    /// (`lsr_core::user_data::logs_dir`).
+    pub logs: Option<PathBuf>,
 }
 
-/// Files in the settings folder, as their owners name them
-/// (`lsr-app::settings`, `lsr-app::learn::progress`, `lsr-py::ops::trust`).
-const CONFIG_FILES: [(&str, &str); 3] = [
+/// Files and folders in the settings folder, as their owners name them
+/// (`lsr-app::settings`, `lsr-app::learn::progress`, `lsr-py::ops::trust`,
+/// `lsr-app::autosave`).
+const CONFIG_FILES: [(&str, &str); 4] = [
     ("ui.toml", "interface settings"),
     ("learn.toml", "Learn progress"),
     ("allowed-python-ops.txt", "trusted Python operators"),
+    ("autosave", "autosaved untitled projects"),
 ];
 
 impl Storage {
@@ -136,6 +142,7 @@ impl Storage {
             models_chosen: std::env::var_os("LSR_MODELS_DIR").is_some_and(|v| !v.is_empty()),
             settings: models::settings_dir(),
             config: config_dir(),
+            logs: lsr_core::user_data::logs_dir(),
         }
     }
 
@@ -168,13 +175,31 @@ impl Storage {
             "assistant retrieval index".to_owned(),
             assistant_index_dir_in(&self.settings),
         ));
+        if let Some(logs) = &self.logs {
+            out.push((
+                Kind::Cache,
+                "logs and crash reports".to_owned(),
+                logs.clone(),
+            ));
+        }
         out.push((Kind::Settings, "host tokens".to_owned(), store.hosts_path()));
+        out.push((
+            Kind::Settings,
+            "approved project AI settings".to_owned(),
+            crate::hosts::Approvals::path(&store),
+        ));
         out.push((
             Kind::Settings,
             "cloud keys".to_owned(),
             store.secrets_path(),
         ));
         if let Some(config) = &self.config {
+            // `lsr-app::examples`.
+            out.push((
+                Kind::Cache,
+                "copies of opened examples".to_owned(),
+                config.join("examples"),
+            ));
             for (file, what) in CONFIG_FILES {
                 out.push((Kind::Settings, what.to_owned(), config.join(file)));
             }
@@ -204,6 +229,11 @@ impl Storage {
             lsr_core::user_data::mark_removed(&self.settings);
             if let Some(config) = &self.config {
                 lsr_core::user_data::mark_removed(config);
+            }
+            // With the caches too it is an uninstall: no crash report
+            // brings the log folder back.
+            if let (true, Some(logs)) = (kinds.contains(&Kind::Cache), &self.logs) {
+                lsr_core::user_data::mark_removed(logs);
             }
         }
         let mut out = Removal::default();
@@ -263,37 +293,10 @@ pub fn start_list(storage: Storage) -> Job<Vec<Entry>> {
     Job::spawn("lsr-storage-list", move |_| storage.list())
 }
 
-/// The settings folder: `%APPDATA%\Lasair` on Windows,
-/// `~/Library/Application Support/Lasair` on macOS, else
-/// `$XDG_CONFIG_HOME/lasair` (or `~/.config/lasair`). The app keeps
+/// The settings folder (`lsr_core::user_data::config_dir`): the app keeps
 /// `ui.toml` and `learn.toml` here (`lsr-app::settings::config_dir` is this).
 pub fn config_dir() -> Option<PathBuf> {
-    let var = |k: &str| {
-        std::env::var_os(k)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    if cfg!(windows) {
-        // An MSI custom action may run without APPDATA set.
-        var("APPDATA")
-            .or_else(|| var("USERPROFILE").map(|h| h.join("AppData").join("Roaming")))
-            .map(|d| d.join("Lasair"))
-    } else if cfg!(target_os = "macos") {
-        Some(var("HOME")?.join("Library/Application Support/Lasair"))
-    } else {
-        xdg_config_dir(var)
-    }
-}
-
-/// `$XDG_CONFIG_HOME/lasair` when that is absolute (the XDG spec says to
-/// ignore a relative one), else `~/.config/lasair`.
-fn xdg_config_dir(var: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
-    Some(
-        var("XDG_CONFIG_HOME")
-            .filter(|p| p.is_absolute())
-            .or_else(|| var("HOME").map(|h| h.join(".config")))?
-            .join("lasair"),
-    )
+    lsr_core::user_data::config_dir()
 }
 
 /// Bytes for people, in decimal units as file managers show them.
@@ -388,6 +391,7 @@ mod tests {
             models_chosen: false,
             settings: root.join("cache/Lasair"),
             config: Some(root.join("data/Lasair")),
+            logs: Some(root.join("logs/Lasair")),
         };
         write(&s.packages.join("python3.13/site-packages/a.py"), 100);
         write(&s.packages.join("python3.13/extras.txt"), 7);
@@ -397,7 +401,15 @@ mod tests {
         write(&cache.join("hosts.toml"), 20);
         write(&cache.join("secrets.toml"), 30);
         write(&root.join("data/Lasair/ui.toml"), 40);
+        write(&root.join("data/Lasair/autosave/1-2-3/project.toml"), 50);
+        write(
+            &root.join("data/Lasair/autosave/1-2-3/networks/main.toml"),
+            9,
+        );
         write(&root.join("cache/ollama/model.gguf"), 5);
+        write(&root.join("logs/Lasair/lasair.log"), 6);
+        write(&root.join("logs/Lasair/crash-1-2.txt"), 2);
+        write(&root.join("logs/other.log"), 5);
         s
     }
 
@@ -418,9 +430,11 @@ mod tests {
                 (Kind::Packages, "AI Host packages", 107),
                 (Kind::Models, "model files", 1000),
                 (Kind::Models, "licence acceptances", 10),
+                (Kind::Cache, "logs and crash reports", 8),
                 (Kind::Settings, "host tokens", 20),
                 (Kind::Settings, "cloud keys", 30),
                 (Kind::Settings, "interface settings", 40),
+                (Kind::Settings, "autosaved untitled projects", 59),
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -432,7 +446,7 @@ mod tests {
         let s = layout(&root);
         let r = s.remove_everything_but_models();
         assert!(r.failed.is_empty(), "{:?}", r.failed);
-        assert_eq!(r.freed(), 107 + 20 + 30 + 40);
+        assert_eq!(r.freed(), 107 + 8 + 20 + 30 + 40 + 59);
         assert_eq!(
             kinds(&s.list()),
             [
@@ -440,6 +454,10 @@ mod tests {
                 (Kind::Models, "licence acceptances", 10),
             ]
         );
+        // The log folder goes, not what is beside it, and does not return.
+        assert!(!root.join("logs/Lasair").exists());
+        assert!(root.join("logs/other.log").is_file());
+        assert!(lsr_core::user_data::was_removed(&root.join("logs/Lasair")));
         // The data folder is empty, so it goes; the cache folder keeps the
         // models.
         assert!(!root.join("data/Lasair").exists());
@@ -477,6 +495,7 @@ mod tests {
             models_chosen: true,
             settings: root.join("app"),
             config: None,
+            logs: None,
         };
         assert_eq!(
             kinds(&s.list()),
@@ -496,7 +515,7 @@ mod tests {
         let s = layout(&root);
         let store = Store::with_settings_dir(&s.models, &s.settings);
         let mut tokens = crate::hosts::HostTokens::default();
-        tokens.set("lan:studio", "tok");
+        tokens.set("lan:studio", "192.168.1.20:7420", "tok");
         s.remove(&[Kind::Packages]);
         tokens.save(&store.hosts_path()).unwrap();
 
@@ -527,6 +546,7 @@ mod tests {
             models_chosen: true,
             settings: root.join("app"),
             config: None,
+            logs: None,
         };
         write(&s.settings.join("hosts.toml"), 20);
         assert_eq!(kinds(&s.list()), [(Kind::Settings, "host tokens", 20)]);
@@ -622,31 +642,6 @@ mod tests {
         assert!(!s.packages.exists());
         assert!(outside.join("keep.bin").is_file());
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// A relative `XDG_CONFIG_HOME` would point the settings (and their
-    /// removal) at a folder under whatever the current directory is.
-    #[test]
-    fn a_relative_xdg_config_home_is_ignored() {
-        let home = std::env::temp_dir().join("home");
-        let env = |xdg: &'static str| {
-            let home = home.clone();
-            move |k: &str| match k {
-                "XDG_CONFIG_HOME" => Some(PathBuf::from(xdg)),
-                "HOME" => Some(home.clone()),
-                _ => None,
-            }
-        };
-        let abs = std::env::temp_dir().join("xdg");
-        let abs_env = {
-            let abs = abs.clone();
-            move |k: &str| (k == "XDG_CONFIG_HOME").then(|| abs.clone())
-        };
-        assert_eq!(xdg_config_dir(abs_env), Some(abs.join("lasair")));
-        assert_eq!(
-            xdg_config_dir(env("relative/config")),
-            Some(home.join(".config/lasair"))
-        );
     }
 
     #[test]

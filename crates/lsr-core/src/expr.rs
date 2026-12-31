@@ -17,6 +17,9 @@
 //!   log10 sin cos tan asin acos atan atan2 hypot degrees radians floor ceil
 //!   trunc`, plus `clamp(x, low, high)` and `lerp(a, b, t)`;
 //! - `time` (seconds) and `frame`, which make the node cook every frame;
+//! - `iteration` and `iterations`: which pass of its loop the node is
+//!   cooking (0 first) and how many there are; 0 and 1 outside a loop.
+//!   They do not make the node cook every frame;
 //! - `me.digits`: the number at the end of the node's name (`noise3` → 3);
 //! - `op('name').par.param` (`[i]` for one component of a vector or colour)
 //!   and `op('name')['channel']`, another node's parameter or SIG channel;
@@ -45,6 +48,7 @@ pub struct Expr {
     /// for messages.
     cells: Vec<CellSpec>,
     uses_time: bool,
+    uses_iteration: bool,
     uses_channels: bool,
 }
 
@@ -86,6 +90,8 @@ enum Node {
     Num(f64),
     Time,
     Frame,
+    Iteration,
+    Iterations,
     MeDigits,
     Neg(Box<Node>),
     Not(Box<Node>),
@@ -209,6 +215,21 @@ impl Func {
     }
 }
 
+/// Longest native expression source, in bytes. Real expressions are a line
+/// or two; anything longer is not native (and goes to the Python tier,
+/// behind the allow-list).
+pub const MAX_EXPR_LEN: usize = 8192;
+
+/// Deepest nesting the parser follows: parentheses, call arguments, the
+/// `else` branch of `a if c else b`, and each prefix `-`, `+`, `not` or
+/// right-hand `**`. Bounds the parser's recursion.
+pub const MAX_EXPR_NESTING: usize = 96;
+
+/// Deepest parsed tree, counting left-associative chains (`1+1+…`) too.
+/// Bounds the evaluator's recursion: the deepest allowed tree evaluates on a
+/// 2 MiB stack in a debug build (`tests/expr_limits.rs`).
+pub const MAX_EXPR_DEPTH: usize = 256;
+
 /// Why an expression is not in the native subset (it then runs as Python).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotNative(pub String);
@@ -290,6 +311,14 @@ impl EvalError {
 pub trait Env {
     fn time(&self) -> f64;
     fn frame(&self) -> f64;
+    /// The pass of its loop the node is cooking, from 0 (0 outside a loop).
+    fn iteration(&self) -> f64 {
+        0.0
+    }
+    /// How many passes that loop makes (1 outside a loop).
+    fn iterations(&self) -> f64 {
+        1.0
+    }
     /// The number at the end of the evaluating node's name.
     fn me_digits(&self) -> Option<f64>;
     /// Parameter `param` of referenced node `node` (an index into
@@ -353,25 +382,36 @@ pub fn cell_number(
 
 impl Expr {
     /// Parses `source` as a native expression.
+    /// Longer than [`MAX_EXPR_LEN`], nested deeper than [`MAX_EXPR_NESTING`]
+    /// or with a tree deeper than [`MAX_EXPR_DEPTH`] is not native either.
     pub fn parse(source: &str) -> Result<Self, NotNative> {
+        if source.len() > MAX_EXPR_LEN {
+            return Err(NotNative("expression is too long".into()));
+        }
         let tokens = lex(source)?;
         let mut p = Parser {
             tokens,
             pos: 0,
+            depth: 0,
             refs: Vec::new(),
             cells: Vec::new(),
             uses_time: false,
+            uses_iteration: false,
             uses_channels: false,
         };
         let root = p.ternary()?;
         if p.pos != p.tokens.len() {
             return Err(NotNative(format!("unexpected {}", p.tokens[p.pos])));
         }
+        if !depth_within(&root, MAX_EXPR_DEPTH) {
+            return Err(too_deep());
+        }
         Ok(Self {
             root,
             refs: p.refs,
             cells: p.cells,
             uses_time: p.uses_time,
+            uses_iteration: p.uses_iteration,
             uses_channels: p.uses_channels,
         })
     }
@@ -411,6 +451,12 @@ impl Expr {
         self.uses_time
     }
 
+    /// Reads `iteration` or `iterations`: its value may differ from pass to
+    /// pass of a loop.
+    pub fn uses_iteration(&self) -> bool {
+        self.uses_iteration
+    }
+
     /// Reads a SIG channel.
     pub fn uses_channels(&self) -> bool {
         self.uses_channels
@@ -439,6 +485,8 @@ fn eval(n: &Node, env: &dyn Env) -> Result<f64, EvalError> {
         Node::Num(v) => *v,
         Node::Time => env.time(),
         Node::Frame => env.frame(),
+        Node::Iteration => env.iteration(),
+        Node::Iterations => env.iterations(),
         Node::MeDigits => env.me_digits().ok_or(EvalError::NoDigits)?,
         Node::Neg(a) => -eval(a, env)?,
         Node::Not(a) => f64::from(u8::from(!truthy(eval(a, env)?))),
@@ -753,12 +801,61 @@ fn lex(src: &str) -> Result<Vec<Tok>, NotNative> {
     Ok(out)
 }
 
+fn too_deep() -> NotNative {
+    NotNative("expression is nested too deeply".into())
+}
+
+/// Whether no path from `root` to a leaf is longer than `max` nodes.
+/// Iterative, so a deep tree cannot overflow the stack here.
+fn depth_within(root: &Node, max: usize) -> bool {
+    let mut stack: Vec<(&Node, usize)> = vec![(root, 1)];
+    while let Some((n, d)) = stack.pop() {
+        if d > max {
+            return false;
+        }
+        let d = d + 1;
+        match n {
+            Node::Num(_)
+            | Node::Time
+            | Node::Frame
+            | Node::Iteration
+            | Node::Iterations
+            | Node::MeDigits
+            | Node::Par { .. }
+            | Node::Chan { .. } => {}
+            Node::Neg(a) | Node::Not(a) => stack.push((a, d)),
+            Node::Bin(_, a, b) | Node::And(a, b) | Node::Or(a, b) => {
+                stack.extend([(&**a, d), (&**b, d)]);
+            }
+            Node::Compare(first, rest) => {
+                stack.push((first, d));
+                stack.extend(rest.iter().map(|(_, r)| (r, d)));
+            }
+            Node::If { cond, then, other } => {
+                stack.extend([(&**cond, d), (&**then, d), (&**other, d)]);
+            }
+            Node::Call(_, args) => stack.extend(args.iter().map(|a| (a, d))),
+            Node::Cell { row, col, .. } => {
+                for at in [row, col] {
+                    if let At::Index(i) = at {
+                        stack.push((i, d));
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    /// Current nesting, bounded by [`MAX_EXPR_NESTING`].
+    depth: usize,
     refs: Vec<String>,
     cells: Vec<CellSpec>,
     uses_time: bool,
+    uses_iteration: bool,
     uses_channels: bool,
 }
 
@@ -807,7 +904,26 @@ impl Parser {
         }
     }
 
+    /// Runs `f` one nesting level deeper; past [`MAX_EXPR_NESTING`] the
+    /// expression is not native (so the recursion is bounded).
+    fn nested(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<Node, NotNative>,
+    ) -> Result<Node, NotNative> {
+        if self.depth >= MAX_EXPR_NESTING {
+            return Err(too_deep());
+        }
+        self.depth += 1;
+        let node = f(self);
+        self.depth -= 1;
+        node
+    }
+
     fn ternary(&mut self) -> Result<Node, NotNative> {
+        self.nested(Self::ternary_body)
+    }
+
+    fn ternary_body(&mut self) -> Result<Node, NotNative> {
         let then = self.or()?;
         if self.eat_name("if") {
             let cond = self.or()?;
@@ -842,7 +958,7 @@ impl Parser {
 
     fn not(&mut self) -> Result<Node, NotNative> {
         if self.eat_name("not") {
-            return Ok(Node::Not(Box::new(self.not()?)));
+            return self.nested(|p| Ok(Node::Not(Box::new(p.not()?))));
         }
         self.compare()
     }
@@ -904,10 +1020,10 @@ impl Parser {
 
     fn unary(&mut self) -> Result<Node, NotNative> {
         if self.eat_op("-") {
-            return Ok(Node::Neg(Box::new(self.unary()?)));
+            return self.nested(|p| Ok(Node::Neg(Box::new(p.unary()?))));
         }
         if self.eat_op("+") {
-            return self.unary();
+            return self.nested(Self::unary);
         }
         self.power()
     }
@@ -917,7 +1033,8 @@ impl Parser {
         if self.eat_op("**") {
             // Right-associative, and binds tighter than a unary minus on
             // its left: -2 ** 2 == -4.
-            return Ok(Node::Bin(Bin::Pow, Box::new(base), Box::new(self.unary()?)));
+            let exponent = self.nested(Self::unary)?;
+            return Ok(Node::Bin(Bin::Pow, Box::new(base), Box::new(exponent)));
         }
         Ok(base)
     }
@@ -965,6 +1082,14 @@ impl Parser {
             "frame" => {
                 self.uses_time = true;
                 return Ok(Node::Frame);
+            }
+            "iteration" => {
+                self.uses_iteration = true;
+                return Ok(Node::Iteration);
+            }
+            "iterations" => {
+                self.uses_iteration = true;
+                return Ok(Node::Iterations);
             }
             "me" => {
                 self.expect_op(".")?;
@@ -1353,6 +1478,43 @@ mod tests {
         assert!(e.uses_channels() && !e.uses_time());
         assert!(Expr::parse("frame % 2").unwrap().uses_time());
         assert!(!Expr::parse("1 + 1").unwrap().uses_time());
+    }
+
+    #[test]
+    fn the_pass_of_a_loop() {
+        struct Pass(f64);
+        impl Env for Pass {
+            fn time(&self) -> f64 {
+                0.0
+            }
+            fn frame(&self) -> f64 {
+                0.0
+            }
+            fn iteration(&self) -> f64 {
+                self.0
+            }
+            fn iterations(&self) -> f64 {
+                4.0
+            }
+            fn me_digits(&self) -> Option<f64> {
+                None
+            }
+            fn param(&self, node: usize, _: &str, _: Option<usize>) -> Result<f64, EvalError> {
+                Err(EvalError::NoParam(node))
+            }
+            fn channel(&self, node: usize, _: &str) -> Result<f64, EvalError> {
+                Err(EvalError::NoChannel(node))
+            }
+        }
+        let e = Expr::parse("iteration / (iterations - 1)").unwrap();
+        assert!(e.uses_iteration() && !e.uses_time() && !e.uses_channels());
+        assert!(!Expr::parse("time + 1").unwrap().uses_iteration());
+        let got: Vec<f64> = (0..4)
+            .map(|k| e.eval(&Pass(f64::from(k))).unwrap())
+            .collect();
+        assert_eq!(got, [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]);
+        // Outside a loop: the first pass of one.
+        assert_eq!(ev("iteration + 10 * iterations").unwrap(), 10.0);
     }
 
     #[test]

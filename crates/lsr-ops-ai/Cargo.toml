@@ -14,6 +14,8 @@ lsr-core.workspace = true
 lsr-ai.workspace = true
 lsr-gpu.workspace = true
 lsr-interop.workspace = true
+# The Prompt Clips playing on a deck, for the nodes that follow it.
+lsr-stage.workspace = true
 # ComfyUI results decode with lsr-io's PNG/JPEG reader; inputs encode as PNG.
 lsr-io.workspace = true
 png.workspace = true
@@ -24,8 +26,11 @@ log.workspace = true
 [dev-dependencies]
 pollster.workspace = true
 tungstenite.workspace = true
+lsr-ops-cmp.workspace = true
+lsr-ops-dat.workspace = true
 lsr-ops-img.workspace = true
-lsr-stage.workspace = true
+# An older project's network file (its wires).
+lsr-format.workspace = true
 
 [lints]
 workspace = true
@@ -34,4 +39,9 @@ workspace = true
 # binary re-executes itself), so it needs its own `main`.
 [[test]]
 name = "pt9"
+harness = false
+
+# The same, for its shared-memory half.
+[[test]]
+name = "extra_images"
 harness = false

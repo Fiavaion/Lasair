@@ -16,12 +16,16 @@
 //! it, so the app builds the list only when somebody is asking.
 //! The minimal HTTP/1.1 server is written here (GET only, one request per
 //! connection) to avoid a web framework; WebSocket `LISTEN` is not offered.
+//! Each connection is served on its own thread (at most
+//! [`MAX_CONNECTIONS`]) and must finish within [`REQUEST_DEADLINE`], so a
+//! slow or silent client delays nobody else, and dropping the server never
+//! waits for one.
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,6 +38,15 @@ use crate::mapping::{Route, Waker, mappable};
 
 /// How long a request waits for the app to publish current values.
 pub const FRESH_WAIT: Duration = Duration::from_millis(100);
+
+/// The longest request head; a longer one is refused (431).
+pub const MAX_REQUEST: usize = 16 * 1024;
+/// How long one connection may take in all (reading the request, then
+/// writing the answer), however slowly the client sends or reads; then it
+/// is closed.
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
+/// Connections served at once; more are answered 503 and closed.
+pub const MAX_CONNECTIONS: usize = 16;
 
 /// The mDNS service types.
 pub const HTTP_SERVICE: &str = "_oscjson._tcp.local.";
@@ -298,7 +311,7 @@ pub struct ServerOptions {
     pub http_port: u16,
     /// Where OSC to the advertised addresses goes.
     pub osc_port: u16,
-    /// Listen on this computer only (tests); otherwise every interface.
+    /// Listen on this computer only (127.0.0.1); otherwise every interface.
     pub loopback: bool,
     /// Announce over mDNS.
     pub mdns: bool,
@@ -326,15 +339,29 @@ impl OscQueryServer {
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared::default());
         let sh = Arc::clone(&shared);
-        let (name, osc_port) = (opts.name.clone(), opts.osc_port);
+        let (name, osc_port) = (Arc::<str>::from(opts.name.as_str()), opts.osc_port);
+        let conns = Arc::new(Conns::default());
         let thread = std::thread::Builder::new()
             .name(format!("lsr-oscquery-{port}"))
             .spawn(move || {
                 while !sh.stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            if let Err(e) = serve(stream, &sh, &name, osc_port) {
-                                log::debug!("OSCQuery request: {e}");
+                            let Some(slot) = Conns::admit(&conns, &stream) else {
+                                turn_away(&stream);
+                                continue;
+                            };
+                            let (sh, name) = (Arc::clone(&sh), Arc::clone(&name));
+                            let spawned = std::thread::Builder::new()
+                                .name("lsr-oscquery-conn".into())
+                                .spawn(move || {
+                                    let _slot = slot;
+                                    if let Err(e) = serve(&stream, &sh, &name, osc_port) {
+                                        log::debug!("OSCQuery request: {e}");
+                                    }
+                                });
+                            if let Err(e) = spawned {
+                                log::warn!("OSCQuery: cannot start a connection thread: {e}");
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -346,6 +373,9 @@ impl OscQueryServer {
                         }
                     }
                 }
+                // Stopped: close the connections still being served, so
+                // their port is free at once (not at their deadline).
+                conns.shut_all();
             })?;
         let mut server = Self {
             shared,
@@ -409,6 +439,8 @@ impl OscQueryServer {
 }
 
 impl Drop for OscQueryServer {
+    /// Stops accepting (the accept loop polls every 10 ms). Connections
+    /// being served are not waited for: each ends by its deadline.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -441,14 +473,170 @@ fn announce(name: &str, http_port: u16, osc_port: u16) -> Result<Mdns, String> {
     Ok(Mdns(daemon))
 }
 
-fn serve(mut stream: TcpStream, sh: &Shared, name: &str, osc_port: u16) -> io::Result<()> {
+/// The connections being served: at most [`MAX_CONNECTIONS`], and shut
+/// down when the server stops.
+#[derive(Debug, Default)]
+struct Conns {
+    open: Mutex<Vec<(u64, TcpStream)>>,
+    next: AtomicU64,
+}
+
+impl Conns {
+    /// A slot for `stream`, or `None` when all are taken.
+    fn admit(conns: &Arc<Self>, stream: &TcpStream) -> Option<Slot> {
+        let mut open = conns.open.lock().unwrap_or_else(|e| e.into_inner());
+        if open.len() >= MAX_CONNECTIONS {
+            return None;
+        }
+        let id = conns.next.fetch_add(1, Ordering::Relaxed);
+        open.push((id, stream.try_clone().ok()?));
+        Some(Slot {
+            conns: Arc::clone(conns),
+            id,
+        })
+    }
+
+    fn shut_all(&self) {
+        for (_, s) in self.open.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// One open connection, counted until dropped (also when its thread
+/// panics: the drop runs while unwinding).
+struct Slot {
+    conns: Arc<Conns>,
+    id: u64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.conns.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.retain(|(id, _)| *id != self.id);
+    }
+}
+
+/// Answers 503 to a connection over the limit, from the accept thread:
+/// one write that never waits (a client not reading misses the answer),
+/// then close.
+fn turn_away(stream: &TcpStream) {
+    let body = r#"{"error":"too many connections"}"#;
+    let reply = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if stream.set_nonblocking(true).is_ok() {
+        let mut s = stream;
+        let _ = s.write(reply.as_bytes());
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// A connection with one deadline for all of it: every read and write
+/// waits at most until then, so a client that trickles bytes cannot hold
+/// its thread longer.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    until: Instant,
+}
+
+impl<'a> Timed<'a> {
+    fn new(stream: &'a TcpStream, limit: Duration) -> Self {
+        Self {
+            stream,
+            until: Instant::now() + limit,
+        }
+    }
+
+    fn left(&self) -> io::Result<Duration> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "request deadline"));
+        }
+        Ok(left)
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.left()?))?;
+        let mut s = self.stream;
+        s.read(buf)
+    }
+}
+
+impl Write for Timed<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.left()?))?;
+        let mut s = self.stream;
+        s.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        431 => "Request Header Fields Too Large",
+        _ => "Service Unavailable",
+    }
+}
+
+fn answer(out: &mut impl Write, status: u16, body: &str) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        reason(status),
+        body.len()
+    );
+    out.write_all(head.as_bytes())?;
+    out.write_all(body.as_bytes())
+}
+
+/// Answers `status` with `why` and closes, first reading briefly (at most
+/// 64 KiB, 200 ms) what the client already sent, so the close does not
+/// reset the answer away.
+fn refuse(stream: &TcpStream, status: u16, why: &str) -> io::Result<()> {
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    answer(
+        &mut Timed::new(stream, Duration::from_millis(500)),
+        status,
+        &json!({ "error": why }).to_string(),
+    )?;
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut drain = Timed::new(stream, Duration::from_millis(200));
+    let mut buf = [0u8; 4096];
+    let mut drained = 0;
+    while drained < 64 << 10 {
+        match drain.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
+    Ok(())
+}
+
+fn serve(stream: &TcpStream, sh: &Shared, name: &str, osc_port: u16) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    let mut conn = Timed::new(stream, REQUEST_DEADLINE);
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-        let n = stream.read(&mut chunk)?;
-        if n == 0 || buf.len() > 16 * 1024 {
+        if buf.len() > MAX_REQUEST {
+            return refuse(
+                stream,
+                431,
+                &format!("the request head is over {MAX_REQUEST} bytes"),
+            );
+        }
+        let n = conn.read(&mut chunk)?;
+        if n == 0 {
             break;
         }
         buf.extend_from_slice(&chunk[..n]);
@@ -484,23 +672,12 @@ fn serve(mut stream: TcpStream, sh: &Shared, name: &str, osc_port: u16) -> io::R
         drop(s);
         respond(&list, name, osc_port, &target)
     };
-    let text = match status {
-        200 => "OK",
-        204 => "No Content",
-        404 => "Not Found",
-        _ => "Method Not Allowed",
-    };
     let body = if status == 204 {
         String::new()
     } else {
         body.to_string()
     };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
-    stream.flush()
+    answer(&mut conn, status, &body)
 }
 
 fn percent_decode(s: &str) -> String {

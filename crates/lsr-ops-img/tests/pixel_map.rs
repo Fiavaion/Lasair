@@ -22,6 +22,10 @@ const W: u32 = 64;
 const H: u32 = 16;
 
 fn engine() -> Option<Engine> {
+    engine_with(wgpu::TextureFormat::Rgba8Unorm)
+}
+
+fn engine_with(format: wgpu::TextureFormat) -> Option<Engine> {
     let instance = lsr_gpu::primary_instance();
     let adapter =
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
@@ -35,7 +39,7 @@ fn engine() -> Option<Engine> {
     let config = EngineConfig {
         width: W,
         height: H,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
     };
     Some(Engine::new(device, queue, reg, lib, config))
 }
@@ -218,6 +222,56 @@ fn gradient_gives_the_expected_dmx_channels() {
             .zip(got.chunks(3).skip(1))
             .all(|(a, b)| a[0] <= b[0])
     );
+}
+
+#[test]
+fn a_16_bit_project_fills_the_fine_channels() {
+    let _serial = serial();
+    // Points on texels of the ramp: no averaging to add precision.
+    let patch: String = (0..8)
+        .map(|i| {
+            format!(
+                "[[fixture]]\nid = \"p{i}\"\ntype = \"fine\"\naddress = {}\npoint = [{}, 0.5]\n",
+                i * 2 + 1,
+                (i as f32 * 7.0 + 5.5) / W as f32
+            )
+        })
+        .collect();
+    let dir = project("fine", &patch);
+    std::fs::write(
+        dir.0.join("fixtures/fine.toml"),
+        "name = \"16-bit red\"\nchannels = [\"red\", \"red_fine\"]\n",
+    )
+    .unwrap();
+    let words = |format| -> Option<Vec<u16>> {
+        let mut e = engine_with(format)?;
+        let (_, map) = setup(&mut e, &dir.0, &[]);
+        let slots: Vec<u8> = measure(&mut e, map)
+            .iter()
+            .map(|(_, v)| (v * 255.0).round() as u8)
+            .collect();
+        assert_eq!(slots.len(), 16);
+        Some(
+            slots
+                .chunks(2)
+                .map(|p| u16::from_be_bytes([p[0], p[1]]))
+                .collect(),
+        )
+    };
+    let Some(coarse) = words(wgpu::TextureFormat::Rgba8Unorm) else {
+        return require_gpu();
+    };
+    let fine = words(wgpu::TextureFormat::Rgba16Float).unwrap();
+    // An 8-bit image has 256 levels, 257 apart in 16 bits.
+    assert!(coarse.iter().all(|w| w % 257 == 0), "{coarse:?}");
+    // A half-float one falls between them, on the same picture.
+    assert!(
+        fine.iter().filter(|w| *w % 257 != 0).count() >= 4,
+        "{fine:?}"
+    );
+    for (f, c) in fine.iter().zip(&coarse) {
+        assert!(f.abs_diff(*c) <= 257, "{fine:?} vs {coarse:?}");
+    }
 }
 
 /// Receives one DMX packet on `rx` and returns its slot data, parsed as

@@ -74,6 +74,18 @@ pub fn page(op: &OperatorSchema, examples: &[Example]) -> String {
             continue;
         }
         let _ = writeln!(s, "| Name | Type | Notes |\n|---|---|---|");
+        // A list that grows (PRD A108): one row for the lot.
+        if title == "Inputs"
+            && op.grows
+            && let (Some(first), Some(last)) = (sockets.first(), sockets.last())
+        {
+            let _ = writeln!(
+                s,
+                "| `{}` to `{}` | {:?} | optional; the patch shows the wired ones and the first free one |\n",
+                first.name, last.name, first.wire
+            );
+            continue;
+        }
         for sock in sockets.iter() {
             let mut notes = Vec::new();
             if sock.feedback {

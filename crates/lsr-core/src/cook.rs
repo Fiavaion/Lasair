@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use crate::graph::{Network, NodeId};
+use crate::graph::{Network, NodeId, Stamp};
 use crate::registry::Registry;
 
 /// Weight of the newest sample in the moving average.
@@ -83,27 +83,64 @@ pub struct Scheduler {
     idle: HashMap<NodeId, u64>,
     /// Scratch for `mark_dirty`.
     queue: Vec<NodeId>,
+    /// Per node, the nodes that read it: through a wire, a channel binding
+    /// or an expression ([`Extra::deps`]). Made from the network when it is
+    /// first needed and again when the network or the expressions change.
+    readers: HashMap<NodeId, Vec<NodeId>>,
+    /// The network state `readers` was made for (`None`: make it again).
+    indexed: Option<Stamp>,
 }
 
 impl Scheduler {
     /// Marks `nodes` and everything downstream of them dirty, including
     /// nodes whose expressions read them.
     pub fn mark_dirty(&mut self, net: &Network, nodes: impl IntoIterator<Item = NodeId>) {
+        self.index(net);
         let mut queue = std::mem::take(&mut self.queue);
         queue.clear();
         queue.extend(nodes);
         while let Some(n) = queue.pop() {
-            if self.dirty.insert(n) {
-                queue.extend(net.downstream_iter(n));
-                queue.extend(
-                    self.extra
-                        .iter()
-                        .filter(|(_, e)| e.deps.contains(&n))
-                        .map(|(id, _)| *id),
-                );
+            if self.dirty.insert(n)
+                && let Some(readers) = self.readers.get(&n)
+            {
+                queue.extend_from_slice(readers);
             }
         }
         self.queue = queue;
+    }
+
+    /// Makes `readers` fit `net`, if it does not. Looking for a node's
+    /// readers in the network itself goes through every wire and every
+    /// parameter, and a live value that moves does that for each node
+    /// downstream of it, every frame (audit R16); with the list it is one
+    /// lookup a node. An edit makes the list anew, in one pass.
+    fn index(&mut self, net: &Network) {
+        if self.indexed.is_some_and(|s| s.is(net.stamp())) {
+            return;
+        }
+        self.indexed = Some(net.stamp());
+        // The lists are kept for their capacity; those of nodes that are
+        // gone go.
+        self.readers.retain(|id, readers| {
+            readers.clear();
+            net.node(*id).is_some()
+        });
+        for wire in net.wires() {
+            self.readers
+                .entry(wire.from.node)
+                .or_default()
+                .push(wire.to.node);
+        }
+        for node in net.nodes() {
+            for bind in net.bindings_of(node.id) {
+                self.readers.entry(bind.node).or_default().push(node.id);
+            }
+        }
+        for (reader, extra) in &self.extra {
+            for dep in &extra.deps {
+                self.readers.entry(*dep).or_default().push(*reader);
+            }
+        }
     }
 
     /// [`Self::mark_dirty`] for one node (a live value changing every
@@ -115,6 +152,12 @@ impl Scheduler {
     /// Replaces the expression dependencies of every node.
     pub fn set_extra(&mut self, extra: HashMap<NodeId, Extra>) {
         self.extra = extra;
+        self.indexed = None;
+    }
+
+    /// Whether the last [`Self::plan`] has `node` in it.
+    pub fn planned(&self, node: NodeId) -> bool {
+        self.included.contains(&node)
     }
 
     /// Drops state for a removed node.
@@ -296,12 +339,105 @@ impl Scheduler {
 mod tests {
     use super::*;
     use crate::graph::tests::{add, connect, test_registry};
-    use crate::graph::{Edit, Param};
+    use crate::graph::{Edit, Endpoint, Param, Wire};
     use serde_json::json;
 
     fn cook_all(s: &mut Scheduler, plan: &[NodeId]) {
         for &n in plan {
             s.record(n, Duration::from_micros(10));
+        }
+    }
+
+    /// What is dirtied follows the network as it is now (audit R16: the
+    /// scheduler keeps a list of who reads whom): a wire moved, a binding
+    /// made, an expression that reads a node, a copy of the network
+    /// edited on its own.
+    #[test]
+    fn dirt_follows_the_network_as_it_is_now() {
+        let reg = test_registry();
+        let mut net = Network::default();
+        let a = add(&mut net, &reg, "img.gen");
+        let b = add(&mut net, &reg, "img.mix");
+        let c = add(&mut net, &reg, "img.mix");
+        let d = add(&mut net, &reg, "img.gen");
+        let lfo = add(&mut net, &reg, "sig.lfo");
+        connect(&mut net, &reg, a, b, "a");
+        let mut s = Scheduler::default();
+        let mut plan = Vec::new();
+        let mut settle = |s: &mut Scheduler, net: &Network| {
+            s.plan(net, &reg, &[b, c, d, lfo], &mut plan).unwrap();
+            cook_all(s, &plan);
+            // What is time-dependent is planned again, not marked.
+            s.dirty.clear();
+        };
+        let dirty = |s: &Scheduler| [a, b, c, d].map(|n| s.dirty.contains(&n));
+
+        settle(&mut s, &net);
+        s.mark_dirty_one(&net, a);
+        assert_eq!(dirty(&s), [true, true, false, false]);
+
+        // The wire moves from b to c.
+        let before = net.clone();
+        net.apply(
+            &reg,
+            Edit::Disconnect {
+                wire: Wire::new(Endpoint::new(a, "out"), Endpoint::new(b, "a")),
+            },
+        )
+        .unwrap();
+        connect(&mut net, &reg, a, c, "a");
+        settle(&mut s, &net);
+        s.mark_dirty_one(&net, a);
+        assert_eq!(dirty(&s), [true, false, true, false]);
+        // The copy made before still has the wire to b.
+        settle(&mut s, &net);
+        s.mark_dirty_one(&before, a);
+        assert_eq!(dirty(&s), [true, true, false, false]);
+
+        // d binds a parameter to the LFO.
+        net.apply(
+            &reg,
+            Edit::SetParam {
+                node: d,
+                param: "gain".into(),
+                value: Some(Param::bound(json!(1.0), lfo, "")),
+            },
+        )
+        .unwrap();
+        settle(&mut s, &net);
+        s.mark_dirty_one(&net, lfo);
+        assert_eq!(dirty(&s), [false, false, false, true]);
+
+        // An expression on b reads d.
+        settle(&mut s, &net);
+        s.set_extra(HashMap::from([(
+            b,
+            Extra {
+                deps: vec![d],
+                time_dependent: false,
+            },
+        )]));
+        s.mark_dirty_one(&net, d);
+        assert_eq!(dirty(&s), [false, true, false, true]);
+        settle(&mut s, &net);
+        s.set_extra(HashMap::new());
+        s.mark_dirty_one(&net, d);
+        assert_eq!(dirty(&s), [false, false, false, true]);
+
+        // A node removed leaves no reader behind.
+        net.apply(&reg, Edit::RemoveNode { id: c }).unwrap();
+        s.forget(c);
+        s.plan(&net, &reg, &[b, d], &mut plan).unwrap();
+        cook_all(&mut s, &plan);
+        s.dirty.clear();
+        s.mark_dirty_one(&net, a);
+        assert_eq!(dirty(&s), [true, false, false, false]);
+        assert!(!s.readers.contains_key(&c));
+
+        // The plan as a set.
+        s.plan(&net, &reg, &[b], &mut plan).unwrap();
+        for n in [a, b, d, lfo] {
+            assert_eq!(s.planned(n), plan.contains(&n), "{n}");
         }
     }
 

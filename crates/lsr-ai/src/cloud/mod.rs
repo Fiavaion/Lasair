@@ -71,13 +71,14 @@ pub fn write_secret(path: &Path, keys: &[&str], secret: &str) -> std::io::Result
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, doc.to_string())?;
-    #[cfg(unix)]
+    let tmp = path.with_extension("toml.tmp~");
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::io::Write;
+        let mut f = crate::models::create_private(&tmp)?;
+        f.write_all(doc.to_string().as_bytes())?;
+        f.sync_all()?;
     }
-    Ok(())
+    std::fs::rename(&tmp, path)
 }
 
 /// Registers `cloud:decart`: a local AI Host process whose `video.v2v`
@@ -171,6 +172,62 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The temporary file the secrets go into is owner-only before a byte
+    /// is written, even where an interrupted write left a readable one.
+    #[cfg(unix)]
+    #[test]
+    fn secrets_are_never_readable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lsr-secrets-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.toml");
+        let tmp = path.with_extension("toml.tmp~");
+        std::fs::write(&tmp, "stale").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let f = crate::models::create_private(&tmp).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 0, "a fresh file");
+        assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        drop(f);
+        // A secrets file someone made readable is replaced by an owner-only one.
+        std::fs::write(&path, "[runpod]\napi_key = \"old\"\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret(&path, &["runpod", "api_key"], "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!tmp.exists());
+        assert_eq!(
+            read_secret(&path, &["runpod", "api_key"]).as_deref(),
+            Some("new")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `hosts.toml` holds tokens too: a stale temporary file (here a link to
+    /// a file elsewhere) is neither followed nor allowed to keep its mode.
+    #[cfg(unix)]
+    #[test]
+    fn host_tokens_are_never_readable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("lsr-hosts-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hosts.toml");
+        let tmp = path.with_extension("toml.tmp~");
+        let elsewhere = dir.join("elsewhere.txt");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+        let mut t = crate::hosts::HostTokens::default();
+        t.set("lan:studio", "192.168.1.20:7420", "abc");
+        t.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.is_file(), "a regular file, not the link");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(crate::hosts::HostTokens::load(&path).unwrap(), t);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

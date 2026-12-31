@@ -24,6 +24,8 @@ SLOT_HEADER = 64
 
 class FrameRing:
     def __init__(self, path: str) -> None:
+        self.path = path
+        self._owned = False  # set by `create`: close removes the file
         self._file = open(path, "r+b")  # noqa: SIM115 - stays open as long as the mapping
         try:
             self.map = mmap.mmap(self._file.fileno(), 0)
@@ -46,13 +48,26 @@ class FrameRing:
 
     @classmethod
     def create(cls, path: str, slot_count: int, width: int, height: int) -> FrameRing:
-        """Creates a ring file the way the engine does (used by tests and `bench --via-protocol`)."""
+        """Creates a ring file the way the engine does (used by tests and `bench --via-protocol`).
+
+        The file must not exist yet: an existing file or link is refused, never
+        followed or truncated. It is owner-only on Unix from the start, and
+        `close` removes it.
+        """
         slot_bytes = (width * height * 4 + 63) // 64 * 64
-        with open(path, "wb") as f:
-            header = MAGIC + struct.pack("<IIQIII", VERSION, slot_count, slot_bytes, width, height, FORMAT_RGBA8)
-            f.write(header.ljust(HEADER, b"\0"))
-            f.truncate(HEADER + slot_count * (SLOT_HEADER + slot_bytes))
-        return cls(path)
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                header = MAGIC + struct.pack("<IIQIII", VERSION, slot_count, slot_bytes, width, height, FORMAT_RGBA8)
+                f.write(header.ljust(HEADER, b"\0"))
+                f.truncate(HEADER + slot_count * (SLOT_HEADER + slot_bytes))
+            ring = cls(path)
+        except BaseException:
+            remove_quietly(path)
+            raise
+        ring._owned = True
+        return ring
 
     def _offset(self, slot: int) -> int:
         if not isinstance(slot, int) or not 0 <= slot < self.slot_count:
@@ -87,6 +102,9 @@ class FrameRing:
         except BufferError:  # a view is still alive somewhere; the GC closes it later
             pass
         self._file.close()
+        if self._owned:
+            self._owned = False
+            remove_quietly(self.path)
 
 
 def remove_quietly(path: str) -> None:

@@ -13,6 +13,7 @@ side by side with an overlap). Reference: [`operators/cmp/window.md`](operators/
 | Enabled | Opens the window. Closing the window turns this off (undoable). The image is mapped either way. |
 | Fullscreen, Display | Borderless fullscreen on display *n* (0 is the first, in the system's order). Off: a normal window at Position, Window Size. |
 | Width, Height | The resolution of the mapped image, in pixels. Set it to the display's: the Outputs tab offers **Match display** once the window knows which display it is on. 0 uses the project resolution. |
+| HDR | In a 16-bit project (below), values above 1 show brighter than white on a display with headroom. No effect in an 8-bit project. |
 | Test Pattern | Replaces the input in every slice: `grid` (shows the warp), `bars` (75% colour bars), `gradient` (shows soft edges), `circles` (each slice in its own colour, with its number). |
 | Slices | The mapping, as text (below). |
 
@@ -73,6 +74,53 @@ above it, so two overlapping ramps add up to constant light on a display of that
 mask, wire an image into the node's `mask` input: the output is multiplied by its luminance
 times alpha.
 
+## Bit depth and HDR
+
+A project's images are 8 bits a channel unless its `project.toml` says `depth = 16` (PRD
+A112). Then the engine's images are 16-bit float: gradients, slow fades and dark scenes
+brightened afterwards stay smooth where 8 bits show steps, and values may go above 1. A
+window shows a 16-bit project's picture with 10 bits a channel, clamped to 0 to 1 as in 8
+bits. With the window's **HDR** on, its surface is 16-bit float in extended sRGB (macOS EDR):
+up to 1 looks as in SDR, and above 1 is brighter than white on a display with headroom (an
+HDR or XDR display); on another display it clips to white. Below 0 is black.
+
+Where a display or GPU does not offer a format, the window falls back: HDR to 10 bits, 10
+bits to 8. The Outputs tab says what each open window got (`8-bit`, `10-bit` or `HDR`).
+
+What 16 bits change elsewhere:
+
+- **Cost.** Each image takes twice the memory. PT-1's 20-node chain at 3840×2160 took 21.2
+  ms a frame against 20.6 at 8 bits on an Apple M5 Pro (bench cases `pt1.img_chain_4k` and `img.chain_4k_16bit`).
+- **Recording and renders keep the depth.** Record and `lasair render` hand a movie encoder
+  the 16-bit floats: ProRes keeps 10 bits (a brightened dark gradient decoded with 411 levels
+  across a row against 109 from an 8-bit project); H.264 and H.265 are 8 bits. A PNG sequence
+  is 16 bits a channel. Values are clamped to 0 to 1 in all of these; the two HDR codecs keep
+  what is above (`prores-hq-hdr` and `h265-hdr`, [`docs/render.md`](render.md)).
+- **Files come in at their depth.** Movie In reads a 16-bit PNG, and a movie of more than 8
+  bits (ProRes, 10-bit HEVC), without rounding it to 8.
+- **Python IMG operators** that return floats keep their precision, and values above 1
+  ([`docs/python-ops.md`](python-ops.md)). **Batch Graph** results are 16-bit PNGs, clamped to
+  0 to 1.
+- **What stays 8-bit.** Sharing over Syphon and Spout sends 8 bits. So do the images that go to
+  AI models and to ComfyUI, whose own Load Image node reads 8 bits, and the images that come
+  back. The picture is converted, each channel clamped to 0 to 1.
+- **Opening another project** with a different depth makes the operators again: a feedback
+  picture starts afresh.
+
+**What deep movies cost.** A movie of more than 8 bits in a 16-bit project, and an HDR one in
+either, is held as half floats: a 3840×2160 frame is 66 MB, and Movie In keeps a few, so allow
+330 to 400 MB for each 4K clip that plays. Sending one such frame to the GPU took 5.7 ms
+against 3.2 at 8 bits (Apple M5 Pro). One or two at a time are fine; for more, use smaller
+clips or HAP.
+
+**HDR movies in.** Movie In reads HDR clips (HLG, as phones record them, and PQ) as the
+project's colours, at either depth: HDR reference white (203 cd/m²) comes in at 1 and
+highlights lie above it, up to about 2 for 1000 cd/m². An 8-bit project clips them to white.
+Colours outside BT.709 are clipped to it. **HDR Source** set to `as_stored` gives the values as
+they are in the file, which look flat and grey: what Lasair showed before it read HDR.
+
+Example: [`deep-output`](../examples/deep-output.lasair/).
+
 ## Headless and offline
 
 The mapping is the node's cook, so `lasair check --gpu`, `lasair render --node <window>`
@@ -81,12 +129,19 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 
 ## Limits
 
-- **10-bit and HDR output** are not available yet: eframe gives every window the same 8-bit
-  surface format, and the engine renders 8-bit images. A 10-bit path needs an output window
-  with its own surface (Rgb10a2 or Rgba16Float where the display supports it) and an engine
-  format to match.
+- **HDR on Windows** waits for the port (PRD A89): the choice of surface is portable, but
+  it has been tried only on macOS (Metal). The editor's viewer shows a 16-bit image
+  clamped to 0 to 1.
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).
-- Each window paints in its own pass (an egui deferred viewport) when the engine cooked a new
-  frame, but the cook runs in the main window's frame: an output does not update faster than
-  the app's own frame rate.
+- **Frame rate.** The show cooks and presents on a thread of its own (PRD A78), so an
+  output keeps moving while the editor is busy: a menu held open, a file dialog, an editor
+  window covered by a fullscreen output. One output sets the pace: the show makes one frame
+  for each refresh of that output's display. It is the output whose window opened first;
+  when a project opens, that is the first enabled Window node in the project. Turning an
+  output off and on again puts it last. The other outputs are given the same frames: one on
+  a slower display takes the newest without holding the show up and so skips frames, one on
+  a display as fast or faster shows every frame (and repeats some, on a faster display).
+  Open the output that matters most first. With no output open the show runs at the main
+  display's rate.
+- An output window takes no keyboard or mouse input; closing it turns the node's Enabled off.

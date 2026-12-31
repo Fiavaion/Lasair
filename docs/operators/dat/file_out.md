@@ -2,7 +2,7 @@
 
 DAT · version 1 · cook budget 30 µs
 
-Writes its input to a file on a worker thread, whenever the input changes or on the Write pulse: text as it is, a table as CSV or TSV. Append adds each value to the end of the file (a log). Relative paths are relative to the project folder; missing folders are created. Outputs its input unchanged.
+Writes its input to a file on a worker thread, whenever the input changes or on the Write pulse: text as it is, a table as CSV or TSV. Append adds each value to the end of the file (a log). Relative paths are relative to the project folder; missing folders are created. A file outside the project folder is written only after you allow it (File > Allow File Writes…). Outputs its input unchanged.
 
 Sink: requested every frame even when nothing downstream is viewed, because it has external side effects. Like any node it cooks only when dirty: an input, a parameter or a bound channel changed, it is time-dependent, or it asked to cook again.
 

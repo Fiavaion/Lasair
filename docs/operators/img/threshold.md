@@ -30,4 +30,6 @@ All platforms.
 
 ## Examples
 
+- [Live AI](../../../examples/ai-live.lasair/) — `outlines`
 - [Image processing](../../../examples/image-processing.lasair/) — `mask`
+- [Test set](../../../examples/test-set.lasair/) — `textures_marble_1`, `textures_dust_1`, `accents_sweep_1`

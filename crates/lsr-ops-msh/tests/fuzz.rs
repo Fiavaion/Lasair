@@ -177,3 +177,52 @@ fn hostile_counts_are_refused_before_allocating() {
         LARGEST.load(Ordering::Relaxed)
     );
 }
+
+/// An external buffer URI names only a file in the glTF file's folder or
+/// below: a mesh file from someone else must not read other files on disk
+/// as buffer data (which would then appear as geometry).
+#[test]
+fn external_buffers_stay_in_the_gltf_folder() {
+    let root = std::env::temp_dir().join(format!("lsr-msh-gltf-uri-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("model");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    // 12 bytes: one point at the origin.
+    std::fs::write(root.join("secret.bin"), [0u8; 12]).unwrap();
+    std::fs::write(dir.join("sub/ok.bin"), [0u8; 12]).unwrap();
+    let doc = |uri: &str| {
+        serde_json::to_vec(&json!({
+            "asset": {"version": "2.0"},
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "mode": 0}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3"}],
+            "bufferViews": [{"buffer": 0, "byteLength": 12}],
+            "buffers": [{"byteLength": 12, "uri": uri}],
+        }))
+        .unwrap()
+    };
+    io::read_gltf(&doc("sub/ok.bin"), Some(&dir)).unwrap();
+    io::read_gltf(&doc("./sub/ok.bin"), Some(&dir)).unwrap();
+    let secret = root.join("secret.bin");
+    let hostile = [
+        "../secret.bin".to_owned(),
+        "sub/../../secret.bin".to_owned(),
+        "..\\secret.bin".to_owned(),
+        secret.to_string_lossy().into_owned(),
+        format!("file://{}", secret.display()),
+        "file:../secret.bin".to_owned(),
+        "/etc/hosts".to_owned(),
+        String::new(),
+    ];
+    for uri in &hostile {
+        let e = io::read_gltf(&doc(uri), Some(&dir)).unwrap_err();
+        assert!(e.contains("glTF file's folder"), "{uri}: {e}");
+    }
+    // A link in the folder that points out of it.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, dir.join("link.bin")).unwrap();
+        let e = io::read_gltf(&doc("link.bin"), Some(&dir)).unwrap_err();
+        assert!(e.contains("glTF file's folder"), "{e}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

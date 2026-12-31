@@ -4,21 +4,22 @@
 //!
 //! Export copies the project folder, copies every file a path parameter
 //! names from outside the project into `media/` (deduplicated by content,
-//! names kept), rewrites those parameters as relative paths with `/`
-//! separators, and writes `bundle.toml`: every file with its SHA-256, the
-//! nodes that need a platform capability (PRD A19) and a placeholder for
-//! the model manifest (M4). The copy is then verified as it would be on the
+//! names kept; every file of a `$F` sequence), rewrites those parameters
+//! as relative paths with `/` separators, and writes `bundle.toml`: every
+//! file with its SHA-256, the nodes that need a platform capability (PRD
+//! A19) and a placeholder for the model manifest (M4). The copy is then verified as it would be on the
 //! receiving machine: every path parameter relative, inside the bundle and
 //! spelled with the file's exact case, every hash matching, and `check`
 //! (with `--gpu`, cooking every node) passing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use lsr_core::graph::{Edit, Network, NodeId};
 use lsr_core::registry::{ParamKind, Registry};
+use lsr_ops_pnt::cache::frame_path;
 use sha2::{Digest, Sha256};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, Value};
 
@@ -32,6 +33,10 @@ const FORMAT: i64 = 1;
 /// Path parameters that name a file the node writes, not one it reads:
 /// rewritten into the bundle (under `out/`) but not copied.
 const OUTPUTS: &[(&str, &str)] = &[("msh.file_out", "file")];
+
+/// Path parameters in which `$F` stands for a frame number. In any other
+/// it is part of the file's name.
+const SEQUENCES: &[(&str, &str)] = &[("pnt.file_in", "file"), ("pnt.sensor_in", "recording")];
 
 #[derive(Debug, Clone, Copy)]
 pub struct ExportOptions {
@@ -50,6 +55,19 @@ pub struct Exported {
     pub files: usize,
     /// Files copied in from outside the project.
     pub external: usize,
+    /// The numbered sequences among them, one entry per parameter.
+    pub sequences: Vec<ExportedSequence>,
+}
+
+/// A numbered sequence an export carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedSequence {
+    /// The pattern in the bundle, for example `media/sim/fluid.$F4.lsrpc`.
+    pub pattern: String,
+    pub files: usize,
+    pub bytes: u64,
+    /// First and last frame number.
+    pub range: (i64, i64),
 }
 
 /// Runs `export-show` and prints a summary.
@@ -65,6 +83,16 @@ pub fn run(project: &Path, out: &Path, opts: ExportOptions) -> Result<()> {
             .map(|z| format!(", zipped to {}", z.display()))
             .unwrap_or_default()
     );
+    for s in &e.sequences {
+        println!(
+            "  sequence {}: {} files, {:.1} MB, frames {} to {}",
+            s.pattern,
+            s.files,
+            s.bytes as f64 / 1e6,
+            s.range.0,
+            s.range.1
+        );
+    }
     Ok(())
 }
 
@@ -78,6 +106,8 @@ struct Ref {
     param: String,
     text: String,
     output: bool,
+    /// `text` names a numbered sequence (`$F`), not one file.
+    sequence: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -118,6 +148,8 @@ fn path_refs(owner: &Owner, net: &Network, registry: &Registry, out: &mut Vec<Re
                 param: p.name.clone(),
                 text: text.to_owned(),
                 output: OUTPUTS.contains(&(node.type_id.as_str(), p.name.as_str())),
+                sequence: text.contains("$F")
+                    && SEQUENCES.contains(&(node.type_id.as_str(), p.name.as_str())),
             });
         }
     }
@@ -189,6 +221,75 @@ fn resolve(project: &Path, text: &str) -> PathBuf {
     project.join(portable)
 }
 
+/// The files on disk that a `$F` pattern names.
+struct Sequence {
+    /// The folder the pattern starts from: everything before the first
+    /// path component that holds `$F`.
+    dir: PathBuf,
+    /// The rest of the pattern, with `/` separators.
+    tail: String,
+    /// The frames that have a file, ascending.
+    frames: Vec<i64>,
+}
+
+impl Sequence {
+    /// Looks `text` up as the operators do ([`frame_path`], then
+    /// [`resolve`]). One folder is listed for frame numbers, and each
+    /// frame's file is then looked up by name, so nothing is found that the
+    /// operator would not open. `None` when no frame has a file.
+    fn find(project: &Path, text: &str) -> Option<Sequence> {
+        let text = if Path::new(text).is_absolute() {
+            text.to_owned()
+        } else {
+            text.replace('\\', "/")
+        };
+        let at = text.find("$F")?;
+        let start = text[..at]
+            .rfind(std::path::is_separator)
+            .map_or(0, |i| i + 1);
+        let dir = project.join(&text[..start]);
+        // A `..` after the frame number would leave the folder.
+        let tail = Path::new(&text[start..])
+            .components()
+            .map(|c| match c {
+                Component::Normal(s) => s.to_str(),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+            .join("/");
+        let numbered = tail.split('/').next()?;
+        let mut frames: Vec<i64> = std::fs::read_dir(&dir)
+            .ok()?
+            .filter_map(|e| frame_of(numbered, e.ok()?.file_name().to_str()?))
+            .filter(|f| dir.join(frame_path(&tail, *f)).is_file())
+            .collect();
+        frames.sort_unstable();
+        frames.dedup();
+        (!frames.is_empty()).then_some(Sequence { dir, tail, frames })
+    }
+}
+
+/// The frame for which `pattern` (one path component with `$F`) gives
+/// `name`: the inverse of [`frame_path`]. Case is ignored, as macOS and
+/// Windows do; the caller looks the file up.
+fn frame_of(pattern: &str, name: &str) -> Option<i64> {
+    let at = pattern.find("$F")?;
+    if !name.get(..at)?.eq_ignore_ascii_case(&pattern[..at]) {
+        return None;
+    }
+    let rest = &name[at..];
+    let digits = rest.strip_prefix('-').unwrap_or(rest);
+    let sign = rest.len() - digits.len();
+    let digits = digits.bytes().take_while(u8::is_ascii_digit).count();
+    // Longest first; a shorter run is right when digits follow the number.
+    (1..=digits).rev().find_map(|n| {
+        let frame = rest[..sign + n].parse().ok()?;
+        frame_path(pattern, frame)
+            .eq_ignore_ascii_case(name)
+            .then_some(frame)
+    })
+}
+
 /// URIs of the files a glTF (JSON) file loads besides itself.
 fn gltf_companions(path: &Path) -> Result<Vec<String>> {
     let text =
@@ -237,6 +338,8 @@ struct Media {
     taken: BTreeMap<String, String>,
     /// Source file → bundle path.
     by_source: BTreeMap<PathBuf, String>,
+    /// Folder holding a sequence → its folder in `media/`.
+    sequence_dirs: BTreeMap<PathBuf, String>,
     /// (source, bundle path) to copy.
     copies: Vec<(PathBuf, String)>,
 }
@@ -295,6 +398,56 @@ impl Media {
         };
         self.by_source.insert(source.to_owned(), rel.clone());
         Ok(rel)
+    }
+
+    /// The bundle pattern for a sequence in `dir` (canonical), copying its
+    /// files in. The sequences of one folder share `media/<folder name>/`,
+    /// and nothing else goes there: a stray file could pass for a frame.
+    fn place_sequence(&mut self, project: &Path, dir: &Path, seq: &Sequence) -> String {
+        let folder = match self.sequence_dirs.get(dir) {
+            Some(folder) => folder.clone(),
+            None => {
+                let name = dir
+                    .file_name()
+                    .map_or("sequence".into(), |n| n.to_string_lossy())
+                    .replace("$F", "_F");
+                let mut n = 1;
+                let folder = loop {
+                    let folder = if n == 1 {
+                        format!("{MEDIA}/{name}")
+                    } else {
+                        format!("{MEDIA}/{name}-{n}")
+                    };
+                    // Compared without case: on macOS and Windows `Sim` and
+                    // `sim` are one folder.
+                    let lower = folder.to_lowercase();
+                    let taken = self.taken.keys().any(|k| {
+                        let k = k.to_lowercase();
+                        k == lower
+                            || k.strip_prefix(&lower)
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    });
+                    if !taken && !project.join(&folder).exists() {
+                        break folder;
+                    }
+                    n += 1;
+                };
+                // No file has an empty hash, so no other file gets the name.
+                self.taken.insert(folder.clone(), String::new());
+                self.sequence_dirs.insert(dir.to_owned(), folder.clone());
+                folder
+            }
+        };
+        for f in &seq.frames {
+            let file = frame_path(&seq.tail, *f);
+            let rel = format!("{folder}/{file}");
+            // Also claimed one by one, so two patterns that share files
+            // copy them once.
+            if self.taken.insert(rel.clone(), String::new()).is_none() {
+                self.copies.push((dir.join(file), rel));
+            }
+        }
+        format!("{folder}/{}", seq.tail)
     }
 
     /// A glTF file and the buffers and images it loads go into a folder of
@@ -422,8 +575,10 @@ pub fn export(project: &Path, out: &Path, opts: ExportOptions) -> Result<Exporte
     let mut media = Media::default();
     let mut missing = Vec::new();
     let mut rewrites: Vec<(Ref, String)> = Vec::new();
+    let mut sequences = Vec::new();
     for r in &refs {
         let path = resolve(&src, &r.text);
+        let what = || format!("{}: {}.{} = \"{}\"", r.owner, r.node_name, r.param, r.text);
         let target = if r.output {
             // Written by the node: inside the project stays, outside goes to out/.
             let parent = path.parent().and_then(|p| std::fs::canonicalize(p).ok());
@@ -442,12 +597,32 @@ pub fn export(project: &Path, out: &Path, opts: ExportOptions) -> Result<Exporte
                     path.file_name().unwrap_or_default().to_string_lossy()
                 ),
             }
+        } else if r.sequence {
+            let found = Sequence::find(&src, &r.text)
+                .and_then(|s| Some((std::fs::canonicalize(&s.dir).ok()?, s)));
+            let Some((dir, seq)) = found else {
+                missing.push(what());
+                continue;
+            };
+            let target = match relative(&src, &dir) {
+                Some(rel) => format!("{rel}/{}", seq.tail),
+                None if dir == src => seq.tail.clone(),
+                None => media.place_sequence(&src, &dir, &seq),
+            };
+            let mut bytes = 0;
+            for f in &seq.frames {
+                bytes += std::fs::metadata(dir.join(frame_path(&seq.tail, *f)))?.len();
+            }
+            sequences.push(ExportedSequence {
+                pattern: target.clone(),
+                files: seq.frames.len(),
+                bytes,
+                range: (seq.frames[0], seq.frames[seq.frames.len() - 1]),
+            });
+            target
         } else {
             let Ok(canonical) = std::fs::canonicalize(&path) else {
-                missing.push(format!(
-                    "{}: {}.{} = \"{}\"",
-                    r.owner, r.node_name, r.param, r.text
-                ));
+                missing.push(what());
                 continue;
             };
             if canonical.is_dir() {
@@ -514,7 +689,7 @@ pub fn export(project: &Path, out: &Path, opts: ExportOptions) -> Result<Exporte
     }
     lsr_format::save(&bundle, &project)?;
 
-    let external: Vec<String> = media.copies.iter().map(|(_, r)| r.clone()).collect();
+    let external: BTreeSet<String> = media.copies.iter().map(|(_, r)| r.clone()).collect();
     let files = write_manifest(&bundle, &project, &registry, &external)?;
     verify(&bundle, opts.gpu)?;
     let zip = if opts.zip {
@@ -529,6 +704,7 @@ pub fn export(project: &Path, out: &Path, opts: ExportOptions) -> Result<Exporte
         zip,
         files,
         external: external.len(),
+        sequences,
     })
 }
 
@@ -541,7 +717,7 @@ fn write_manifest(
     bundle: &Path,
     project: &lsr_format::Project,
     registry: &Registry,
-    external: &[String],
+    external: &BTreeSet<String>,
 ) -> Result<usize> {
     let mut doc = DocumentMut::new();
     doc.insert("format", Item::Value(Value::from(FORMAT)));
@@ -655,12 +831,14 @@ fn exists_exact(root: &Path, rel: &str) -> bool {
 }
 
 /// Checks a bundle as the receiving machine would: path parameters are
-/// relative, inside it and exactly spelled; the manifest lists every file
+/// relative, inside it and exactly spelled (each file of a sequence too); the manifest lists every file
 /// with the right hash; and `check` passes (with `gpu`, every node cooks).
 pub fn verify(bundle: &Path, gpu: bool) -> Result<()> {
     let crate::project::Loaded {
         project, registry, ..
     } = crate::project::load_checked(bundle)?;
+    // Sorted, and in the exact case of the disk.
+    let on_disk = list_files(bundle)?;
     let mut bad = Vec::new();
     for r in all_refs(&project, &registry) {
         let t = &r.text;
@@ -673,6 +851,20 @@ pub fn verify(bundle: &Path, gpu: bool) -> Result<()> {
         let what = format!("{}: {}.{} = \"{t}\"", r.owner, r.node_name, r.param);
         if !portable {
             bad.push(format!("{what} is not a relative path inside the bundle"));
+        } else if r.sequence {
+            let Some(seq) = Sequence::find(bundle, t) else {
+                bad.push(format!("{what} matches no file in the bundle"));
+                continue;
+            };
+            // Files lost since the export are found below, by the manifest.
+            for f in &seq.frames {
+                let file = frame_path(t, *f);
+                if on_disk.binary_search(&file).is_err() {
+                    bad.push(format!(
+                        "{what}: {file} does not exist in the bundle (with exactly this case)"
+                    ));
+                }
+            }
         } else if !r.output && !exists_exact(bundle, t) {
             bad.push(format!(
                 "{what} does not exist in the bundle (with exactly this case)"
@@ -696,7 +888,6 @@ pub fn verify(bundle: &Path, gpu: bool) -> Result<()> {
             listed.insert(path.to_owned(), hash.to_owned());
         }
     }
-    let on_disk = list_files(bundle)?;
     let mut problems = Vec::new();
     for f in &on_disk {
         match listed.get(f) {
@@ -710,7 +901,7 @@ pub fn verify(bundle: &Path, gpu: bool) -> Result<()> {
         }
     }
     for f in listed.keys() {
-        if !on_disk.contains(f) {
+        if on_disk.binary_search(f).is_err() {
             problems.push(format!("{f} is listed in {MANIFEST} but missing"));
         }
     }
@@ -723,6 +914,7 @@ pub fn verify(bundle: &Path, gpu: bool) -> Result<()> {
             gpu,
             frames: 30,
             allow_python_ops: false,
+            depth: None,
         },
     )
 }
@@ -951,6 +1143,235 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("outside the project"), "{err}");
+    }
+
+    const NO_GPU: ExportOptions = ExportOptions {
+        zip: false,
+        gpu: false,
+    };
+
+    /// `show.lasair` with one node per (type, parameter, text), named n0,
+    /// n1, ...
+    fn sequence_project(root: &Path, nodes: &[(&str, &str, &str)]) -> PathBuf {
+        let (registry, _) = crate::project::library();
+        let mut net = Network::default();
+        for (i, (ty, param, text)) in nodes.iter().enumerate() {
+            let id = net.alloc_id();
+            net.apply(
+                &registry,
+                Edit::AddNode {
+                    node: Node::new(id, *ty, format!("n{i}")),
+                },
+            )
+            .unwrap();
+            net.apply(
+                &registry,
+                Edit::SetParam {
+                    node: id,
+                    param: (*param).into(),
+                    value: Some(Param::constant(json!(text))),
+                },
+            )
+            .unwrap();
+        }
+        let dir = root.join("show.lasair");
+        lsr_format::save(&dir, &lsr_format::Project::with_main("Show", net)).unwrap();
+        dir
+    }
+
+    fn write(path: PathBuf, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The pattern of node `name` in a saved project.
+    fn pattern(dir: &Path, name: &str) -> String {
+        let p = lsr_format::load(dir).unwrap();
+        let main = p.main().unwrap();
+        let node = main.nodes().find(|n| n.name == name).unwrap();
+        let v = node.params.values().next().unwrap();
+        v.value.as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn frames_are_read_back_from_names() {
+        for (pattern, name, frame) in [
+            ("c.$F4.csv", "c.0012.csv", Some(12)),
+            ("c.$F4.csv", "c.12345.csv", Some(12_345)),
+            ("c.$F4.csv", "c.12.csv", None),
+            ("c.$F4.csv", "c.0012.csv.bak", None),
+            ("c.$F4.csv", "old_c.0012.csv", None),
+            ("c.$F.csv", "c.7.csv", Some(7)),
+            ("c.$F.csv", "c.007.csv", None),
+            ("c.$F.csv", "c.-3.csv", Some(-3)),
+            ("c.$F.csv", "c..csv", None),
+            ("c.$F.csv", "c.99999999999999999999.csv", None),
+            ("$F2_$F3.csv", "07_007.csv", Some(7)),
+            ("$F2_$F3.csv", "07_008.csv", None),
+            // A digit right after the token.
+            ("c$F01.csv", "c701.csv", Some(7)),
+            ("é$F.csv", "e1.csv", None),
+        ] {
+            assert_eq!(frame_of(pattern, name), frame, "{pattern} {name}");
+            if let Some(f) = frame {
+                assert_eq!(frame_path(pattern, f), name);
+            }
+        }
+    }
+
+    #[test]
+    fn sequence_parameters_are_the_ones_whose_help_says_so() {
+        let (registry, _) = crate::project::library();
+        let mut named = Vec::new();
+        for s in registry.iter() {
+            for p in &s.params {
+                if p.kind == ParamKind::Path && p.help.contains("$F") {
+                    named.push((s.type_id.as_str(), p.name.as_str()));
+                }
+            }
+        }
+        named.sort_unstable();
+        assert_eq!(named, SEQUENCES);
+    }
+
+    #[test]
+    fn exports_every_file_of_a_sequence() {
+        let root = temp("sequence");
+        let r = &root.0;
+        let sim = r.join("a/sim");
+        for f in 9..=11 {
+            write(
+                sim.join(format!("fluid.{f:04}.csv")),
+                &format!("x,y,z\n{f},0,0\n"),
+            );
+        }
+        // Near misses, a folder below and a folder with a frame's name.
+        write(sim.join("fluid.0009.csv.bak"), "no");
+        write(sim.join("other.0009.csv"), "no");
+        write(sim.join("deep/fluid.0012.csv"), "no");
+        std::fs::create_dir_all(sim.join("fluid.0013.csv")).unwrap();
+        // Another sequence of the same name, from a folder of the same name.
+        write(r.join("b/sim/fluid.0020.csv"), "x,y,z\n1,2,3\n");
+        // Numbered folders.
+        write(r.join("takes/t1/p.csv"), "x,y,z\n1,0,0\n");
+        write(r.join("takes/t2/p.csv"), "x,y,z\n2,0,0\n");
+        write(r.join("takes/t3/q.csv"), "no");
+
+        let a = format!("{}/fluid.$F4.csv", sim.display());
+        let b = format!("{}/b/sim/fluid.$F4.csv", r.display());
+        let takes = format!("{}/takes/t$F/p.csv", r.display());
+        let dir = sequence_project(
+            r,
+            &[
+                ("pnt.file_in", "file", &a),
+                ("pnt.file_in", "file", &b),
+                ("pnt.sensor_in", "recording", &a),
+                ("pnt.file_in", "file", &takes),
+                ("pnt.file_in", "file", "caches\\in.$F.csv"),
+                ("pnt.file_in", "file", "../a/sim/fluid.$F4.csv"),
+            ],
+        );
+        write(dir.join("caches/in.1.csv"), "x,y,z\n1,0,0\n");
+        // A folder in the project already has the name.
+        write(dir.join("media/takes/t9/p.csv"), "x,y,z\n9,0,0\n");
+
+        let e = export(&dir, &r.join("dist"), NO_GPU).unwrap();
+        let at = |n: &str| pattern(&e.bundle, n);
+        assert_eq!(at("n0"), "media/sim/fluid.$F4.csv");
+        assert_eq!(at("n1"), "media/sim-2/fluid.$F4.csv", "not mixed with n0's");
+        assert_eq!(at("n2"), at("n0"), "copied once");
+        assert_eq!(at("n3"), "media/takes-2/t$F/p.csv");
+        assert_eq!(at("n4"), "caches/in.$F.csv", "separators made portable");
+        assert_eq!(at("n5"), at("n0"));
+        assert_eq!(e.external, 3 + 1 + 2);
+        assert_eq!(
+            e.sequences[0],
+            ExportedSequence {
+                pattern: "media/sim/fluid.$F4.csv".into(),
+                files: 3,
+                bytes: 12 + 13 + 13,
+                range: (9, 11),
+            }
+        );
+        let copied: Vec<String> = list_files(&e.bundle)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.starts_with("media/sim"))
+            .collect();
+        assert_eq!(
+            copied,
+            [
+                "media/sim-2/fluid.0020.csv",
+                "media/sim/fluid.0009.csv",
+                "media/sim/fluid.0010.csv",
+                "media/sim/fluid.0011.csv",
+            ]
+        );
+        // The original keeps its patterns.
+        assert_eq!(pattern(&dir, "n0"), a);
+
+        // The bundle stands on its own; a lost frame and a lost sequence
+        // are both found.
+        std::fs::remove_dir_all(r.join("a")).unwrap();
+        verify(&e.bundle, false).unwrap();
+        std::fs::remove_file(e.bundle.join("media/sim/fluid.0010.csv")).unwrap();
+        let err = verify(&e.bundle, false).unwrap_err().to_string();
+        assert!(
+            err.contains("media/sim/fluid.0010.csv is listed in bundle.toml but missing"),
+            "{err}"
+        );
+        std::fs::remove_dir_all(e.bundle.join("media/sim")).unwrap();
+        let err = verify(&e.bundle, false).unwrap_err().to_string();
+        assert!(
+            err.contains("n0.file") && err.contains("matches no file in the bundle"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_without_files_is_missing() {
+        let root = temp("sequence-missing");
+        let dir = sequence_project(
+            &root.0,
+            &[
+                ("pnt.file_in", "file", "caches/in.$F4.csv"),
+                // Climbing out after the number is not followed.
+                ("pnt.file_in", "file", "caches/t$F/../../x.csv"),
+                // `$F` is an ordinary part of a name here.
+                ("img.movie_in", "file", "caches/clip.$F.mov"),
+            ],
+        );
+        write(dir.join("caches/in.1.csv"), "too few digits");
+        write(dir.join("caches/clip.1.mov"), "not what the node opens");
+        write(dir.join("x.csv"), "x");
+        std::fs::create_dir_all(dir.join("caches/t1")).unwrap();
+        let err = export(&dir, &root.0.join("dist"), NO_GPU)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing"), "{err}");
+        for n in ["n0.file", "n1.file", "n2.file"] {
+            assert!(err.contains(n), "{n}: {err}");
+        }
+    }
+
+    /// Links are followed and their contents copied, as for single files:
+    /// the bundle never points out of itself.
+    #[cfg(unix)]
+    #[test]
+    fn linked_frames_become_files() {
+        let root = temp("sequence-links");
+        let r = &root.0;
+        write(r.join("store/one"), "x,y,z\n1,0,0\n");
+        std::fs::create_dir_all(r.join("sim")).unwrap();
+        std::os::unix::fs::symlink(r.join("store/one"), r.join("sim/c.1.csv")).unwrap();
+        // A link to nothing is no frame.
+        std::os::unix::fs::symlink(r.join("store/two"), r.join("sim/c.2.csv")).unwrap();
+        let dir = sequence_project(r, &[("pnt.file_in", "file", "../sim/c.$F.csv")]);
+        let e = export(&dir, &r.join("dist"), NO_GPU).unwrap();
+        assert_eq!(e.sequences[0].files, 1);
+        let copy = e.bundle.join("media/sim/c.1.csv");
+        assert!(std::fs::symlink_metadata(&copy).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "x,y,z\n1,0,0\n");
     }
 
     #[test]

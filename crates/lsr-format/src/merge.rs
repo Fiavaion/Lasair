@@ -120,6 +120,7 @@ pub enum Slot {
     Name,
     Description,
     Resolution,
+    Depth,
     Ai,
     Mappings,
     Timeline,
@@ -206,6 +207,7 @@ impl Slot {
             ["name"] => Self::Name,
             ["description"] => Self::Description,
             ["resolution"] => Self::Resolution,
+            ["depth"] => Self::Depth,
             ["ai"] => Self::Ai,
             ["mappings"] => Self::Mappings,
             ["timeline"] => Self::Timeline,
@@ -250,6 +252,7 @@ impl fmt::Display for Slot {
             Self::Name => f.write_str("name"),
             Self::Description => f.write_str("description"),
             Self::Resolution => f.write_str("resolution"),
+            Self::Depth => f.write_str("depth"),
             Self::Ai => f.write_str("ai"),
             Self::Mappings => f.write_str("mappings"),
             Self::Timeline => f.write_str("timeline"),
@@ -533,7 +536,9 @@ pub fn save_conflicted(dir: &Path, merge: &Merge) -> Result<(), MergeError> {
         };
         let mut text = std::fs::read_to_string(&path).map_err(io)?;
         text.push_str(&conflict_block(&conflicts));
-        std::fs::write(&path, text).map_err(io)?;
+        // Whole or not at all, like every other project file: half a
+        // block would be read as a network with no conflicts.
+        crate::write_atomic(&path, &text)?;
     }
     Ok(())
 }
@@ -547,6 +552,7 @@ pub fn merge(base: &Project, ours: &Project, theirs: &Project) -> Merge {
         Slot::Name,
         Slot::Description,
         Slot::Resolution,
+        Slot::Depth,
         Slot::Ai,
         Slot::Mappings,
         Slot::Timeline,
@@ -879,6 +885,7 @@ struct Parts {
     name: String,
     description: String,
     resolution: [u32; 2],
+    depth: crate::Depth,
     ai: AiSettings,
     mappings: Mappings,
     timeline: Option<TimelineDoc>,
@@ -1012,6 +1019,7 @@ impl From<&Project> for Parts {
             name: p.name.clone(),
             description: p.description.clone(),
             resolution: p.resolution,
+            depth: p.depth,
             ai: p.ai.clone(),
             mappings: p.mappings.clone(),
             timeline: p.timeline.clone(),
@@ -1045,6 +1053,7 @@ impl Parts {
             Slot::Name => j(&json!(self.name)),
             Slot::Description => j(&json!(self.description)),
             Slot::Resolution => j(&json!(self.resolution)),
+            Slot::Depth => j(&json!(self.depth.bits())),
             Slot::Ai => Some(Value::Ai(Box::new(self.ai.clone()))),
             Slot::Mappings => Some(Value::Mappings(Box::new(self.mappings.clone()))),
             Slot::Timeline => self
@@ -1095,6 +1104,13 @@ impl Parts {
             Slot::Resolution => {
                 let j = json(&value)?.ok_or_else(wrong)?;
                 self.resolution = serde_json::from_value(j).map_err(|e| e.to_string())?;
+            }
+            Slot::Depth => {
+                let j = json(&value)?.ok_or_else(wrong)?;
+                self.depth = j
+                    .as_i64()
+                    .and_then(crate::Depth::from_bits)
+                    .ok_or("depth must be 8 or 16")?;
             }
             Slot::Ai => match value {
                 Some(Value::Ai(ai)) => self.ai = *ai,
@@ -1239,6 +1255,7 @@ impl Parts {
             name: self.name,
             description: self.description,
             resolution: self.resolution,
+            depth: self.depth,
             networks,
             packs,
             mappings: self.mappings,
@@ -1335,20 +1352,40 @@ fn conflict_block(conflicts: &[Conflict]) -> String {
     out
 }
 
+/// The lines of a network file's conflict block, from its marker line on.
+/// The block is comments after the last table, so a line that starts like
+/// the marker inside a multi-line string (a text or a kernel) is not one.
+fn block_lines(text: &str) -> Option<String> {
+    let marked = |t: &str| t.lines().position(|l| l.starts_with(CONFLICT_MARKER));
+    // Nearly every file ends here, without being read a second time.
+    marked(text)?;
+    let after = match text.parse::<DocumentMut>() {
+        Ok(doc) => doc.trailing().as_str()?.to_owned(),
+        // Not TOML: what reads the network says so.
+        Err(_) => text.to_owned(),
+    };
+    let start = marked(&after)?;
+    Some(after.lines().skip(start).fold(String::new(), |mut s, l| {
+        s.push_str(l);
+        s.push('\n');
+        s
+    }))
+}
+
 /// Whether a network file holds a conflict block.
 pub fn has_conflict_block(text: &str) -> bool {
-    text.lines().any(|l| l.starts_with(CONFLICT_MARKER))
+    block_lines(text).is_some()
 }
 
 /// The conflicts in a network file's conflict block (`net` is the
 /// network's ID); empty when it has none.
 pub fn read_conflict_block(text: &str, net: &str) -> Result<Vec<Conflict>, FormatError> {
-    let Some(start) = text.lines().position(|l| l.starts_with(CONFLICT_MARKER)) else {
+    let Some(block) = block_lines(text) else {
         return Ok(Vec::new());
     };
-    let body: String = text
+    let body: String = block
         .lines()
-        .skip(start + 1)
+        .skip(1)
         .filter_map(|l| l.strip_prefix('#'))
         .map(|l| format!("{}\n", l.strip_prefix(' ').unwrap_or(l)))
         .collect();

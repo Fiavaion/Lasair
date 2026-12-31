@@ -59,10 +59,11 @@ a node renamed differently, a node edited on one side and deleted on the other, 
 pointing at a node the merge removed. If you both move the same node to different places, the
 merge keeps *your* position and tells you. Positions do not change what a patch does.
 
-In the app choose **View, Merge**. Pick the three versions (yours defaults to the open project).
-For each conflict you see base, yours and theirs. Choose one or type a value. **Save merged**
-stays off until every conflict is resolved. Merging into the open project is one undo step for
-the patch.
+In the app choose **View, Merge**. Pick the three versions: **Base**, **Ours** (the open project
+unless you pick another) and **Theirs**. For each conflict you see all three. Choose one or type a
+value. **Save merged** stays off until every conflict is resolved. Merging into the open project is
+one undo step for the patch. A project that uses Packs cannot be merged while it is open: save it,
+pick its folder as **Ours**, and open the merged result.
 
 An unresolved merge never writes a normal project. If a merge has conflicts it writes a
 placeholder that has `# lasair-conflict` blocks. The project does not open normally in that

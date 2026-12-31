@@ -26,6 +26,25 @@ pub fn settings_dir() -> PathBuf {
         .map_or_else(|| models.clone(), Path::to_path_buf)
 }
 
+/// Creates `path` for writing a per-user secret (the temporary file of
+/// `secrets.toml` or `hosts.toml`): readable by this user only from the
+/// start on Unix (mode 0o600 at creation, never tightened afterwards). A file
+/// or link left there by an interrupted write is removed first, since an
+/// existing file keeps its mode; `create_new` then refuses anything that
+/// appears in between and never follows a link. Windows keeps the folder's
+/// default access (the per-user settings folder).
+pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
 fn var(k: &str) -> Option<PathBuf> {
     std::env::var_os(k)
         .filter(|v| !v.is_empty())

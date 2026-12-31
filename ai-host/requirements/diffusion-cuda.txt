@@ -1,7 +1,9 @@
 accelerate==1.15.0 \
     --hash=sha256:5654f8c5eaa0d4fa68b33e287a97765da6849bf6d51dcac874e73fbbddfb6134 \
     --hash=sha256:97eacca0b73e45cb867dbf8c5d5d4dc32219544300e0c8992c7334dc2ef33cec
-    # via lsr-ai-host
+    # via
+    #   lsr-ai-host
+    #   peft
 annotated-doc==0.0.5 \
     --hash=sha256:117bac03a25ede5df5440e855b32d556049ca169ead221505badf432fed4b101 \
     --hash=sha256:c7e58ce09192557605d8bbd92836d7e1d520ac9580096042c0bfd197efacf1bb
@@ -274,6 +276,7 @@ huggingface-hub==2.4.0 \
     # via
     #   accelerate
     #   diffusers
+    #   peft
     #   tokenizers
     #   transformers
 idna==3.20 \
@@ -512,6 +515,7 @@ numpy==2.4.6 ; python_full_version < '3.12' \
     #   cupti-python
     #   diffusers
     #   lsr-ai-host
+    #   peft
     #   transformers
 numpy==2.5.4 ; python_full_version >= '3.12' \
     --hash=sha256:067374eb538c34c745436365cf7b0112595c1d326f21ce4ff340f61230239fbb \
@@ -585,6 +589,7 @@ numpy==2.5.4 ; python_full_version >= '3.12' \
     #   cupti-python
     #   diffusers
     #   lsr-ai-host
+    #   peft
     #   transformers
 nvidia-cublas==13.8.1.7 ; sys_platform == 'linux' \
     --hash=sha256:803b9974cd7164a481d0b11c25826498d383d0ef0c372573bc6577a344ddf74e \
@@ -685,7 +690,12 @@ packaging==26.3 \
     # via
     #   accelerate
     #   huggingface-hub
+    #   peft
     #   transformers
+peft==0.22.0 \
+    --hash=sha256:397f09710e3e1b6ad730211468839aa271732b51a50e99d4f44f2a6e8d9a9f0b \
+    --hash=sha256:e7fca396b98e6c1b0b02538e45efd84875c4d0d074c29c837e372cd7c845647a
+    # via lsr-ai-host
 pillow==13.0.0 \
     --hash=sha256:02464da86f561f410e13b061ec37c3068a9cb557a095494157742d07b3c24a27 \
     --hash=sha256:04a63720f79e22fd54d897c233a68314c50ca0603360f54ce2bd5db8f0f43782 \
@@ -795,7 +805,9 @@ psutil==7.2.2 \
     --hash=sha256:ed0cace939114f62738d808fdcecd4c869222507e266e574799e9c0faa17d486 \
     --hash=sha256:eed63d3b4d62449571547b60578c5b2c4bcccc5387148db46e0c2313dad0ee00 \
     --hash=sha256:fd04ef36b4a6d599bbdb225dd1d3f51e00105f6d48a28f006da7f9822f2606d8
-    # via accelerate
+    # via
+    #   accelerate
+    #   peft
 pyelftools==0.33 ; python_full_version < '3.15' and sys_platform == 'linux' \
     --hash=sha256:660d82dcbeb8e83d1702bd97f223f761625da06111c0cc988eac6b8ab0c1b61f \
     --hash=sha256:f215ad5f47d3f1373a21496a6c9e0707c622840d0622f23ff7ce08678b020036
@@ -856,6 +868,7 @@ pyyaml==6.0.3 \
     # via
     #   accelerate
     #   huggingface-hub
+    #   peft
     #   transformers
 regex==2026.9.29 \
     --hash=sha256:01000ddf0e3ffef97f2413ceb514f6313040106b6d18a03ee00a4fe35c1eb1db \
@@ -1004,6 +1017,7 @@ safetensors==0.8.0 \
     #   accelerate
     #   diffusers
     #   lsr-ai-host
+    #   peft
     #   transformers
 setuptools==84.2.1 \
     --hash=sha256:3ff8b3b5492a0aa66960f4419365a86b84e013070d4313e4d4a6894f5d64d6bc \
@@ -1075,6 +1089,7 @@ torch==2.15.0 ; sys_platform != 'linux' and sys_platform != 'win32' \
     # via
     #   accelerate
     #   lsr-ai-host
+    #   peft
 torch==2.15.0+cu134 ; sys_platform == 'linux' or sys_platform == 'win32' \
     --hash=sha256:072ccda109db1871c031a12fd96e7d575167ad8695003b447479dc4c8edcd9cd \
     --hash=sha256:073940eea622b4d3ee8d64725b4866e187e55af4182d351c5c3e0ad91c6de887 \
@@ -1100,16 +1115,20 @@ torch==2.15.0+cu134 ; sys_platform == 'linux' or sys_platform == 'win32' \
     # via
     #   accelerate
     #   lsr-ai-host
+    #   peft
 tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73 \
     --hash=sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4
     # via
     #   huggingface-hub
+    #   peft
     #   transformers
 transformers==5.22.1 \
     --hash=sha256:bed9fd76d6f43b4a1a9fc5d0c565ace7c77edbd029784f8cbcdf772cb5e924d8 \
     --hash=sha256:c940b4bf98de4f568723895f330ba1460a398bd83061b93b70238c3fe32e4389
-    # via lsr-ai-host
+    # via
+    #   lsr-ai-host
+    #   peft
 triton==3.9.0 ; python_full_version < '3.16' and sys_platform == 'linux' \
     --hash=sha256:1622118a038b0c6e16fa4a0305da62c8b3c15904ee1cc4d4e65846a25969e41e \
     --hash=sha256:5542f4328472fd827dbb1ec43873364c2894682cc3f5d1c74a643762900e243e \

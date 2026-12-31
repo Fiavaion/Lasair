@@ -9,16 +9,22 @@
 //! The device name [`NULL_OUTPUT`] plays nowhere: a thread consumes 48 kHz
 //! stereo in real time and keeps the last few seconds, for tests and
 //! machines without audio output.
+//!
+//! When the stream fails (the device is unplugged), the stream's error
+//! callback wakes the device thread, which drops the stream and opens the
+//! device again with back-off until it is back; [`AudioOut::error`] says
+//! why meanwhile and clears once it plays again.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 
-pub use crate::audio_in::Ring;
+use crate::audio_in::{Current, IDLE};
+pub use crate::audio_in::{Format, Opened, Ring};
+use crate::reopen::{Backoff, ErrorSlot, Signal, keep_open};
 
 /// Seconds of audio the null output keeps for inspection.
 pub const CAPTURE_SECONDS: usize = 5;
@@ -31,19 +37,9 @@ const RING_SECONDS: f64 = 1.0;
 /// Most audio queued ahead of the device before old samples are dropped.
 pub const MAX_LATENCY: f64 = 0.15;
 
-/// The opened stream's format.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Format {
-    pub rate: u32,
-    pub channels: u16,
-    pub device: String,
-}
-
 #[derive(Debug, Default)]
 struct Shared {
-    format: OnceLock<Format>,
-    ring: OnceLock<Arc<Ring>>,
-    error: OnceLock<String>,
+    current: Current,
     /// Frames the device wanted but the ring did not have.
     underruns: AtomicU64,
     /// Null output only: the last [`CAPTURE_SECONDS`], interleaved.
@@ -54,7 +50,14 @@ struct Shared {
 #[derive(Debug)]
 pub struct AudioOut {
     shared: Arc<Shared>,
-    _stop: Sender<()>,
+    error: Arc<ErrorSlot>,
+    signal: Arc<Signal>,
+}
+
+impl Drop for AudioOut {
+    fn drop(&mut self) {
+        self.signal.stop();
+    }
 }
 
 impl AudioOut {
@@ -62,42 +65,48 @@ impl AudioOut {
     /// [`NULL_OUTPUT`]). Never blocks.
     pub fn open(device: &str) -> Self {
         let shared = Arc::new(Shared::default());
-        let (stop, stopped) = channel::<()>();
-        let thread_shared = shared.clone();
+        let error = Arc::new(ErrorSlot::new("audio out"));
+        let signal = Arc::new(Signal::default());
         let device = device.to_owned();
+        let (sh, e, s) = (shared.clone(), error.clone(), signal.clone());
         let spawned = std::thread::Builder::new()
             .name("lsr-audio-out".into())
             .spawn(move || {
-                let result = if device == NULL_OUTPUT {
-                    run_null(&thread_shared, &stopped)
+                if device == NULL_OUTPUT {
+                    run_null(&sh, &s);
                 } else {
-                    run_device(&device, &thread_shared, &stopped)
-                };
-                if let Err(e) = result {
-                    log::warn!("audio out: {e}");
-                    let _ = thread_shared.error.set(e);
+                    let backoff = Backoff::default();
+                    keep_open(
+                        &s,
+                        &e,
+                        backoff,
+                        IDLE,
+                        |s| open_device(&device, &sh, s),
+                        |_| Ok(()),
+                    );
                 }
             });
         if let Err(e) = spawned {
-            let _ = shared.error.set(format!("cannot start audio thread: {e}"));
+            error.set(format!("cannot start audio thread: {e}"));
         }
         Self {
             shared,
-            _stop: stop,
+            error,
+            signal,
         }
     }
 
-    pub fn format(&self) -> Option<&Format> {
-        self.shared.format.get()
+    /// Why nothing plays (no such device, the device went away); `None`
+    /// while playing. Allocates only when there is an error.
+    pub fn error(&self) -> Option<String> {
+        self.error.get()
     }
 
-    pub fn error(&self) -> Option<&str> {
-        self.shared.error.get().map(String::as_str)
-    }
-
-    /// Where interleaved frames at the device rate go.
-    pub fn ring(&self) -> Option<&Ring> {
-        self.shared.ring.get().map(|r| &**r)
+    /// The open stream's format, and the ring where interleaved frames at
+    /// the device rate go. After the device is reopened with a different
+    /// format this is a new stream with a new ring.
+    pub fn opened(&self) -> Option<Arc<Opened>> {
+        self.shared.current.get()
     }
 
     pub fn underruns(&self) -> u64 {
@@ -114,26 +123,17 @@ impl AudioOut {
     }
 }
 
-fn ring_for(shared: &Shared, rate: u32, channels: u16) -> Arc<Ring> {
-    let capacity = (f64::from(rate) * RING_SECONDS) as usize * usize::from(channels);
-    shared
-        .ring
-        .get_or_init(|| Arc::new(Ring::new(capacity)))
-        .clone()
-}
-
-fn stopped_within(stop: &Receiver<()>, wait: Duration) -> bool {
-    !matches!(stop.recv_timeout(wait), Err(RecvTimeoutError::Timeout))
-}
-
-fn run_null(shared: &Shared, stop: &Receiver<()>) -> Result<(), String> {
+fn run_null(shared: &Shared, signal: &Signal) {
     const RATE: u32 = 48_000;
-    let _ = shared.format.set(Format {
-        rate: RATE,
-        channels: 2,
-        device: NULL_OUTPUT.into(),
-    });
-    let ring = ring_for(shared, RATE, 2);
+    let ring = shared.current.ring_for(RATE, 2, RING_SECONDS);
+    shared.current.set(
+        Format {
+            rate: RATE,
+            channels: 2,
+            device: NULL_OUTPUT.into(),
+        },
+        ring.clone(),
+    );
     let start = Instant::now();
     let mut played = 0u64;
     let mut buf = vec![0.0f32; 2 * 4800];
@@ -158,13 +158,19 @@ fn run_null(shared: &Shared, stop: &Receiver<()>) -> Result<(), String> {
             }
             played += frames as u64;
         }
-        if stopped_within(stop, Duration::from_millis(5)) {
-            return Ok(());
+        if signal.sleep(Duration::from_millis(5)) {
+            return;
         }
     }
 }
 
-fn run_device(name: &str, shared: &Arc<Shared>, stop: &Receiver<()>) -> Result<(), String> {
+/// Opens `name` and starts its stream; a stream error reports a fault to
+/// `signal`, which makes the device thread reopen it.
+fn open_device(
+    name: &str,
+    shared: &Arc<Shared>,
+    signal: &Arc<Signal>,
+) -> Result<cpal::Stream, String> {
     let host = cpal::default_host();
     let device = if name.is_empty() {
         host.default_output_device()
@@ -180,7 +186,11 @@ fn run_device(name: &str, shared: &Arc<Shared>, stop: &Receiver<()>) -> Result<(
         .map_err(|e| format!("{device}: {e}"))?;
     let config = supported.config();
     let format = supported.sample_format();
-    let ring = ring_for(shared, config.sample_rate, config.channels);
+    let ring = shared
+        .current
+        .ring_for(config.sample_rate, config.channels, RING_SECONDS);
+    let callback_ring = ring.clone();
+    let faults = signal.clone();
     let stride = usize::from(config.channels.max(1));
     let cb_shared = shared.clone();
     // Scratch for format conversion; sized once, grown only if the device
@@ -195,7 +205,7 @@ fn run_device(name: &str, shared: &Arc<Shared>, stop: &Receiver<()>) -> Result<(
                 if scratch.len() < n {
                     scratch.resize(n, 0.0);
                 }
-                let got = ring.pop(&mut scratch[..n]);
+                let got = callback_ring.pop(&mut scratch[..n]);
                 scratch[got..n].fill(0.0);
                 if got < n {
                     cb_shared
@@ -213,19 +223,22 @@ fn run_device(name: &str, shared: &Arc<Shared>, stop: &Receiver<()>) -> Result<(
                     _ => {}
                 }
             },
-            |e| log::warn!("audio out stream: {e}"),
+            // The error callback (not the data callback) wakes the device
+            // thread, which drops this stream and opens the device again.
+            move |e| faults.fault(format!("audio output stream: {e}")),
             Some(Duration::from_secs(5)),
         )
         .map_err(|e| format!("{device}: {e}"))?;
     stream.play().map_err(|e| format!("{device}: {e}"))?;
-    let _ = shared.format.set(Format {
-        rate: supported.sample_rate(),
-        channels: supported.channels(),
-        device: device.to_string(),
-    });
-    while !stopped_within(stop, Duration::from_secs(3600)) {}
-    drop(stream);
-    Ok(())
+    shared.current.set(
+        Format {
+            rate: supported.sample_rate(),
+            channels: supported.channels(),
+            device: device.to_string(),
+        },
+        ring,
+    );
+    Ok(stream)
 }
 
 fn write_as<T>(data: &mut cpal::Data, src: &[f32])
@@ -370,14 +383,13 @@ mod tests {
     fn null_output_plays_what_is_pushed() {
         let out = AudioOut::open(NULL_OUTPUT);
         let start = Instant::now();
-        // The format and the ring are published one after the other.
-        while out.ring().is_none() || out.format().is_none() {
+        while out.opened().is_none() {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(2));
         }
-        let fmt = out.format().unwrap().clone();
-        assert_eq!((fmt.rate, fmt.channels), (48_000, 2));
-        let ring = out.ring().unwrap();
+        let opened = out.opened().unwrap();
+        assert_eq!((opened.format.rate, opened.format.channels), (48_000, 2));
+        let ring = &opened.ring;
         let tone: Vec<f32> = (0..4800).flat_map(|_| [0.5, -0.5]).collect();
         ring.push(tone.iter().copied());
         std::thread::sleep(Duration::from_millis(300));

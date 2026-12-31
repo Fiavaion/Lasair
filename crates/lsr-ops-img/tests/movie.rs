@@ -170,6 +170,37 @@ fn playback_advances_and_loops() {
     }
 }
 
+/// A movie that nothing read for a while was hidden: it restarts at Cue,
+/// or with On Launch `continue` goes on where it stopped (PRD A97).
+#[test]
+fn a_movie_hidden_for_a_while_restarts_or_continues() {
+    for (on_launch, back_at_the_start) in [("restart", true), ("continue", false)] {
+        let Some(mut e) = engine(false) else {
+            require_gpu();
+            return;
+        };
+        let node = movie(&mut e, "hap1.mov", &[("on_launch", json!(on_launch))]);
+        let other = e.alloc_id();
+        e.edit(
+            "add",
+            vec![Edit::AddNode {
+                node: Node::new(other, "img.constant", "other"),
+            }],
+        )
+        .unwrap();
+        let first = frame(&mut e, node, 0.0);
+        let stopped = frame(&mut e, node, 0.25);
+        assert!(worst(&first, &stopped) > 20, "{on_launch}: it played");
+        // Something else is viewed for a second and a quarter.
+        for i in 1..=5 {
+            e.cook(&[other], 0.25 + 0.25 * f64::from(i)).unwrap();
+        }
+        let again = frame(&mut e, node, 1.5);
+        let want = if back_at_the_start { &first } else { &stopped };
+        assert!(worst(&again, want) <= 2, "{on_launch}");
+    }
+}
+
 fn set_file(e: &mut Engine, node: NodeId, file: &str) {
     let path = data(file).to_string_lossy().into_owned();
     e.edit(
@@ -202,6 +233,156 @@ fn stills_load_as_a_single_frame() {
     assert!(mean < 6.0, "mean difference {mean}");
     // Time does not change a still.
     assert_eq!(frame(&mut e, node, 3.0), got);
+}
+
+/// The red of the middle row's pixels as floats, once the clip shows.
+fn deep_row(e: &mut Engine, node: NodeId) -> Vec<f32> {
+    frame(e, node, 0.0);
+    let raw = lsr_interop::readback::read_raw(e.device(), e.queue(), e.result(node).unwrap());
+    raw.unwrap()[16 * 64 * 8..][..64 * 8]
+        .chunks(8)
+        .map(|p| lsr_interop::readback::half_to_f32(u16::from_le_bytes([p[0], p[1]])))
+        .collect()
+}
+
+#[test]
+fn sixteen_bit_stills_keep_their_steps() {
+    let Some(mut e) = engine(false) else {
+        require_gpu();
+        return;
+    };
+    // 64 greys, 8 of them to each 8-bit step.
+    let path = std::env::temp_dir().join(format!("lsr-deep-{}.png", std::process::id()));
+    let samples: Vec<u8> = (0..32 * 64u16)
+        .flat_map(|i| (8000 + i % 64 * 32).to_be_bytes())
+        .collect();
+    let file = std::fs::File::create(&path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 64, 32);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Sixteen);
+    let mut w = enc.write_header().unwrap();
+    w.write_image_data(&samples).unwrap();
+    w.finish().unwrap();
+    let file = path.to_string_lossy().into_owned();
+    // An 8-bit project reads it as before.
+    let node = movie(&mut e, &file, &[]);
+    let eight = frame(&mut e, node, 0.0);
+    assert_eq!(eight[0], (8000.0f32 / 65535.0 * 255.0).round() as u8);
+    e.set_format(wgpu::TextureFormat::Rgba16Float);
+    let row = deep_row(&mut e, node);
+    for (x, v) in row.iter().enumerate() {
+        let want = (8000 + x * 32) as f32 / 65535.0;
+        assert!((v - want).abs() < 1.5e-4, "column {x}: {v}, not {want}");
+    }
+    std::fs::remove_file(path).ok();
+}
+
+/// HDR clips come in the project's colours: reference white (203 cd/m²)
+/// at 1 and highlights above it, or clipped where images are 8-bit.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn hdr_clips_become_the_projects_colours() {
+    let Some(mut e) = engine(false) else {
+        require_gpu();
+        return;
+    };
+    // The patches' light in cd/m² (see lsr-io/tests/data/README.md): HLG
+    // on its nominal 1000 cd/m² display.
+    let clips = [
+        ("hlg.mov", [0.0f32, 50.7, 203.0, 1000.0]),
+        ("pq.mov", [0.0, 10.0, 203.0, 1000.0]),
+    ];
+    let encoded = |nits: f32| {
+        let l = nits / 203.0;
+        if l <= 0.003_130_8 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    for (file, nits) in clips {
+        e.set_format(wgpu::TextureFormat::Rgba8Unorm);
+        let node = movie(&mut e, file, &[]);
+        let eight = frame(&mut e, node, 0.0);
+        for (i, n) in nits.iter().enumerate() {
+            let v = f32::from(eight[(16 * 64 + i * 16 + 8) * 4]) / 255.0;
+            assert!((v - encoded(*n).min(1.0)).abs() < 0.015, "{file} {n}: {v}");
+        }
+        e.set_format(wgpu::TextureFormat::Rgba16Float);
+        let row = deep_row(&mut e, node);
+        for (i, n) in nits.iter().enumerate() {
+            let (v, want) = (row[i * 16 + 8], encoded(*n));
+            assert!((v - want).abs() < 0.015, "{file} {n}: {v}, not {want}");
+        }
+        // As stored, the third patch is its signal.
+        e.edit(
+            "raw",
+            [Edit::SetParam {
+                node,
+                param: "hdr".into(),
+                value: Some(Param::constant(json!("as_stored"))),
+            }],
+        )
+        .unwrap();
+        let v = deep_row(&mut e, node)[40];
+        let want = if file == "hlg.mov" { 0.75 } else { 0.5807 };
+        assert!((v - want).abs() < 0.003, "{file} as stored: {v}");
+        e.edit("remove", [Edit::RemoveNode { id: node }]).unwrap();
+    }
+}
+
+/// What an HDR recording holds comes back as the values recorded, colours
+/// and highlights alike.
+#[cfg(feature = "ffmpeg")]
+#[test]
+fn an_hdr_recording_plays_back_as_it_was() {
+    use lsr_io::half;
+    use lsr_io::video::record::{Codec, Recorder, Settings};
+    let Some(mut e) = engine(false) else {
+        require_gpu();
+        return;
+    };
+    let colours = [
+        [1.0f32, 1.0, 1.0],
+        [1.6, 0.4, 0.2],
+        [0.2, 0.7, 0.3],
+        [0.5, 0.6, 1.9],
+    ];
+    let mut px = Vec::new();
+    for i in 0..64 * 32 {
+        let c = colours[i % 64 / 16];
+        for v in [c[0], c[1], c[2], 1.0] {
+            px.extend_from_slice(&half::from_f32(v).to_le_bytes());
+        }
+    }
+    let path = std::env::temp_dir().join(format!("lsr-hdr-{}.mov", std::process::id()));
+    let mut rec = Recorder::start(Settings {
+        path: path.clone(),
+        width: 64,
+        height: 32,
+        fps: (30, 1),
+        codec: Codec::ProRes422HqHdr,
+        bitrate: None,
+        half: true,
+    })
+    .unwrap();
+    for _ in 0..3 {
+        rec.push_wait(&px).unwrap();
+    }
+    rec.finish().unwrap();
+    e.set_format(wgpu::TextureFormat::Rgba16Float);
+    let node = movie(&mut e, &path.to_string_lossy(), &[]);
+    frame(&mut e, node, 0.0);
+    let raw = lsr_interop::readback::read_raw(e.device(), e.queue(), e.result(node).unwrap());
+    let raw = raw.unwrap();
+    for (i, want) in colours.iter().enumerate() {
+        let p = &raw[(16 * 64 + i * 16 + 8) * 8..][..6];
+        for (c, want) in p.chunks(2).zip(want) {
+            let v = half::to_f32(u16::from_le_bytes([c[0], c[1]]));
+            assert!((v - want).abs() < 0.03, "patch {i}: {v}, not {want}");
+        }
+    }
+    std::fs::remove_file(path).ok();
 }
 
 #[test]

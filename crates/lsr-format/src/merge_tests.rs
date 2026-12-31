@@ -488,6 +488,48 @@ fn network_files_merge_with_a_conflict_block() {
     assert_eq!(added.text, ours);
 }
 
+/// A line of a text that starts like the marker is text (audit D9): the
+/// project loads, and a real block after it is still read as written.
+#[test]
+fn a_marker_line_inside_a_text_is_not_a_conflict_block() {
+    let quoted = BASE.replace(
+        "text = \"hello\"",
+        "text = \"\"\"\nhello\n# lasair-conflict: 1 unresolved, says this note\n# kind = 7\n\"\"\"",
+    );
+    assert_ne!(quoted, BASE);
+    assert!(!merge::has_conflict_block(&quoted));
+    assert!(
+        merge::read_conflict_block(&quoted, "main")
+            .unwrap()
+            .is_empty()
+    );
+    let dir = temp_dir("marker-in-text");
+    save(&dir, &base()).unwrap();
+    std::fs::write(dir.join("networks/main.toml"), &quoted).unwrap();
+    let p = load(&dir).unwrap();
+    assert!(merge::open_conflicted(&dir).unwrap().is_none());
+
+    // The same network, conflicted: the block is the one at the end.
+    let ours = edit(&p, |r| {
+        set_param(r, 1, "scale", Some(json!({ "value": 5.0 })))
+    });
+    let theirs = edit(&p, |r| {
+        set_param(r, 1, "scale", Some(json!({ "value": 9.0 })))
+    });
+    let m = merge(&p, &ours, &theirs);
+    assert_eq!(m.conflicts.len(), 1);
+    merge::save_conflicted(&dir, &m).unwrap();
+    let text = std::fs::read_to_string(dir.join("networks/main.toml")).unwrap();
+    assert!(text.contains("says this note"), "the text is kept");
+    assert!(merge::has_conflict_block(&text));
+    assert!(load(&dir).is_err());
+    let back = merge::open_conflicted(&dir).unwrap().unwrap();
+    assert_eq!(back.conflicts.len(), 1);
+    assert_eq!(back.conflicts[0].theirs, m.conflicts[0].theirs);
+    assert!(!dir.join("networks/main.tmp~").exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn edits_between_turn_one_network_into_the_other() {
     let mut reg = lsr_core::Registry::default();
@@ -532,4 +574,36 @@ fn edits_between_turn_one_network_into_the_other() {
         "{nodes:#?} {comments:#?}"
     );
     assert!(diff::edits_between(b, b).is_empty());
+}
+
+/// The project's depth (PRD A112) merges as the resolution does: one
+/// side's change is taken, two different changes conflict.
+#[test]
+fn the_depth_merges_like_the_resolution() {
+    let b = base();
+    let mut deep = b.clone();
+    deep.depth = crate::Depth::Sixteen;
+    let m = merge(&b, &b, &deep);
+    assert!(m.is_clean(), "{:?}", m.conflicts);
+    assert_eq!(m.result().unwrap().depth, crate::Depth::Sixteen);
+
+    let mut base16 = b.clone();
+    base16.depth = crate::Depth::Sixteen;
+    let mut eight = base16.clone();
+    eight.depth = crate::Depth::Eight;
+    let mut ours = base16.clone();
+    ours.resolution = [64, 64];
+    let m = merge(&base16, &ours, &eight);
+    assert!(m.is_clean(), "{:?}", m.conflicts);
+    let merged = m.result().unwrap();
+    assert_eq!(
+        (merged.depth, merged.resolution),
+        (crate::Depth::Eight, [64, 64])
+    );
+
+    // Both sides to 16 from 8 agree; the value reads back from its text.
+    let m = merge(&b, &deep, &deep);
+    assert!(m.is_clean());
+    let v = merge::parse_value(&Slot::Depth, "16").unwrap();
+    assert_eq!(merge::value_text(&Slot::Depth, v.as_ref()), "16");
 }

@@ -29,8 +29,9 @@ lsr-ops-ai.workspace = true
 lsr-stage.workspace = true
 lsr-kernel.workspace = true
 egui.workspace = true
-eframe = { workspace = true, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+eframe = { workspace = true, features = ["accesskit", "wgpu", "default_fonts", "x11", "wayland"] }
 wgpu.workspace = true
+winit.workspace = true
 env_logger.workspace = true
 log.workspace = true
 serde_json.workspace = true

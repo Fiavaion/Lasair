@@ -18,6 +18,7 @@ mod project;
 mod pt8;
 mod render;
 mod serve;
+mod show_test;
 mod soak;
 mod storage;
 mod supervise;
@@ -35,6 +36,18 @@ use clap::{Parser, Subcommand};
 #[derive(Debug, Parser)]
 #[command(name = "lasair", version = lsr_core::VERSION, about = "Lasair headless tools")]
 struct Cli {
+    /// Let the project's nodes (File Out, Mesh File Out) write files outside
+    /// the project folder. Without it such a node reports an error and
+    /// writes nothing: no command here can ask. With `run`, it is passed to
+    /// the app on every launch. Files inside the project folder never need it.
+    #[arg(long, global = true)]
+    allow_file_writes: bool,
+    /// Apply the project's own AI settings (Sovereign mode off, a cloud
+    /// spend cap, hosts on other machines) in `render`, `bake` and `batch`
+    /// although you have not approved them for this project in the app.
+    /// Without it Sovereign mode stays on and those hosts are not used.
+    #[arg(long, global = true)]
+    allow_project_ai: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -49,6 +62,10 @@ enum Command {
         /// Skip cases that need a GPU.
         #[arg(long)]
         no_gpu: bool,
+        /// Run only the cases whose ID starts with this (`pnt.normals`,
+        /// `pt12`); start-up cases always run.
+        #[arg(long)]
+        only: Option<String>,
     },
     /// Deterministic offline render of a project to a numbered PNG sequence
     /// (FR-H1).
@@ -81,7 +98,9 @@ enum Command {
         /// have no frame rate yet.
         #[arg(long, default_value_t = render::DEFAULT_FPS, value_parser = render::parse_fps)]
         fps: f64,
-        /// Fixed time step. Always on: accepted for the PRD's command line.
+        /// Has no effect: a render always uses a fixed time step (frame i
+        /// at i/fps seconds). Accepted so existing scripts and the PRD's
+        /// command line keep working.
         #[arg(long)]
         fixed_step: bool,
         /// The node to render, by name; default: the output node the app's
@@ -96,7 +115,9 @@ enum Command {
         allow_python_ops: bool,
         /// Movie codec for --out *.mov / *.mp4: prores (422, default for
         /// .mov), prores-hq, prores4444 (with alpha), h264 (default for
-        /// .mp4), h265. H.264/H.265 use the platform's hardware encoder.
+        /// .mp4), h265, prores-hq-hdr and h265-hdr (HDR, from a 16-bit
+        /// project), hap, hap-alpha, hap-q (.mov). H.264/H.265 use the
+        /// platform's hardware encoder; HAP is compressed on the GPU.
         #[arg(long)]
         codec: Option<String>,
         /// H.264/H.265 bit rate in bit/s (default about 0.15 bit per pixel
@@ -143,6 +164,14 @@ enum Command {
         /// Full-screen show mode: only the viewer, no editor, no cursor.
         #[arg(long)]
         kiosk: bool,
+        /// Start in perform mode: the project's Panel alone, full screen. With
+        /// --kiosk the Panel is shown in place of the viewer and Esc does not leave it.
+        #[arg(long)]
+        perform: bool,
+        /// Open the project's Panel in a window of its own, beside the viewer or the
+        /// editor. With --kiosk it does not close.
+        #[arg(long)]
+        panel_window: bool,
         /// Restarts in a row before giving up (a run of a minute resets the count).
         #[arg(long, default_value_t = 10)]
         max_restarts: u32,
@@ -200,6 +229,14 @@ enum Command {
     /// warm-up. Writes <OUT>/soak.md and <OUT>/soak.csv; exits non-zero on
     /// a failure. See docs/soak.md.
     Soak(soak::SoakArgs),
+    /// Play a project's scripted set in the app and count the frames the
+    /// show drops (M3): launches, parameter moves and OSC from
+    /// <PROJECT>/show-test.toml, the project's output windows open, its
+    /// DMX received by a listener on this computer. Writes
+    /// <OUT>/show-test.md and <OUT>/frames.csv; exits 0 when no frame was
+    /// dropped after the warm-up, 1 when the test failed, 2 when it could
+    /// not start. See docs/show-test.md.
+    ShowTest(show_test::ShowTestArgs),
     /// The assistant: build a request into a project, or run the eval (FR-G4, M5).
     #[command(subcommand)]
     Agent(agent::AgentCommand),
@@ -222,6 +259,10 @@ enum Command {
         /// run. See docs/python-ops.md.
         #[arg(long)]
         allow_python_ops: bool,
+        /// With --gpu, cook at this bit depth (8 or 16) instead of each
+        /// project's own `depth`.
+        #[arg(long, value_parser = ["8", "16"])]
+        depth: Option<String>,
     },
     /// What changed between two states of a project (FR-F2): nodes added,
     /// removed, renamed, moved and retyped, parameter and wire changes, and
@@ -394,8 +435,13 @@ fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,naga=off"))
         .init();
     let cli = Cli::parse();
+    let allow_file_writes = cli.allow_file_writes;
+    lsr_core::writes::allow_all(allow_file_writes);
+    project::allow_project_ai(cli.allow_project_ai);
     let result = match cli.command {
-        Command::Bench { out, no_gpu } => bench::run(out.as_deref(), !no_gpu),
+        Command::Bench { out, no_gpu, only } => {
+            bench::run(out.as_deref(), !no_gpu, only.as_deref())
+        }
         Command::Registry => {
             println!(
                 "{}",
@@ -413,12 +459,16 @@ fn main() -> ExitCode {
             gpu,
             frames,
             allow_python_ops,
+            depth,
         } => project::check(
             &projects,
             project::CheckOptions {
                 gpu,
                 frames,
                 allow_python_ops,
+                depth: depth
+                    .and_then(|d| d.parse().ok())
+                    .and_then(lsr_format::Depth::from_bits),
             },
         ),
         Command::Diff { a, b, project } => return merge::diff(&a, &b, project.as_deref()),
@@ -457,28 +507,7 @@ fn main() -> ExitCode {
                 compile_timeout: std::time::Duration::from_secs(compile_timeout),
             },
         ),
-        Command::Render {
-            project,
-            out,
-            range,
-            fps,
-            fixed_step: _,
-            node,
-            allow_python_ops,
-            codec,
-            bitrate,
-        } => render::run(
-            &project,
-            &out,
-            &render::RenderOptions {
-                range,
-                fps,
-                node,
-                size: None,
-                allow_python_ops,
-            },
-            &render::MovieOptions { codec, bitrate },
-        ),
+        cmd @ Command::Render { .. } => run_render(cmd),
         Command::Kernel {
             file,
             target,
@@ -524,6 +553,8 @@ fn main() -> ExitCode {
         Command::Run {
             project,
             kiosk,
+            perform,
+            panel_window,
             max_restarts,
             restart_delay,
             heartbeat_timeout,
@@ -533,11 +564,14 @@ fn main() -> ExitCode {
             &project,
             &supervise::RunOptions {
                 kiosk,
+                perform,
+                panel_window,
                 max_restarts,
                 restart_delay,
                 heartbeat_timeout,
                 startup_grace,
                 allow_python_ops,
+                allow_file_writes,
             },
         ),
         Command::Bake {
@@ -563,12 +597,15 @@ fn main() -> ExitCode {
         ),
         Command::Serve(args) => serve::run(args),
         Command::Soak(args) => soak::run(&args),
+        Command::ShowTest(args) => return show_test::run(&args, allow_file_writes),
         Command::Agent(cmd) => agent::run(cmd),
         Command::Batch { action } => batch::run(action),
     };
     // Share workers stop Syphon/Spout and release the GPU on their own
     // threads; exiting under them can trap on macOS, so give them a moment.
     lsr_ops_img::share_wait_for_workers(std::time::Duration::from_secs(2));
+    lsr_io::link::leave();
+    lsr_io::ndi::leave();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -576,6 +613,37 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `lasair render`. `--fixed-step` is not passed on: every render already
+/// cooks frame i at i/fps seconds, one fixed step after the last.
+fn run_render(cmd: Command) -> anyhow::Result<()> {
+    let Command::Render {
+        project,
+        out,
+        range,
+        fps,
+        fixed_step: _,
+        node,
+        allow_python_ops,
+        codec,
+        bitrate,
+    } = cmd
+    else {
+        unreachable!("run_render is called with a render command");
+    };
+    render::run(
+        &project,
+        &out,
+        &render::RenderOptions {
+            range,
+            fps,
+            node,
+            size: None,
+            allow_python_ops,
+        },
+        &render::MovieOptions { codec, bitrate },
+    )
 }
 
 fn parse_mesh_format(s: &str) -> Result<lsr_ops_msh::io::Format, String> {
@@ -594,4 +662,50 @@ pub(crate) fn builtin_registry() -> lsr_core::Registry {
     lsr_ops_cmp::register(&mut registry);
     lsr_ops_ai::register(&mut registry);
     registry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--fixed-step` is accepted and changes nothing: the same render with
+    /// and without it writes byte-identical frames.
+    #[test]
+    fn render_with_and_without_fixed_step_is_identical() {
+        if lsr_gpu::GpuContext::headless().is_err() {
+            let required =
+                std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+            assert!(
+                !required,
+                "LSR_REQUIRE_GPU is set but there is no GPU adapter"
+            );
+            return;
+        }
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/audio-reactive-feedback.lasair");
+        let root = std::env::temp_dir().join(format!("lsr-fixed-step-{}", std::process::id()));
+        let mut frames = Vec::new();
+        for (dir, extra) in [("plain", None), ("fixed", Some("--fixed-step"))] {
+            let out = root.join(dir);
+            let mut args = vec![
+                "lasair".into(),
+                "render".into(),
+                project.clone().into_os_string(),
+                "--out".into(),
+                out.clone().into_os_string(),
+                "--range".into(),
+                "0-3".into(),
+            ];
+            args.extend(extra.map(Into::into));
+            let cli = Cli::try_parse_from(args).unwrap();
+            run_render(cli.command).unwrap_or_else(|e| panic!("{e:#}"));
+            frames.push(
+                (0..3)
+                    .map(|i| std::fs::read(out.join(render::frame_name(i))).unwrap())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+        assert!(frames[0] == frames[1], "--fixed-step changed the frames");
+    }
 }

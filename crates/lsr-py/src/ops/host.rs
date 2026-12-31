@@ -85,6 +85,8 @@ pub(crate) struct Job {
     pub frame: u64,
     pub width: u32,
     pub height: u32,
+    /// IMG: the project's images are 16-bit (PRD A112).
+    pub deep: bool,
     pub timeout: Duration,
     pub params: Vec<(Arc<str>, Value)>,
     pub inputs: Vec<(Arc<str>, Channels)>,
@@ -101,6 +103,7 @@ impl Job {
         self.frame = o.frame;
         self.width = o.width;
         self.height = o.height;
+        self.deep = o.deep;
         self.timeout = o.timeout;
         self.params.clone_from(&o.params);
         self.inputs.clone_from(&o.inputs);
@@ -114,7 +117,10 @@ pub(crate) struct Output {
     pub seq: u64,
     pub error: Option<String>,
     pub channels: Vec<(String, f32)>,
+    /// RGBA rows from the top: 8 bits a channel, or with `deep` half
+    /// floats (little-endian).
     pub pixels: Vec<u8>,
+    pub deep: bool,
     /// Not yet taken by the cook thread.
     pub fresh: bool,
 }
@@ -161,6 +167,16 @@ impl Slot {
             Answer::Pixels(p) => {
                 out.pixels.clear();
                 out.pixels.extend_from_slice(&p);
+                out.deep = false;
+                out.error = None;
+            }
+            Answer::Floats(p) => {
+                out.pixels.clear();
+                out.pixels.extend(p.chunks_exact(4).flat_map(|b| {
+                    let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    lsr_io::half::from_f32(v).to_le_bytes()
+                }));
+                out.deep = true;
                 out.error = None;
             }
             Answer::Error(e) => out.error = Some(e),
@@ -174,6 +190,8 @@ impl Slot {
 enum Answer {
     Channels(Vec<(String, f64)>),
     Pixels(PyBackedBytes),
+    /// 32-bit floats (little-endian).
+    Floats(PyBackedBytes),
     Error(String),
 }
 
@@ -656,6 +674,7 @@ fn cook(py: Python<'_>, host: &Bound<'_, PyModule>, slot: &Slot, job: &Job) -> A
             job.frame,
             job.width,
             job.height,
+            job.deep,
             params,
             inputs,
         ))?;
@@ -663,6 +682,7 @@ fn cook(py: Python<'_>, host: &Bound<'_, PyModule>, slot: &Slot, job: &Job) -> A
         Ok(match kind.as_str() {
             "sig" => Answer::Channels(payload.extract()?),
             "img" => Answer::Pixels(payload.extract()?),
+            "imgf" => Answer::Floats(payload.extract()?),
             _ => Answer::Error(payload.extract()?),
         })
     };

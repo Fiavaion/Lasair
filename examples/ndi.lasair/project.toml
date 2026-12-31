@@ -1,0 +1,15 @@
+# Lasair project. The patch is in networks/main.toml.
+format = 1
+name = "NDI"
+description = '''
+Pictures to and from other computers over the network with NDI® (docs/ndi.md). NDI® is a
+registered trademark of Vizrt NDI AB, https://ndi.video.
+
+Both nodes start idle, so opening this project announces nothing on your network. They need the
+NDI runtime, a free download from NDI; without it they show an error that says where to get it.
+
+Try: turn on Enabled on ndi_out1. Its panel shows the name others see, and NDI receivers on the
+network list it. Then pick a source on ndi_in1: this computer's own is in the list too. It appears
+in a corner of the picture.
+'''
+resolution = [1280, 720]

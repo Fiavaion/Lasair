@@ -30,3 +30,4 @@ All platforms.
 ## Examples
 
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `tile1`
+- [Test set](../../../examples/test-set.lasair/) — `textures_weave_1`, `textures_mosaic_1`, `shapes_hexagon_1`, `shapes_dots_1`, `lines_stripes_1`, `motion_funnel_1`, `motion_pulse_1`, `titles_drop_1`, `accents_dots_1`, `accents_sparks_1`

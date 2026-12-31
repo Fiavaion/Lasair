@@ -6,7 +6,7 @@ import importlib.util
 import io
 from dataclasses import dataclass, field
 
-from .errors import INVALID_PARAMS, RpcError
+from .errors import INVALID_PARAMS, UNSUPPORTED, RpcError
 
 
 @dataclass
@@ -20,7 +20,7 @@ class Frame:
     width: int
     height: int
     data: bytes | bytearray | memoryview
-    # Extra inputs by name (e.g. "control"); shm transport only.
+    # Extra inputs by name ("control", "style"), the same size as this frame.
     aux: dict[str, Frame] = field(default_factory=dict)
 
     @property
@@ -58,6 +58,29 @@ def decode(codec: str, payload: bytes, width: int, height: int) -> Frame:
     if img.size != (width, height):
         raise RpcError(INVALID_PARAMS, f"JPEG is {img.size[0]}x{img.size[1]}, frame says {width}x{height}")
     return Frame(width, height, img.convert("RGBA").tobytes())
+
+
+def decode_with_aux(codec: str, payload: bytes, width: int, height: int, names: list) -> Frame:
+    """The frame of an inline payload followed by the extra images `names` (`aux_payload`)."""
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        raise RpcError(INVALID_PARAMS, "aux_payload must be a list of names")
+    if not names:
+        return decode(codec, payload, width, height)
+    if codec != "rgba8":
+        raise RpcError(UNSUPPORTED, f"extra images need the rgba8 codec, this session uses {codec}")
+    if len(set(names)) != len(names):
+        raise RpcError(INVALID_PARAMS, "aux_payload names an image twice")
+    size = width * height * 4
+    if len(payload) != size * (1 + len(names)):
+        raise RpcError(
+            INVALID_PARAMS,
+            f"payload is {len(payload)} bytes, a {width}x{height} frame with {len(names)} extra images is "
+            f"{size * (1 + len(names))}",
+        )
+    view = memoryview(payload)
+    images = [Frame(width, height, view[i * size : (i + 1) * size]) for i in range(1 + len(names))]
+    images[0].aux = dict(zip(names, images[1:], strict=True))
+    return images[0]
 
 
 def encode(codec: str, frame: Frame, quality: int = 90) -> bytes | memoryview:

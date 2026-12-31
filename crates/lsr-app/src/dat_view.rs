@@ -24,7 +24,7 @@ pub fn ui(ui: &mut Ui, name: &str, dat: &Dat, error: Option<&str>, status: Optio
             ui.weak(s);
         }
         if let Some(e) = error {
-            ui.colored_label(egui::Color32::from_rgb(230, 80, 80), e);
+            ui.colored_label(crate::theme::Theme::of(ui).error_text, e);
         }
     });
     egui::ScrollArea::both()

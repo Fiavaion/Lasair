@@ -1,0 +1,132 @@
+# Lasair network. Node IDs are stable: inputs and bindings refer to them.
+format = 1
+next_id = 13
+
+[[node]]
+id = 0
+name = "clock"
+type = "sig.beat"
+pos = [0.0, 0.0]
+
+[[node]]
+id = 1
+name = "plain"
+type = "img.movie_in"
+pos = [0.0, 140.0]
+params.file = "media/testsrc.mov"
+params.size = "project"
+params.speed = 0.25
+
+[[node]]
+id = 2
+name = "hue_movie"
+type = "img.movie_in"
+pos = [0.0, 280.0]
+params.file = "media/testsrc.mov"
+params.size = "project"
+params.speed = 0.25
+
+[[node]]
+id = 3
+name = "hue"
+type = "img.hsv_adjust"
+pos = [220.0, 280.0]
+inputs.in = { node = 2, output = "out" }
+params.hue = 120.0
+
+[[node]]
+id = 4
+name = "keeps_place"
+type = "img.movie_in"
+pos = [0.0, 420.0]
+params.file = "media/testsrc.mov"
+params.on_launch = "continue"
+params.size = "project"
+params.speed = 0.25
+
+[[node]]
+id = 5
+name = "restarts"
+type = "img.layer"
+pos = [480.0, 280.0]
+inputs.clip0 = { node = 1, output = "out" }
+inputs.clip1 = { node = 3, output = "out" }
+inputs.clip2 = { node = 4, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "beat"
+params.slots = '''
+0,trigger,0,Plain
+1,trigger,0,Hue
+2,trigger,0,Keeps place'''
+params.target = 0
+
+[[node]]
+id = 6
+name = "plain_b"
+type = "img.movie_in"
+pos = [0.0, 600.0]
+params.file = "media/testsrc.mov"
+params.size = "project"
+params.speed = 0.25
+
+[[node]]
+id = 7
+name = "hue_movie_b"
+type = "img.movie_in"
+pos = [0.0, 740.0]
+params.file = "media/testsrc.mov"
+params.size = "project"
+params.speed = 0.25
+
+[[node]]
+id = 8
+name = "hue_b"
+type = "img.hsv_adjust"
+pos = [220.0, 740.0]
+inputs.in = { node = 7, output = "out" }
+params.hue = 120.0
+
+[[node]]
+id = 9
+name = "edges_movie"
+type = "img.movie_in"
+pos = [0.0, 880.0]
+params.file = "media/testsrc.mov"
+params.size = "project"
+params.speed = 0.25
+
+[[node]]
+id = 10
+name = "edges"
+type = "img.edge"
+pos = [220.0, 880.0]
+inputs.in = { node = 9, output = "out" }
+
+[[node]]
+id = 11
+name = "legato"
+type = "img.layer"
+pos = [480.0, 740.0]
+inputs.clip0 = { node = 6, output = "out" }
+inputs.clip1 = { node = 8, output = "out" }
+inputs.clip2 = { node = 10, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.legato = true
+params.quantise = "beat"
+params.slots = '''
+0,trigger,0,Plain
+1,trigger,0,Hue
+2,trigger,0,Edges'''
+params.target = 0
+params.transition = "fade"
+params.transition_length = 1.0
+
+[[node]]
+id = 12
+name = "deck"
+type = "img.mixer"
+pos = [740.0, 500.0]
+inputs.layer0 = { node = 5, output = "out" }
+inputs.layer1 = { node = 11, output = "out" }
+params.opacity1 = 0.6
+params.stage = true

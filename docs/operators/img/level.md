@@ -35,9 +35,13 @@ All platforms.
 - [Audio-reactive feedback](../../../examples/audio-reactive-feedback.lasair/) — `level1`
 - [Beat clock](../../../examples/beat-clock.lasair/) — `beat_flash`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `level1`
+- [Deep output](../../../examples/deep-output.lasair/) — `lift`, `glow`
 - [Live control](../../../examples/live-control.lasair/) — `level1`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `dim`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `out`
 - [Python operators](../../../examples/python-ops.lasair/) — `level1`
 - [Signal scope](../../../examples/signal-scope.lasair/) — `meter`
 - [Soak show](../../../examples/soak-show.lasair/) — `trail`
+- [Stage deck](../../../examples/stage-deck.lasair/) — `overlay_level`
+- [Test set](../../../examples/test-set.lasair/) — `backs_haze_1`, `textures_grain_1`, `textures_clouds_1`, `heavy_feedback_4`, `heavy_blurs_3`, `titles_one_1`, `accents_flare_1`, `shapes_fx`, `master_pulse`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `level1`

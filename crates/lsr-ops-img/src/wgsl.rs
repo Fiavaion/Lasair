@@ -66,10 +66,17 @@ pub fn schema() -> OperatorSchema {
         // Time-based shaders are common; the cost is one draw.
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }
 
 type Built = Result<FullscreenPass, String>;
+
+/// The whole module a node compiles for `body`, to read, and the 1-based
+/// line where the body starts.
+pub fn generate(body: &str) -> (String, usize) {
+    lsr_gpu::fullscreen::source(2, HELPERS, body)
+}
 
 fn compile(device: &wgpu::Device, format: wgpu::TextureFormat, body: &str) -> Built {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

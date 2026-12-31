@@ -240,8 +240,6 @@ pub struct Records<'a> {
 #[derive(Debug)]
 struct Lists {
     scan_n: u32,
-    tri_scan: Scan,
-    seg_scan: Scan,
     tri_n: GeoBuffer,
     seg_n: GeoBuffer,
     tri_off: GeoBuffer,
@@ -256,6 +254,9 @@ pub struct Triangulator {
     emit_tri: Kernel,
     emit_seg: Kernel,
     params: Uniforms,
+    /// Compiled here with the kernels above, sized with `lists`.
+    tri_scan: Scan,
+    seg_scan: Scan,
     lists: Option<Lists>,
     tri_header: wgpu::Buffer,
     seg_header: wgpu::Buffer,
@@ -311,6 +312,8 @@ impl Triangulator {
                 &[Uniform, Read, Read, Read, Read, ReadWrite],
             ),
             params: Uniforms::new(device, "img.render-triangulate", 32),
+            tri_scan: Scan::new(device, 1),
+            seg_scan: Scan::new(device, 1),
             lists: None,
             tri_header: headers("img.render-tri-header"),
             seg_header: headers("img.render-seg-header"),
@@ -380,10 +383,10 @@ impl Triangulator {
         let scan_n = prims.max(1).next_power_of_two();
         if self.lists.as_ref().is_none_or(|l| l.scan_n < scan_n) {
             let list = || pool.attr(u64::from(scan_n) * 4);
+            self.tri_scan.resize(device, scan_n);
+            self.seg_scan.resize(device, scan_n);
             self.lists = Some(Lists {
                 scan_n,
-                tri_scan: Scan::new(device, scan_n),
-                seg_scan: Scan::new(device, scan_n),
                 tri_n: list(),
                 seg_n: list(),
                 tri_off: list(),
@@ -424,10 +427,10 @@ impl Triangulator {
             &[p, kinds, start, &lists.tri_n, &lists.seg_n],
             Work::Elements(lists.scan_n),
         );
-        let tri_total = lists
+        let tri_total = self
             .tri_scan
             .record(device, &mut cp, &lists.tri_n, &lists.tri_off);
-        let seg_total = lists
+        let seg_total = self
             .seg_scan
             .record(device, &mut cp, &lists.seg_n, &lists.seg_off);
         self.finish.dispatch_in(

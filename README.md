@@ -5,7 +5,7 @@ A free, open-source real-time visual instrument for **Windows and macOS** (Linux
 > **Status: M0–M6 built; v1.0 hardening and hand checks open.** In place:
 >
 > - the node engine (undo, pull cook, zero allocations per frame), Patch, Stage and Timeline over one graph;
-> - **211 operators** across IMG, SIG, PNT, MSH, MAT, DAT, CMP and AI (Kernel DSL, WGSL, ISF, Python operators, Packs);
+> - **219 operators** across IMG, SIG, PNT, MSH, MAT, DAT, CMP and AI (Kernel DSL, WGSL, ISF, Python operators, Packs);
 > - native AI through AI Hosts (local, LAN, cloud) behind the Output Governor; Sovereign mode;
 > - Gaussian splats, VAT, point caches; Syphon/Spout, DMX, MIDI/OSC;
 > - the agent layer (typed MCP tools, Show Lock, the in-app Assistant, in-show cues), Batch Graph, diff and merge, Learn mode;
@@ -67,7 +67,7 @@ Set `LSR_PYTHON` to choose the interpreter the AI Host tests spawn (default: `py
 | `crates/lsr-ai` | AI Host protocol, supervisor, router, Output Governor |
 | `crates/lsr-app`, `lsr-cli` | application shell; `lasair` headless CLI |
 | `crates/lsr-{io,interop,py,agent,stage,timeline,format}` | I/O, GPU sharing, Python, MCP agent, Stage, Timeline, project format |
-| `crates/lsr-plugin-{ndi,link}` | optional, separately licensed plugins |
+| `crates/lsr-plugin-{ndi,link}` | plugins loaded at run time: NDI® (in the app; opens the runtime you install, [`docs/ndi.md`](docs/ndi.md)) and Ableton Link (GPL, a download of its own). NDI® is a registered trademark of Vizrt NDI AB, https://ndi.video |
 | `ai-host/` | the Python AI Host (uv-managed) |
 | `docs/` | milestones, spikes, generated operator docs |
 | `packs/`, `examples/`, `bench/` | shipped Packs, example projects, bench results |

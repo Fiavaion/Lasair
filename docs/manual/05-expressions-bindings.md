@@ -45,9 +45,9 @@ parameter: [Math](../operators/sig/math.md), [Lag](../operators/sig/lag.md),
 
 ## Expressions: follow a formula
 
-Any number, toggle, vector or colour parameter can follow an expression. Click **=** next to
-the parameter and type. The panel shows the current result. Errors appear at the top of the panel, and while an
-expression fails the parameter uses its stored value.
+Any number, toggle, vector or colour parameter can follow an expression. Click **=** next to the
+parameter and type. The panel shows the current result. Errors appear at the top of the panel, and
+while an expression fails the parameter uses its stored value.
 
 Examples:
 
@@ -75,7 +75,8 @@ before their node cooks, without using extra memory. Use these for anything live
 arrives one frame late. The picture never waits for it. Python sees the same names as native
 expressions plus the rest of the language and Python's `math` functions.
 
-Every native expression is also valid Python and gives the same answer in both tiers.
+Every native expression is also valid Python and gives the same answer in both tiers, except that
+only native ones can read `iteration` and `iterations`.
 
 ### The native subset
 
@@ -89,6 +90,7 @@ Every native expression is also valid Python and gives the same answer in both t
 | `sqrt exp log log2 log10 sin cos tan asin acos atan atan2 hypot degrees radians floor ceil trunc` | Maths |
 | `clamp(x, low, high)`, `lerp(a, b, t)` | Lasair's own helpers |
 | `time`, `frame` | Seconds and frames since start. The node then cooks every frame |
+| `iteration`, `iterations` | In a loop: the pass being cooked (0 first) and how many passes there are (below) |
 | `me.digits` | The number at the end of the node's name (`level3` gives 3) |
 | `op('name').par.param`, `op('name').par.param[1]` | Another node's parameter, or one component of a vector or colour |
 | `op('name')['channel']` | The current value of a SIG node's channel |
@@ -116,6 +118,18 @@ cell, or one that holds text, is an error that names the cell, and the parameter
 value. Changing the table updates the parameter. In a Python expression a cell that is not a
 number gives its text instead. The example
 [`dat-tables`](../../examples/dat-tables.lasair/) reads its `looks` table this way.
+
+### A different value in each pass of a loop
+
+The nodes between a [For-Each](../operators/pnt/foreach.md) and its For-Each End cook once per
+pass. In their expressions `iteration` is the number of the pass, from 0, and `iterations` is how
+many there are. With four passes, `iteration * 0.25` on a parameter gives 0, 0.25, 0.5 and 0.75.
+The example [`pnt-foreach`](../../examples/pnt-foreach.lasair/) twists six copies of a column this
+way, each a little ahead of the one before.
+
+Outside a loop `iteration` is 0 and `iterations` is 1. A node that only feeds the loop from the
+side cooks once, so it reads 0 too. The Parameters panel shows the value of the last pass. Mesh
+operators keep one result, so live they cannot differ from pass to pass.
 
 ### Things to know
 

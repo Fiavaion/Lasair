@@ -30,12 +30,15 @@ pub(crate) fn add_factory(
 ) {
     let id: Arc<str> = Arc::from(type_id);
     match family {
-        OpFamily::Img => library.add(type_id, move |_, _| {
+        OpFamily::Img => library.add(type_id, move |device, format| {
             Box::new(PyImgOp {
                 core: Core::new(host.clone(), id.clone()),
                 pixels: Vec::new(),
+                deep: false,
                 texture: None,
                 upload: false,
+                // Made here, on the build worker, not in the first cook.
+                draw: (!is_rgba8(format)).then(|| (format, draw_pass(device, format))),
             })
         }),
         _ => library.add_sig(type_id, move || {
@@ -56,6 +59,8 @@ struct Core {
     seq: u64,
     error: Option<String>,
     last_time: Option<f64>,
+    /// IMG: the images are 16-bit, so floats keep their precision.
+    deep: bool,
 }
 
 impl Core {
@@ -73,6 +78,7 @@ impl Core {
             seq: 0,
             error: None,
             last_time: None,
+            deep: false,
         }
     }
 
@@ -139,6 +145,7 @@ impl Core {
         self.seq += 1;
         fill(&mut job.0, decl, params, inputs, time, dt, frame);
         job.0.seq = self.seq;
+        job.0.deep = self.deep;
         job.1 = true;
         drop(job);
         host.kick(blocking);
@@ -338,15 +345,42 @@ impl SigOp for PySigOp {
     }
 }
 
+/// Formats the pixels are copied into as they are.
+fn is_rgba8(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+    )
+}
+
+/// Draws the pixels into an output of `format`.
+fn draw_pass(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+) -> lsr_gpu::fullscreen::FullscreenPass {
+    lsr_gpu::fullscreen::FullscreenPass::new(
+        device,
+        "lsr-python-img",
+        format,
+        1,
+        "",
+        "return textureSample(in0, samp, uv);",
+    )
+}
+
 /// An IMG Python operator node: its pixels go into a texture of its own,
 /// which each cook copies into the output (after the engine's offline
 /// clear, which a direct queue write would precede).
 struct PyImgOp {
     core: Core,
     pixels: Vec<u8>,
+    /// `pixels` are half floats (else 8 bits a channel).
+    deep: bool,
     texture: Option<wgpu::Texture>,
     /// `pixels` changed since they were last uploaded.
     upload: bool,
+    /// Draws `texture` into the output where it cannot be copied.
+    draw: Option<(wgpu::TextureFormat, lsr_gpu::fullscreen::FullscreenPass)>,
 }
 
 impl GpuOp for PyImgOp {
@@ -362,6 +396,8 @@ impl GpuOp for PyImgOp {
     fn cook(&mut self, ctx: &mut CookCtx<'_>) -> Result<(), String> {
         let decl = self.core.prepare()?;
         let (w, h) = decl.size;
+        let out_format = ctx.output.format();
+        self.core.deep = out_format == wgpu::TextureFormat::Rgba16Float;
         let offline = ctx.params.mode().is_offline();
         let dt = self.core.dt(&ctx.params, ctx.time);
         if offline {
@@ -371,12 +407,14 @@ impl GpuOp for PyImgOp {
                 .unwrap_or(0);
             self.core.wait(seq, &decl)?;
         }
-        let (pixels, upload) = (&mut self.pixels, &mut self.upload);
-        let expected = (w as usize) * (h as usize) * 4;
+        let (pixels, upload, deep) = (&mut self.pixels, &mut self.upload, &mut self.deep);
+        let count = (w as usize) * (h as usize);
+        let texel = |deep: bool| if deep { 8 } else { 4 };
         self.core.take(offline, |o| {
-            if o.pixels.len() == expected {
+            if o.pixels.len() == count * texel(o.deep) {
                 pixels.clear();
                 pixels.extend_from_slice(&o.pixels);
+                *deep = o.deep;
                 *upload = true;
             }
         });
@@ -385,15 +423,17 @@ impl GpuOp for PyImgOp {
                 .submit(&decl, &ctx.params, None, ctx.time, dt, ctx.frame, false);
         }
         self.core.result()?;
-        let format = ctx.output.format();
-        if !matches!(
-            format,
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
-        ) {
-            return Err(format!(
-                "Python IMG operators need an 8-bit RGBA engine format, not {format:?}"
-            ));
-        }
+        // 8-bit pixels are copied into an 8-bit engine's output; in another
+        // (a 16-bit project, PRD A112), and for floats, they are drawn.
+        let texel = texel(self.deep);
+        let copies = is_rgba8(out_format) && !self.deep;
+        let format = if self.deep {
+            wgpu::TextureFormat::Rgba16Float
+        } else if copies {
+            out_format
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
         let fits = self
             .texture
             .as_ref()
@@ -410,13 +450,15 @@ impl GpuOp for PyImgOp {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             }));
             self.upload = !self.pixels.is_empty();
         }
         let texture = self.texture.as_ref().expect("created above");
-        if self.upload && self.pixels.len() == expected {
+        if self.upload && self.pixels.len() == count * texel {
             ctx.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture,
@@ -427,7 +469,7 @@ impl GpuOp for PyImgOp {
                 &self.pixels,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(w * 4),
+                    bytes_per_row: Some(w * texel as u32),
                     rows_per_image: Some(h),
                 },
                 wgpu::Extent3d {
@@ -437,6 +479,21 @@ impl GpuOp for PyImgOp {
                 },
             );
             self.upload = false;
+        }
+        if !copies {
+            if self.draw.as_ref().is_none_or(|(f, _)| *f != out_format) {
+                self.draw = Some((out_format, draw_pass(ctx.device, out_format)));
+            }
+            let (_, pass) = self.draw.as_ref().expect("made above");
+            pass.draw(
+                ctx.device,
+                ctx.queue,
+                ctx.encoder,
+                &[texture],
+                &[],
+                ctx.output,
+            );
+            return Ok(());
         }
         fn copy(t: &wgpu::Texture) -> wgpu::TexelCopyTextureInfo<'_> {
             wgpu::TexelCopyTextureInfo {

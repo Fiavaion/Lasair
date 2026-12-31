@@ -47,6 +47,8 @@ pub fn schema() -> OperatorSchema {
                 .help("Width of the mapped image in pixels; set it to the display's. 0 uses the project resolution."),
             ParamSchema::int("height", "Height", DEFAULT_SIZE[1], Some(0), Some(8192))
                 .help("Height of the mapped image in pixels; 0 uses the project resolution."),
+            ParamSchema::toggle("hdr", "HDR", false)
+                .help("In a 16-bit project (`depth = 16` in project.toml), the window shows values above 1 brighter than white on a display with headroom (an HDR or XDR display; macOS EDR). Off, a 16-bit project's window has 10 bits a channel, clamped to 0 to 1. No effect in an 8-bit project. The Outputs tab says what the window got."),
             ParamSchema::menu("pattern", "Test Pattern", &Pattern::NAMES, "off")
                 .help("Replaces the input in every slice to line projectors up: `grid` (shows the warp), `bars` (75% colour bars), `gradient` (shows edge blends), `circles` (each slice's colour and number)."),
             ParamSchema::string("slices", "Slices", "")
@@ -59,6 +61,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 150,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

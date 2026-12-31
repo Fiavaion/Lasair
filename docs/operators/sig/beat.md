@@ -25,7 +25,8 @@ Cooks every frame (time-dependent).
 | `bpm` | BPM | float | `120.0` | 0 – 999 | Tempo in beats per minute; changes keep the phase continuous. Tapping replaces it until this value is changed. |
 | `beats_per_bar` | Beats per Bar | int | `4` | 1 – 64 | Beats in one bar. |
 | `reset` | Reset | toggle | `false` |  | While on, holds the clock at beat zero. |
-| `source` | Source | menu | `"internal"` | `internal`, `midi`, `audio` | `internal` runs at BPM. `midi` follows a MIDI clock (24 pulses per quarter note, Start, Stop, Continue, Song Position). `audio` follows beats in the input, for example the `onset` channel of an Onset operator. |
+| `source` | Source | menu | `"internal"` | `internal`, `midi`, `audio`, `link` | `internal` runs at BPM. `midi` follows a MIDI clock (24 pulses per quarter note, Start, Stop, Continue, Song Position). `audio` follows beats in the input, for example the `onset` channel of an Onset operator. `link` follows Ableton Link, an optional plugin (docs/link.md): tempo, beats and bars shared with other Link apps on the network; changing BPM or tapping proposes a tempo to them, and Nudge does nothing. Start/Stop Sync also follows their transport. Offline renders run at BPM. |
+| `start_stop` | Start/Stop Sync | toggle | `false` |  | Source `link`: follows the session's start and stop. While it is stopped the beat holds still, with no pulses; when it starts, the beat starts at the session's next bar. Off, the beat always runs. It follows only: it does not start or stop the other apps. |
 | `tap` | Tap | pulse | `false` |  | Tap to set the tempo: the mean interval of the last 2–8 taps; a gap over 2 seconds starts again. |
 | `nudge` | Nudge | float | `0.0` | -1 – 1 | While away from 0, speeds the internal clock up (+) or slows it (−) by this fraction of Nudge Amount, to pull a drifting beat back in line. |
 | `nudge_amount` | Nudge Amount | float | `6.0` | 0 – 50 | Largest tempo change from Nudge, in percent. |
@@ -45,5 +46,7 @@ All platforms.
 
 - [Beat clock](../../../examples/beat-clock.lasair/) — `clock`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `clock`
+- [Movie deck](../../../examples/movie-deck.lasair/) — `clock`
 - [Soak show](../../../examples/soak-show.lasair/) — `clock`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `clock`
+- [Test set](../../../examples/test-set.lasair/) — `clock`

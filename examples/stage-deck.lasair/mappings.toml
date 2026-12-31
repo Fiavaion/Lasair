@@ -1,0 +1,16 @@
+# Lasair mappings: MIDI and OSC controls to parameters (docs/mappings.md).
+# Targets refer to node IDs in networks/main.toml.
+format = 1
+next_id = 0
+
+[pad_grid]
+device = "pad"
+rows = 4
+columns = 4
+first = 48
+row_step = -4
+layer_offset = 0
+column_offset = 0
+column_notes = [60, 61, 62, 63]
+stop_all = 68
+lights = { empty = 0, clip = 32, queued = 64, playing = 127 }

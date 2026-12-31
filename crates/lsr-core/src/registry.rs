@@ -154,6 +154,11 @@ pub struct ParamSchema {
     /// For string parameters: edited as several lines (text, code).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    /// Lasair sets this one itself while the show runs. The Parameters
+    /// panel shows it only when a project sets it all the same; the docs
+    /// page and files have it like any other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 impl ParamSchema {
@@ -166,6 +171,7 @@ impl ParamSchema {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         }
     }
 
@@ -254,6 +260,12 @@ impl ParamSchema {
         self
     }
 
+    /// Marks a parameter Lasair sets itself (see [`Self::internal`]).
+    pub fn internal(mut self) -> Self {
+        self.internal = true;
+        self
+    }
+
     /// Checks a value against this parameter's kind. `min`/`max` are hard
     /// limits (they are also the JSON Schema `minimum`/`maximum`).
     pub fn validate(&self, value: &Value) -> Result<(), String> {
@@ -329,6 +341,21 @@ impl ParamSchema {
     }
 }
 
+/// A growing list of inputs (`OperatorSchema::grows`) as text for a model:
+/// `in1..in64:Sig?`, not each input.
+pub fn grown(inputs: &[SocketSchema]) -> String {
+    match (inputs.first(), inputs.last()) {
+        (Some(first), Some(last)) => format!(
+            "{}..{}:{:?}{}",
+            first.name,
+            last.name,
+            first.wire,
+            if first.optional { "?" } else { "" }
+        ),
+        _ => String::new(),
+    }
+}
+
 /// Complete schema of one operator type.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OperatorSchema {
@@ -357,6 +384,10 @@ pub struct OperatorSchema {
     /// cooks it every frame even when nothing downstream is viewed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sink: bool,
+    /// Its inputs are a list that grows as it is wired (PRD A108): the
+    /// patch shows the wired ones and the first free one, not every input.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub grows: bool,
 }
 
 impl OperatorSchema {
@@ -423,6 +454,9 @@ pub struct Registry {
     /// Where operators that are not built in come from (e.g.
     /// [`PYTHON_CUSTOM`]), by type ID.
     provenance: BTreeMap<String, String>,
+    /// Bumped whenever an operator is added, replaced or removed
+    /// ([`Self::version`]).
+    version: u64,
 }
 
 /// Lower-case ASCII letters, digits and `_`, not empty.
@@ -495,7 +529,15 @@ impl Registry {
     /// was removed, or another project opened). Load the network afterwards.
     pub fn remove_custom(&mut self, type_id: &str) -> Option<OperatorSchema> {
         self.provenance.remove(type_id)?;
+        self.version += 1;
         self.ops.remove(type_id)
+    }
+
+    /// A counter that moves whenever the set of operators or one of their
+    /// schemas changes: a holder of a copy (the app's engine, PRD A78)
+    /// compares it to know when to take a new one.
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Where a custom operator comes from; `None` for built-in operators.
@@ -517,6 +559,7 @@ impl Registry {
             return Err(RegistryError::Duplicate(id.clone()));
         }
         self.ops.insert(id.clone(), schema);
+        self.version += 1;
         Ok(())
     }
 
@@ -611,6 +654,7 @@ mod tests {
                     help: String::new(),
                     suggest: None,
                     multiline: false,
+                    internal: false,
                 },
                 ParamSchema {
                     name: "strength".into(),
@@ -623,6 +667,7 @@ mod tests {
                     help: String::new(),
                     suggest: None,
                     multiline: false,
+                    internal: false,
                 },
             ],
             inputs: vec![SocketSchema {
@@ -646,6 +691,7 @@ mod tests {
             cook_budget_us: 500,
             time_dependent: false,
             sink: false,
+            grows: false,
         }
     }
 
@@ -771,6 +817,7 @@ mod tests {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         };
         assert!(menu.validate(&json!("add")).is_ok());
         assert!(menu.validate(&json!("mul")).is_err());
@@ -782,6 +829,7 @@ mod tests {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         };
         assert!(v3.validate(&json!([1, 2.5, 3])).is_ok());
         assert!(v3.validate(&json!([1, 2])).is_err());
@@ -796,6 +844,7 @@ mod tests {
             help: String::new(),
             suggest: None,
             multiline: false,
+            internal: false,
         };
         assert!(i.validate(&json!(4)).is_ok());
         assert!(i.validate(&json!(0)).is_err());

@@ -439,6 +439,23 @@ pub(crate) fn required_u64(t: &dyn TableLike, key: &str, at: &str) -> Result<u64
         .ok_or_else(|| invalid(format!("{at}: `{key}` must be a whole number ≥ 0")))
 }
 
+/// The largest mapping ID: `next_id` (one more) must still be a TOML
+/// integer, or the file could not be saved.
+pub(crate) const MAX_ID: u64 = i64::MAX as u64 - 1;
+
+/// A stable ID, 0 to [`MAX_ID`].
+pub(crate) fn required_id(t: &dyn TableLike, key: &str, at: &str) -> Result<u64, FormatError> {
+    t.get(key)
+        .and_then(Item::as_integer)
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|v| *v <= MAX_ID)
+        .ok_or_else(|| {
+            invalid(format!(
+                "{at}: `{key}` must be a whole number from 0 to {MAX_ID}"
+            ))
+        })
+}
+
 pub(crate) fn required_str<'a>(
     t: &'a dyn TableLike,
     key: &str,
@@ -452,12 +469,14 @@ pub(crate) fn required_str<'a>(
 fn pair(item: &Item, at: &str) -> Result<Json, FormatError> {
     let bad = || invalid(format!("{at}: expected two numbers, like [0.0, 0.0]"));
     let a = item.as_array().ok_or_else(bad)?;
+    // Positions and sizes are `f32`: a number past its range would load as
+    // an infinity, which cannot be saved.
     let nums: Vec<f64> = a
         .iter()
         .map(|v| {
             v.as_float()
                 .or_else(|| v.as_integer().map(|i| i as f64))
-                .filter(|f| f.is_finite())
+                .filter(|f| (*f as f32).is_finite())
         })
         .collect::<Option<_>>()
         .ok_or_else(bad)?;

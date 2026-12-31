@@ -2,7 +2,7 @@
 
 MSH · version 1 · cook budget 100 µs
 
-Breaks a closed mesh into Voronoi pieces around seeded random points inside it (or the `points` input), with an optional gap. Writes `piece` per point and primitive; cut faces are the group `inside`, the original surface `outside`. Heavy: usually baked.
+Breaks a closed mesh into Voronoi pieces around seeded random points inside it (or the `points` input), with an optional gap. Writes `piece` per point and primitive; cut faces are the group `inside`, the original surface `outside`. Heavy: usually baked. At most 2 million triangles.
 
 ## Inputs
 

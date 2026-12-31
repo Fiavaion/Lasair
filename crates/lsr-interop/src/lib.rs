@@ -17,6 +17,8 @@
 //! set-up; per-frame sharing is a handle hand-off or a GPU copy, never a
 //! CPU copy (except [`readback`]).
 
+pub mod app_events;
+pub mod display;
 pub mod readback;
 
 #[cfg(windows)]

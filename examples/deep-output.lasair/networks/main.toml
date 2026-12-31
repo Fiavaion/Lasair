@@ -1,0 +1,53 @@
+# Lasair network. Node IDs are stable: inputs and bindings refer to them.
+format = 1
+next_id = 6
+
+[[node]]
+id = 0
+name = "dusk"
+type = "img.ramp"
+pos = [0.0, 0.0]
+params.colour_a = [0.02, 0.02, 0.03, 1.0]
+params.colour_b = [0.1, 0.09, 0.12, 1.0]
+
+[[node]]
+id = 1
+name = "lift"
+type = "img.level"
+pos = [220.0, 0.0]
+inputs.in = { node = 0, output = "out" }
+params.brightness = 6.0
+
+[[node]]
+id = 2
+name = "sun"
+type = "img.shape"
+pos = [0.0, 160.0]
+params.fill = [1.0, 0.85, 0.5, 1.0]
+params.size = [0.25, 0.25]
+
+[[node]]
+id = 3
+name = "glow"
+type = "img.level"
+pos = [220.0, 160.0]
+inputs.in = { node = 2, output = "out" }
+params.brightness = 3.0
+
+[[node]]
+id = 4
+name = "scene"
+type = "img.composite"
+pos = [440.0, 80.0]
+inputs.a = { node = 3, output = "out" }
+inputs.b = { node = 1, output = "out" }
+params.operation = "add"
+
+[[node]]
+id = 5
+name = "hdr_out"
+type = "cmp.window"
+pos = [660.0, 80.0]
+inputs.in = { node = 4, output = "out" }
+params.hdr = true
+params.title = "Deep output"

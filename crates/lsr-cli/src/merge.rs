@@ -99,9 +99,10 @@ pub fn merge(
     println!("{} conflict(s)", m.conflicts.len());
     if let Some(out) = out {
         if let Err(e) = merge::save_conflicted(out, &m) {
-            eprintln!("error: {e}");
+            // An error (2), not conflicts (1): `--out` holds no merge.
+            let code = error(e);
             eprintln!("nothing written; run the merge in the app (View > Merge)");
-            return ExitCode::FAILURE;
+            return code;
         }
         println!(
             "wrote {} with conflict blocks: open it in the app (View > Merge > Open conflicted)",

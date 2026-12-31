@@ -263,6 +263,7 @@ fn dat_text_and_wires_round_trip() {
         cook_budget_us: 1,
         time_dependent: false,
         sink: false,
+        grows: false,
     };
     let mut reg = Registry::default();
     reg.register(schema(
@@ -545,6 +546,22 @@ fn errors_say_what_and_where() {
     // Schema problems surface when validated against a registry.
     let net = network_from_str(&format!("{base}params.nope = 1\n")).unwrap();
     assert!(net.validated(&registry()).is_err());
+    // IDs at the top of the range: an error, never a wrap or a panic.
+    let top = i64::MAX;
+    let one = "[[node]]\nname = \"a\"\ntype = \"img.noise\"\n";
+    assert!(
+        err(&format!("format = 1\n{one}id = {top}\n")).contains("largest ID"),
+        "{}",
+        err(&format!("format = 1\n{one}id = {top}\n"))
+    );
+    let mut net = network_from_str(&format!(
+        "format = 1\nnext_id = {top}\n{one}id = {}\n",
+        top - 1
+    ))
+    .unwrap();
+    let id = net.alloc_id();
+    let node = Node::new(id, "img.noise", "b");
+    assert!(net.apply(&registry(), Edit::AddNode { node }).is_err());
 }
 
 /// Damaged files (cut, duplicated ranges, changed bytes) are errors, never
@@ -616,6 +633,7 @@ fn project_folders_save_and_load() {
     let mut project = Project::with_main("Show ✨", random_network(&reg, &mut rng));
     project.description = "Line one.\nLine two.".into();
     project.resolution = [1920, 1080];
+    project.depth = Depth::Sixteen;
     project
         .networks
         .insert("extra".into(), random_network(&reg, &mut rng));
@@ -672,6 +690,16 @@ fn project_errors_name_the_file() {
     .unwrap();
     let e = load(&dir).unwrap_err().to_string();
     assert!(e.starts_with("project.toml: `resolution`"), "{e}");
+    std::fs::write(
+        dir.join("project.toml"),
+        "format = 1\nname = \"x\"\ndepth = 10\n",
+    )
+    .unwrap();
+    let e = load(&dir).unwrap_err().to_string();
+    assert!(
+        e.starts_with("project.toml: `depth` must be 8 or 16"),
+        "{e}"
+    );
     let mut p = Project::new("x");
     p.networks.insert("Bad Name".into(), Network::default());
     assert!(save(&dir, &p).is_err());
@@ -716,4 +744,25 @@ fn a_network_saved_before_the_beat_clock_grew_still_loads() {
         Some(&json!("internal"))
     );
     assert_eq!(network_to_string(&net).unwrap(), OLD_BEAT);
+}
+
+/// `depth` is written only when it is 16, so a file from before it loads
+/// as 8 bits and saves back without the key (rule 8).
+#[test]
+fn the_depth_is_written_only_when_it_is_sixteen() {
+    let mut p = Project::new("x");
+    let text = project_to_string(&p);
+    assert!(!text.contains("depth"), "{text}");
+    assert_eq!(project_from_str(&text).unwrap().depth, Depth::Eight);
+    p.depth = Depth::Sixteen;
+    let text = project_to_string(&p);
+    assert!(text.contains("\ndepth = 16\n"), "{text}");
+    assert_eq!(project_from_str(&text).unwrap().depth, Depth::Sixteen);
+    let a = Project::new("x");
+    let d = diff::diff(&a, &p);
+    assert_eq!(d.settings.len(), 1);
+    assert_eq!(
+        (d.settings[0].old.as_str(), d.settings[0].new.as_str()),
+        ("8", "16")
+    );
 }

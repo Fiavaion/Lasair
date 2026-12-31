@@ -14,4 +14,4 @@ pub mod workspace;
 
 pub use lock::{Scope, ShowLock};
 pub use tools::{Agent, Output, ToolSpec};
-pub use workspace::{NetworkWorkspace, Workspace};
+pub use workspace::{LiveCopy, NetworkWorkspace, Workspace};

@@ -82,9 +82,11 @@ impl SigOp for MidiInOp {
             self.controls.clear();
         }
         let input = self.input.as_ref().expect("opened above");
+        // The port's thread reopens it after an unplug; until then this
+        // shows why nothing arrives.
         if let Some(e) = input.error() {
             ctx.output.set_single(&[], &[]);
-            return Err(e.to_owned());
+            return Err(e);
         }
         input.drain(&mut self.messages);
         let messages = std::mem::take(&mut self.messages);
@@ -176,8 +178,12 @@ impl SigOp for MidiOutOp {
         };
         ctx.output.copy_from(input);
         let output = self.output.as_ref().expect("opened above");
+        // The port's thread reopens it after an unplug; until then this
+        // shows why nothing is sent, and every value is sent again once
+        // it is back (some may have been lost before the loss showed).
         if let Some(e) = output.error() {
-            return Err(e.to_owned());
+            self.last.clear();
+            return Err(e);
         }
         let channel = p.i64("channel").clamp(1, 16) as u8;
         let first = p.i64("first_cc").clamp(0, 127) as usize;

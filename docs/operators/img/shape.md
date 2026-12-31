@@ -36,6 +36,7 @@ All platforms.
 - [Beat clock](../../../examples/beat-clock.lasair/) — `star`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `star`
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `dot`
+- [Deep output](../../../examples/deep-output.lasair/) — `sun`
 - [Live control](../../../examples/live-control.lasair/) — `shape1`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `dot`
 - [Pack: Colour Grade](../../../examples/pack-colour-grade.lasair/) — `left_half`
@@ -44,7 +45,9 @@ All platforms.
 - [Pack: LFO Bank](../../../examples/pack-lfo-bank.lasair/) — `pentagon`
 - [Pack: Neon Edges](../../../examples/pack-neon-edges.lasair/) — `pentagon`
 - [Pack: RGB Delay](../../../examples/pack-rgb-delay.lasair/) — `bar`, `triangle`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `polygon`
 - [Simulations](../../../examples/simulations.lasair/) — `dot`, `seed`
 - [Soak show](../../../examples/soak-show.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`
-- [Stage deck](../../../examples/stage-deck.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`
+- [Stage deck](../../../examples/stage-deck.lasair/) — `circle`, `star`, `bar`, `dots`, `burst`, `frame`, `spot`, `stripe`
+- [Test set](../../../examples/test-set.lasair/) — `shapes_circle`, `shapes_star`, `shapes_triangle`, `shapes_hexagon`, `shapes_bars`, `shapes_diamond`, `shapes_ring`, `shapes_dots`, `lines_outline`, `motion_pulse`, `heavy_reaction`, `heavy_bloom`, `heavy_blurs`, `accents_dots`, `accents_burst`, `accents_frame`, `accents_sparks`, `accents_flare`, `accents_cross`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `sun`

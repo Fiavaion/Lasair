@@ -4,6 +4,36 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+/// `--allow-project-ai` was given.
+static ALLOW_PROJECT_AI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn allow_project_ai(on: bool) {
+    ALLOW_PROJECT_AI.store(on, std::sync::atomic::Ordering::Release);
+}
+
+/// The AI settings to apply for the project at `dir` (PRD A76), and a
+/// warning when the project's own were held back: a project that turns
+/// Sovereign mode off, sets a spend cap or names a host on another machine
+/// gets that only once the user approved it in the app for this folder, or
+/// passed `--allow-project-ai`.
+pub(crate) fn ai_settings(
+    ai: &lsr_format::AiSettings,
+    dir: &Path,
+) -> (lsr_format::AiSettings, Option<String>) {
+    let trusted = ALLOW_PROJECT_AI.load(std::sync::atomic::Ordering::Acquire);
+    let path = lsr_ai::hosts::Approvals::path(&lsr_ai::models::Store::default());
+    let approvals = lsr_ai::hosts::Approvals::load(&path).unwrap_or_default();
+    let (settings, held) = lsr_ai::hosts::headless_settings(ai, dir, &approvals, trusted);
+    let warning = held.then(|| {
+        "this project's AI settings (Sovereign mode off, a cloud spend cap or hosts on other \
+         machines) are not approved on this computer, so Sovereign mode stays on, nothing is \
+         spent and those hosts are not used; open the project in the app and choose Apply, or \
+         pass --allow-project-ai"
+            .to_owned()
+    });
+    (settings, warning)
+}
+
 use anyhow::{Context, Result, anyhow, bail};
 use lsr_core::graph::{Edit, Network, Node, NodeId};
 use lsr_core::pack::{Flat, PackError, PackSet};
@@ -23,6 +53,8 @@ pub struct CheckOptions {
     /// Python expressions) when cooking. Without it they are reported as not
     /// run (`docs/python-ops.md`).
     pub allow_python_ops: bool,
+    /// Cook at this depth instead of the project's (`--depth`).
+    pub depth: Option<lsr_format::Depth>,
 }
 
 /// Reads a project's `ops/` declarations (running nothing) and registers
@@ -315,7 +347,10 @@ fn check_one(dir: &Path, gpu: Option<&lsr_gpu::GpuContext>, opts: CheckOptions) 
         &flat,
         Some(dir),
         project.resolution,
-        opts,
+        CheckOptions {
+            depth: Some(opts.depth.unwrap_or(project.depth)),
+            ..opts
+        },
     )?;
     Ok(format!("{summary}{cooked}"))
 }
@@ -371,6 +406,7 @@ fn cook(
     [w, h]: [u32; 2],
     opts: CheckOptions,
 ) -> Result<String> {
+    let depth = opts.depth.unwrap_or_default();
     let mut engine = Engine::new(
         gpu.device.clone(),
         gpu.queue.clone(),
@@ -379,11 +415,13 @@ fn cook(
         EngineConfig {
             width: w,
             height: h,
-            format: wgpu::TextureFormat::Rgba8Unorm,
+            format: lsr_gpu::engine::format_of_depth(depth.bits()),
         },
     );
     engine.set_project_dir(dir.map(Path::to_owned));
     engine.set_python(Box::new(lsr_py::expr::PyExprHost::start()?));
+    // As the app does (audit R7): operators are made on worker threads.
+    engine.set_background_builds(true);
     engine.load(flat.network.clone())?;
     // Network Python (Script DATs, Python expressions): the same flag allows
     // what the project holds as opened.
@@ -392,6 +430,15 @@ fn cook(
         lsr_py::allow::allow_network(engine.network(), engine.registry());
     }
     let ids: Vec<NodeId> = engine.network().nodes().map(|n| n.id).collect();
+    // Every operator is there before the first frame: one that is made
+    // late, or cannot be made, must not go unchecked. A software GPU on a
+    // CI runner compiles slowly, hence the long bound.
+    if !engine.finish_builds(Duration::from_secs(300)) {
+        bail!(
+            "{} operators were not made in five minutes",
+            engine.building()
+        );
+    }
     // Cook in real time, as the app would: movies, audio and shaders load
     // on worker threads while frames go by.
     let start = Instant::now();
@@ -570,6 +617,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         for dir in &all {
             check_one(dir, None, opts).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()));
@@ -601,6 +649,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         let dir = python_example("missing");
         std::fs::remove_file(dir.join("ops/pattern.py")).unwrap();
@@ -639,6 +688,7 @@ mod tests {
             gpu: true,
             frames: 20,
             allow_python_ops: false,
+            depth: None,
         };
         let summary = check_one(&dir, Some(&gpu), opts).unwrap();
         assert!(
@@ -694,6 +744,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         let projects: Vec<lsr_format::Project> = examples()
             .iter()
@@ -755,6 +806,7 @@ mod tests {
             gpu: false,
             frames: 0,
             allow_python_ops: false,
+            depth: None,
         };
         check_one(&dir, None, opts).unwrap();
         let pack = dir.join("packs/feedback_trails/pack.toml");

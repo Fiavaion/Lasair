@@ -217,7 +217,7 @@ fn defs() -> Vec<Def> {
         Def {
             id: "boolean",
             label: "Boolean",
-            summary: "Union, intersection or difference of two closed meshes (the Manifold algorithm, exact predicates). The result is a closed triangle mesh welded by index; float point attributes are interpolated; pieces from A and B are the groups `from_a` and `from_b`. Closed but non-manifold inputs (edges shared by more than two faces) take a slower robust engine; a manifold input that intersects itself is taken as is; open inputs are an error. Normals are not written (add Normals). Cooks on a worker: about 120 ms for 100k triangles a side.",
+            summary: "Union, intersection or difference of two closed meshes (the Manifold algorithm, exact predicates). The result is a closed triangle mesh welded by index; float point attributes are interpolated; pieces from A and B are the groups `from_a` and `from_b`. Closed but non-manifold inputs (edges shared by more than two faces) take a slower robust engine; a manifold input that intersects itself is taken as is; open inputs are an error. Normals are not written (add Normals). Cooks on a worker: about 120 ms for 100k triangles a side. Each input may have at most 2 million triangles.",
             inputs: &["a", "b"],
             params: boolean::params,
             run: boolean::run,
@@ -265,7 +265,7 @@ fn defs() -> Vec<Def> {
         Def {
             id: "file_out",
             label: "Mesh File Out",
-            summary: "Writes its input to an OBJ, PLY or glTF 2.0 (.gltf, .glb) file whenever it changes, and passes it through. Files are byte-identical for the same geometry.",
+            summary: "Writes its input to an OBJ, PLY or glTF 2.0 (.gltf, .glb) file whenever it changes, and passes it through. Files are byte-identical for the same geometry. A file outside the project folder is written only after you allow it (File > Allow File Writes…).",
             inputs: &["in"],
             params: file::out_params,
             run: file::file_out,
@@ -297,7 +297,7 @@ fn defs() -> Vec<Def> {
         Def {
             id: "fracture",
             label: "Fracture",
-            summary: "Breaks a closed mesh into Voronoi pieces around seeded random points inside it (or the `points` input), with an optional gap. Writes `piece` per point and primitive; cut faces are the group `inside`, the original surface `outside`. Heavy: usually baked.",
+            summary: "Breaks a closed mesh into Voronoi pieces around seeded random points inside it (or the `points` input), with an optional gap. Writes `piece` per point and primitive; cut faces are the group `inside`, the original surface `outside`. Heavy: usually baked. At most 2 million triangles.",
             inputs: &["in", "points"],
             params: fracture::params,
             run: fracture::run,
@@ -438,6 +438,7 @@ fn schema(d: &Def) -> OperatorSchema {
         cook_budget_us: COOK_BUDGET_US,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 
@@ -472,12 +473,23 @@ pub fn run(
     params: &[(&str, Value)],
     inputs: &[Option<Mesh>],
 ) -> Result<Mesh, String> {
+    run_with(type_id, params, inputs, &Job::new())
+}
+
+/// [`run`] under `job`: an operator that runs another passes its own, so
+/// cancelling the outer cook stops the inner one.
+pub(crate) fn run_with(
+    type_id: &str,
+    params: &[(&str, Value)],
+    inputs: &[Option<Mesh>],
+    job: &Job,
+) -> Result<Mesh, String> {
     let d = defs()
         .into_iter()
         .find(|d| self::type_id(d) == type_id)
         .ok_or_else(|| format!("no MSH operator `{type_id}`"))?;
     let snap = Snap::from_values(&schema(&d), params);
-    let out = (d.run)(&snap, inputs, &Job::new())?;
+    let out = (d.run)(&snap, inputs, job)?;
     out.validate()?;
     Ok(out)
 }

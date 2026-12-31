@@ -37,9 +37,9 @@ pub enum Item {
 }
 
 impl Item {
-    /// How the Allow dialog lists it: the node by name and the full text.
-    pub fn describe(&self, net: &Network) -> String {
-        let name = |id: &NodeId| net.node(*id).map_or("?", |n| n.name.as_str()).to_owned();
+    /// How the Allow dialog lists it: the node by `name` and the full text.
+    pub fn describe(&self, name: impl Fn(NodeId) -> Option<String>) -> String {
+        let name = |id: &NodeId| name(*id).unwrap_or_else(|| "?".into());
         match self {
             Self::Expr {
                 node,

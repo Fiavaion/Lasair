@@ -4,16 +4,16 @@
 //! [`Snapshot`], evaluated a few times a second.
 
 pub mod check;
-mod markdown;
+pub mod markdown;
 pub mod progress;
 pub mod quest;
 
 use std::path::PathBuf;
 
-use egui::{Color32, RichText, Ui};
+use crate::session::Session;
+use egui::{RichText, Ui};
 use lsr_core::graph::{Network, NodeId};
 use lsr_core::pack::PackSet;
-use lsr_gpu::engine::Engine;
 use lsr_stage::Stage;
 
 use crate::project::ProjectState;
@@ -40,13 +40,19 @@ pub struct LearnPanel {
     open: Option<usize>,
     /// Steps of the open quest that are done.
     done: usize,
+    /// The open quest has not begun, or not gone on after it was opened:
+    /// nothing is checked until the student has the project it starts from,
+    /// or says to use the open one. A patch that happens to have the nodes
+    /// would tick the steps by itself.
+    waiting: bool,
+    /// The project was asked for; the quest begins when it has opened, and
+    /// not with another that opens after the question was cancelled.
+    asked: bool,
+    /// [`ProjectState::opened`] at the last frame.
+    opened: u64,
     show_hint: bool,
     last_tick: f64,
     request: Option<Request>,
-    /// The Packs the open project uses, found when a project opens
-    /// (`packs_for` is the project counter they were read at).
-    packs: Vec<String>,
-    packs_for: Option<u64>,
     /// A line of feedback (an example that could not be found, a save that
     /// failed).
     note: Option<String>,
@@ -75,11 +81,12 @@ impl LearnPanel {
             progress,
             open: None,
             done: 0,
+            waiting: false,
+            asked: false,
+            opened: 0,
             show_hint: false,
             last_tick: f64::NEG_INFINITY,
             request: None,
-            packs: Vec::new(),
-            packs_for: None,
             note: None,
         }
     }
@@ -91,6 +98,7 @@ impl LearnPanel {
     /// The step the open quest waits on, if a quest is open and unfinished.
     fn current(&self) -> Option<&quest::Step> {
         self.open
+            .filter(|_| !self.waiting)
             .and_then(|q| self.quests.get(q))
             .and_then(|q| q.steps.get(self.done))
     }
@@ -125,18 +133,21 @@ impl LearnPanel {
 
     /// Once per frame: evaluates the open quest's step when it is time.
     /// Reads the project, never writes it, and does nothing while no quest
-    /// is open.
-    pub fn frame(&mut self, now: f64, engine: &Engine, project: &ProjectState) {
+    /// is open. `held`: what was asked for waits for the Stage's take.
+    pub fn frame(&mut self, now: f64, engine: &Session, project: &ProjectState, held: bool) {
+        self.follow(project.opened, held || project.waits());
         let Some(need_stage) = self.wants_tick(now) else {
             return;
         };
-        if self.packs_for != Some(project.opened) {
-            self.packs_for = Some(project.opened);
-            self.packs = pack_instances(engine.network(), &project.meta.packs);
-        }
-        let stage = need_stage.then(|| Stage::read(engine.network(), engine.registry()));
+        let packs = pack_instances(engine.network(), engine.packs());
+        // With what plays: Stage launches are live values (A80).
+        let stage = need_stage.then(|| {
+            let mut stage = Stage::read(engine.network(), engine.registry());
+            let live = engine.live_values();
+            stage.follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
+            stage
+        });
         let cook = EngineCook(engine);
-        let packs = std::mem::take(&mut self.packs);
         let snapshot = Snapshot {
             network: engine.network(),
             registry: engine.registry(),
@@ -144,10 +155,24 @@ impl LearnPanel {
             stage: stage.as_ref(),
             mappings: &project.meta.mappings,
             pack_instances: &packs,
-            project_dir: project.dir.as_deref(),
+            // An example's copy has one before it is saved.
+            project_dir: engine.project_dir(),
         };
         self.tick(now, &snapshot);
-        self.packs = packs;
+    }
+
+    /// Begins the quest when the project it asked for has opened (`opened`,
+    /// [`ProjectState::opened`], went up). Once nothing is waited for and
+    /// none has, it is not coming: it was cancelled, or did not open.
+    fn follow(&mut self, opened: u64, waits: bool) {
+        if opened != self.opened {
+            self.opened = opened;
+            if std::mem::take(&mut self.asked) {
+                self.begin();
+            }
+        } else if self.request.is_none() && !waits {
+            self.asked = false;
+        }
     }
 
     /// Whether the panel wants frames even when nothing else changes, so
@@ -157,11 +182,64 @@ impl LearnPanel {
     }
 
     fn open_quest(&mut self, index: usize) {
+        let quest = &self.quests[index];
         self.open = Some(index);
-        self.done = self.progress.done(&self.quests[index].id);
+        // A version with more steps may have written the progress.
+        self.done = self.progress.done(&quest.id).min(quest.steps.len());
+        self.waiting = self.done < quest.steps.len();
+        self.asked = false;
         self.show_hint = false;
         self.last_tick = f64::NEG_INFINITY;
         self.note = None;
+    }
+
+    /// The open quest's steps are checked from here on.
+    fn begin(&mut self) {
+        self.waiting = false;
+        self.last_tick = f64::NEG_INFINITY;
+    }
+
+    /// The first quest, in its new project: what the welcome starts. One
+    /// that was begun before is shown as it stands: going on or starting
+    /// again is the student's choice.
+    pub fn start_first(&mut self) {
+        self.open_quest(0);
+        if self.done == 0 {
+            self.ask_project(0);
+        }
+    }
+
+    /// The first quest, for the welcome to announce.
+    pub fn first(&self) -> &Quest {
+        &self.quests[0]
+    }
+
+    fn restart(&mut self, index: usize) {
+        self.done = 0;
+        self.waiting = true;
+        self.show_hint = false;
+        if self.progress.set(&self.quests[index].id, 0) {
+            let _ = self.progress.save();
+        }
+    }
+
+    /// Asks the app for the project the quest starts from.
+    fn ask_project(&mut self, index: usize) {
+        self.note = None;
+        self.request = Some(match &self.quests[index].start {
+            Some(rel) => match resolve_example(rel) {
+                Some(p) => Request::OpenExample(p),
+                None => {
+                    self.note = Some(format!(
+                        "Could not find {rel}. Open it with File, Open Project, then press Use \
+                         the open project."
+                    ));
+                    return;
+                }
+            },
+            None => Request::NewProject,
+        });
+        self.asked = self.waiting;
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
@@ -263,34 +341,26 @@ impl LearnPanel {
                 ),
             };
             if ui.button(label).on_hover_text(tip).clicked() {
-                self.note = None;
-                self.request = Some(match &quest.start {
-                    Some(rel) => match resolve_example(rel) {
-                        Some(p) => Request::OpenExample(p),
-                        None => {
-                            self.note = Some(format!(
-                                "Could not find {rel}. Open it with File, Open Project."
-                            ));
-                            return;
-                        }
-                    },
-                    None => Request::NewProject,
-                });
+                self.ask_project(index);
             }
-            if ui
+            if self.waiting {
+                if ui
+                    .button("Use the open project")
+                    .on_hover_text("Steps the open project already meets are ticked at once")
+                    .clicked()
+                {
+                    self.begin();
+                }
+            } else if ui
                 .button("Restart quest")
                 .on_hover_text("Forget your progress in this quest")
                 .clicked()
             {
-                self.done = 0;
-                self.show_hint = false;
-                self.last_tick = f64::NEG_INFINITY;
-                self.progress.set(&quest.id, 0);
-                let _ = self.progress.save();
+                self.restart(index);
             }
         });
         if let Some(note) = &self.note {
-            ui.colored_label(Color32::from_rgb(230, 160, 60), note);
+            ui.colored_label(crate::theme::Theme::of(ui).warning_text, note);
         }
         ui.separator();
         for (i, step) in quest.steps.iter().enumerate() {
@@ -300,7 +370,7 @@ impl LearnPanel {
                     mark(ui, Mark::Done);
                     ui.label(format!("{n}. {}", step.title));
                 });
-            } else if i == self.done {
+            } else if i == self.done && !self.waiting {
                 ui.horizontal(|ui| {
                     mark(ui, Mark::Now);
                     ui.label(RichText::new(format!("{n}. {}", step.title)).strong());
@@ -337,7 +407,7 @@ impl LearnPanel {
 }
 
 /// The engine's cook counts and errors, as checks see them.
-struct EngineCook<'a>(&'a Engine);
+struct EngineCook<'a>(&'a Session);
 
 impl CookInfo for EngineCook<'_> {
     fn cooks(&self, node: NodeId) -> u64 {
@@ -349,29 +419,15 @@ impl CookInfo for EngineCook<'_> {
     }
 }
 
-/// The Packs a project's patch uses. A project with Packs opens expanded
-/// (`project::open`): an instance `flash1` of a Pack shows as nodes named
-/// `flash1__<inner name>`. An instance is a name prefix whose inner names
-/// are exactly the nodes of one of the project's Packs.
+/// The names of the Packs a project's patch has an instance of, sorted. An
+/// instance is one node whose type is a Pack the project carries.
 pub fn pack_instances(net: &Network, packs: &PackSet) -> Vec<String> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut inner: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for n in net.nodes() {
-        if let Some((instance, rest)) = n.name.split_once("__") {
-            let first = rest.split("__").next().unwrap_or(rest);
-            inner.entry(instance).or_default().insert(first);
-        }
-    }
-    let mut found = BTreeSet::new();
-    for names in inner.values() {
-        for def in packs.iter() {
-            let want: BTreeSet<&str> = def.network.nodes().map(|n| n.name.as_str()).collect();
-            if want == *names {
-                found.insert(def.name.clone());
-            }
-        }
-    }
-    found.into_iter().collect()
+    let found: std::collections::BTreeSet<&str> = net
+        .nodes()
+        .filter_map(|n| packs.for_type(&n.type_id))
+        .map(|def| def.name.as_str())
+        .collect();
+    found.into_iter().map(str::to_owned).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -387,8 +443,7 @@ fn mark(ui: &mut Ui, kind: Mark) {
     let size = ui.text_style_height(&egui::TextStyle::Body);
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let (label, colour) = match kind {
-        Mark::Done if ui.visuals().dark_mode => ("done", Color32::from_rgb(110, 200, 120)),
-        Mark::Done => ("done", Color32::from_rgb(30, 130, 50)),
+        Mark::Done => ("done", crate::theme::Theme::of(ui).views.ok),
         Mark::Now => ("current step", ui.visuals().strong_text_color()),
         Mark::Todo => ("not yet", ui.visuals().weak_text_color()),
     };
@@ -423,18 +478,12 @@ fn mark(ui: &mut Ui, kind: Mark) {
     }
 }
 
-/// Finds an example project: next to the working directory, next to the
-/// program (a release folder), or in the source tree this was built from.
+/// Finds an example project that ships with Lasair
+/// ([`crate::palette::shipped`]).
 pub fn resolve_example(rel: &str) -> Option<PathBuf> {
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        roots.extend(exe.ancestors().skip(1).take(5).map(PathBuf::from));
-    }
-    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-    roots.into_iter().map(|r| r.join(rel)).find(|p| p.is_dir())
+    crate::palette::shipped()
+        .map(|root| root.join(rel))
+        .filter(|p| p.is_dir())
 }
 
 #[cfg(test)]

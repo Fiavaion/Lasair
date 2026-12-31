@@ -136,11 +136,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {{
 #[test]
 fn scan_matches_the_cpu_at_every_level_count() {
     let Some((device, queue)) = gpu() else { return };
-    for n in [1usize, 200, 256, 257, 5000, 65_536, 70_001] {
+    // One scan sized again and again, larger and smaller, as an operator
+    // does that was made before it knew its size.
+    let mut scan = Scan::new(&device, 1);
+    for n in [1usize, 200, 256, 257, 5000, 65_536, 70_001, 300] {
         let values: Vec<u32> = lcg(n, n as u32).iter().map(|v| v % 4).collect();
         let src = buffer(&device, &values);
         let dst = buffer(&device, &vec![0; n]);
-        let scan = Scan::new(&device, n as u32);
+        scan.resize(&device, n as u32);
+        assert_eq!(scan.capacity(), n as u32);
         let mut encoder = device.create_command_encoder(&Default::default());
         let mut pass = lsr_gpu::geo::kernels::pass(&mut encoder);
         let total = scan.record(&device, &mut pass, &src, &dst).clone();
@@ -165,7 +169,9 @@ fn compaction_keeps_order_and_gather_moves_values() {
     let kept: Vec<u32> = (0..n as u32).filter(|&i| flags[i as usize] == 1).collect();
     let flag_buf = buffer(&device, &flags);
     let hdr = buffer(&device, &[0; 12]);
-    let compactor = Compactor::new(&device, n as u32);
+    let mut compactor = Compactor::new(&device, 1);
+    compactor.resize(&device, n as u32);
+    assert_eq!(compactor.capacity(), n as u32);
     let gather = Gather::new(&device);
     // Values of 4, 8 and 16 bytes.
     let v4: Vec<u32> = (0..n as u32).map(|i| i * 7).collect();

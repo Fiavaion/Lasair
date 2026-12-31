@@ -13,7 +13,8 @@ Full reference: [`docs/batch.md`](../batch.md).
   set, cooked once for one chosen node.
 - Items run in parallel on one or more AI Hosts (this computer, other computers on your
   network, cloud pods or ComfyUI servers).
-- Results go to the **media bin**: `media/bin/`. The bin remembers what made each image.
+- Results go to the **media bin**: `media/bin/`. The bin remembers what made each image. They are
+  PNG files, 16 bits a channel in a [16-bit project](07-live-io.md#16-bit-images-and-hdr).
 - Run again and only the items whose inputs changed are cooked. The others are skipped.
 
 ## Writing a wedge

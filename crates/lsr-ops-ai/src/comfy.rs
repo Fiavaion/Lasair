@@ -252,6 +252,7 @@ pub fn schema(def: &Definition) -> OperatorSchema {
         cook_budget_us: 250,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 
@@ -561,6 +562,8 @@ enum Phase {
 /// An input image being read back for a run.
 struct Readback {
     capture: Capture,
+    /// The format the capture was made for.
+    format: wgpu::TextureFormat,
     pixels: Vec<u8>,
     /// A copy is in flight.
     pending: bool,
@@ -777,9 +780,13 @@ impl ComfyOp {
                 continue;
             };
             let (w, h) = (tex.width(), tex.height());
-            if slot.as_ref().is_none_or(|r| r.capture.size() != (w, h)) {
+            if slot
+                .as_ref()
+                .is_none_or(|r| r.capture.size() != (w, h) || r.format != tex.format())
+            {
                 *slot = Some(Readback {
-                    capture: Capture::new(ctx.device, w, h, 1),
+                    capture: Capture::from_format(ctx.device, ctx.queue, w, h, 1, tex.format()),
+                    format: tex.format(),
                     pixels: vec![0; (w * h * 4) as usize],
                     pending: false,
                 });

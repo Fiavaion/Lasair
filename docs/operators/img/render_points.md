@@ -54,3 +54,4 @@ All platforms.
 - [PNT Solver](../../../examples/pnt-solver.lasair/) — `draw`
 - [Points](../../../examples/points.lasair/) — `draw_cloud`, `draw_grid`
 - [Soak show](../../../examples/soak-show.lasair/) — `draw`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_particles_2`

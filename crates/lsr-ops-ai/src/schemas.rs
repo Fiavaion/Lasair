@@ -73,17 +73,75 @@ fn common(route: &str, size: i64) -> Vec<ParamSchema> {
     ]
 }
 
+/// An optional text input: a text wired there takes the place of the
+/// parameter it is named after.
+pub(crate) fn text_input(name: &str) -> SocketSchema {
+    SocketSchema {
+        name: name.into(),
+        wire: WireType::Dat,
+        optional: true,
+        feedback: false,
+    }
+}
+
+/// The text inputs of the operators that take prompts, for prompts 1 to 4.
+const PROMPT_INPUTS: [&str; PROMPTS] = ["prompt", "prompt2", "prompt3", "prompt4"];
+
+/// Where the text input of Prompt 1 is among the operator's inputs; those
+/// of prompts 2 to 4 follow it.
+pub fn prompt_input_index(kind: Kind) -> Option<usize> {
+    match kind {
+        // After `image` and `control`.
+        Kind::Diffusion => Some(2),
+        // After `image`.
+        Kind::Video => Some(1),
+        Kind::Model | Kind::Vision(_) => None,
+    }
+}
+
+/// Where the text input of the negative prompt is among the operator's
+/// inputs.
+pub fn negative_input_index(kind: Kind) -> Option<usize> {
+    match kind {
+        // After the prompts.
+        Kind::Diffusion => prompt_input_index(kind).map(|i| i + PROMPTS),
+        Kind::Video | Kind::Model | Kind::Vision(_) => None,
+    }
+}
+
+/// Where the `control` image is among the operator's inputs.
+pub fn control_input_index(kind: Kind) -> Option<usize> {
+    // After `image`.
+    (kind == Kind::Diffusion).then_some(1)
+}
+
+/// Where the `style` image is among the operator's inputs: after the texts,
+/// whose places are fixed.
+pub fn style_input_index(kind: Kind) -> Option<usize> {
+    match kind {
+        Kind::Diffusion => negative_input_index(kind).map(|i| i + 1),
+        Kind::Video | Kind::Model | Kind::Vision(_) => None,
+    }
+}
+
 fn prompt_params() -> Vec<ParamSchema> {
     let mut v = vec![ParamSchema::string("prompts_from", "Prompts From", "").help(
-        "The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). Empty: the prompts below.",
+        "The name of a Stage deck's Mixer: the Prompt Clips playing on its crossfader sides A and B become prompts 1 and 2, blended by the crossfader, with the leading clip's seed, negative and LoRA (AI clips). A text wired into one of this node's own text inputs still wins over what the deck gives. Empty: the prompts below.",
     )];
-    for i in 0..PROMPTS {
+    for (i, input) in PROMPT_INPUTS.iter().enumerate() {
         let n = i + 1;
         let default = if i == 0 { "a watercolour painting" } else { "" };
         v.push(
             ParamSchema::string(&format!("prompt{n}"), &format!("Prompt {n}"), default)
                 .multiline()
-                .help("A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings."),
+                .help(&format!(
+                    "A prompt of the Prompt Blend: the model sees the weighted mix of the prompts' embeddings. A text wired into the `{input}` input (a Panel's Field, Speech to Text, LLM Chat) takes this prompt's place while it is not blank{}; its share is still Weight {n}.",
+                    match i {
+                        0 => ", also that of the clip on side A with Prompts From",
+                        1 => ", also that of the clip on side B with Prompts From",
+                        _ => "",
+                    },
+                )),
         );
         v.push(
             ParamSchema::float(
@@ -112,12 +170,12 @@ pub fn schema(type_id: &str) -> OperatorSchema {
             params = common("local", 512);
             params.extend([
                 ParamSchema::string("model", "Model", "sd-turbo").help(
-                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder. The project's commercial-safe filter applies.",
+                    "Model id from the model manager (`sd-turbo`, `sdxl-turbo`), or a path to a diffusers folder with safetensors weights (pickle-format checkpoints are refused). The project's commercial-safe filter reports a model that is not commercial-safe in the Models panel; the node still runs it.",
                 ),
             ]);
             params.extend(prompt_params());
             params.extend([
-                ParamSchema::string("negative", "Negative", "").help("What to steer away from (used by residual CFG `onetime` and full guidance)."),
+                ParamSchema::string("negative", "Negative", "").help("What to steer away from (used by residual CFG `onetime` and full guidance). A text wired into the `negative` input takes its place while it is not blank, also that of the leading clip with Prompts From."),
                 ParamSchema::int("seed", "Seed", 1, Some(0), None).help("Noise seed; change it on a beat for a new look."),
                 ParamSchema::float("strength", "Strength", 0.5, Some(0.0), Some(1.0)).help("How far the result departs from the input (img2img denoising strength)."),
                 ParamSchema::int("steps", "Steps", 1, Some(1), Some(4)).help("Denoising steps; each adds one stage to the stream batch."),
@@ -125,23 +183,34 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 ParamSchema::menu("rcfg", "Residual CFG", &["none", "self", "onetime"], "self").help("Residual classifier-free guidance (StreamDiffusion): `self` derives the negative from the input at no extra cost; `onetime` runs one negative pass at the first step."),
                 ParamSchema::float("delta", "Delta", 1.0, Some(0.0), Some(2.0)).help("Residual CFG's scale of the virtual residual noise."),
                 ParamSchema::float("similarity", "Similarity Skip", 0.0, Some(0.0), Some(1.0)).help("Stochastic similarity filter threshold: when consecutive inputs are this similar the host may reuse its last result, saving GPU time on static scenes; 0 turns it off."),
-                ParamSchema::path("lora", "LoRA").help("A LoRA weights file applied on top of the model."),
+                ParamSchema::path("lora", "LoRA").help("A LoRA weights file (`.safetensors`) applied on top of the model, for the family of the Model. A relative path starts at the project folder."),
                 ParamSchema::float("lora_weight", "LoRA Weight", 1.0, Some(0.0), Some(2.0)).help("Strength of the LoRA."),
+                ParamSchema::string("controlnet", "ControlNet", "").help(
+                    "The ControlNet model that makes the result follow the picture wired into `control`: a model id from the model manager, or a path to a diffusers ControlNet folder with safetensors weights. It must be made for the family of the Model (a ControlNet for SD 1.5 needs an SD 1.5 model) and for the kind of picture wired in: edges from Control Prep, a depth map from Depth, a skeleton from Pose. Changing it reloads the model. Empty: `control` is not used.",
+                ),
+                ParamSchema::float("control_strength", "Control Strength", 1.0, Some(0.0), Some(2.0)).help("How closely the result follows the `control` picture; 0 turns the ControlNet off."),
+                ParamSchema::string("style_model", "Style Model", "").help(
+                    "The IP-Adapter model that gives the result the look of the picture wired into `style`: a model id from the model manager, or a path to a folder with safetensors weights. It must be made for the family of the Model. Changing it reloads the model. Empty: `style` is not used.",
+                ),
+                ParamSchema::float("style_strength", "Style Strength", 0.6, Some(0.0), Some(2.0)).help("How much of the `style` picture's look the result takes, beside the prompts; 0 turns it off."),
             ]);
             inputs.push(img("control", true));
+            inputs.extend(PROMPT_INPUTS.map(text_input));
+            inputs.push(text_input("negative"));
+            inputs.push(img("style", true));
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),
                 fallback: Fallback::RouteRemote {
                     explanation: "Real-time diffusion runs locally on Windows with an NVIDIA GPU. Elsewhere the node routes to a LAN or cloud host on its route, or runs here at interactive rates.".into(),
                 },
             });
-            ("Img2img diffusion of the input, live (StreamDiffusion-class: stream batch, residual CFG, similarity filter, tiny VAE), with a blend of up to four prompts. Runs asynchronously on an AI Host; the Output Governor keeps the output at the project frame rate.".into(), 400)
+            ("Img2img diffusion of the input, live (StreamDiffusion-class: stream batch, residual CFG, similarity filter, tiny VAE), with a blend of up to four prompts. A `control` picture can steer its shapes (ControlNet) and a `style` picture its look (IP-Adapter). Runs asynchronously on an AI Host; the Output Governor keeps the output at the project frame rate.".into(), 400)
         }
         Kind::Model => {
             params = common("local", 512);
             params.extend([
                 ParamSchema::menu("adapter", "Adapter", &["builtin", "onnx", "diffusion.sd", "video.v2v"], "builtin").help("The host adapter that runs the model."),
-                ParamSchema::string("model", "Model", "builtin.invert").help("Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path."),
+                ParamSchema::string("model", "Model", "builtin.invert").help("Model id (a built-in such as `builtin.invert`, or one from the model manager) or a path to a `.safetensors` or `.onnx` file or a model folder (pickle-format weights are refused)."),
                 ParamSchema::string("task", "Task", "").help("Adapter-specific task (for `onnx`: generic, depth, segment, pose, flow, background, upscale)."),
             ]);
             ("Runs any model an AI Host offers on the input, by adapter and model id or path, asynchronously; the Output Governor keeps the output at the project frame rate.".into(), 300)
@@ -204,6 +273,7 @@ pub fn schema(type_id: &str) -> OperatorSchema {
                 "Streaming video model (a cloud provider's model name, or a local model id).",
             ));
             params.extend(prompt_params());
+            inputs.extend(PROMPT_INPUTS.map(text_input));
             params.push(ParamSchema::int("seed", "Seed", 1, Some(0), None).help("Noise seed."));
             capabilities.push(CapabilityRequirement {
                 flag: "win+nvidia".parse().expect("valid flag"),
@@ -227,5 +297,6 @@ pub fn schema(type_id: &str) -> OperatorSchema {
         cook_budget_us: budget,
         time_dependent: true,
         sink: false,
+        grows: false,
     }
 }

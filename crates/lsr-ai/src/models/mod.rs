@@ -13,6 +13,8 @@
 //!   before they are renamed, on its own thread, through the egress gate.
 //! - **Project helpers** ([`missing`], [`allowed`]) over the `[[models]]`
 //!   manifest and `[ai] commercial_safe_only` in `project.toml`.
+//! - **Models outside the catalogue** ([`check_local_model`]): a path a
+//!   project names is accepted only in formats that cannot run code.
 //!
 //! Nothing here runs on the render thread: disk and network work happens in
 //! [`Job`]s, which the UI polls.
@@ -20,6 +22,7 @@
 mod accept;
 mod catalogue;
 mod download;
+mod local;
 mod paths;
 mod status;
 
@@ -30,7 +33,9 @@ pub use accept::{Acceptance, Acceptances, today};
 pub use catalogue::{Catalogue, Licence, Model, ModelFile, Source, catalogue, parse_catalogue};
 pub use download::agent as gated_agent;
 pub use download::{DownloadError, DownloadOptions, HUGGING_FACE, download, gate, start_download};
+pub use local::{PICKLE_EXTENSIONS, check_local_model};
 pub use lsr_format::{LicenceClass, ModelPin};
+pub(crate) use paths::create_private;
 pub use paths::{Store, models_root, settings_dir};
 pub use status::{FileCheck, FileState, Job, Progress, ProgressSnapshot, Status, VerifyReport};
 pub use status::{start_verify, status, verify};
@@ -110,10 +115,11 @@ pub fn visible(cat: &Catalogue, commercial_safe_only: bool) -> impl Iterator<Ite
         .filter(move |m| allowed(commercial_safe_only, m.licence.class))
 }
 
-/// Models in the project manifest that a commercial-safe-only project must
-/// not use, by ID (they stay listed, so turning the flag off restores them,
-/// but nodes refuse to load them). The catalogue's class wins over the one
-/// the project file records.
+/// Models in the project manifest that a commercial-safe-only project
+/// should not use, by ID, for the Models panel to report (PRD A87: the
+/// filter reports, nodes still run them; they stay listed, so turning the
+/// flag off restores them). The catalogue's class wins over the one the
+/// project file records.
 pub fn blocked<'a>(
     cat: &Catalogue,
     commercial_safe_only: bool,

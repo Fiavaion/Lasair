@@ -7,6 +7,10 @@ use std::path::Path;
 use lsr_core::Registry;
 use lsr_core::graph::{Edit, Network, NodeId};
 use lsr_core::pack::{PackDef, PackSet};
+use serde_json::Value;
+
+/// Live values, copied from a show: node, parameter, value.
+pub type LiveCopy = Vec<(NodeId, String, Value)>;
 
 pub trait Workspace {
     fn network(&self) -> &Network;
@@ -31,6 +35,29 @@ pub trait Workspace {
     }
     /// Cooks the network once and returns every node error.
     fn cook_errors(&mut self) -> Vec<(NodeId, String)>;
+    /// The value held on `node.param` over the stored one right now: by a
+    /// mapped controller, the timeline, a Stage launch or a hand in a
+    /// Panel. `None` where nothing holds one, and in a workspace whose
+    /// show has no such values.
+    fn live(&self, _node: NodeId, _param: &str) -> Option<Value> {
+        None
+    }
+    /// The value the timeline has on `node.param` now (a track, a live
+    /// cue action), if it has one: the one holder a cue does not take a
+    /// parameter from ([`Self::take`]). It may differ from [`Self::live`]
+    /// where a controller has set a value over the timeline's.
+    fn track(&self, _node: NodeId, _param: &str) -> Option<Value> {
+        None
+    }
+    /// Takes `node.param` from what holds a value over its stored one (a
+    /// mapped controller, a Stage launch, a hand in a Panel), so the
+    /// stored value plays; the controller has it again with its next
+    /// move. A parameter the timeline has a value on stays the
+    /// timeline's, and that value plays ([`Self::track`]). Does nothing in a workspace whose show has no such
+    /// values. A cue calls it after setting the stored value (PRD A107);
+    /// so do `set_param` under Show Lock and an accepted change, for each
+    /// parameter whose stored value it changed (PRD A109).
+    fn take(&mut self, _node: NodeId, _param: &str) {}
     /// The node's status line, if it has one.
     fn status(&self, _node: NodeId) -> Option<String> {
         None
@@ -47,19 +74,20 @@ pub trait Workspace {
     fn project_dir(&self) -> Option<&Path> {
         None
     }
-    /// Called after the agent wrote project files (kernels): register the
-    /// project's operators again.
+    /// Whether accepted changes may write files into the project folder
+    /// (kernels). `false` where changes stay in memory (`serve --no-save`).
+    fn can_write_files(&self) -> bool {
+        true
+    }
+    /// Called after accepted kernel files were written into the project:
+    /// register the project's operators again.
     fn files_changed(&mut self) -> Result<(), String> {
         Ok(())
     }
-    /// Runs Python in the project's interpreter (scope `python.exec`).
     /// The project's Pack named `name`, so a Pack instance's parameters can
     /// be resolved to the inner ones they set.
     fn pack(&self, _name: &str) -> Option<&PackDef> {
         None
-    }
-    fn python_exec(&mut self, _code: &str) -> Result<String, String> {
-        Err("Python is not available in this workspace".into())
     }
 }
 
@@ -73,6 +101,11 @@ pub struct NetworkWorkspace {
     pub packs: PackSet,
     /// Applied batches, by label (one entry per undo step).
     pub history: Vec<String>,
+    /// The live values of the show the network was copied from, as of
+    /// the copy.
+    pub live: LiveCopy,
+    /// The values the timeline has on parameters ([`Workspace::track`]).
+    pub tracks: LiveCopy,
 }
 
 impl NetworkWorkspace {
@@ -82,6 +115,8 @@ impl NetworkWorkspace {
             registry,
             packs: PackSet::default(),
             history: Vec::new(),
+            live: Vec::new(),
+            tracks: Vec::new(),
         }
     }
 }
@@ -96,6 +131,27 @@ impl Workspace for NetworkWorkspace {
 
     fn registry(&self) -> &Registry {
         &self.registry
+    }
+
+    fn live(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.live
+            .iter()
+            .find(|(n, p, _)| *n == node && p == param)
+            .map(|(_, _, v)| v.clone())
+    }
+
+    fn track(&self, node: NodeId, param: &str) -> Option<Value> {
+        self.tracks
+            .iter()
+            .find(|(n, p, _)| *n == node && p == param)
+            .map(|(_, _, v)| v.clone())
+    }
+
+    fn take(&mut self, node: NodeId, param: &str) {
+        self.live.retain(|(n, p, _)| !(*n == node && p == param));
+        if let Some(v) = self.track(node, param) {
+            self.live.push((node, param.to_owned(), v));
+        }
     }
 
     fn apply(&mut self, label: &str, edits: Vec<Edit>) -> Result<(), String> {

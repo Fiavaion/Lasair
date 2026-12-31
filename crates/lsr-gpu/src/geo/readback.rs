@@ -37,6 +37,8 @@ pub struct Readback {
     mapped: Arc<AtomicUsize>,
     failed: Arc<AtomicUsize>,
     started: bool,
+    /// When the maps were asked for.
+    since: Option<Instant>,
 }
 
 impl Readback {
@@ -75,6 +77,12 @@ impl Readback {
             return;
         }
         self.started = true;
+        self.map();
+    }
+
+    /// Asks for every map.
+    fn map(&mut self) {
+        self.since = Some(Instant::now());
         self.mapped.store(0, Ordering::SeqCst);
         self.failed.store(0, Ordering::SeqCst);
         for (attr, staging) in &self.items {
@@ -90,6 +98,33 @@ impl Readback {
         }
     }
 
+    /// Lets the device run its callbacks, and asks again for maps whose
+    /// callback was lost ([`crate::MAP_LOST`]): the values are still in the
+    /// staging buffers.
+    fn poll(&mut self, mode: CookMode, device: &wgpu::Device) -> Result<(), String> {
+        let poll = || {
+            if mode.is_offline() {
+                wgpu::PollType::wait_indefinitely()
+            } else {
+                wgpu::PollType::Poll
+            }
+        };
+        device.poll(poll()).map_err(|e| e.to_string())?;
+        // Offline the wait is over: what has not come will not.
+        let lost = mode.is_offline() || self.since.is_some_and(|t| t.elapsed() > crate::MAP_LOST);
+        if lost && !self.is_ready() {
+            // Callbacks of the earlier maps that come after all reach the
+            // old counters, which nobody reads.
+            (self.mapped, self.failed) = Default::default();
+            for (_, staging) in &self.items {
+                staging.unmap();
+            }
+            self.map();
+            device.poll(poll()).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     /// Whether every staging buffer is mapped.
     pub fn is_ready(&self) -> bool {
         self.started && self.mapped.load(Ordering::SeqCst) == self.items.len()
@@ -102,12 +137,7 @@ impl Readback {
         if !self.started {
             return Ok(self.items.is_empty());
         }
-        let poll = if mode.is_offline() {
-            wgpu::PollType::wait_indefinitely()
-        } else {
-            wgpu::PollType::Poll
-        };
-        device.poll(poll).map_err(|e| e.to_string())?;
+        self.poll(mode, device)?;
         if !self.is_ready() {
             return Ok(false);
         }
@@ -148,12 +178,7 @@ impl Readback {
         if !self.started {
             return Ok(None);
         }
-        let poll = if mode.is_offline() {
-            wgpu::PollType::wait_indefinitely()
-        } else {
-            wgpu::PollType::Poll
-        };
-        device.poll(poll).map_err(|e| e.to_string())?;
+        self.poll(mode, device)?;
         if !self.is_ready() {
             return Ok(None);
         }
@@ -450,6 +475,18 @@ impl PointReadback {
         device
             .poll(wgpu::PollType::Poll)
             .map_err(|e| e.to_string())?;
+        for slot in &mut self.slots {
+            if slot.state.load(Ordering::Acquire) == MAPPING
+                && slot.since.elapsed() > crate::MAP_LOST
+                && let Some(buffer) = &slot.buffer
+            {
+                // The map's callback was lost (see `MAP_LOST`): the slot
+                // is taken back, and the next copy uses it. A callback
+                // that comes after all reaches the old state.
+                slot.state = Arc::new(AtomicU8::new(IDLE));
+                buffer.unmap();
+            }
+        }
         self.take_ready()
     }
 
@@ -560,6 +597,47 @@ impl PointReadback {
             Scalar::F32 => f32::from_le_bytes(b),
             Scalar::I32 => i32::from_le_bytes(b) as f32,
             Scalar::U32 => u32::from_le_bytes(b) as f32,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Maps whose callbacks never come are asked for again, live and
+    /// offline, and the values arrive.
+    #[test]
+    fn a_lost_map_is_asked_for_again() {
+        let gpu = crate::GpuContext::headless().ok();
+        let required = std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+        assert!(gpu.is_some() || !required, "LSR_REQUIRE_GPU is set");
+        let Some(gpu) = gpu else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let pool = BufferPool::new(device.clone());
+        for mode in [CookMode::Live, CookMode::Offline { fps: 60.0 }] {
+            let values = Attribute::from_f32("v", &[3.0; 64]);
+            let attr = Attribute::gpu("v", values.ty(), 64, pool.attr(values.bytes()));
+            queue.write_buffer(attr.gpu_buffer().unwrap(), 0, values.cpu_bytes().unwrap());
+            let mut rb = Readback::new();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            rb.record(&mut encoder, &pool, &attr);
+            queue.submit([encoder.finish()]);
+            rb.start();
+            // The callbacks count where nobody reads: they are lost.
+            (rb.mapped, rb.failed) = Default::default();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            if !mode.is_offline() {
+                assert_eq!(rb.receive(mode, device), Ok(false));
+                rb.since = rb.since.map(|t| t - crate::MAP_LOST * 2);
+                let _ = rb.receive(mode, device).unwrap();
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            if attr.cpu_bytes().is_none() {
+                assert_eq!(rb.receive(mode, device), Ok(true));
+            }
+            assert_eq!(attr.cpu_bytes(), values.cpu_bytes());
+            assert!(rb.is_idle());
         }
     }
 }

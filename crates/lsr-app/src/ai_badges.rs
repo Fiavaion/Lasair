@@ -12,6 +12,7 @@ use egui::{
     Color32, CornerRadius, FontId, Id, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use lsr_core::{Availability, CapabilityFlag, Fallback, OperatorSchema, PlatformInfo, Registry};
+use lsr_ops_ai::node::NOTE;
 
 /// Where a host is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,8 @@ impl Scope {
 /// An AI node's status line, parsed (see `lsr_ops_ai::node`):
 /// `"<host> · <fps> AI fps · <ms> ms[ · interactive][ · <vram> MB][ · $<cost>]"`,
 /// `"routing…"`, `"<host>: loading the model…"` or `"waiting: <why>"`, each
-/// optionally ending in ` · $<cost>`.
+/// optionally ending in ` · $<cost>`, then in ` · note: <what is missing>`
+/// ([`note`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteStatus<'a> {
     Running {
@@ -74,7 +76,14 @@ pub enum RouteStatus<'a> {
     Other(&'a str),
 }
 
+/// What the status line says is missing: an image wired with no model to use
+/// it, the reverse, or a host that cannot take it.
+pub fn note(status: &str) -> Option<&str> {
+    status.split_once(NOTE).map(|(_, note)| note)
+}
+
 pub fn parse(status: &str) -> RouteStatus<'_> {
+    let status = status.split_once(NOTE).map_or(status, |(head, _)| head);
     let (s, cost) = match status.rsplit_once(" · $") {
         Some((head, c)) if c.parse::<f64>().is_ok() => (head, Some(c)),
         _ => (status, None),
@@ -251,9 +260,13 @@ pub fn paint_route(
 ) {
     let route = parse(status);
     route.write(buf);
-    let warn = route.waiting();
+    let note = note(status);
+    if note.is_some() {
+        buf.push_str("\n! see note");
+    }
+    let warn = route.waiting() || note.is_some();
     let text_colour = if warn {
-        ui.visuals().warn_fg_color
+        crate::theme::Theme::of(ui).warning_text
     } else {
         ui.visuals().text_color()
     };
@@ -271,7 +284,7 @@ pub fn paint_route(
     );
     let fill = ui.visuals().extreme_bg_color.gamma_multiply(0.9);
     let stroke = if warn {
-        ui.visuals().warn_fg_color
+        crate::theme::Theme::of(ui).warning_text
     } else {
         ui.visuals().widgets.noninteractive.bg_stroke.color
     };
@@ -279,7 +292,11 @@ pub fn paint_route(
     painter.galley(rect.min + pad, galley, text_colour);
     let resp = ui.interact(rect, Id::unique(("lsr-ai-route", id)), Sense::hover());
     if resp.hovered() {
-        resp.on_hover_text(route.explain());
+        let mut text = route.explain();
+        if let Some(note) = note {
+            let _ = write!(text, "\n\nNote: {note}.");
+        }
+        resp.on_hover_text(text);
     }
 }
 
@@ -295,7 +312,7 @@ pub fn paint_capability(
 ) {
     buf.clear();
     let _ = write!(buf, "! {flag}");
-    let colour = ui.visuals().warn_fg_color;
+    let colour = crate::theme::Theme::of(ui).warning_text;
     let font = FontId::proportional(FONT * zoom);
     let galley = painter.layout_no_wrap(buf.clone(), font, colour);
     let pad = Vec2::new(4.0, 1.0) * zoom;
@@ -378,6 +395,14 @@ mod tests {
                 cost: None
             }
         );
+        // A note at the end leaves the rest as it is.
+        let noted = "waiting: a · $1.50 · note: style is wired, but Style Model names no model";
+        assert_eq!(parse(noted), parse("waiting: a · $1.50"));
+        assert_eq!(
+            note(noted),
+            Some("style is wired, but Style Model names no model")
+        );
+        assert_eq!(note("waiting: a"), None);
         for other in ["Share Out: published", "x · y", "a · 1 AI fps · 2 ms · ?"] {
             assert_eq!(parse(other), RouteStatus::Other(other));
         }

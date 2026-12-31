@@ -19,7 +19,7 @@ Each socket has a **wire type**. A wire joins two sockets of the same type only.
 | **Geo** | Points and meshes (PNT and MSH share this one type) |
 | **Dat** | Text and tables |
 | **Mat** | A material: how a surface looks |
-| **Cmp** | A wire type for the CMP family (the built-in Window node works on Img wires) |
+| **Cmp** | A wire type for the CMP family (the built-in Window node works on Img wires, the Panel and its widgets on Sig wires) |
 
 The wire type decides what you can connect. If you try to join mismatched sockets, the edit is
 refused with a message. A wire that would make a loop is also refused, except into a *feedback*
@@ -36,7 +36,8 @@ One thing crosses between types without a wire:
 - **Generators** make pictures from nothing: [Noise](../operators/img/noise.md),
   [Ramp](../operators/img/ramp.md), [Shape](../operators/img/shape.md),
   [Constant](../operators/img/constant.md), [Text](../operators/img/text.md).
-- **Movies and stills**: [Movie In](../operators/img/movie_in.md) (HAP natively; more with FFmpeg).
+- **Movies and stills**: [Movie In](../operators/img/movie_in.md)
+  ([chapter 7](07-live-io.md#movies-stills-and-recording)).
 - **Effects** change a picture: [Blur](../operators/img/blur.md),
   [Bloom](../operators/img/bloom.md), [Level](../operators/img/level.md),
   [HSV Adjust](../operators/img/hsv_adjust.md), [Edge](../operators/img/edge.md),
@@ -54,8 +55,9 @@ One thing crosses between types without a wire:
 - **Rendering 3D**: [Render](../operators/img/render.md) and
   [Render Points](../operators/img/render_points.md) turn geometry into a picture.
 - **Sharing and lights**: [Share In](../operators/img/share_in.md),
-  [Share Out](../operators/img/share_out.md) and [Pixel Map](../operators/img/pixel_map.md)
-  (chapter 7).
+  [Share Out](../operators/img/share_out.md), [NDI® In](../operators/img/ndi_in.md),
+  [NDI Out](../operators/img/ndi_out.md) and [Pixel Map](../operators/img/pixel_map.md)
+  (chapter 7). NDI® is a registered trademark of Vizrt NDI AB, [ndi.video](https://ndi.video).
 
 ## SIG: signals
 
@@ -71,9 +73,9 @@ are how Lasair listens to the world and how it animates.
   [Select](../operators/sig/select.md).
 - **Triggers**: [Trigger](../operators/sig/trigger.md), [Count](../operators/sig/count.md),
   [Onset](../operators/sig/onset.md).
-- **Audio**: [Audio In](../operators/sig/audio_in.md), [Audio File In](../operators/sig/audio_file_in.md),
-  [Audio Out](../operators/sig/audio_out.md), [Spectrum](../operators/sig/spectrum.md),
-  [Envelope](../operators/sig/envelope.md).
+- **Audio**: [Audio In](../operators/sig/audio_in.md), [Audio File
+  In](../operators/sig/audio_file_in.md), [Audio Out](../operators/sig/audio_out.md),
+  [Spectrum](../operators/sig/spectrum.md), [Envelope](../operators/sig/envelope.md).
 - **Control and lights**: [MIDI In](../operators/sig/midi_in.md), [OSC In](../operators/sig/osc_in.md),
   [Input Devices](../operators/sig/input.md), [Timecode In](../operators/sig/timecode_in.md),
   [DMX Out](../operators/sig/dmx_out.md).
@@ -82,7 +84,7 @@ SIG outputs are what you pick in a parameter's **bind...** menu.
 
 ## PNT: points
 
-54 operators. Points are lists of positions with attributes (colour, velocity, age, ...),
+57 operators. Points are lists of positions with attributes (colour, velocity, age, ...),
 processed on the GPU, so they can be very many. Use them for particles and point clouds.
 
 Typical chain: [Emitter](../operators/pnt/emitter.md) or [Scatter](../operators/pnt/scatter.md)
@@ -110,7 +112,7 @@ and write files ([Mesh File In](../operators/msh/file_in.md),
 [Render](../operators/img/render.md).
 
 PNT and MSH share the **Geo** wire, so their nodes connect to each other. The engine looks
-after whether the data sits on the CPU or the GPU (PRD decision A10). Mesh baking is an
+after whether the data sits on the CPU or the GPU. Mesh baking is an
 exception: it needs the mesh on the CPU, and a node from the point family has it only on the
 GPU ([chapter 13](13-command-line.md)).
 
@@ -148,9 +150,14 @@ DAT wires (chapter 8).
 
 ## CMP: compound and output nodes
 
-1 built-in operator today: [Window](../operators/cmp/window.md), an output to a projector or
-screen (chapter 7). **Packs** also live in this family: a Pack instance in a network is a node
-of type `cmp.pack_<name>` (chapter 6).
+7 built-in operators. [Window](../operators/cmp/window.md) is an output to a projector or
+screen (chapter 7). [Panel](../operators/cmp/panel.md) and the widgets
+[Button](../operators/cmp/button.md), [Slider](../operators/cmp/slider.md),
+[XY Pad](../operators/cmp/xy.md), [Field](../operators/cmp/field.md) and
+[List](../operators/cmp/list.md) make an interface of your own, which perform mode shows alone
+on the screen ([chapter 3](03-views.md#perform-mode-your-own-interface)). The widgets work on
+Sig wires: each puts its value out as a channel. **Packs** also live in this family: a Pack
+instance in a network is a node of type `cmp.pack_<name>` (chapter 6).
 
 ## AI: models
 

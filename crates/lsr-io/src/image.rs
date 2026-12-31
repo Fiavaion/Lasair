@@ -39,10 +39,26 @@ pub fn load(path: &Path) -> Result<Image, String> {
     decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A PNG with 16 bits a channel as half floats (0 to 1, RGBA, 8 bytes a
+/// pixel); `None` for a file of 8 bits or fewer, which [`load`] reads
+/// without loss.
+pub fn load_deep(path: &Path) -> Result<Option<Image>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The bit depth is the ninth byte of the first chunk's data (IHDR).
+    if !bytes.starts_with(PNG_MAGIC) || bytes.get(24) != Some(&16) {
+        return Ok(None);
+    }
+    png(&bytes, true)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
 /// Decodes PNG or JPEG bytes.
 pub fn decode(bytes: &[u8]) -> Result<Image, String> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(bytes)
+    if bytes.starts_with(PNG_MAGIC) {
+        png(bytes, false)
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         jpeg(bytes)
     } else {
@@ -50,9 +66,15 @@ pub fn decode(bytes: &[u8]) -> Result<Image, String> {
     }
 }
 
-fn png(bytes: &[u8]) -> Result<Image, String> {
+/// A PNG as RGBA8, or (`deep`: a file of 16 bits a channel) as halves.
+fn png(bytes: &[u8], deep: bool) -> Result<Image, String> {
     let mut decoder = ::png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(::png::Transformations::normalize_to_color8());
+    if deep {
+        // A transparent colour (tRNS) becomes alpha here too.
+        decoder.set_transformations(::png::Transformations::EXPAND);
+    } else {
+        decoder.set_transformations(::png::Transformations::normalize_to_color8());
+    }
     let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
     let header = reader.info();
     check_size(header.width, header.height)?;
@@ -62,6 +84,13 @@ fn png(bytes: &[u8]) -> Result<Image, String> {
     let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let (w, h) = (info.width as usize, info.height as usize);
+    if deep {
+        return Ok(Image {
+            width: info.width,
+            height: info.height,
+            rgba: deep_rows(&buf, info.line_size, info.color_type, w, h)?,
+        });
+    }
     let mut rgba = Vec::with_capacity(w * h * 4);
     for row in buf.chunks(info.line_size).take(h) {
         match info.color_type {
@@ -89,6 +118,37 @@ fn png(bytes: &[u8]) -> Result<Image, String> {
         height: info.height,
         rgba,
     })
+}
+
+/// Rows of big-endian 16-bit samples as RGBA halves.
+fn deep_rows(
+    buf: &[u8],
+    line: usize,
+    colour: ::png::ColorType,
+    w: usize,
+    h: usize,
+) -> Result<Vec<u8>, String> {
+    // Which of a pixel's samples each of R, G, B and A is; none is opaque.
+    let (samples, order) = match colour {
+        ::png::ColorType::Rgba => (4, [Some(0), Some(1), Some(2), Some(3)]),
+        ::png::ColorType::Rgb => (3, [Some(0), Some(1), Some(2), None]),
+        ::png::ColorType::GrayscaleAlpha => (2, [Some(0), Some(0), Some(0), Some(1)]),
+        ::png::ColorType::Grayscale => (1, [Some(0), Some(0), Some(0), None]),
+        ::png::ColorType::Indexed => return Err("a palette has no 16-bit samples".into()),
+    };
+    let mut out = Vec::with_capacity(w * h * 8);
+    for row in buf.chunks(line).take(h) {
+        for p in row[..w * samples * 2].chunks_exact(samples * 2) {
+            for from in order {
+                let v = from.map_or(u16::MAX, |i: usize| {
+                    u16::from_be_bytes([p[2 * i], p[2 * i + 1]])
+                });
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    crate::half::Unorm16::new(u16::MAX).convert(&mut out);
+    Ok(out)
 }
 
 fn jpeg(bytes: &[u8]) -> Result<Image, String> {
@@ -131,6 +191,54 @@ mod tests {
         assert_eq!(img.rgba, [10, 10, 10, 20, 30, 30, 30, 40]);
         assert!(decode(b"GIF89a").is_err());
         assert!(is_still(Path::new("a/b.PNG")) && !is_still(Path::new("x.mov")));
+    }
+
+    #[test]
+    fn sixteen_bit_pngs_keep_their_steps() {
+        let dir = std::env::temp_dir().join(format!("lsr-deep-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, colour, depth, data: &[u8]| {
+            let path = dir.join(name);
+            let mut out = Vec::new();
+            let mut enc = ::png::Encoder::new(&mut out, 2, 1);
+            enc.set_color(colour);
+            enc.set_depth(depth);
+            enc.write_header().unwrap().write_image_data(data).unwrap();
+            std::fs::write(&path, out).unwrap();
+            path
+        };
+        let be = |v: &[u16]| v.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<u8>>();
+        let halves = |img: Image| {
+            let h = img.rgba.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+            h.collect::<Vec<u16>>()
+        };
+        // Two greys an 8-bit reader would merge.
+        let sixteen = ::png::BitDepth::Sixteen;
+        let grey = write(
+            "g.png",
+            ::png::ColorType::Grayscale,
+            sixteen,
+            &be(&[32768, 32800]),
+        );
+        let got = halves(load_deep(&grey).unwrap().unwrap());
+        assert_eq!(got[3], 0x3c00, "opaque");
+        assert!(got[0] == got[2] && got[4] > got[0], "{got:x?}");
+        let rgba = be(&[65535, 0, 0, 32768, 0, 65535, 0, 0]);
+        let rgba = write("c.png", ::png::ColorType::Rgba, sixteen, &rgba);
+        assert_eq!(
+            halves(load_deep(&rgba).unwrap().unwrap()),
+            [0x3c00, 0, 0, 0x3800, 0, 0x3c00, 0, 0]
+        );
+        // The 8-bit reader still reads them, and 8-bit files are its own.
+        assert_eq!(load(&rgba).unwrap().rgba[..4], [255, 0, 0, 128]);
+        let eight = write(
+            "e.png",
+            ::png::ColorType::Grayscale,
+            ::png::BitDepth::Eight,
+            &[1, 2],
+        );
+        assert!(load_deep(&eight).unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

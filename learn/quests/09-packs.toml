@@ -1,6 +1,6 @@
 # Learn quest (docs/learn.md).
 title = "Use a Pack"
-summary = "Open a project built from a shipped Pack, look inside it, change its tempo and wire your own reaction to its flash."
+summary = "Open a project built from a shipped Pack, change its tempo and wire your own reaction to its flash."
 minutes = 12
 prerequisites = ["first-patch", "audio-reactive"]
 start = "examples/pack-beat-flash.lasair"
@@ -16,24 +16,24 @@ hint = "If the button cannot find the example, use File, Open Project and choose
 check = { kind = "pack_instance", name = "beat_flash" }
 
 [[step]]
-title = "Look inside"
+title = "Find the Pack node"
 text = '''
-The app shows a Pack instance **expanded**: its insides are ordinary nodes named `<instance>__<name>`, such as `flash1__clock`. Find them on the canvas (press F to frame everything). The Pack's tempo clock is a **Beat** node.
+The Pack is the node named `flash1` (press F to frame everything). Inside it are a clock, a Select, a Trigger, a Math and a Level node, but on the canvas it is one node with one picture input and two outputs. Select it: the Parameters panel lists the parameters the Pack **promotes**, which are BPM, Decay, Intensity and Restart.
 '''
-hint = "The Beat Flash Pack contains a clock, a Select, a Trigger, a Math and a Level node."
-check = { kind = "node_exists", type = "sig.beat" }
+hint = "It sits between the `wheel` ramp and the `kick` Transform."
+check = { kind = "node_exists", type = "cmp.pack_beat_flash" }
 
 [[step]]
 title = "Speed it up"
 text = '''
-Select the Pack's Beat node (`flash1__clock`) and set **BPM** above 140. On a real Pack instance this is a promoted parameter, `bpm`, that you would set on the one Pack node; here you are editing the same value inside.
+With `flash1` selected, set **BPM** above 140. A promoted parameter is passed to a node inside the Pack; this one sets the tempo of the Pack's clock, and the picture flashes faster.
 '''
-check = { kind = "param", type = "sig.beat", name = "bpm", op = "gt", value = 140.0 }
+check = { kind = "param", type = "cmp.pack_beat_flash", name = "bpm", op = "gt", value = 140.0 }
 
 [[step]]
 title = "React to the flash"
 text = '''
-A Pack can also give you signals. Beat Flash outputs its flash envelope. Add **Transform** (IMG) after the example's `kick` node, then next to its **Rotate** open **bind...** and pick the Pack's `flash1__boost` entry. The picture now turns on every beat.
+A Pack can also give you signals. Beat Flash outputs its flash envelope. Add **Transform** (IMG) after the example's `kick` node, then next to its **Rotate** open **bind...** and pick the `flash1:trigger` entry. The picture now turns on every beat.
 '''
 check = { kind = "param", type = "img.transform", name = "rotate", op = "bound" }
 
@@ -49,6 +49,6 @@ title = "Read the Pack's help"
 text = '''
 Every Pack carries a help page. A project keeps its own copy of each Pack it uses, in `packs/beat_flash/` inside the project folder, so it still opens when the library changes. Open `packs/beat_flash/help.md` in a text editor to read what the Pack promises. This step ticks because the copy is there.
 
-The app cannot save a project that uses Packs yet, because saving would replace each Pack with its insides. To make and edit Packs, see `docs/packs.md`.
+A project that uses Packs saves like any other: the Pack stays one node in `networks/main.toml`. To make and edit Packs, see `docs/packs.md`.
 '''
 check = { kind = "file_exists", path = "packs/beat_flash/help.md" }

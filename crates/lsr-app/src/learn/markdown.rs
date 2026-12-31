@@ -1,5 +1,6 @@
-//! The small Markdown subset quest text uses: paragraphs, `- ` and `1. `
-//! lists, `**bold**` and `` `code` ``.
+//! The small Markdown subset quest text and Pack help use: paragraphs,
+//! `#` headings, `- ` and `1. ` lists, tables, fenced code, `**bold**` and
+//! `` `code` ``.
 
 use egui::{RichText, Ui};
 
@@ -68,6 +69,10 @@ fn plain(text: &str) -> Span<'_> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block<'a> {
     Paragraph(&'a str),
+    /// A `#` line, without its marks.
+    Heading(&'a str),
+    /// The rows of a table, each its cells; the line of dashes is left out.
+    Table(Vec<Vec<&'a str>>),
     /// A fenced block: lines shown as they are.
     Code(Vec<&'a str>),
     Item {
@@ -96,6 +101,28 @@ pub fn blocks(text: &str) -> Vec<Block<'_>> {
         if line.is_empty() {
             continue;
         }
+        if let Some(row) = line.strip_prefix('|') {
+            let cells: Vec<&str> = row
+                .strip_suffix('|')
+                .unwrap_or(row)
+                .split('|')
+                .map(str::trim)
+                .collect();
+            let rule = cells
+                .iter()
+                .all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':'));
+            match out.last_mut() {
+                Some(Block::Table(rows)) if !rule => rows.push(cells),
+                Some(Block::Table(_)) => {}
+                _ => out.push(Block::Table(vec![cells])),
+            }
+            continue;
+        }
+        let title = line.trim_start_matches('#');
+        if title.len() < line.len() && title.starts_with(' ') {
+            out.push(Block::Heading(title.trim()));
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("- ") {
             out.push(Block::Item {
                 marker: BULLET.to_owned(),
@@ -122,6 +149,26 @@ pub fn show(ui: &mut Ui, text: &str) {
     for block in blocks(text) {
         match block {
             Block::Paragraph(t) => line(ui, None, t),
+            Block::Heading(t) => {
+                ui.add_space(4.0);
+                ui.label(RichText::new(t).strong());
+            }
+            Block::Table(rows) => {
+                egui::Grid::new(ui.next_auto_id())
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (i, row) in rows.iter().enumerate() {
+                            for cell in row {
+                                if i == 0 {
+                                    ui.label(RichText::new(*cell).strong());
+                                } else {
+                                    line(ui, None, cell);
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+            }
             Block::Code(lines) => {
                 ui.group(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -180,6 +227,23 @@ mod tests {
         assert_eq!(flat("a ** b"), [("a ** b", false, false)]);
         assert_eq!(flat("tick ` only"), [("tick ` only", false, false)]);
         assert!(flat("").is_empty());
+    }
+
+    #[test]
+    fn blocks_find_headings_and_tables() {
+        let b =
+            blocks("# Title\n\nText #1\n\n| A | B |\n|---|:--|\n| `x` | y |\n\n## Next\n| lone |");
+        assert_eq!(
+            b,
+            [
+                Block::Heading("Title"),
+                Block::Paragraph("Text #1"),
+                Block::Table(vec![vec!["A", "B"], vec!["`x`", "y"]]),
+                Block::Heading("Next"),
+                Block::Table(vec![vec!["lone"]]),
+            ]
+        );
+        assert_eq!(blocks("#tag"), [Block::Paragraph("#tag")]);
     }
 
     #[test]

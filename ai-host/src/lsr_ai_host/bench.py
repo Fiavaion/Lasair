@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import secrets
 import socket
 import statistics
 import subprocess
@@ -157,7 +158,7 @@ class _Client:
 
 def run_via_protocol(args) -> dict:
     size, depth = args.size, args.inflight
-    ring_path = str(Path(tempfile.gettempdir()) / f"lsr-bench-ring-{time.time_ns()}")
+    ring_path = str(Path(tempfile.gettempdir()) / f"lsr-bench-ring-{secrets.token_hex(16)}")
     ring = FrameRing.create(ring_path, 2 * depth, size, size)
     server = socket.create_server(("127.0.0.1", 0))
     host = subprocess.Popen([sys.executable, "-m", "lsr_ai_host", "--connect", f"127.0.0.1:{server.getsockname()[1]}"])
@@ -165,13 +166,13 @@ def run_via_protocol(args) -> dict:
         server.settimeout(60)
         conn, _ = server.accept()
         c = _Client(conn)
+        c.call("session.hello", {"protocol_version": PROTOCOL_VERSION, "client_nonce": secrets.token_hex(16)})
         c.call(
             "session.open",
             {
                 "protocol_version": PROTOCOL_VERSION,
                 "client": "lsr-ai-host bench",
                 "transport": {"kind": "shm", "ring_path": ring_path},
-                "token": None,
             },
         )
         t0 = time.perf_counter()

@@ -1,0 +1,19 @@
+# Lasair project. The patch is in networks/main.toml.
+format = 1
+name = "Test set"
+description = '''
+The M3 test set: the show that `lasair show-test` plays for 60 minutes to check for dropped
+frames. Eight layers with eight clips each (64 clip chains), all on one 120 BPM clock.
+
+Layers: backs, textures, shapes, lines, motion, heavy, titles and accents. The heavy layer
+holds a feedback loop, reaction diffusion, a fluid, bloom, 200,000 particles, a time machine,
+a blur chain and a ripple. The test script launches the clips; no media files are needed.
+
+Beat-synced effects sit after the shapes and motion layers and after the mixer. The lines layer
+goes through a Vignette Pack. Two windows ("left" and "right") map the master image with
+slices, warps, soft edges and masks. Pixel Map sends DMX as Art-Net to 127.0.0.1, port 16454
+(a patch of a 60-pixel strip, PARs and an 8 x 4 grid, two universes). Four OSC mappings
+(port 9000) drive the master, the crossfader and two effects. A 32-second looping timeline
+moves the grade and the drift.
+'''
+resolution = [1920, 1080]

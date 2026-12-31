@@ -29,6 +29,8 @@ All platforms.
 - [Batch Wedge](../../../examples/batch-wedge.lasair/) — `colour1`
 - [Beat switcher](../../../examples/beat-switcher.lasair/) — `solid`
 - [DAT tables](../../../examples/dat-tables.lasair/) — `swatch`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `plain`
 - [Soak show](../../../examples/soak-show.lasair/) — `strobe`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `strobe`
+- [Test set](../../../examples/test-set.lasair/) — `accents_strobe`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `tint`

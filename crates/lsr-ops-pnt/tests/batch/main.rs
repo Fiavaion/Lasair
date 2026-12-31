@@ -110,6 +110,19 @@ impl<'a> Build<'a> {
         });
     }
 
+    /// Drives a parameter by an expression, with `value` to fall back to.
+    pub fn expr(&mut self, node: NodeId, param: &str, expr: &str, value: Value) {
+        self.edits.push(Edit::SetParam {
+            node,
+            param: param.into(),
+            value: Some(Param {
+                value,
+                expr: Some(expr.into()),
+                bind: None,
+            }),
+        });
+    }
+
     pub fn wire(&mut self, from: NodeId, to: NodeId, socket: &str) {
         self.edits.push(Edit::Connect {
             wire: Wire::new(Endpoint::new(from, "out"), Endpoint::new(to, socket)),

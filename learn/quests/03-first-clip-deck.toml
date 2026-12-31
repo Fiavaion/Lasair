@@ -41,7 +41,7 @@ Open the **Stage** tab. You should see a grid with your layer as a row and two c
 
 This step ticks when a layer is playing a clip.
 '''
-hint = "No Stage tab? Choose View, then Stage. A Mixer with at least one clip must exist; the Stage shows the first Mixer unless you tick Stage Deck on another."
+hint = "No Stage tab? Choose View, then Stage. A Mixer with at least one clip must exist; the Stage shows the first Mixer that is not a group of another, unless you tick Stage Deck on one."
 check = { kind = "stage_layer_playing" }
 
 [[step]]

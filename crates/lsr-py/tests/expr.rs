@@ -271,3 +271,104 @@ fn python_handles_the_rest() {
         );
     }
 }
+
+/// Submits `jobs` and waits for a result for each (at most 30 s).
+fn answers(host: &mut PyExprHost, jobs: &[PyJob]) -> Vec<Result<ExprValue, String>> {
+    host.submit(jobs);
+    let mut got: Vec<Option<Result<ExprValue, String>>> = vec![None; jobs.len()];
+    let mut buf = Vec::new();
+    let start = Instant::now();
+    while got.iter().any(Option::is_none) {
+        assert!(start.elapsed() < Duration::from_secs(30), "Python answered");
+        host.collect(&mut buf);
+        for (key, r) in buf.drain(..) {
+            got[key as usize] = Some(r);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    got.into_iter().map(Option::unwrap).collect()
+}
+
+/// An expression that never returns becomes a timeout error on its
+/// parameter, whether Python can interrupt it (a loop) or not (a blocking
+/// sleep: the worker is replaced), and the others keep evaluating.
+#[test]
+fn an_expression_that_never_returns_times_out_and_the_rest_still_run() {
+    let sources = [
+        "sum(1 for _ in iter(int, 1))",
+        "__import__('time').sleep(60)",
+        "1 + 1",
+        "2 + 3",
+    ];
+    let jobs: Vec<PyJob> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, s)| PyJob {
+            param: Arc::from(format!("p{i}")),
+            ..job(i as u64, s)
+        })
+        .collect();
+    lsr_py::allow::allow(jobs.iter().map(|j| lsr_py::allow::Item::Expr {
+        node: j.node,
+        param: j.param.to_string(),
+        source: j.source.to_string(),
+    }));
+    let mut host = PyExprHost::start().unwrap();
+    host.set_eval_timeout(Duration::from_millis(200));
+    let first = answers(&mut host, &jobs[..3]);
+    for (i, r) in first.iter().take(2).enumerate() {
+        assert!(
+            r.as_ref().is_err_and(|e| e.starts_with("TimeoutError")),
+            "{}: {r:?}",
+            sources[i]
+        );
+    }
+    assert!(
+        first[1].as_ref().unwrap_err().contains("replaced"),
+        "{:?}",
+        first[1]
+    );
+    assert_eq!(first[2], Ok(ExprValue::Number(2.0)));
+    // The stuck ones are not run again; a new expression still evaluates.
+    let second = answers(&mut host, &jobs);
+    assert!(second[0].is_err() && second[1].is_err(), "{second:?}");
+    assert_eq!(second[2], Ok(ExprValue::Number(2.0)));
+    assert_eq!(second[3], Ok(ExprValue::Number(5.0)));
+}
+
+/// An expression that was slow once (a cold import, the GIL busy
+/// elsewhere) is tried again after its back-off and recovers.
+#[test]
+fn a_timed_out_expression_is_tried_again_after_a_back_off() {
+    let source = "(__import__('time').sleep(0.6) or sum(1 for _ in range(10)) \
+                  if not hasattr(__import__('sys'), 'lsr_slow_once') \
+                  and not setattr(__import__('sys'), 'lsr_slow_once', 1) else 0) or 7";
+    let jobs = [PyJob {
+        param: Arc::from("slow_once"),
+        ..job(0, source)
+    }];
+    lsr_py::allow::allow(jobs.iter().map(|j| lsr_py::allow::Item::Expr {
+        node: j.node,
+        param: j.param.to_string(),
+        source: j.source.to_string(),
+    }));
+    let mut host = PyExprHost::start().unwrap();
+    host.set_eval_timeout(Duration::from_millis(200));
+    host.set_retry_after(Duration::from_millis(300));
+    let first = answers(&mut host, &jobs);
+    assert!(
+        first[0]
+            .as_ref()
+            .is_err_and(|e| e.starts_with("TimeoutError")),
+        "{first:?}"
+    );
+    let start = Instant::now();
+    loop {
+        let got = answers(&mut host, &jobs);
+        if got[0] == Ok(ExprValue::Number(7.0)) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "{got:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

@@ -1,6 +1,7 @@
 /*
  * A small, stable C interface over FFmpeg for Lasair's video output
- * (FR-S10, PRD A51): RGBA8 frames in, one video stream in a .mov or .mp4 out.
+ * (FR-S10, PRD A51): RGBA frames in (8 bits a channel, or 16-bit floats for
+ * a 16-bit project, PRD A112), one video stream in a .mov or .mp4 out.
  *
  * Like the decoding shim (ffmpeg_shim.c) it is compiled against the
  * installed FFmpeg headers and linked to FFmpeg's shared libraries, so the
@@ -12,7 +13,9 @@
  *
  * Frames are converted from full-range RGBA to the encoder's YUV format
  * with the BT.709 matrix at limited range, and the stream is tagged
- * BT.709 so decoders convert back with the same matrix.
+ * BT.709 so decoders convert back with the same matrix. An HDR stream
+ * (`hdr`) is 10-bit, and its frames hold PQ values with BT.2020 primaries
+ * already: only the matrix and the tags differ here.
  *
  * Not thread-safe: one thread per handle.
  */
@@ -38,9 +41,24 @@ typedef struct lsr_encoder {
     AVPacket *pkt;
     struct SwsContext *sws;
     int64_t next_pts;
+    /* Packet streams: the frames' time base (one frame a tick). */
+    AVRational time_base;
     int width, height;
+    /* Bytes a pixel of the caller's frames: 4 (RGBA8) or 8 (RGBA halves). */
+    int texel;
     int header_written;
 } lsr_encoder;
+
+/* The pixel format of the caller's frames: RGBA8, or with `half` RGBA
+ * 16-bit floats (little-endian), which swscale reads since FFmpeg 6.0. */
+static enum AVPixelFormat input_format(int half) {
+    if (!half) return AV_PIX_FMT_RGBA;
+#if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(7, 1, 100)
+    return AV_PIX_FMT_RGBAF16LE;
+#else
+    return AV_PIX_FMT_NONE;
+#endif
+}
 
 static void set_err(char *err, int len, const char *what, int code) {
     if (!err || len <= 0) return;
@@ -72,11 +90,19 @@ static const enum AVPixelFormat *pixel_formats(const AVCodec *codec, AVCodecCont
 #endif
 }
 
-static enum AVPixelFormat choose_format(const AVCodec *codec, AVCodecContext *ctx, int alpha) {
+static enum AVPixelFormat choose_format(const AVCodec *codec, AVCodecContext *ctx, int alpha,
+                                        int hdr) {
     if (!strcmp(codec->name, "prores_ks"))
         return alpha ? AV_PIX_FMT_YUVA444P10LE : AV_PIX_FMT_YUV422P10LE;
     const enum AVPixelFormat *fmts = pixel_formats(codec, ctx);
-    if (!fmts) return AV_PIX_FMT_YUV420P;
+    if (!fmts) return hdr ? AV_PIX_FMT_NONE : AV_PIX_FMT_YUV420P;
+    if (hdr) {
+        /* 10 bits or nothing: PQ in 8 shows steps everywhere. */
+        for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
+            if (*p == AV_PIX_FMT_P010LE) return *p;
+        }
+        return AV_PIX_FMT_NONE;
+    }
     const enum AVPixelFormat preferred[] = {AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P};
     for (size_t i = 0; i < sizeof preferred / sizeof preferred[0]; i++) {
         for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; p++) {
@@ -88,6 +114,106 @@ static enum AVPixelFormat choose_format(const AVCodec *codec, AVCodecContext *ct
         if (d && !(d->flags & AV_PIX_FMT_FLAG_HWACCEL)) return *p;
     }
     return AV_PIX_FMT_NONE;
+}
+
+/* The colour description of the caller's RGB frames: full range, sRGB (or
+ * PQ with BT.2020 primaries). */
+static void describe_rgb(AVFrame *f, int hdr) {
+    f->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    f->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_IEC61966_2_1;
+    f->colorspace = AVCOL_SPC_RGB;
+    f->color_range = AVCOL_RANGE_JPEG;
+}
+
+/* The colour description of the encoder's YUV frames: BT.709 (or BT.2020
+ * and PQ), limited. */
+static void describe_yuv(AVFrame *f, int hdr) {
+    f->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    f->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
+    f->colorspace = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
+    f->color_range = AVCOL_RANGE_MPEG;
+}
+
+/* RGB `in_fmt` to YUV `out_fmt`: full-range RGB in, BT.709 at limited
+ * range out. FFmpeg 8 reads this from the frames' colour fields in
+ * sws_scale_frame (without them it converted RGBA to 10-bit 4:2:2 with
+ * the wrong matrix); older versions use the details set here. */
+static struct SwsContext *make_sws(int width, int height, enum AVPixelFormat in_fmt,
+                                   enum AVPixelFormat out_fmt, int hdr) {
+    struct SwsContext *sws = sws_alloc_context();
+    if (!sws) return NULL;
+    av_opt_set_int(sws, "srcw", width, 0);
+    av_opt_set_int(sws, "srch", height, 0);
+    av_opt_set_int(sws, "src_format", in_fmt, 0);
+    av_opt_set_int(sws, "dstw", width, 0);
+    av_opt_set_int(sws, "dsth", height, 0);
+    av_opt_set_int(sws, "dst_format", out_fmt, 0);
+    av_opt_set_int(sws, "sws_flags", SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, 0);
+    const int *matrix = sws_getCoefficients(hdr ? SWS_CS_BT2020 : SWS_CS_ITU709);
+    sws_setColorspaceDetails(sws, matrix, 1, matrix, 0, 0, 1 << 16, 1 << 16);
+    if (sws_init_context(sws, NULL, NULL) < 0) {
+        sws_freeContext(sws);
+        return NULL;
+    }
+    return sws;
+}
+
+/* The luma of the first pixel of a 2x2 frame of `in_fmt`, all of whose
+ * channels are `level` (0 or 1), converted to `out_fmt`; -1 on failure. */
+static int luma_of(enum AVPixelFormat in_fmt, enum AVPixelFormat out_fmt, int level, int hdr) {
+    int y = -1;
+    struct SwsContext *sws = make_sws(2, 2, in_fmt, out_fmt, hdr);
+    AVFrame *src = av_frame_alloc(), *dst = av_frame_alloc();
+    if (!sws || !src || !dst) goto done;
+    src->format = in_fmt;
+    src->width = src->height = 2;
+    describe_rgb(src, hdr);
+    dst->format = out_fmt;
+    dst->width = dst->height = 2;
+    describe_yuv(dst, hdr);
+    if (av_frame_get_buffer(src, 0) < 0 || av_frame_get_buffer(dst, 0) < 0) goto done;
+    for (int row = 0; row < 2; row++) {
+        uint8_t *p = src->data[0] + row * src->linesize[0];
+        if (in_fmt == AV_PIX_FMT_RGBA) {
+            memset(p, level ? 255 : 0, 8);
+        } else {
+            /* Half floats: 1.0 is 0x3c00, 0.0 is 0. */
+            for (int i = 0; i < 8; i++) {
+                p[2 * i] = 0;
+                p[2 * i + 1] = level ? 0x3c : 0;
+            }
+        }
+    }
+    if (sws_scale_frame(sws, dst, src) < 0) goto done;
+    const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(out_fmt);
+    if (!d) goto done;
+    y = d->comp[0].depth > 8 ? (dst->data[0][0] | dst->data[0][1] << 8) : dst->data[0][0];
+done:
+    sws_freeContext(sws);
+    av_frame_free(&src);
+    av_frame_free(&dst);
+    return y;
+}
+
+/* What a 16-bit float frame must be multiplied by (RGB only) to come out
+ * of swscale at the levels an 8-bit one does for the encoder `name` with
+ * `profile`: FFmpeg 9 converts 16-bit RGB with a gain of 256/255, so
+ * white lands 3 codes above legal white in 10 bits. Measured here rather
+ * than assumed, so a version without the offset gets 1. 1 also when it
+ * cannot be measured. */
+double lsr_encoder_half_gain(const char *name, int profile, int hdr) {
+    enum AVPixelFormat half = input_format(1);
+    const AVCodec *codec = avcodec_find_encoder_by_name(name);
+    if (!codec || half == AV_PIX_FMT_NONE) return 1.0;
+    AVCodecContext *ctx = avcodec_alloc_context3(codec);
+    if (!ctx) return 1.0;
+    enum AVPixelFormat out = choose_format(codec, ctx, profile >= 4, hdr);
+    avcodec_free_context(&ctx);
+    if (out == AV_PIX_FMT_NONE) return 1.0;
+    int w8 = luma_of(AV_PIX_FMT_RGBA, out, 1, hdr), b8 = luma_of(AV_PIX_FMT_RGBA, out, 0, hdr);
+    int wh = luma_of(half, out, 1, hdr), bh = luma_of(half, out, 0, hdr);
+    if (w8 < 0 || b8 < 0 || wh < 0 || bh < 0 || wh <= bh || w8 <= b8) return 1.0;
+    return (double)(w8 - b8) / (double)(wh - bh);
 }
 
 void lsr_encoder_free(lsr_encoder *e) {
@@ -104,15 +230,35 @@ void lsr_encoder_free(lsr_encoder *e) {
     free(e);
 }
 
+/* A MOV or MP4 file has its index (the moov atom) at the end, so one cut
+ * short by a crash or a power cut cannot be played at all. Written in
+ * fragments it can be, up to its last whole fragment: one starts at a
+ * keyframe, at most once a second. With `hybrid_fragmented` the muxer
+ * turns the file into an ordinary one when it is finished, so a recording
+ * that ends well opens in every player and editor as before.
+ *
+ * A muxer without the option (another container, an older FFmpeg) writes
+ * as it always did. */
+static void make_recoverable(AVFormatContext *fmt) {
+    if (!fmt->priv_data || !fmt->oformat->priv_class) return;
+    if (av_opt_set(fmt->priv_data, "movflags", "+hybrid_fragmented+frag_keyframe", 0) < 0) return;
+    av_opt_set_int(fmt->priv_data, "min_frag_duration", 1000000, 0);
+}
+
 /* Opens `path` (container from the extension) for `width` x `height`
  * frames at fps_num/fps_den with the encoder `name`. `profile` is the
  * ProRes profile for prores_ks (2 standard, 3 HQ, 4 4444 with alpha) and
  * ignored otherwise; `bitrate` (bits per second) applies to the H.264 and
  * H.265 encoders. NULL with a message in `err` on failure. */
 lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int height,
-                              int fps_num, int fps_den, int profile, int64_t bitrate, char *err,
-                              int errlen) {
+                              int fps_num, int fps_den, int profile, int64_t bitrate, int half,
+                              int hdr, char *err, int errlen) {
     av_log_set_level(AV_LOG_FATAL);
+    const enum AVPixelFormat in_fmt = input_format(half);
+    if (in_fmt == AV_PIX_FMT_NONE || !sws_isSupportedInput(in_fmt)) {
+        set_err(err, errlen, "this FFmpeg cannot read 16-bit float frames (FFmpeg 6.0 or later is needed)", 0);
+        return NULL;
+    }
     if (width <= 0 || height <= 0 || width % 2 || height % 2) {
         set_err(err, errlen, "frame width and height must be even and positive", 0);
         return NULL;
@@ -129,6 +275,7 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     }
     e->width = width;
     e->height = height;
+    e->texel = half ? 8 : 4;
     int r = avformat_alloc_output_context2(&e->fmt, NULL, NULL, path);
     if (r < 0 || !e->fmt) {
         set_err(err, errlen, "no container format for this file extension", r);
@@ -153,14 +300,17 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     c->time_base = (AVRational){fps_den, fps_num};
     c->framerate = (AVRational){fps_num, fps_den};
     c->sample_aspect_ratio = (AVRational){1, 1};
-    c->pix_fmt = choose_format(codec, c, profile >= 4);
+    c->pix_fmt = choose_format(codec, c, profile >= 4, hdr);
     if (c->pix_fmt == AV_PIX_FMT_NONE) {
-        set_err(err, errlen, "the encoder takes no software pixel format", 0);
+        set_err(err, errlen,
+                hdr ? "the encoder takes no 10-bit frames"
+                    : "the encoder takes no software pixel format",
+                0);
         goto fail;
     }
-    c->color_primaries = AVCOL_PRI_BT709;
-    c->color_trc = AVCOL_TRC_BT709;
-    c->colorspace = AVCOL_SPC_BT709;
+    c->color_primaries = hdr ? AVCOL_PRI_BT2020 : AVCOL_PRI_BT709;
+    c->color_trc = hdr ? AVCOL_TRC_SMPTE2084 : AVCOL_TRC_BT709;
+    c->colorspace = hdr ? AVCOL_SPC_BT2020_NCL : AVCOL_SPC_BT709;
     c->color_range = AVCOL_RANGE_MPEG;
     c->thread_count = 0;
     AVDictionary *opts = NULL;
@@ -193,18 +343,12 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
     if (codec->id == AV_CODEC_ID_HEVC) e->st->codecpar->codec_tag = MKTAG('h', 'v', 'c', '1');
 
     e->frame->format = c->pix_fmt;
-    e->frame->color_primaries = AVCOL_PRI_BT709;
-    e->frame->color_trc = AVCOL_TRC_BT709;
-    e->frame->colorspace = AVCOL_SPC_BT709;
-    e->frame->color_range = AVCOL_RANGE_MPEG;
-    e->rgba->format = AV_PIX_FMT_RGBA;
+    describe_yuv(e->frame, hdr);
+    e->rgba->format = in_fmt;
     e->rgba->width = width;
     e->rgba->height = height;
-    e->rgba->linesize[0] = width * 4;
-    e->rgba->color_primaries = AVCOL_PRI_BT709;
-    e->rgba->color_trc = AVCOL_TRC_IEC61966_2_1;
-    e->rgba->colorspace = AVCOL_SPC_RGB;
-    e->rgba->color_range = AVCOL_RANGE_JPEG;
+    e->rgba->linesize[0] = width * e->texel;
+    describe_rgb(e->rgba, hdr);
     e->frame->width = width;
     e->frame->height = height;
     r = av_frame_get_buffer(e->frame, 0);
@@ -212,37 +356,27 @@ lsr_encoder *lsr_encoder_open(const char *path, const char *name, int width, int
         set_err(err, errlen, "frame buffer", r);
         goto fail;
     }
-    /* RGBA in at full range; YUV out with BT.709 at limited range. FFmpeg 8
-     * reads this from the frames' colour fields in sws_scale_frame (set
-     * below; without them it converted RGBA to 10-bit 4:2:2 with the wrong
-     * matrix); older versions use the details set here. */
-    e->sws = sws_alloc_context();
+    e->sws = make_sws(width, height, in_fmt, c->pix_fmt, hdr);
     if (!e->sws) {
-        set_err(err, errlen, "out of memory", 0);
-        goto fail;
-    }
-    av_opt_set_int(e->sws, "srcw", width, 0);
-    av_opt_set_int(e->sws, "srch", height, 0);
-    av_opt_set_int(e->sws, "src_format", AV_PIX_FMT_RGBA, 0);
-    av_opt_set_int(e->sws, "dstw", width, 0);
-    av_opt_set_int(e->sws, "dsth", height, 0);
-    av_opt_set_int(e->sws, "dst_format", c->pix_fmt, 0);
-    av_opt_set_int(e->sws, "sws_flags", SWS_BICUBIC | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT, 0);
-    sws_setColorspaceDetails(e->sws, sws_getCoefficients(SWS_CS_ITU709), 1,
-                             sws_getCoefficients(SWS_CS_ITU709), 0, 0, 1 << 16, 1 << 16);
-    r = sws_init_context(e->sws, NULL, NULL);
-    if (r < 0) {
-        set_err(err, errlen, "no conversion to the encoder's pixel format", r);
+        set_err(err, errlen, "no conversion to the encoder's pixel format", 0);
         goto fail;
     }
 
     if (!(e->fmt->oformat->flags & AVFMT_NOFILE)) {
-        r = avio_open(&e->fmt->pb, path, AVIO_FLAG_WRITE);
+        /* Local files only: an output path such as `http://...` or
+         * `tcp://...` must not make FFmpeg send the recording anywhere. */
+        AVDictionary *io_opts = NULL;
+        r = av_dict_set(&io_opts, "protocol_whitelist", "file", 0);
+        if (r >= 0) {
+            r = avio_open2(&e->fmt->pb, path, AVIO_FLAG_WRITE, NULL, &io_opts);
+        }
+        av_dict_free(&io_opts);
         if (r < 0) {
             set_err(err, errlen, "creating the file", r);
             goto fail;
         }
     }
+    make_recoverable(e->fmt);
     r = avformat_write_header(e->fmt, NULL);
     if (r < 0) {
         set_err(err, errlen, "writing the file header", r);
@@ -271,15 +405,21 @@ static int drain(lsr_encoder *e, AVFrame *frame, char *err, int errlen) {
         }
         av_packet_rescale_ts(e->pkt, e->enc->time_base, e->st->time_base);
         e->pkt->stream_index = e->st->index;
+        int key = e->pkt->flags & AV_PKT_FLAG_KEY;
         r = av_interleaved_write_frame(e->fmt, e->pkt);
         if (r < 0) {
             set_err(err, errlen, "writing", r);
             return -1;
         }
+        /* A keyframe closes the fragment before it (`make_recoverable`).
+         * FFmpeg keeps up to 256 KiB of a file in memory; a fragment that
+         * a crash would take with it there recovers nothing. */
+        if (key && e->fmt->pb) avio_flush(e->fmt->pb);
     }
 }
 
-/* Encodes one RGBA8 frame (width x height x 4 bytes, tightly packed). */
+/* Encodes one frame of the opened input format (width x height pixels of
+ * 4 or 8 bytes, tightly packed). */
 int lsr_encoder_push(lsr_encoder *e, const uint8_t *rgba, char *err, int errlen) {
     int r = av_frame_make_writable(e->frame);
     if (r < 0) {
@@ -299,9 +439,106 @@ int lsr_encoder_push(lsr_encoder *e, const uint8_t *rgba, char *err, int errlen)
     return drain(e, e->frame, err, errlen);
 }
 
+/* Opens `path` (.mov) for a stream of frames encoded by the caller: HAP,
+ * whose frames Lasair makes itself (`hap.rs`, from blocks compressed on
+ * the GPU), with the sample description `tag` (Hap1, Hap5, HapY). Every
+ * frame is a keyframe. The file is written in fragments like the others
+ * (`make_recoverable`). NULL with a message in `err` on failure. */
+lsr_encoder *lsr_packets_open(const char *path, uint32_t tag, int width, int height, int fps_num,
+                              int fps_den, char *err, int errlen) {
+    av_log_set_level(AV_LOG_FATAL);
+    if (width <= 0 || height <= 0 || fps_num <= 0 || fps_den <= 0) {
+        set_err(err, errlen, "a size and a frame rate are needed", 0);
+        return NULL;
+    }
+    lsr_encoder *e = calloc(1, sizeof *e);
+    if (!e) {
+        set_err(err, errlen, "out of memory", 0);
+        return NULL;
+    }
+    e->width = width;
+    e->height = height;
+    int r = avformat_alloc_output_context2(&e->fmt, NULL, NULL, path);
+    if (r < 0 || !e->fmt) {
+        set_err(err, errlen, "no container format for this file extension", r);
+        goto fail;
+    }
+    if (avformat_query_codec(e->fmt->oformat, AV_CODEC_ID_HAP, FF_COMPLIANCE_NORMAL) != 1) {
+        set_err(err, errlen, "this container cannot hold HAP (use .mov)", 0);
+        goto fail;
+    }
+    e->st = avformat_new_stream(e->fmt, NULL);
+    e->pkt = av_packet_alloc();
+    if (!e->st || !e->pkt) {
+        set_err(err, errlen, "out of memory", 0);
+        goto fail;
+    }
+    AVCodecParameters *par = e->st->codecpar;
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = AV_CODEC_ID_HAP;
+    par->codec_tag = tag;
+    par->width = width;
+    par->height = height;
+    par->sample_aspect_ratio = (AVRational){1, 1};
+    e->time_base = (AVRational){fps_den, fps_num};
+    e->st->time_base = e->time_base;
+    e->st->avg_frame_rate = (AVRational){fps_num, fps_den};
+    if (!(e->fmt->oformat->flags & AVFMT_NOFILE)) {
+        AVDictionary *io_opts = NULL;
+        r = av_dict_set(&io_opts, "protocol_whitelist", "file", 0);
+        if (r >= 0) r = avio_open2(&e->fmt->pb, path, AVIO_FLAG_WRITE, NULL, &io_opts);
+        av_dict_free(&io_opts);
+        if (r < 0) {
+            set_err(err, errlen, "creating the file", r);
+            goto fail;
+        }
+    }
+    make_recoverable(e->fmt);
+    r = avformat_write_header(e->fmt, NULL);
+    if (r < 0) {
+        set_err(err, errlen, "writing the file header", r);
+        goto fail;
+    }
+    e->header_written = 1;
+    return e;
+fail:
+    lsr_encoder_free(e);
+    return NULL;
+}
+
+/* Writes one frame of `len` bytes, made by the caller, as a keyframe. */
+int lsr_packets_write(lsr_encoder *e, const uint8_t *data, int len, char *err, int errlen) {
+    if (len <= 0) {
+        set_err(err, errlen, "an empty frame", 0);
+        return -1;
+    }
+    av_packet_unref(e->pkt);
+    int r = av_new_packet(e->pkt, len);
+    if (r < 0) {
+        set_err(err, errlen, "out of memory", r);
+        return -1;
+    }
+    memcpy(e->pkt->data, data, (size_t)len);
+    e->pkt->pts = e->pkt->dts = e->next_pts++;
+    e->pkt->duration = 1;
+    e->pkt->flags |= AV_PKT_FLAG_KEY;
+    e->pkt->stream_index = e->st->index;
+    av_packet_rescale_ts(e->pkt, e->time_base, e->st->time_base);
+    r = av_interleaved_write_frame(e->fmt, e->pkt);
+    if (r < 0) {
+        set_err(err, errlen, "writing", r);
+        return -1;
+    }
+    /* Each fragment closes at a keyframe (every frame here) at most once
+     * a second; flush so a crash keeps what was written. */
+    if (e->fmt->pb) avio_flush(e->fmt->pb);
+    return 0;
+}
+
 /* Flushes the encoder, writes the file trailer and frees the handle. */
 int lsr_encoder_finish(lsr_encoder *e, char *err, int errlen) {
-    int r = drain(e, NULL, err, errlen);
+    /* A packet stream (lsr_packets_open) has no encoder to drain. */
+    int r = e->enc ? drain(e, NULL, err, errlen) : 0;
     if (r == 0) {
         int t = av_write_trailer(e->fmt);
         if (t < 0) {

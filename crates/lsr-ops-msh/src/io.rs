@@ -4,7 +4,7 @@
 //! before anything is allocated, and every index is validated.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lsr_core::geo::{AttrClass, names};
 use serde_json::{Value, json};
@@ -953,6 +953,39 @@ impl Gltf<'_> {
     }
 }
 
+/// The file an external glTF buffer `uri` names: only a plain relative path
+/// to a file in `dir` (the glTF file's folder) or below it, so a mesh file
+/// from someone else cannot read other files as buffer data. URIs are not
+/// percent-decoded, so `%2e%2e` stays a literal name.
+fn external_file(dir: &Path, uri: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let refuse = || format!("glTF: buffer `{uri}` must be a file in the glTF file's folder");
+    let rel = Path::new(uri);
+    if uri.is_empty()
+        || uri.contains(':')
+        || uri.contains('\\')
+        || rel.is_absolute()
+        || rel.has_root()
+        || !rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(refuse());
+    }
+    let path = dir.join(rel);
+    // A link inside the folder may still point out of it.
+    let real = path
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let real_dir = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !real.starts_with(&real_dir) {
+        return Err(refuse());
+    }
+    Ok(real)
+}
+
 /// Reads glTF 2.0 (`.glb`, or `.gltf` with data URIs or files next to it):
 /// static meshes of the default scene with node transforms (triangles,
 /// strips, fans, lines and points), `POSITION`, `NORMAL`, `TEXCOORD_0`,
@@ -1020,14 +1053,13 @@ pub fn read_gltf(bytes: &[u8], dir: Option<&Path>) -> Result<Mesh, String> {
             }
             Some(uri) => {
                 let dir = dir.ok_or("glTF: external buffers need a file location")?;
-                let rel = Path::new(uri);
-                if rel.is_absolute() || uri.contains(':') {
-                    return Err(format!("glTF: buffer `{uri}` must be a relative file"));
+                let path = external_file(dir, uri)?;
+                let meta =
+                    std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                if !meta.is_file() {
+                    return Err(format!("{}: not a regular file", path.display()));
                 }
-                let path = dir.join(rel);
-                let size = std::fs::metadata(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?
-                    .len();
+                let size = meta.len();
                 if size > MAX_FILE {
                     return Err(format!("{}: too large", path.display()));
                 }

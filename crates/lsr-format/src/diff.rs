@@ -48,7 +48,7 @@ impl Presence {
 /// The difference between two projects. Empty when they are equal.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectDiff {
-    /// `name`, `description` and `resolution`.
+    /// `name`, `description`, `resolution` and `depth`.
     pub settings: Vec<SettingChange>,
     /// Networks with changes, by ID.
     pub networks: Vec<NetworkDiff>,
@@ -203,6 +203,11 @@ pub fn diff(old: &Project, new: &Project) -> ProjectDiff {
         "resolution",
         format!("{}x{}", old.resolution[0], old.resolution[1]),
         format!("{}x{}", new.resolution[0], new.resolution[1]),
+    );
+    setting(
+        "depth",
+        old.depth.bits().to_string(),
+        new.depth.bits().to_string(),
     );
 
     let ids: BTreeSet<&String> = old.networks.keys().chain(new.networks.keys()).collect();

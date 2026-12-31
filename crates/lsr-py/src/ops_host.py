@@ -13,11 +13,13 @@ The parameter constructors and `op` below are installed on the embedded
 `lasair` module, so project files use them as `lasair.Float(...)`.
 """
 
+import array
 import ast
 import copy
 import hashlib
 import json
 import re
+import struct
 import sys
 import threading
 import traceback
@@ -543,25 +545,50 @@ def _channels(out):
     return ch
 
 
-def _pixels(out, width, height):
+def _floats(view):
+    """A buffer of half, single or double floats as bytes of singles; None for any other."""
+    kind = view.format.lstrip("@=<")
+    if kind == "f":
+        return bytes(view)
+    if kind not in ("e", "d"):
+        return None
+    data = bytes(view)
+    return array.array("f", struct.unpack(f"={len(data) // view.itemsize}{kind}", data)).tobytes()
+
+
+def _pixels(out, width, height, deep):
+    """The pixels as (kind, bytes): "img" is 8 bits a channel, "imgf" 32-bit floats.
+
+    Floats keep their precision in a 16-bit project (`deep`), and in an 8-bit
+    one are rounded here to 8 bits."""
     n = width * height * 4
     try:
-        data = bytes(memoryview(out))
+        view = memoryview(out)
     except TypeError:
+        view = None
+    if view is not None:
+        data = _floats(view)
+        if data is None:
+            data = bytes(view)
+            if len(data) != n:
+                raise ValueError(f"expected {n} bytes ({width}x{height} RGBA), got {len(data)}")
+            return ("img", data)
+        values = array.array("f", data)
+    else:
         try:
             values = list(out)
         except TypeError:
             raise TypeError(f"an IMG operator returns RGBA bytes or a list of floats, not {type(out).__name__}") from None
-        if len(values) != n:
-            raise ValueError(f"expected {n} values ({width}x{height} RGBA), got {len(values)}") from None
-        data = bytes(max(0, min(255, int(float(v) * 255.0 + 0.5))) for v in values)
-    if len(data) != n:
-        raise ValueError(f"expected {n} bytes ({width}x{height} RGBA), got {len(data)}")
-    return data
+    if len(values) != n:
+        raise ValueError(f"expected {n} values ({width}x{height} RGBA), got {len(values)}")
+    if deep:
+        return ("imgf", array.array("f", map(float, values)).tobytes() if view is None else data)
+    # NaN compares false, so it comes out as 0.
+    return ("img", bytes(int(min(v, 1.0) * 255.0 + 0.5) if v > 0.0 else 0 for v in map(float, values)))
 
 
-def cook(key, type_id, time, dt, frame, width, height, params, inputs):
-    """One cook: ("sig", [(name, value)]), ("img", bytes) or ("error", text)."""
+def cook(key, type_id, time, dt, frame, width, height, deep, params, inputs):
+    """One cook: ("sig", [(name, value)]), ("img" or "imgf", bytes) or ("error", text)."""
     stem, _, name = type_id[3:].partition(".")
     m = _modules.get(stem)
     filename = f"ops/{stem}.py"
@@ -590,7 +617,7 @@ def cook(key, type_id, time, dt, frame, width, height, params, inputs):
         out = fn(ctx)
         if decl["family"] == "SIG":
             return ("sig", _channels(out))
-        return ("img", _pixels(out, width, height))
+        return _pixels(out, width, height, deep)
     except OpTimeout as e:
         return ("error", f"TimeoutError: the cook took longer than its timeout of {decl['timeout']:g} s"
                          f"{_where(e.__traceback__, m['filename'])}")

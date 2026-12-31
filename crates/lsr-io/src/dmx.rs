@@ -4,12 +4,18 @@
 //! the latest universe (a short lock, no I/O, rule 1). The thread sends
 //! it when it changes, at most [`MAX_RATE`] times a second, and repeats it
 //! every second as a keep-alive so receivers do not time out.
+//!
+//! The thread also looks up the destination and binds the socket, so
+//! creating a sender never blocks. While the host name does not resolve it
+//! retries with back-off ([`Backoff`]) and [`DmxSender::error`] says why.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use crate::reopen::{Backoff, ErrorSlot, Lifecycle};
 
 /// Highest send rate (DMX512's refresh rate at full universe size).
 pub const MAX_RATE: f64 = 44.0;
@@ -98,67 +104,90 @@ pub fn default_target(protocol: Protocol, universe: u16) -> SocketAddr {
 struct Outbox {
     data: Vec<u8>,
     dirty: bool,
-    stop: bool,
+    life: Lifecycle,
+    target: Option<SocketAddr>,
+}
+
+fn life(out: &mut Outbox) -> &mut Lifecycle {
+    &mut out.life
 }
 
 /// Sends one universe from its own thread.
 #[derive(Debug)]
 pub struct DmxSender {
     shared: Arc<(Mutex<Outbox>, Condvar)>,
+    error: Arc<ErrorSlot>,
     thread: Option<JoinHandle<()>>,
-    pub target: SocketAddr,
 }
 
 impl Drop for DmxSender {
     fn drop(&mut self) {
-        let (lock, cv) = &*self.shared;
-        if let Ok(mut out) = lock.lock() {
-            out.stop = true;
-        }
-        cv.notify_one();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        crate::reopen::stop_worker(&self.shared, life, self.thread.take());
     }
 }
 
 impl DmxSender {
     /// Sends `universe` with `protocol` to `host` ("" for the default:
     /// broadcast or multicast), on the protocol's port unless `port` is set.
-    pub fn new(
-        protocol: Protocol,
-        host: &str,
-        port: Option<u16>,
-        universe: u16,
-    ) -> io::Result<Self> {
-        let mut target = if host.is_empty() {
-            default_target(protocol, universe)
-        } else {
-            let p = match protocol {
-                Protocol::ArtNet => ARTNET_PORT,
-                Protocol::Sacn => SACN_PORT,
-            };
-            (host, p).to_socket_addrs()?.next().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"))
-            })?
+    /// Returns at once: the lookup and the socket are on the sender's thread.
+    pub fn new(protocol: Protocol, host: &str, port: Option<u16>, universe: u16) -> Self {
+        let host = host.to_owned();
+        let standard = match protocol {
+            Protocol::ArtNet => ARTNET_PORT,
+            Protocol::Sacn => SACN_PORT,
         };
-        if let Some(p) = port {
-            target.set_port(p);
-        }
-        let socket = UdpSocket::bind(crate::source_addr(target))?;
-        socket.set_broadcast(true)?;
+        Self::with_resolver(
+            protocol,
+            universe,
+            move || {
+                let mut target = if host.is_empty() {
+                    default_target(protocol, universe)
+                } else {
+                    crate::reopen::resolve(&host, standard)?
+                };
+                if let Some(p) = port {
+                    target.set_port(p);
+                }
+                Ok(target)
+            },
+            Backoff::default(),
+        )
+    }
+
+    /// [`Self::new`] with the destination from `resolve`, called on the
+    /// sender's thread and again after each `backoff` wait until it works.
+    pub fn with_resolver(
+        protocol: Protocol,
+        universe: u16,
+        mut resolve: impl FnMut() -> io::Result<SocketAddr> + Send + 'static,
+        backoff: Backoff,
+    ) -> Self {
         let shared = Arc::new((Mutex::new(Outbox::default()), Condvar::new()));
-        let sh = Arc::clone(&shared);
-        // A stable source ID for sACN, from the process and the clock.
-        let mut cid = [0u8; 16];
-        let seed = std::process::id() as u128
-            ^ std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos());
-        cid.copy_from_slice(&seed.to_le_bytes());
-        let thread = std::thread::Builder::new()
+        let error = Arc::new(ErrorSlot::new("DMX out"));
+        let (sh, err) = (Arc::clone(&shared), Arc::clone(&error));
+        let spawned = std::thread::Builder::new()
             .name("lsr-dmx-out".into())
             .spawn(move || {
+                let Some((socket, target)) =
+                    crate::reopen::connect(&sh, life, &err, backoff, || {
+                        let target = resolve()?;
+                        let socket = UdpSocket::bind(crate::source_addr(target))?;
+                        socket.set_broadcast(true)?;
+                        Ok((socket, target))
+                    })
+                else {
+                    return;
+                };
+                if let Ok(mut out) = sh.0.lock() {
+                    out.target = Some(target);
+                }
+                // A stable source ID for sACN, from the process and the clock.
+                let mut cid = [0u8; 16];
+                let seed = std::process::id() as u128
+                    ^ std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos());
+                cid.copy_from_slice(&seed.to_le_bytes());
                 let min_gap = Duration::from_secs_f64(1.0 / MAX_RATE);
                 let mut last_sent: Option<Instant> = None;
                 let mut frame = Vec::new();
@@ -167,7 +196,7 @@ impl DmxSender {
                     {
                         let (lock, cv) = &*sh;
                         let Ok(mut out) = lock.lock() else { return };
-                        let wait = |out: &Outbox| !out.dirty && !out.stop;
+                        let wait = |out: &Outbox| !out.dirty && !out.life.stop;
                         if wait(&out) {
                             let timeout = match last_sent {
                                 Some(t) => KEEPALIVE.saturating_sub(t.elapsed()),
@@ -178,7 +207,7 @@ impl DmxSender {
                                 Err(_) => return,
                             };
                         }
-                        if out.stop {
+                        if out.life.stop {
                             return;
                         }
                         if out.dirty {
@@ -209,15 +238,31 @@ impl DmxSender {
                     }
                     last_sent = Some(Instant::now());
                 }
-            })?;
-        Ok(Self {
+            });
+        let thread = spawned
+            .map_err(|e| error.set(format!("cannot start DMX thread: {e}")))
+            .ok();
+        Self {
             shared,
-            thread: Some(thread),
-            target,
-        })
+            error,
+            thread,
+        }
+    }
+
+    /// Where the universe goes, once the destination has resolved.
+    pub fn target(&self) -> Option<SocketAddr> {
+        self.shared.0.lock().ok().and_then(|out| out.target)
+    }
+
+    /// Why nothing is being sent (the host does not resolve, the socket
+    /// cannot bind); `None` once sending. Allocates only when there is one.
+    pub fn error(&self) -> Option<String> {
+        self.error.get()
     }
 
     /// Replaces the universe's slot values (up to 512); sent soon after.
+    /// Values published before the destination resolves are replaced by
+    /// later ones; the latest is sent once it does.
     pub fn publish(&self, data: &[u8]) {
         let (lock, cv) = &*self.shared;
         if let Ok(mut out) = lock.lock()
@@ -281,7 +326,7 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let port = rx.local_addr().unwrap().port();
-        let tx = DmxSender::new(Protocol::ArtNet, "127.0.0.1", Some(port), 1).unwrap();
+        let tx = DmxSender::new(Protocol::ArtNet, "127.0.0.1", Some(port), 1);
         tx.publish(&[255, 128]);
         let mut buf = [0u8; 600];
         let n = rx.recv(&mut buf).unwrap();
@@ -293,10 +338,64 @@ mod tests {
         assert_eq!(&buf[18..n], &[255, 128]);
         // sACN to the same receiver.
         drop(tx);
-        let tx = DmxSender::new(Protocol::Sacn, "127.0.0.1", Some(port), 7).unwrap();
+        let tx = DmxSender::new(Protocol::Sacn, "127.0.0.1", Some(port), 7);
         tx.publish(&[1, 2, 3]);
         let n = rx.recv(&mut buf).unwrap();
         assert_eq!(n, 129);
         assert_eq!(&buf[126..n], &[1, 2, 3]);
+        assert_eq!(tx.target(), Some(SocketAddr::from(([127, 0, 0, 1], port))));
+    }
+
+    /// The lookup fails twice, then works: the error shows meanwhile and
+    /// clears, only the latest universe is sent, and the creating thread
+    /// never runs the lookup.
+    #[test]
+    fn unresolved_destination_retries_with_backoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let port = rx.local_addr().unwrap().port();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callers = Arc::new(Mutex::new(Vec::new()));
+        let (c, ids) = (calls.clone(), callers.clone());
+        let start = Instant::now();
+        let tx = DmxSender::with_resolver(
+            Protocol::ArtNet,
+            0,
+            move || {
+                ids.lock().unwrap().push(std::thread::current().id());
+                match c.fetch_add(1, Ordering::SeqCst) {
+                    0 | 1 => Err(io::Error::new(io::ErrorKind::NotFound, "no such host")),
+                    _ => Ok(SocketAddr::from(([127, 0, 0, 1], port))),
+                }
+            },
+            Backoff::new(Duration::from_millis(100), Duration::from_millis(100)),
+        );
+        // The caller-thread check below is the proof; this only catches a
+        // constructor that waits, with room for a busy machine.
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tx.publish(&[1]);
+        tx.publish(&[2]);
+        while tx.error().is_none() {
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the failure shows"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(tx.error().as_deref(), Some("no such host"));
+        assert_eq!(tx.target(), None);
+        tx.publish(&[3]);
+        let mut buf = [0u8; 600];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[18..n], &[3, 0], "only the latest values are sent");
+        assert_eq!(tx.error(), None, "the error clears");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert!(
+            start.elapsed() >= Duration::from_millis(200),
+            "waits between tries"
+        );
+        let me = std::thread::current().id();
+        assert!(callers.lock().unwrap().iter().all(|id| *id != me));
     }
 }

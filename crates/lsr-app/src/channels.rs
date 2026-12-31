@@ -3,21 +3,12 @@
 
 use std::collections::VecDeque;
 
-use egui::{Color32, Id, Pos2, Rect, Stroke, Ui, Vec2};
+use egui::{Id, Pos2, Rect, Stroke, Ui, Vec2};
 use lsr_core::graph::{ChannelRef, NodeId};
 use lsr_gpu::engine::Channels;
 
 /// Frames of history kept per channel.
 const HISTORY: usize = 300;
-
-const COLOURS: [Color32; 6] = [
-    Color32::from_rgb(110, 210, 140),
-    Color32::from_rgb(240, 170, 80),
-    Color32::from_rgb(110, 170, 255),
-    Color32::from_rgb(240, 110, 150),
-    Color32::from_rgb(200, 200, 110),
-    Color32::from_rgb(170, 130, 255),
-];
 
 #[derive(Debug, Default)]
 pub struct ChannelHistory {
@@ -63,13 +54,19 @@ impl ChannelHistory {
                     match payload {
                         Some(payload) => {
                             ui.dnd_drag_source(Id::unique(("lsr-chan", c)), payload, |ui| {
-                                ui.colored_label(COLOURS[c % COLOURS.len()], ch.name(c));
+                                ui.colored_label(
+                                    crate::theme::Theme::of(ui).views.channels[c % 6],
+                                    ch.name(c),
+                                );
                             })
                             .response
                             .on_hover_text("Drag onto a parameter to bind it");
                         }
                         None => {
-                            ui.colored_label(COLOURS[c % COLOURS.len()], ch.name(c));
+                            ui.colored_label(
+                                crate::theme::Theme::of(ui).views.channels[c % 6],
+                                ch.name(c),
+                            );
                         }
                     }
                     ui.monospace(format!("{:>10.4}", ch.last(c)));
@@ -120,7 +117,7 @@ impl ChannelHistory {
                 .collect();
             painter.add(egui::Shape::line(
                 pts,
-                Stroke::new(1.5, COLOURS[c % COLOURS.len()]),
+                Stroke::new(1.5, crate::theme::Theme::of(ui).views.channels[c % 6]),
             ));
         }
         painter.text(

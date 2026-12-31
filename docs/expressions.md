@@ -28,7 +28,8 @@ allowed as you commit it. Native expressions are not affected. Headless commands
 expressions only with `--allow-python-ops`.
 
 Every native expression is also valid Python and gives the same result in both tiers (a test
-compares them on a corpus of expressions, errors included).
+compares them on a corpus of expressions, errors included). The one exception is `iteration` and
+`iterations`, which only native expressions can read.
 
 ## The native subset
 
@@ -42,6 +43,7 @@ compares them on a corpus of expressions, errors included).
 | `sqrt exp log log2 log10 sin cos tan asin acos atan atan2 hypot degrees radians floor ceil trunc` | Maths (`log(x, base)` too) |
 | `clamp(x, low, high)`, `lerp(a, b, t)` | Lasair additions (also defined for Python) |
 | `time`, `frame` | Seconds and frames since start. The node then cooks every frame |
+| `iteration`, `iterations` | In a loop: the pass being cooked (0 first) and how many there are (see [Loops](#loops-a-value-per-pass)) |
 | `me.digits` | The number at the end of the node's name (`level3` → 3) |
 | `op('name').par.param`, `op('name').par.param[1]` | Another node's parameter, or one component of a vector or colour |
 | `op('name')['channel']` | The current value of a SIG node's channel |
@@ -54,6 +56,33 @@ error; a loop through channels reads the previous frame's value.
 Errors follow Python: dividing by zero, `sqrt(-1)`, `log(0)` and a name that does not exist
 are errors, not silent zeros. Renaming a node breaks expressions that name it, as in
 TouchDesigner.
+
+## Loops: a value per pass
+
+Between a [For-Each](operators/pnt/foreach.md) and its For-Each End the nodes cook once per pass.
+In their expressions `iteration` is the pass being cooked, from 0, and `iterations` is how many
+passes there are:
+
+```text
+iteration * 0.25                          # 0, 0.25, 0.5, 0.75 over four passes
+lerp(-1, 1, iteration / (iterations - 1)) # from -1 in the first pass to 1 in the last
+```
+
+- It works in both modes. In pieces mode `iteration` is also the number of the piece.
+- A [Solver](operators/pnt/solver.md)'s sub-steps are passes too.
+- Outside a loop `iteration` is 0 and `iterations` is 1. Neither makes a node cook every frame.
+- Only the nodes that a loop repeats see the pass: those on a path from For-Each to For-Each End.
+  A node that only feeds one of them from the side, such as a Scatter into Copy to Points, cooks
+  once, with `iteration` 0.
+- A loop inside another loop makes one pass per pass of the outer one, so `iteration` is the
+  outer loop's.
+- `op('name').par.param` gives the parameter's value for the pass of the node that reads it.
+- The Parameters panel shows the last pass's value. If a pass fails, it uses the stored value and
+  the node shows the error.
+- Mesh (MSH) operators work on a background thread and keep one result, so live they cannot give
+  each pass its own.
+- A Python expression has one value per frame, so it cannot read `iteration`: the node's error
+  asks for a native expression.
 
 ## DAT cells
 
@@ -135,6 +164,8 @@ me.name.upper().count('L')
 ## Examples
 
 - [`kaleidoscope-tunnel`](../examples/kaleidoscope-tunnel.lasair/): a native expression on Segments.
+- [`pnt-foreach`](../examples/pnt-foreach.lasair/): `iteration` in a Twist's angle swirls
+  each copy of a column at its own time.
 - [`live-control`](../examples/live-control.lasair/): a Python expression on Contrast.
 - [`dat-tables`](../examples/dat-tables.lasair/): `swatch`'s colour reads a row of the `looks`
   table each second.

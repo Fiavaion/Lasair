@@ -39,16 +39,19 @@ All platforms.
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `texture`
 - [Image processing](../../../examples/image-processing.lasair/) — `source`
 - [Kaleidoscope tunnel](../../../examples/kaleidoscope-tunnel.lasair/) — `clouds`
+- [NDI](../../../examples/ndi.lasair/) — `pattern`
 - [Pack: Audio Pulse](../../../examples/pack-audio-pulse.lasair/) — `clouds`
 - [Pack: Colour Grade](../../../examples/pack-colour-grade.lasair/) — `source`
 - [Pack: Duotone](../../../examples/pack-duotone.lasair/) — `clouds`
 - [Pack: Spinning Solid](../../../examples/pack-spinning-solid.lasair/) — `skin`
 - [Pack: Vignette](../../../examples/pack-vignette.lasair/) — `clouds`
+- [Perform panel](../../../examples/perform-panel.lasair/) — `noise`
 - [Pixel map](../../../examples/pixel-map.lasair/) — `noise1`
 - [PNT Capture](../../../examples/pnt-capture.lasair/) — `picture`
 - [Render Textures](../../../examples/render-textures.lasair/) — `noise`
 - [Soak show](../../../examples/soak-show.lasair/) — `tunnel_noise`, `grid_noise`, `seed`
 - [Stage deck](../../../examples/stage-deck.lasair/) — `tunnel_noise`, `grid_noise`
+- [Test set](../../../examples/test-set.lasair/) — `backs_tunnel`, `backs_grid`, `backs_aurora`, `backs_haze`, `textures_grain`, `textures_clouds`, `textures_weave`, `textures_marble`, `textures_ridges`, `textures_dust`, `textures_ripples_1`, `textures_mosaic`, `lines_mesh`, `lines_wire`, `lines_scribble`, `motion_zoom`, `motion_swirl_1`, `motion_warp`, `motion_flow`, `heavy_feedback`, `heavy_timewarp`, `heavy_ripple`
 - [Texture sharing](../../../examples/texture-sharing.lasair/) — `pattern`
 - [Timeline show](../../../examples/timeline-show.lasair/) — `clouds`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `clouds`

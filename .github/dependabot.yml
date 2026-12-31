@@ -1,0 +1,50 @@
+# Weekly dependency updates, grouped so each ecosystem opens at most a few
+# pull requests. Security updates are not grouped and still arrive one each.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    ignore:
+      # The graphics stack is pinned per release train (PRD A5): only patch
+      # releases are proposed for it.
+      - dependency-name: "wgpu*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "naga*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "egui*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "eframe"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      - dependency-name: "epaint*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      cargo-patch-and-minor:
+        update-types: ["patch", "minor"]
+      cargo-major:
+        update-types: ["major"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The AI Host is a uv project (pyproject.toml and uv.lock).
+  - package-ecosystem: uv
+    directory: /ai-host
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      ai-host-patch-and-minor:
+        update-types: ["patch", "minor"]
+      ai-host-major:
+        update-types: ["major"]

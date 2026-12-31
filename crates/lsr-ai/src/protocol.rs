@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Protocol version negotiated in `session.open`.
-pub const PROTOCOL_VERSION: &str = "1.0";
+/// Protocol version checked in `session.hello` and `session.open`.
+pub const PROTOCOL_VERSION: &str = "2.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -82,13 +82,36 @@ pub enum Transport {
     Inline { codecs: Vec<String> },
 }
 
+/// The first message of a session: the engine's fresh nonce (32 hex).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHello {
+    pub protocol_version: String,
+    pub client_nonce: String,
+}
+
+/// The host's answer to `session.hello`. With a token (`auth`), the host
+/// proves it knows it: `host_proof` is `HMAC-SHA-256(token, "lsr-host" ||
+/// client_nonce || host_nonce)` in hex ([`crate::hmac`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloInfo {
+    pub protocol_version: String,
+    pub host_nonce: String,
+    #[serde(default)]
+    pub auth: bool,
+    #[serde(default)]
+    pub host_proof: Option<String>,
+}
+
+/// Sent after `session.hello`. The token never travels: `client_proof` is
+/// `HMAC-SHA-256(token, "lsr-client" || client_nonce || host_nonce)` in hex
+/// when the host asked for one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOpen {
     pub protocol_version: String,
     pub client: String,
     pub transport: Transport,
     #[serde(default)]
-    pub token: Option<String>,
+    pub client_proof: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +155,15 @@ pub struct Capabilities {
     /// Model ids loadable without a path (built-ins).
     #[serde(default)]
     pub models: Vec<String>,
+    /// Optional parts of the protocol the host speaks: [`AUX_INLINE`].
+    /// Absent on older hosts.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
+
+/// The [`Capabilities::features`] entry of a host that reads
+/// [`FrameSubmit::aux_payload`].
+pub const AUX_INLINE: &str = "aux-inline";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Health {
@@ -186,6 +217,10 @@ pub struct FrameSubmit {
     /// `shm` only: extra inputs by name (e.g. `control`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aux: BTreeMap<String, u32>,
+    /// `inline` with codec `rgba8` only: the extra images that follow the
+    /// input in the payload, in this order, each as large as the input.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aux_payload: Vec<String>,
     /// Per-adapter parameters.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub params: Value,

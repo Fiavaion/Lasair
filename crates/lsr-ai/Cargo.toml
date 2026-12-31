@@ -21,10 +21,10 @@ lsr-core.workspace = true
 png.workspace = true
 toml_edit.workspace = true
 sha2.workspace = true
+getrandom.workspace = true
 ureq.workspace = true
 rustls.workspace = true
-# ComfyUI client (comfy.rs): HTTP and WebSocket events.
-ureq2.workspace = true
+# ComfyUI client (comfy.rs): WebSocket events.
 tungstenite.workspace = true
 
 [lints]

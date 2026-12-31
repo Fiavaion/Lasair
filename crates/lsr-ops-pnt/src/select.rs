@@ -214,10 +214,13 @@ fn dummy(device: &wgpu::Device) -> wgpu::Buffer {
 }
 
 /// Removes the points whose flag is 0: compaction and a gather of every
-/// point attribute. Sized to the input's point count (re-made only when it
+/// point attribute. Its kernels are compiled with the operator; its
+/// buffers are sized to the input's point count (re-made only when it
 /// changes, an edit).
 pub(crate) struct Compact {
-    sized: Option<(u32, Compactor, wgpu::Buffer)>,
+    compactor: Compactor,
+    /// The flags, for the compactor's capacity (`None` before the first).
+    flags: Option<wgpu::Buffer>,
     gather: Gather,
     /// The compaction's header: the kernels bind this fixed buffer (so their
     /// bind groups do not change with the pooled output header, which gets a
@@ -228,7 +231,8 @@ pub(crate) struct Compact {
 impl Compact {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
-            sized: None,
+            compactor: Compactor::new(device, 1),
+            flags: None,
             gather: Gather::new(device),
             work: kit::work_header(device),
         }
@@ -236,16 +240,16 @@ impl Compact {
 
     /// The flags buffer for `capacity` points (one `u32` each).
     pub fn flags(&mut self, device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
-        if self.sized.as_ref().is_none_or(|s| s.0 != capacity) {
-            let flags = device.create_buffer(&wgpu::BufferDescriptor {
+        if self.flags.is_none() || self.compactor.capacity() != capacity {
+            self.compactor.resize(device, capacity);
+            self.flags = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("pnt.compact.flags"),
                 size: lsr_core::geo::align_up(u64::from(capacity) * 4),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            });
-            self.sized = Some((capacity, Compactor::new(device, capacity), flags));
+            }));
         }
-        self.sized.as_ref().expect("sized above").2.clone()
+        self.flags.clone().expect("made above")
     }
 
     /// Records the compaction of `g` by the flags written earlier this
@@ -253,8 +257,8 @@ impl Compact {
     /// kept elements, in order, and `g` becomes GPU-counted. Primitives are
     /// dropped (their point numbers would no longer match).
     pub fn apply(&self, ctx: &mut GeoCtx<'_>, g: &mut Geometry) -> Result<(), String> {
-        let (capacity, compactor, flags) = self.sized.as_ref().expect("flags() first");
-        let capacity = *capacity;
+        let (capacity, compactor) = (self.compactor.capacity(), &self.compactor);
+        let flags = self.flags.as_ref().expect("flags() first");
         // The new attributes, allocated before the pass borrows the encoder.
         let n = g.attrs(AttrClass::Point).len();
         let mut moves: [Option<(wgpu::Buffer, wgpu::Buffer, u32)>; MAX_ATTRS] = Default::default();

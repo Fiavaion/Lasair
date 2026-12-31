@@ -8,7 +8,9 @@
 //! `1 - crossfader` and `crossfader`; without crossfader groups, the lowest
 //! and next playing layers stand in for A and B. The values go to the AI
 //! node as live values (not edits, not saved), so a crossfade is as smooth
-//! as the crossfader. The feed is worked out once per network revision
+//! as the crossfader. A text wired into a clip's `prompt` input takes the
+//! place of its Prompt; the caller says what the wired nodes read
+//! ([`Feeds::texts`]). The feed is worked out once per network revision
 //! ([`Feeds::read`]); a frame ([`Feeds::frame`]) only picks values that are
 //! already built, so it allocates nothing.
 
@@ -39,6 +41,8 @@ pub enum Reseed {
 pub struct PromptClip {
     pub node: NodeId,
     pub prompt: Value,
+    /// What is wired into its `prompt` input.
+    pub wired: Option<NodeId>,
     pub negative: Value,
     pub seed: i64,
     pub reseed: Reseed,
@@ -58,10 +62,11 @@ pub struct Feed {
     crossfader: f64,
 }
 
-/// A live value: borrowed from the feed or a number.
+/// A live value: borrowed from the feed, a wired text or a number.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LiveValue<'a> {
     Value(&'a Value),
+    Text(&'a str),
     Float(f64),
     Int(i64),
 }
@@ -106,14 +111,26 @@ impl Feeds {
         }
     }
 
+    /// The nodes wired into the `prompt` inputs of the clips on the
+    /// followed decks, playing or not. One wired into two clips, or on a
+    /// deck with two followers, comes more than once.
+    pub fn texts(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.feeds
+            .iter()
+            .flat_map(|f| f.clips.iter().filter_map(|c| c.2.wired))
+    }
+
     /// The live values for each follower at deck position `beat` (beats),
     /// with `crossfader` overriding a deck's stored one when given (a live
-    /// value). Calls `apply(follower, param, value)`.
-    pub fn frame(
+    /// value). `texts` gives the prompt a node of [`Self::texts`] has now,
+    /// or `None` when it has none (the clip's Prompt then plays). Calls
+    /// `apply(follower, param, value)`.
+    pub fn frame<'t>(
         &mut self,
         beat: f64,
         crossfader: impl Fn(NodeId) -> Option<f64>,
         targets: impl Fn(NodeId) -> Option<usize>,
+        texts: impl Fn(NodeId) -> Option<&'t str>,
         mut apply: impl FnMut(NodeId, &'static str, LiveValue<'_>),
     ) {
         for f in &self.feeds {
@@ -183,15 +200,11 @@ impl Feeds {
             };
             // The side with more weight sets the seed, negative and LoRA.
             let main = if w2 > w1 { b.or(a) } else { a.or(b) }.expect("a playing clip");
-            let empty = &EMPTY;
-            let (p1, p2) = (
-                a.map_or(empty, |c| &c.1.prompt),
-                b.map_or(empty, |c| &c.1.prompt),
-            );
+            let (p1, p2) = (prompt(a, &texts), prompt(b, &texts));
             let id = f.follower;
-            apply(id, "prompt1", LiveValue::Value(p1));
+            apply(id, "prompt1", p1);
             apply(id, "weight1", LiveValue::Float(w1));
-            apply(id, "prompt2", LiveValue::Value(p2));
+            apply(id, "prompt2", p2);
             apply(id, "weight2", LiveValue::Float(w2));
             apply(id, "seed", LiveValue::Int(seed(main)));
             apply(id, "negative", LiveValue::Value(&main.1.negative));
@@ -201,7 +214,19 @@ impl Feeds {
     }
 }
 
-static EMPTY: Value = Value::String(String::new());
+/// The prompt a side plays: its clip's wired text, else the clip's own.
+fn prompt<'a, 't: 'a>(
+    side: Option<(NodeId, &'a PromptClip)>,
+    texts: impl Fn(NodeId) -> Option<&'t str>,
+) -> LiveValue<'a> {
+    match side {
+        Some((_, c)) => c
+            .wired
+            .and_then(texts)
+            .map_or(LiveValue::Value(&c.prompt), LiveValue::Text),
+        None => LiveValue::Text(""),
+    }
+}
 
 fn feed(net: &Network, reg: &Registry, follower: NodeId, deck: &Deck) -> Feed {
     let mut layers = Vec::new();
@@ -231,6 +256,7 @@ fn feed(net: &Network, reg: &Registry, follower: NodeId, deck: &Deck) -> Feed {
                 PromptClip {
                     node: c.source,
                     prompt: p("prompt"),
+                    wired: super::source(net, c.source, "prompt"),
                     negative: p("negative"),
                     seed: super::int(net, reg, c.source, "seed"),
                     reseed: reseed(super::text(net, reg, c.source, "reseed")),

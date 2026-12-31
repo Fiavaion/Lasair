@@ -36,6 +36,7 @@ pub(crate) fn img(
         cook_budget_us,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

@@ -14,13 +14,12 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
 use crate::client::{ClientError, FramePath, HostClient, Pending};
-use crate::protocol::{FrameSubmit, ModelLoad, codes};
+use crate::protocol::{AUX_INLINE, FrameSubmit, ModelLoad, codes};
 use crate::ring::RingLayout;
 use crate::router::{self, Need, Route, Skip, Target};
 use crate::supervisor::{HostState, Supervisor};
@@ -42,6 +41,9 @@ pub enum NoResult {
     /// The host running the frame was lost (it exited, closed its
     /// connection, the session was replaced) before it answered.
     Lost(String),
+    /// The host refused the frame (a parameter it does not take, a file it
+    /// cannot read) and will refuse it again.
+    Refused(String),
     /// Out of time, or no host became able to run the node.
     TimedOut(String),
 }
@@ -58,10 +60,24 @@ pub enum PVal {
 /// The parameters sent with every frame, in a list that keeps its capacity
 /// so updating it each frame allocates nothing. Keys `prompts.<n>.text` and
 /// `prompts.<n>.weight` become the `prompts` array of the protocol (Prompt
-/// Blend, A58); other keys are sent as they are.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Blend, A58), and `lora` with `lora_weight` its `lora` list; other keys are
+/// sent as they are.
+#[derive(Debug, Default, PartialEq)]
 pub struct FrameParams {
     entries: Vec<(&'static str, PVal)>,
+}
+
+impl Clone for FrameParams {
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
+        }
+    }
+
+    /// Into the list there is: every frame is offered this way.
+    fn clone_from(&mut self, source: &Self) {
+        self.entries.clone_from(&source.entries);
+    }
 }
 
 impl FrameParams {
@@ -108,6 +124,19 @@ impl FrameParams {
                 }
                 continue;
             }
+            if let ("lora", PVal::S(path)) = (*key, v) {
+                if !path.trim().is_empty() {
+                    let weight = match self.get("lora_weight") {
+                        Some(PVal::F(w)) => *w,
+                        _ => 1.0,
+                    };
+                    out.insert("lora".into(), json!([{"path": &**path, "weight": weight}]));
+                }
+                continue;
+            }
+            if *key == "lora_weight" {
+                continue;
+            }
             out.insert(
                 (*key).to_owned(),
                 match v {
@@ -133,6 +162,48 @@ impl FrameParams {
     }
 }
 
+/// The extra images a frame can carry beside its input, each as large as it:
+/// `control` (ControlNet) and `style` (IP-Adapter), always in that order.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Extras {
+    pub control: bool,
+    pub style: bool,
+}
+
+impl Extras {
+    /// The names on the wire, in order.
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        [("control", self.control), ("style", self.style)]
+            .into_iter()
+            .filter_map(|(name, on)| on.then_some(name))
+    }
+
+    pub fn count(self) -> usize {
+        self.names().count()
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.count() == 0
+    }
+}
+
+/// A frame offered to a [`Link`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: u64,
+    /// The extra images that follow the input in the frame's pixels.
+    pub extras: Extras,
+}
+
+impl FrameInfo {
+    /// Bytes of one image.
+    fn image_bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+}
+
 /// The model a node runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSpec {
@@ -155,6 +226,9 @@ pub struct LinkConfig {
     pub budget_ms: f64,
     /// Largest frame the node sends (sizes the shared-memory ring).
     pub max_size: (u32, u32),
+    /// The extra images the node may send: they get slots in the ring, and
+    /// any other a frame carries is not sent.
+    pub extras: Extras,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,6 +270,9 @@ pub struct LinkStatus {
     /// configured, failed to start or refused the connection, cannot run
     /// the model, or refused by policy. Cleared when a host connects.
     pub unreachable: bool,
+    /// The host is from before extra images (it does not list
+    /// `aux-inline`), so the newest frame went without them.
+    pub extras_left_out: bool,
     pub error: Option<String>,
 }
 
@@ -215,6 +292,7 @@ impl Default for LinkStatus {
             cost_usd: 0.0,
             blocked: false,
             unreachable: false,
+            extras_left_out: false,
             error: None,
         }
     }
@@ -226,6 +304,8 @@ struct InSlot {
     timestamp_us: u64,
     width: u32,
     height: u32,
+    extras: Extras,
+    /// The input, then the extra images in order.
     pixels: Vec<u8>,
     params: FrameParams,
 }
@@ -251,6 +331,8 @@ struct Shared {
     /// The newest input sent to a session that was then lost: a result
     /// for it or an older frame will never come.
     lost_seq: AtomicU64,
+    /// The newest input the host answered with an error.
+    refused_seq: AtomicU64,
     status: Mutex<LinkStatus>,
     config: Mutex<(u64, LinkConfig)>,
     stop: AtomicBool,
@@ -259,7 +341,6 @@ struct Shared {
 /// One AI node's connection to its host.
 pub struct Link {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Link {
@@ -276,21 +357,17 @@ impl Link {
             output: Mutex::default(),
             out_seq: AtomicU64::new(0),
             lost_seq: AtomicU64::new(0),
+            refused_seq: AtomicU64::new(0),
             status: Mutex::default(),
             config: Mutex::new((1, config)),
             stop: AtomicBool::new(false),
         });
-        let worker = {
-            let shared = shared.clone();
-            std::thread::Builder::new()
-                .name("lsr-ai-link".into())
-                .spawn(move || Worker::new(supervisor, shared).run())
-                .expect("spawn AI link worker")
-        };
-        Self {
-            shared,
-            worker: Some(worker),
-        }
+        let own = shared.clone();
+        std::thread::Builder::new()
+            .name("lsr-ai-link".into())
+            .spawn(move || Worker::new(supervisor, own).run())
+            .expect("spawn AI link worker");
+        Self { shared }
     }
 
     /// Replaces the configuration (when the node's route, model or size
@@ -305,50 +382,46 @@ impl Link {
         }
     }
 
-    /// Offers a frame without waiting: `fill` writes `width * height * 4`
-    /// bytes into a buffer that keeps its capacity. Returns the frame's
-    /// sequence number, or `None` when the worker holds the mailbox this
-    /// instant (the frame is dropped; the next one goes).
+    /// Offers a frame without waiting: `fill` writes the input and then
+    /// each extra image of `frame.extras`, `width * height * 4` bytes each,
+    /// into a buffer that keeps its capacity. Returns the frame's sequence
+    /// number, or `None` when the worker holds the mailbox this instant
+    /// (the frame is dropped; the next one goes).
     pub fn offer(
         &self,
-        width: u32,
-        height: u32,
-        timestamp_us: u64,
+        frame: FrameInfo,
         params: &FrameParams,
         fill: impl FnOnce(&mut [u8]),
     ) -> Option<u64> {
         let slot = self.shared.input.try_lock().ok()?;
-        Some(self.fill(slot, width, height, timestamp_us, params, fill))
+        Some(self.fill(slot, frame, params, fill))
     }
 
     /// Like [`Link::offer`], waiting for the mailbox (offline render only).
     pub fn offer_blocking(
         &self,
-        width: u32,
-        height: u32,
-        timestamp_us: u64,
+        frame: FrameInfo,
         params: &FrameParams,
         fill: impl FnOnce(&mut [u8]),
     ) -> u64 {
         let slot = self.shared.input.lock().expect("input");
-        self.fill(slot, width, height, timestamp_us, params, fill)
+        self.fill(slot, frame, params, fill)
     }
 
     fn fill(
         &self,
         mut slot: std::sync::MutexGuard<'_, InSlot>,
-        width: u32,
-        height: u32,
-        timestamp_us: u64,
+        frame: FrameInfo,
         params: &FrameParams,
         fill: impl FnOnce(&mut [u8]),
     ) -> u64 {
-        let len = width as usize * height as usize * 4;
+        let len = frame.image_bytes() * (1 + frame.extras.count());
         slot.pixels.resize(len, 0);
         fill(&mut slot.pixels);
-        slot.width = width;
-        slot.height = height;
-        slot.timestamp_us = timestamp_us;
+        slot.width = frame.width;
+        slot.height = frame.height;
+        slot.extras = frame.extras;
+        slot.timestamp_us = frame.timestamp_us;
         slot.params.clone_from(params);
         slot.seq += 1;
         let seq = slot.seq;
@@ -388,6 +461,10 @@ impl Link {
                 return Err(NoResult::Lost(
                     why.unwrap_or_else(|| "the session was closed".into()),
                 ));
+            }
+            if self.shared.refused_seq.load(Ordering::Acquire) >= seq {
+                let why = self.with_status(|s| s.error.clone());
+                return Err(NoResult::Refused(why.unwrap_or_default()));
             }
             // One read, so the reason matches the flags it explains.
             let (blocked, unreachable, waiting, reason) = self.with_status(|st| {
@@ -460,14 +537,16 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_all();
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+        // Not waited for: the worker may be inside a call to its host, for
+        // two minutes while a model loads, and this is the render thread
+        // when a node goes (rule 1). It closes its session by itself.
     }
 }
 
 struct InFlight {
     seq: u64,
+    /// Its place in the ring (`free_place`).
+    place: u32,
     sent: Instant,
     pending: Pending,
 }
@@ -486,6 +565,10 @@ struct Worker {
     last_result: Option<Instant>,
     /// Inline frames are copied out of the mailbox before sending.
     scratch: Vec<u8>,
+    /// The session's host reads extra images on the socket.
+    aux_inline: bool,
+    /// As in the status, to set it only when it changes.
+    extras_left_out: bool,
 }
 
 impl Worker {
@@ -502,6 +585,8 @@ impl Worker {
             over_budget_since: None,
             last_result: None,
             scratch: Vec::new(),
+            aux_inline: false,
+            extras_left_out: false,
         }
     }
 
@@ -595,7 +680,9 @@ impl Worker {
             s.realtime = choice.realtime;
         });
         let host = choice.target.host_name();
-        let slots = cfg.in_flight.clamp(1, 4) * 2;
+        // An input and an output for each frame in flight, then its extra
+        // images (see `extra_slot`).
+        let slots = cfg.in_flight.clamp(1, 4) * (2 + cfg.extras.count() as u32);
         let layout = RingLayout {
             slot_count: slots,
             width: cfg.max_size.0.max(1),
@@ -621,14 +708,14 @@ impl Worker {
             self.exclude(&choice.target, Duration::from_secs(5), e.to_string());
             return false;
         }
-        let vram = self
-            .supervisor
-            .host(&host)
-            .and_then(|h| h.caps)
-            .and_then(|c| c.vram_mb);
+        let caps = self.supervisor.host(&host).and_then(|h| h.caps);
+        let vram = caps.as_ref().and_then(|c| c.vram_mb);
+        self.aux_inline = caps.is_some_and(|c| c.features.iter().any(|f| f == AUX_INLINE));
+        self.extras_left_out = false;
         self.status(|s| {
             s.state = LinkState::Running;
             s.error = None;
+            s.extras_left_out = false;
             s.vram_mb = vram;
         });
         self.session = Some((client, choice.target, host));
@@ -726,7 +813,10 @@ impl Worker {
                 self.drop_session(Some(e.to_string()));
             }
             Err(e) if e.is_fatal() => self.drop_session(Some(e.to_string())),
-            Err(e) => self.status(|s| s.error = Some(e.to_string())),
+            Err(e) => {
+                self.status(|s| s.error = Some(e.to_string()));
+                self.shared.refused_seq.fetch_max(seq, Ordering::AcqRel);
+            }
         }
     }
 
@@ -738,14 +828,25 @@ impl Worker {
             return Ok(());
         };
         let cap = cfg.in_flight.clamp(1, 4);
+        let mut left_out = false;
+        let place;
         let (submit, inline) = {
             let input = self.shared.input.lock().expect("input");
             if input.seq == self.sent_seq || input.width == 0 {
                 return Ok(());
             }
             let (w, h) = (input.width, input.height);
-            let len = input.pixels.len();
-            let k = (input.seq % u64::from(cap)) as u32;
+            let len = w as usize * h as usize * 4;
+            let image = |i: usize| &input.pixels[i * len..][..len];
+            // The extra images to send, with their place in the mailbox.
+            let extras = || {
+                let wanted = |name| cfg.extras.names().any(|n| n == name);
+                (1..)
+                    .zip(input.extras.names())
+                    .filter(move |(_, name)| wanted(*name))
+            };
+            let k = free_place(self.flight.iter().map(|f| f.place), cap);
+            place = k;
             let mut submit = FrameSubmit {
                 seq: input.seq,
                 timestamp_us: input.timestamp_us,
@@ -755,6 +856,7 @@ impl Worker {
                 input_slot: None,
                 output_slot: None,
                 aux: Default::default(),
+                aux_payload: Vec::new(),
                 params: input.params.to_json(),
             };
             let inline = match client.ring_mut() {
@@ -766,15 +868,31 @@ impl Worker {
                             l.width, l.height
                         )));
                     }
-                    ring.frame_mut(2 * k)[..len].copy_from_slice(&input.pixels);
+                    ring.frame_mut(2 * k)[..len].copy_from_slice(image(0));
                     ring.set_seq(2 * k, input.seq);
                     submit.input_slot = Some(2 * k);
                     submit.output_slot = Some(2 * k + 1);
+                    // A host from before them would take them and say nothing.
+                    left_out = !self.aux_inline && extras().next().is_some();
+                    for (i, name) in extras().filter(|_| self.aux_inline) {
+                        let slot = extra_slot(cfg.extras, cap, k, name);
+                        ring.frame_mut(slot)[..len].copy_from_slice(image(i));
+                        ring.set_seq(slot, input.seq);
+                        submit.aux.insert(name.into(), slot);
+                    }
                     false
                 }
                 None => {
                     self.scratch.clear();
-                    self.scratch.extend_from_slice(&input.pixels);
+                    self.scratch.extend_from_slice(image(0));
+                    for (i, name) in extras() {
+                        if self.aux_inline {
+                            self.scratch.extend_from_slice(image(i));
+                            submit.aux_payload.push(name.into());
+                        } else {
+                            left_out = true;
+                        }
+                    }
                     true
                 }
             };
@@ -784,9 +902,19 @@ impl Worker {
         let pending = client.submit(&submit, inline.then_some(self.scratch.as_slice()))?;
         self.flight.push_back(InFlight {
             seq: submit.seq,
+            place,
             sent: Instant::now(),
             pending,
         });
+        if left_out != self.extras_left_out {
+            self.extras_left_out = left_out;
+            self.status(|s| s.extras_left_out = left_out);
+            if left_out && let Some((_, _, host)) = &self.session {
+                log::warn!(
+                    "AI node: {host} runs an older AI Host that takes no control or style images; frames go without them"
+                );
+            }
+        }
         Ok(())
     }
 
@@ -870,6 +998,22 @@ impl Worker {
     }
 }
 
+/// A place in the ring that no frame in flight holds. (Not the sequence
+/// number's remainder: the mailbox skips frames, so two in flight could
+/// share a place.)
+fn free_place(taken: impl Iterator<Item = u32> + Clone, cap: u32) -> u32 {
+    (0..cap)
+        .find(|k| taken.clone().all(|t| t != *k))
+        .expect("fewer frames in flight than places")
+}
+
+/// The ring slot of extra image `name` for the frame in place `k` of `cap`:
+/// after every frame's input and output slots.
+fn extra_slot(extras: Extras, cap: u32, k: u32, name: &str) -> u32 {
+    let i = extras.names().position(|n| n == name).unwrap_or(0);
+    2 * cap + k * extras.count() as u32 + i as u32
+}
+
 /// Charges a cloud result to the spend meter: the seconds the service
 /// billed (`cost_s`) when the host reports them, else the time since the
 /// previous result. Local and LAN results cost nothing.
@@ -936,6 +1080,34 @@ mod tests {
         // Local results are free.
         assert_eq!(charge(&Target::Local, "local", Some(1.0), Some(10.0)), 0.0);
         spend.reset();
+    }
+
+    /// Frame 2 was overwritten in the mailbox: 1 and 3 are in flight, and
+    /// each has a place of its own.
+    #[test]
+    fn frames_in_flight_never_share_a_place() {
+        assert_eq!(free_place([].into_iter(), 2), 0);
+        assert_eq!(free_place([0].into_iter(), 2), 1);
+        assert_eq!(free_place([1].into_iter(), 2), 0);
+        assert_eq!(free_place([2, 0, 3].into_iter(), 4), 1);
+    }
+
+    /// The host takes `lora: [{path, weight}]`.
+    #[test]
+    fn a_lora_becomes_the_protocols_list() {
+        let mut p = FrameParams::with_capacity(4);
+        p.set("lora", PVal::S("/loras/ink.safetensors".into()));
+        assert_eq!(
+            p.to_json(),
+            json!({"lora": [{"path": "/loras/ink.safetensors", "weight": 1.0}]})
+        );
+        p.set("lora_weight", PVal::F(0.5));
+        assert_eq!(
+            p.to_json(),
+            json!({"lora": [{"path": "/loras/ink.safetensors", "weight": 0.5}]})
+        );
+        p.set("lora", PVal::S(" ".into()));
+        assert_eq!(p.to_json(), json!({}));
     }
 
     #[test]

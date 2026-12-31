@@ -1,0 +1,17 @@
+# Lasair project. The patch is in networks/main.toml.
+format = 1
+name = "Deep output"
+description = '''
+A 16-bit project (`depth = 16` in project.toml, PRD A112): the engine's images are 16-bit
+float, so a dark gradient brightened six times stays smooth where 8 bits would show
+steps, and a sun drawn three times brighter than white keeps its values above 1.
+
+The output window has HDR on. On a display with headroom (an HDR or XDR display) the
+sun shows brighter than the white of the menus; on another display it clips to white.
+With HDR off the window has 10 bits a channel. The Outputs tab says what the window got.
+
+Try: turn HDR off and on in the Outputs tab; set `depth = 8` in project.toml and open
+the project again to see the gradient band.
+'''
+resolution = [1280, 720]
+depth = 16

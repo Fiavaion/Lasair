@@ -31,3 +31,4 @@ All platforms.
 
 - [Audio-reactive feedback](../../../examples/audio-reactive-feedback.lasair/) — `feedback1`
 - [Soak show](../../../examples/soak-show.lasair/) — `feedback`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_feedback_1`

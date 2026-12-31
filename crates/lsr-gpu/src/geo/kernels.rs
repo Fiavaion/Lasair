@@ -420,7 +420,31 @@ fn uniform(device: &wgpu::Device, label: &str, data: &[u8]) -> wgpu::Buffer {
 }
 
 impl Scan {
+    /// Compiles the kernels: make it where the operator is made, not in a
+    /// cook (audit R7), and [`Self::resize`] it when the size is known.
     pub fn new(device: &wgpu::Device, capacity: u32) -> Self {
+        use Bind::*;
+        Self {
+            capacity,
+            levels: Self::levels(device, capacity),
+            block: Kernel::new(
+                device,
+                "lsr-scan-block",
+                SCAN_WGSL,
+                "scan_block",
+                &[Uniform, Read, ReadWrite, ReadWrite],
+            ),
+            add: Kernel::new(
+                device,
+                "lsr-scan-add",
+                ADD_WGSL,
+                "add_block",
+                &[Uniform, ReadWrite, Read],
+            ),
+        }
+    }
+
+    fn levels(device: &wgpu::Device, capacity: u32) -> Vec<Level> {
         let mut levels = Vec::new();
         let mut n = capacity.max(1);
         loop {
@@ -437,24 +461,15 @@ impl Scan {
             }
             n = blocks;
         }
-        use Bind::*;
-        Self {
-            capacity,
-            levels,
-            block: Kernel::new(
-                device,
-                "lsr-scan-block",
-                SCAN_WGSL,
-                "scan_block",
-                &[Uniform, Read, ReadWrite, ReadWrite],
-            ),
-            add: Kernel::new(
-                device,
-                "lsr-scan-add",
-                ADD_WGSL,
-                "add_block",
-                &[Uniform, ReadWrite, Read],
-            ),
+        levels
+    }
+
+    /// Makes the buffers for `capacity` elements, if that is another
+    /// size. The kernels stay: nothing is compiled.
+    pub fn resize(&mut self, device: &wgpu::Device, capacity: u32) {
+        if capacity != self.capacity {
+            self.levels = Self::levels(device, capacity);
+            self.capacity = capacity;
         }
     }
 
@@ -561,6 +576,8 @@ pub struct Compactor {
 }
 
 impl Compactor {
+    /// Compiles the kernels: make it where the operator is made, not in a
+    /// cook (audit R7), and [`Self::resize`] it when the size is known.
     pub fn new(device: &wgpu::Device, capacity: u32) -> Self {
         use Bind::*;
         let bytes = u64::from(capacity.max(1)) * 4;
@@ -584,6 +601,17 @@ impl Compactor {
             ),
             build_params: Uniforms::new(device, "lsr-compact-map", 16),
             finish_params: Uniforms::new(device, "lsr-compact-header", 16),
+        }
+    }
+
+    /// Makes the buffers for `capacity` elements, if that is another
+    /// size. The kernels stay: nothing is compiled.
+    pub fn resize(&mut self, device: &wgpu::Device, capacity: u32) {
+        if capacity != self.capacity() {
+            let bytes = u64::from(capacity.max(1)) * 4;
+            self.scan.resize(device, capacity);
+            self.scanned = storage(device, "lsr-compact-scan", bytes);
+            self.map = storage(device, "lsr-compact-map", bytes);
         }
     }
 

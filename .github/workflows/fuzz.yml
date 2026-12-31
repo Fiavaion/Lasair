@@ -1,0 +1,42 @@
+name: Fuzz
+
+# Weekly and by hand, never on push or pull request: each cargo-fuzz target in
+# fuzz/ (its own cargo workspace) runs for ten minutes on the nightly
+# toolchain. A crash fails the job and its input is kept as an artefact;
+# reproduce it with `cargo +nightly fuzz run <target> <file>`.
+
+on:
+  schedule:
+    - cron: "41 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [project_loader, expression]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master as of 2026-11-14
+        with:
+          toolchain: nightly
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --version 0.13.2 --locked
+      - name: Run ${{ matrix.target }} for ten minutes
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=600
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          if-no-files-found: ignore

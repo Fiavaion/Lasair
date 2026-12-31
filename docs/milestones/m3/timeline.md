@@ -64,6 +64,8 @@
 3. **Cooking watched nodes.** `TimelinePanel::cook` repeats `Engine::cook_frame`'s rule (viewed +
    sinks) to add the timeline's nodes in one cook. An `Engine::cook_frame_with(viewed, extra, t)`
    would remove the repetition.
-4. **Stage → Timeline recording** (from the M3 slice table) is not built: launches are observed
-   for follow-Stage, not recorded as cues.
+4. **Stage → Timeline recording**: built 2026-11-29 (PRD A98), as step keys on each layer's
+   `target`, not as cues. `crates/lsr-timeline/src/record.rs`, the show's part in
+   `crates/lsr-app/src/show.rs`, the button and the commit in `crates/lsr-app/src/timeline.rs`.
+   Results: `../M3.md`, "Recording the Stage to the Timeline: results".
 5. Tracks on Pack instance parameters (the flat network renames them) are skipped and reported.

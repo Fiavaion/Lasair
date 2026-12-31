@@ -2,11 +2,13 @@
 //!
 //! The key is a SHA-256 over a canonical text of everything the target's
 //! image depends on that the project says: the nodes upstream of the
-//! target (through wires and channel bindings) in ID order, each with its
+//! target (through wires, channel bindings and the deck an AI node follows)
+//! in ID order, each with its
 //! type, its inputs, and every parameter of its schema with its stored
 //! value, expression and binding, or the schema default; the checksums of
 //! the project's pinned models those nodes name; the frame, frame rate and
-//! output size. Node names and canvas positions are left out, and so are
+//! output size, and the bit depth where the project's images are not
+//! 8-bit. Node names and canvas positions are left out, and so are
 //! placement parameters (an AI node's `route`, a ComfyUI node's `server`):
 //! where an item cooks does not change what it is.
 //!
@@ -42,8 +44,16 @@ pub struct KeyInput<'a> {
     pub frame: u64,
     pub fps: f64,
     pub size: [u32; 2],
+    /// The project's images are 16-bit (PRD A112).
+    pub deep: bool,
     /// The project's pinned models: ID → SHA-256.
     pub models: &'a BTreeMap<String, String>,
+}
+
+/// The deck's Mixer an AI node takes its prompts from (`prompts_from`).
+fn followed_deck(net: &Network, id: NodeId) -> Option<NodeId> {
+    let name = net.node(id)?.params.get("prompts_from")?.value.as_str()?;
+    net.node_by_name(name).map(|n| n.id)
 }
 
 /// The nodes `target` depends on, itself included, in ID order.
@@ -56,6 +66,7 @@ pub fn upstream(net: &Network, target: NodeId) -> BTreeSet<NodeId> {
         }
         todo.extend(net.inputs_of(id).map(|(_, from)| from.node));
         todo.extend(net.bindings_of(id).map(|b| b.node));
+        todo.extend(followed_deck(net, id));
     }
     seen
 }
@@ -70,6 +81,9 @@ pub fn key_text(k: &KeyInput<'_>) -> String {
         let _ = writeln!(s, "node {} {}", id.0, node.type_id);
         for (socket, from) in k.net.inputs_of(id) {
             let _ = writeln!(s, "  in {socket} <- {}.{}", from.node.0, from.socket);
+        }
+        if let Some(deck) = followed_deck(k.net, id) {
+            let _ = writeln!(s, "  deck {}", deck.0);
         }
         let schema = k.registry.get(&node.type_id);
         let mut names: BTreeSet<&str> = node.params.keys().map(String::as_str).collect();
@@ -92,7 +106,7 @@ pub fn key_text(k: &KeyInput<'_>) -> String {
                     .unwrap_or_default(),
             };
             let _ = writeln!(s, "  {name} = {value}");
-            if name == "model"
+            if matches!(name, "model" | "controlnet" | "style_model")
                 && let Some(m) = k
                     .net
                     .param_value(k.registry, id, name)
@@ -111,6 +125,10 @@ pub fn key_text(k: &KeyInput<'_>) -> String {
         "target {} frame {} fps {:?} size {}x{}",
         k.target.0, k.frame, k.fps, k.size[0], k.size[1]
     );
+    // Only where it is not 8, so older bins still match.
+    if k.deep {
+        s.push_str("depth 16\n");
+    }
     s
 }
 
@@ -156,6 +174,7 @@ mod tests {
             cook_budget_us: 1,
             time_dependent: false,
             sink: false,
+            grows: false,
         };
         r.register(img(
             "img.src",
@@ -168,8 +187,11 @@ mod tests {
             1,
             vec![
                 ParamSchema::string("prompt", "Prompt", "a cat"),
+                ParamSchema::string("prompts_from", "Prompts From", ""),
                 ParamSchema::string("route", "Route", "local"),
                 ParamSchema::string("model", "Model", "m1"),
+                ParamSchema::string("controlnet", "ControlNet", ""),
+                ParamSchema::string("style_model", "Style Model", ""),
             ],
         ))
         .unwrap();
@@ -225,6 +247,7 @@ mod tests {
             frame: 0,
             fps: 60.0,
             size: [64, 64],
+            deep: false,
             models,
         })
     }
@@ -270,7 +293,7 @@ mod tests {
         let mut n = base.clone();
         set(&mut n, &reg, 2, "prompt", json!("a cat"));
         assert_eq!(key(&n, &reg, &none), k0, "a stored default is the default");
-        let k = |frame, size| {
+        let at = |frame, size, deep| {
             cache_key(&KeyInput {
                 net: &base,
                 registry: &reg,
@@ -278,17 +301,35 @@ mod tests {
                 frame,
                 fps: 60.0,
                 size,
+                deep,
                 models: &none,
             })
         };
+        let k = |frame, size| at(frame, size, false);
+        assert_eq!(k(0, [64, 64]), k0);
+        assert_ne!(at(0, [64, 64], true), k0, "a 16-bit project's images");
         assert_ne!(k(1, [64, 64]), k0);
         assert_ne!(k(0, [64, 32]), k0);
+
+        // The deck an AI node follows counts, wired to it or not.
+        let mut n = base.clone();
+        let deck = n.node(NodeId(3)).unwrap().name.clone();
+        set(&mut n, &reg, 2, "prompts_from", json!(deck));
+        let follows = key(&n, &reg, &none);
+        assert_ne!(follows, k0);
+        set(&mut n, &reg, 3, "level", json!(0.9));
+        assert_ne!(key(&n, &reg, &none), follows);
 
         // A pinned model's checksum counts once it is named.
         let pinned = BTreeMap::from([("m1".to_owned(), "ab".repeat(32))]);
         assert_ne!(key(&base, &reg, &pinned), k0);
         let other = BTreeMap::from([("m2".to_owned(), "ab".repeat(32))]);
         assert_eq!(key(&base, &reg, &other), k0);
+        for param in ["controlnet", "style_model"] {
+            let mut n = base.clone();
+            set(&mut n, &reg, 2, param, json!("m2"));
+            assert_ne!(key(&n, &reg, &other), key(&n, &reg, &none), "{param}");
+        }
     }
 
     #[test]

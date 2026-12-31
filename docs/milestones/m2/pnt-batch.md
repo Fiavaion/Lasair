@@ -127,8 +127,7 @@ Evidence: the 2026-10-30 row of the pre-work log in [`../M2.md`](../M2.md).
 
 ## Not done
 
-- Per-pass parameters by expression (an `iteration` variable in expressions): per-pass
-  variation is through attribute-keyed operators (`solver-foreach.md` question 3).
+- Per-pass parameters by expression: built since (2026-12-30, PRD A120).
 - Loops nested in a loop's body make one pass per outer pass; an MSH body per piece.
 - Fusion of `pnt.noise` and the noise-based forces (Wind, Turbulence).
 - Per-piece parameters other than a key attribute (Kernel DSL).

@@ -1,15 +1,28 @@
+# Outside the core licence policy (Ableton Link is GPL-2.0-or-later; CLAUDE.md rule 3,
+# PRD A14, A115): not a default member, excluded from the core `cargo deny` graph
+# (deny.toml), and no core crate may depend on it (the test in src/lib.rs). The app
+# loads the library it builds at run time, if installed (lsr-io/src/link.rs).
+# Its dependencies: Link and asio (BSL-1.0) from packaging/link/fetch-link.sh, and cc
+# (MIT OR Apache-2.0) to build them.
 [package]
 name = "lsr-plugin-link"
 description = "Lasair: Optional Ableton Link plugin"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license = "GPL-2.0-or-later"
 repository.workspace = true
 authors.workspace = true
 publish.workspace = true
 
+[lib]
+# The cdylib is the plugin; the rlib lets its tests call the same functions.
+crate-type = ["cdylib", "rlib"]
+
 [dependencies]
+
+[build-dependencies]
+cc = "1.2"
 
 [lints]
 workspace = true

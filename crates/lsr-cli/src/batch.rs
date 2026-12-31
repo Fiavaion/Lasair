@@ -251,6 +251,7 @@ pub fn plan(dir: &Path, name: &str) -> Result<Plan> {
             frame: wedge.frame,
             fps: wedge.fps,
             size,
+            deep: project.depth.bits() == 16,
             models: &models,
         });
         items.push(Item {
@@ -274,7 +275,7 @@ pub fn plan(dir: &Path, name: &str) -> Result<Plan> {
 
 /// A supervisor for one batch run: the local host, Decart and the
 /// project's hosts with the user's tokens.
-fn batch_supervisor(project: &lsr_format::Project) -> &'static Supervisor {
+fn batch_supervisor(dir: &Path, project: &lsr_format::Project) -> &'static Supervisor {
     let sup: &'static Supervisor = Box::leak(Box::new(Supervisor::new()));
     sup.set(HostSpec {
         name: "local".into(),
@@ -286,7 +287,11 @@ fn batch_supervisor(project: &lsr_format::Project) -> &'static Supervisor {
             eprintln!("warning: AI host tokens: {e}");
             Default::default()
         });
-    lsr_ai::hosts::apply(&project.ai, &tokens, sup);
+    let (ai, held) = crate::project::ai_settings(&project.ai, dir);
+    if let Some(w) = held {
+        eprintln!("warning: {w}");
+    }
+    lsr_ai::hosts::apply(&ai, &tokens, sup);
     lsr_ai::router::spend().reset();
     sup
 }
@@ -310,10 +315,12 @@ impl Cooker for EngineCooker {
             let f = self.renderer.frame(self.frame + 1)?;
             // Warnings repeat per item; `lasair render` shows them.
             self.renderer.take_warnings();
+            let sixteen = f.png16();
             Ok(Image {
                 width: f.width,
                 height: f.height,
-                rgba: f.rgba,
+                deep: sixteen.is_some(),
+                rgba: sixteen.unwrap_or(f.rgba),
             })
         };
         go().map_err(|e| format!("{e:#}"))
@@ -340,7 +347,7 @@ pub fn execute(
     let own = opts.supervisor.is_none();
     let sup = opts
         .supervisor
-        .unwrap_or_else(|| batch_supervisor(&plan.project));
+        .unwrap_or_else(|| batch_supervisor(dir, &plan.project));
     let result = execute_on(dir, plan, opts, sup, on);
     if own {
         sup.shutdown();
@@ -438,6 +445,8 @@ fn summary(r: &Report) -> String {
 
 /// `lasair batch status`.
 fn status(dir: &Path, only: Option<&str>) -> Result<()> {
+    // A folder that is not a project (a typo) is an error, not "no wedges".
+    lsr_format::load(dir)?;
     let names = match only {
         Some(n) => vec![n.to_owned()],
         None => lsr_format::batch::list_wedges(dir)?,
@@ -720,6 +729,39 @@ mod tests {
             "{:?} vs {want:?}",
             &img.rgba[..3]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 16-bit project's results are 16-bit PNGs, and other items than
+    /// the ones cooked at 8 bits.
+    #[test]
+    fn a_sixteen_bit_project_makes_sixteen_bit_images() {
+        if !has_gpu() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lsr-batch-16-{}.lasair", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        project(&dir, [&refhost(), &refhost()]);
+        let mut w = wedge(&prompts()[..1]);
+        w.axes.truncate(1);
+        lsr_format::batch::save_wedge(&dir, "seeds", &w).unwrap();
+        let cooked = Mutex::new(Vec::new());
+        assert_eq!(exec(&dir, &cooked).cooked, 1);
+        let mut p = lsr_format::load(&dir).unwrap();
+        p.depth = lsr_format::Depth::Sixteen;
+        lsr_format::save(&dir, &p).unwrap();
+        assert_eq!(exec(&dir, &cooked).cooked, 1, "not the 8-bit image");
+        let bin = lsr_format::media_bin::load_bin(&dir).unwrap();
+        let deep: Vec<bool> = bin
+            .entries()
+            .iter()
+            .map(|e| {
+                lsr_io::image::load_deep(&dir.join(e.image()))
+                    .unwrap()
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(deep.iter().filter(|d| **d).count(), 1, "{deep:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

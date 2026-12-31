@@ -85,7 +85,8 @@ pub fn ycocg_to_rgb(px: [u8; 4]) -> [u8; 4] {
 }
 
 /// Decodes a frame to `width`×`height` RGBA8 (rows top to bottom), or
-/// `None` for formats without a CPU decoder (BC7).
+/// `None` for formats without a CPU decoder (BC7), and for half floats,
+/// which are not 8-bit.
 pub fn to_rgba(frame: &HapFrame, width: u32, height: u32, out: &mut Vec<u8>) -> Option<()> {
     let (w, h) = (width as usize, height as usize);
     if frame.format == HapFormat::Rgba8 {
@@ -116,7 +117,7 @@ pub fn to_rgba(frame: &HapFrame, width: u32, height: u32, out: &mut Vec<u8>) -> 
                     *p = [a, a, a, 255];
                 }
             }
-            HapFormat::Bc7 => return None,
+            HapFormat::Bc7 | HapFormat::Rgba16F => return None,
             HapFormat::Rgba8 => unreachable!("handled above"),
         }
         for (j, p) in px.iter().enumerate() {

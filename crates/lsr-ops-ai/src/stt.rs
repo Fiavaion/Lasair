@@ -91,6 +91,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 150,
         time_dependent: true,
         sink: true,
+        grows: false,
     }
 }
 

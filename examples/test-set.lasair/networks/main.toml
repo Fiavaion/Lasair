@@ -1,0 +1,1704 @@
+# Lasair network. Node IDs are stable: inputs and bindings refer to them.
+format = 1
+next_id = 170
+
+[[node]]
+id = 0
+name = "clock"
+type = "sig.beat"
+pos = [0.0, 0.0]
+params.bpm = 120.0
+
+[[node]]
+id = 1
+name = "shapes_beat"
+type = "sig.lfo"
+pos = [0.0, 140.0]
+inputs.clock = { node = 0, output = "out" }
+params.amplitude = -0.5
+params.frequency = 1.0
+params.offset = 1.3
+params.sync = "beats"
+params.waveform = "ramp"
+
+[[node]]
+id = 2
+name = "motion_hue"
+type = "sig.lfo"
+pos = [0.0, 280.0]
+inputs.clock = { node = 0, output = "out" }
+params.amplitude = 60.0
+params.frequency = 0.25
+params.sync = "beats"
+params.waveform = "triangle"
+
+[[node]]
+id = 3
+name = "master_beat"
+type = "sig.lfo"
+pos = [0.0, 420.0]
+inputs.clock = { node = 0, output = "out" }
+params.amplitude = -0.15
+params.frequency = 1.0
+params.offset = 1.0
+params.sync = "beats"
+params.waveform = "ramp"
+
+[[node]]
+id = 4
+name = "hue_sweep"
+type = "sig.lfo"
+pos = [0.0, 560.0]
+inputs.clock = { node = 0, output = "out" }
+params.amplitude = 30.0
+params.frequency = 0.0625
+params.sync = "beats"
+params.waveform = "triangle"
+
+[[node]]
+id = 5
+name = "backs_tunnel"
+type = "img.noise"
+pos = [220.0, 0.0]
+params.monochrome = false
+params.scale = 3.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 6
+name = "backs_tunnel_1"
+type = "img.kaleidoscope"
+pos = [440.0, 0.0]
+inputs.in = { node = 5, output = "out" }
+params.rotation = { value = 0.0, expr = "time * 6" }
+params.segments = 8
+
+[[node]]
+id = 7
+name = "backs_sunset"
+type = "img.ramp"
+pos = [220.0, 130.0]
+params.colour_a = [1.0, 0.55, 0.2, 1.0]
+params.colour_b = [0.25, 0.05, 0.35, 1.0]
+params.phase = { value = 0.0, expr = "0.1 * sin(time * 0.4)" }
+params.type = "radial"
+
+[[node]]
+id = 8
+name = "backs_grid"
+type = "img.noise"
+pos = [220.0, 260.0]
+params.scale = 10.0
+params.z = { value = 0.0, expr = "time * 0.15" }
+
+[[node]]
+id = 9
+name = "backs_grid_1"
+type = "img.edge"
+pos = [440.0, 260.0]
+inputs.in = { node = 8, output = "out" }
+params.strength = 3.0
+
+[[node]]
+id = 10
+name = "backs_glow"
+type = "img.ramp"
+pos = [220.0, 390.0]
+params.colour_a = [0.1, 0.0, 0.3, 1.0]
+params.colour_b = [0.0, 0.8, 0.9, 1.0]
+
+[[node]]
+id = 11
+name = "backs_glow_1"
+type = "img.hsv_adjust"
+pos = [440.0, 390.0]
+inputs.in = { node = 10, output = "out" }
+params.hue = { value = 0.0, expr = "time * 25" }
+
+[[node]]
+id = 12
+name = "backs_horizon"
+type = "img.ramp"
+pos = [220.0, 520.0]
+params.colour_a = [0.05, 0.05, 0.2, 1.0]
+params.colour_b = [1.0, 0.5, 0.3, 1.0]
+params.type = "vertical"
+
+[[node]]
+id = 13
+name = "backs_horizon_1"
+type = "img.hsv_adjust"
+pos = [440.0, 520.0]
+inputs.in = { node = 12, output = "out" }
+params.saturation = { value = 1.0, expr = "1 + 0.4 * sin(time * 0.3)" }
+
+[[node]]
+id = 14
+name = "backs_aurora"
+type = "img.noise"
+pos = [220.0, 650.0]
+params.monochrome = false
+params.octaves = 2
+params.scale = 2.0
+params.z = { value = 0.0, expr = "time * 0.1" }
+
+[[node]]
+id = 15
+name = "backs_aurora_1"
+type = "img.hsv_adjust"
+pos = [440.0, 650.0]
+inputs.in = { node = 14, output = "out" }
+params.hue = { value = 0.0, expr = "time * 10" }
+params.saturation = 1.4
+
+[[node]]
+id = 16
+name = "backs_dusk"
+type = "img.ramp"
+pos = [220.0, 780.0]
+params.colour_a = [0.6, 0.1, 0.4, 1.0]
+params.colour_b = [0.1, 0.1, 0.5, 1.0]
+params.type = "angular"
+
+[[node]]
+id = 17
+name = "backs_dusk_1"
+type = "img.transform"
+pos = [440.0, 780.0]
+inputs.in = { node = 16, output = "out" }
+params.extend = "mirror"
+params.rotate = { value = 0.0, expr = "time * 8" }
+
+[[node]]
+id = 18
+name = "backs_haze"
+type = "img.noise"
+pos = [220.0, 910.0]
+params.scale = 1.5
+params.z = { value = 0.0, expr = "time * 0.05" }
+
+[[node]]
+id = 19
+name = "backs_haze_1"
+type = "img.level"
+pos = [440.0, 910.0]
+inputs.in = { node = 18, output = "out" }
+params.brightness = 0.6
+params.contrast = 1.2
+
+[[node]]
+id = 20
+name = "textures_grain"
+type = "img.noise"
+pos = [220.0, 1080.0]
+params.octaves = 1
+params.scale = 40.0
+params.z = { value = 0.0, expr = "time * 1.5" }
+
+[[node]]
+id = 21
+name = "textures_grain_1"
+type = "img.level"
+pos = [440.0, 1080.0]
+inputs.in = { node = 20, output = "out" }
+params.contrast = 1.5
+
+[[node]]
+id = 22
+name = "textures_clouds"
+type = "img.noise"
+pos = [220.0, 1210.0]
+params.octaves = 4
+params.scale = 5.0
+params.z = { value = 0.0, expr = "time * 0.1" }
+
+[[node]]
+id = 23
+name = "textures_clouds_1"
+type = "img.level"
+pos = [440.0, 1210.0]
+inputs.in = { node = 22, output = "out" }
+params.gamma = 1.4
+
+[[node]]
+id = 24
+name = "textures_weave"
+type = "img.noise"
+pos = [220.0, 1340.0]
+params.scale = 20.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 25
+name = "textures_weave_1"
+type = "img.tile"
+pos = [440.0, 1340.0]
+inputs.in = { node = 24, output = "out" }
+params.repeat = [3.0, 3.0]
+
+[[node]]
+id = 26
+name = "textures_weave_2"
+type = "img.edge"
+pos = [660.0, 1340.0]
+inputs.in = { node = 25, output = "out" }
+params.strength = 2.0
+
+[[node]]
+id = 27
+name = "textures_marble"
+type = "img.noise"
+pos = [220.0, 1470.0]
+params.scale = 3.0
+params.z = { value = 0.0, expr = "time * 0.1" }
+
+[[node]]
+id = 28
+name = "textures_marble_1"
+type = "img.threshold"
+pos = [440.0, 1470.0]
+inputs.in = { node = 27, output = "out" }
+params.softness = 0.2
+params.threshold = { value = 0.5, expr = "0.5 + 0.15 * sin(time * 0.5)" }
+
+[[node]]
+id = 29
+name = "textures_ridges"
+type = "img.noise"
+pos = [220.0, 1600.0]
+params.scale = 6.0
+params.z = { value = 0.0, expr = "time * 0.25" }
+
+[[node]]
+id = 30
+name = "textures_ridges_1"
+type = "img.edge"
+pos = [440.0, 1600.0]
+inputs.in = { node = 29, output = "out" }
+params.mode = "colour"
+params.strength = 2.0
+
+[[node]]
+id = 31
+name = "textures_dust"
+type = "img.noise"
+pos = [220.0, 1730.0]
+params.octaves = 1
+params.scale = 60.0
+params.z = { value = 0.0, expr = "time * 0.5" }
+
+[[node]]
+id = 32
+name = "textures_dust_1"
+type = "img.threshold"
+pos = [440.0, 1730.0]
+inputs.in = { node = 31, output = "out" }
+params.threshold = 0.8
+
+[[node]]
+id = 33
+name = "textures_ripples"
+type = "img.ramp"
+pos = [220.0, 1860.0]
+params.type = "radial"
+
+[[node]]
+id = 34
+name = "textures_ripples_1"
+type = "img.noise"
+pos = [440.0, 1860.0]
+params.scale = 5.0
+params.z = { value = 0.0, expr = "time * 0.3" }
+
+[[node]]
+id = 35
+name = "textures_ripples_2"
+type = "img.displace"
+pos = [660.0, 1860.0]
+inputs.by = { node = 34, output = "out" }
+inputs.in = { node = 33, output = "out" }
+params.amount = { value = 0.05, expr = "0.05 + 0.03 * sin(time)" }
+
+[[node]]
+id = 36
+name = "textures_mosaic"
+type = "img.noise"
+pos = [220.0, 1990.0]
+params.scale = 8.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 37
+name = "textures_mosaic_1"
+type = "img.tile"
+pos = [440.0, 1990.0]
+inputs.in = { node = 36, output = "out" }
+params.mirror = true
+params.repeat = [2.0, 2.0]
+
+[[node]]
+id = 38
+name = "shapes_circle"
+type = "img.shape"
+pos = [220.0, 2160.0]
+params.centre = [0.3, 0.5]
+params.fill = [0.2, 0.6, 1.0, 1.0]
+params.size = [0.5, 0.5]
+
+[[node]]
+id = 39
+name = "shapes_circle_1"
+type = "img.mirror"
+pos = [440.0, 2160.0]
+inputs.in = { node = 38, output = "out" }
+params.axis = "left_to_right"
+
+[[node]]
+id = 40
+name = "shapes_star"
+type = "img.shape"
+pos = [220.0, 2290.0]
+params.fill = [1.0, 0.85, 0.2, 1.0]
+params.rotate = { value = 0.0, expr = "time * 30" }
+params.shape = "polygon"
+params.sides = 5
+params.size = [0.7, 0.7]
+
+[[node]]
+id = 41
+name = "shapes_triangle"
+type = "img.shape"
+pos = [220.0, 2420.0]
+params.fill = [0.9, 0.2, 0.5, 1.0]
+params.rotate = { value = 0.0, expr = "-time * 45" }
+params.shape = "polygon"
+params.sides = 3
+params.size = [0.8, 0.8]
+
+[[node]]
+id = 42
+name = "shapes_triangle_1"
+type = "img.transform"
+pos = [440.0, 2420.0]
+inputs.in = { node = 41, output = "out" }
+params.scale = [0.8, 0.8]
+
+[[node]]
+id = 43
+name = "shapes_hexagon"
+type = "img.shape"
+pos = [220.0, 2550.0]
+params.fill = [0.3, 1.0, 0.6, 1.0]
+params.rotate = { value = 0.0, expr = "time * 15" }
+params.shape = "polygon"
+params.sides = 6
+params.size = [0.5, 0.5]
+
+[[node]]
+id = 44
+name = "shapes_hexagon_1"
+type = "img.tile"
+pos = [440.0, 2550.0]
+inputs.in = { node = 43, output = "out" }
+params.mirror = true
+params.repeat = [2.0, 2.0]
+
+[[node]]
+id = 45
+name = "shapes_bars"
+type = "img.shape"
+pos = [220.0, 2680.0]
+params.centre = [0.25, 0.5]
+params.fill = [0.9, 0.2, 0.5, 1.0]
+params.shape = "rectangle"
+params.size = [0.2, 0.9]
+
+[[node]]
+id = 46
+name = "shapes_bars_1"
+type = "img.mirror"
+pos = [440.0, 2680.0]
+inputs.in = { node = 45, output = "out" }
+
+[[node]]
+id = 47
+name = "shapes_diamond"
+type = "img.shape"
+pos = [220.0, 2810.0]
+params.fill = [1.0, 0.4, 0.1, 1.0]
+params.rotate = { value = 0.0, expr = "45 + time * 10" }
+params.shape = "rectangle"
+params.size = [0.5, 0.5]
+
+[[node]]
+id = 48
+name = "shapes_diamond_1"
+type = "img.hsv_adjust"
+pos = [440.0, 2810.0]
+inputs.in = { node = 47, output = "out" }
+params.hue = { value = 0.0, expr = "time * 30" }
+
+[[node]]
+id = 49
+name = "shapes_ring"
+type = "img.shape"
+pos = [220.0, 2940.0]
+params.fill = [1.0, 1.0, 1.0, 1.0]
+params.size = [0.7, 0.7]
+
+[[node]]
+id = 50
+name = "shapes_ring_1"
+type = "img.edge"
+pos = [440.0, 2940.0]
+inputs.in = { node = 49, output = "out" }
+params.strength = 4.0
+
+[[node]]
+id = 51
+name = "shapes_dots"
+type = "img.shape"
+pos = [220.0, 3070.0]
+params.fill = [0.6, 0.9, 1.0, 1.0]
+params.size = [0.15, 0.15]
+
+[[node]]
+id = 52
+name = "shapes_dots_1"
+type = "img.tile"
+pos = [440.0, 3070.0]
+inputs.in = { node = 51, output = "out" }
+params.repeat = [6.0, 4.0]
+
+[[node]]
+id = 53
+name = "lines_scan"
+type = "img.ramp"
+pos = [220.0, 3240.0]
+params.phase = { value = 0.0, expr = "time * 0.3" }
+
+[[node]]
+id = 54
+name = "lines_scan_1"
+type = "img.edge"
+pos = [440.0, 3240.0]
+inputs.in = { node = 53, output = "out" }
+params.strength = 3.0
+
+[[node]]
+id = 55
+name = "lines_mesh"
+type = "img.noise"
+pos = [220.0, 3370.0]
+params.scale = 12.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 56
+name = "lines_mesh_1"
+type = "img.edge"
+pos = [440.0, 3370.0]
+inputs.in = { node = 55, output = "out" }
+params.strength = 4.0
+
+[[node]]
+id = 57
+name = "lines_radial"
+type = "img.ramp"
+pos = [220.0, 3500.0]
+params.type = "angular"
+
+[[node]]
+id = 58
+name = "lines_radial_1"
+type = "img.edge"
+pos = [440.0, 3500.0]
+inputs.in = { node = 57, output = "out" }
+params.strength = 2.0
+
+[[node]]
+id = 59
+name = "lines_radial_2"
+type = "img.transform"
+pos = [660.0, 3500.0]
+inputs.in = { node = 58, output = "out" }
+params.extend = "hold"
+params.rotate = { value = 0.0, expr = "time * 10" }
+
+[[node]]
+id = 60
+name = "lines_rays"
+type = "img.ramp"
+pos = [220.0, 3630.0]
+params.colour_a = [1.0, 0.3, 0.1, 1.0]
+params.colour_b = [0.1, 0.3, 1.0, 1.0]
+params.type = "angular"
+
+[[node]]
+id = 61
+name = "lines_rays_1"
+type = "img.kaleidoscope"
+pos = [440.0, 3630.0]
+inputs.in = { node = 60, output = "out" }
+params.rotation = { value = 0.0, expr = "time * 4" }
+params.segments = 12
+
+[[node]]
+id = 62
+name = "lines_rays_2"
+type = "img.edge"
+pos = [660.0, 3630.0]
+inputs.in = { node = 61, output = "out" }
+params.strength = 2.0
+
+[[node]]
+id = 63
+name = "lines_wire"
+type = "img.noise"
+pos = [220.0, 3760.0]
+params.octaves = 1
+params.scale = 6.0
+params.z = { value = 0.0, expr = "time * 0.3" }
+
+[[node]]
+id = 64
+name = "lines_wire_1"
+type = "img.edge"
+pos = [440.0, 3760.0]
+inputs.in = { node = 63, output = "out" }
+params.mode = "colour"
+params.strength = 3.0
+
+[[node]]
+id = 65
+name = "lines_wire_2"
+type = "img.hsv_adjust"
+pos = [660.0, 3760.0]
+inputs.in = { node = 64, output = "out" }
+params.hue = { value = 0.0, expr = "time * 20" }
+
+[[node]]
+id = 66
+name = "lines_scribble"
+type = "img.noise"
+pos = [220.0, 3890.0]
+params.scale = 25.0
+params.z = { value = 0.0, expr = "time * 0.4" }
+
+[[node]]
+id = 67
+name = "lines_scribble_1"
+type = "img.edge"
+pos = [440.0, 3890.0]
+inputs.in = { node = 66, output = "out" }
+
+[[node]]
+id = 68
+name = "lines_scribble_2"
+type = "img.mirror"
+pos = [660.0, 3890.0]
+inputs.in = { node = 67, output = "out" }
+params.axis = "both"
+
+[[node]]
+id = 69
+name = "lines_outline"
+type = "img.shape"
+pos = [220.0, 4020.0]
+params.shape = "rectangle"
+params.size = [0.8, 0.7]
+
+[[node]]
+id = 70
+name = "lines_outline_1"
+type = "img.edge"
+pos = [440.0, 4020.0]
+inputs.in = { node = 69, output = "out" }
+params.strength = 5.0
+
+[[node]]
+id = 71
+name = "lines_outline_2"
+type = "img.transform"
+pos = [660.0, 4020.0]
+inputs.in = { node = 70, output = "out" }
+params.rotate = { value = 0.0, expr = "sin(time) * 5" }
+
+[[node]]
+id = 72
+name = "lines_stripes"
+type = "img.ramp"
+pos = [220.0, 4150.0]
+
+[[node]]
+id = 73
+name = "lines_stripes_1"
+type = "img.tile"
+pos = [440.0, 4150.0]
+inputs.in = { node = 72, output = "out" }
+params.repeat = [10.0, 1.0]
+
+[[node]]
+id = 74
+name = "lines_stripes_2"
+type = "img.edge"
+pos = [660.0, 4150.0]
+inputs.in = { node = 73, output = "out" }
+params.strength = 2.0
+
+[[node]]
+id = 75
+name = "motion_spin"
+type = "img.ramp"
+pos = [220.0, 4320.0]
+params.colour_a = [0.9, 0.2, 0.6, 1.0]
+params.colour_b = [0.1, 0.7, 0.9, 1.0]
+params.type = "angular"
+
+[[node]]
+id = 76
+name = "motion_spin_1"
+type = "img.transform"
+pos = [440.0, 4320.0]
+inputs.in = { node = 75, output = "out" }
+params.extend = "mirror"
+params.rotate = { value = 0.0, expr = "time * 30" }
+
+[[node]]
+id = 77
+name = "motion_zoom"
+type = "img.noise"
+pos = [220.0, 4450.0]
+params.monochrome = false
+params.scale = 4.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 78
+name = "motion_zoom_1"
+type = "img.transform"
+pos = [440.0, 4450.0]
+inputs.in = { node = 77, output = "out" }
+params.extend = "repeat"
+params.rotate = { value = 0.0, expr = "time * 3" }
+
+[[node]]
+id = 79
+name = "motion_funnel"
+type = "img.ramp"
+pos = [220.0, 4580.0]
+params.colour_a = [1.0, 0.7, 0.2, 1.0]
+params.colour_b = [0.1, 0.0, 0.4, 1.0]
+params.type = "radial"
+
+[[node]]
+id = 80
+name = "motion_funnel_1"
+type = "img.tile"
+pos = [440.0, 4580.0]
+inputs.in = { node = 79, output = "out" }
+params.mirror = true
+params.repeat = [4.0, 4.0]
+
+[[node]]
+id = 81
+name = "motion_funnel_2"
+type = "img.kaleidoscope"
+pos = [660.0, 4580.0]
+inputs.in = { node = 80, output = "out" }
+params.rotation = { value = 0.0, expr = "time * 10" }
+
+[[node]]
+id = 82
+name = "motion_swirl"
+type = "img.ramp"
+pos = [220.0, 4710.0]
+params.colour_b = [0.2, 0.6, 1.0, 1.0]
+params.type = "vertical"
+
+[[node]]
+id = 83
+name = "motion_swirl_1"
+type = "img.noise"
+pos = [440.0, 4710.0]
+params.scale = 3.0
+params.z = { value = 0.0, expr = "time * 0.3" }
+
+[[node]]
+id = 84
+name = "motion_swirl_2"
+type = "img.displace"
+pos = [660.0, 4710.0]
+inputs.by = { node = 83, output = "out" }
+inputs.in = { node = 82, output = "out" }
+params.amount = { value = 0.0, expr = "0.1 * sin(time * 0.7)" }
+
+[[node]]
+id = 85
+name = "motion_pulse"
+type = "img.shape"
+pos = [220.0, 4840.0]
+params.fill = [1.0, 0.5, 0.2, 1.0]
+params.size = [0.3, 0.3]
+
+[[node]]
+id = 86
+name = "motion_pulse_1"
+type = "img.tile"
+pos = [440.0, 4840.0]
+inputs.in = { node = 85, output = "out" }
+params.repeat = [3.0, 3.0]
+
+[[node]]
+id = 87
+name = "motion_pulse_2"
+type = "img.hsv_adjust"
+pos = [660.0, 4840.0]
+inputs.in = { node = 86, output = "out" }
+params.hue = { value = 0.0, expr = "time * 40" }
+
+[[node]]
+id = 88
+name = "motion_slide"
+type = "img.ramp"
+pos = [220.0, 4970.0]
+params.colour_a = [0.0, 0.3, 0.6, 1.0]
+params.colour_b = [1.0, 0.9, 0.5, 1.0]
+params.phase = { value = 0.0, expr = "time * 0.5" }
+
+[[node]]
+id = 89
+name = "motion_slide_1"
+type = "img.mirror"
+pos = [440.0, 4970.0]
+inputs.in = { node = 88, output = "out" }
+params.axis = "both"
+
+[[node]]
+id = 90
+name = "motion_warp"
+type = "img.noise"
+pos = [220.0, 5100.0]
+params.scale = 2.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 91
+name = "motion_warp_1"
+type = "img.kaleidoscope"
+pos = [440.0, 5100.0]
+inputs.in = { node = 90, output = "out" }
+params.rotation = { value = 0.0, expr = "time * 8" }
+params.segments = 5
+
+[[node]]
+id = 92
+name = "motion_flow"
+type = "img.noise"
+pos = [220.0, 5230.0]
+params.monochrome = false
+params.octaves = 2
+params.scale = 8.0
+params.z = { value = 0.0, expr = "time * 0.6" }
+
+[[node]]
+id = 93
+name = "motion_flow_1"
+type = "img.transform"
+pos = [440.0, 5230.0]
+inputs.in = { node = 92, output = "out" }
+params.extend = "repeat"
+params.rotate = { value = 0.0, expr = "time * 2" }
+params.translate = [0.1, 0.0]
+
+[[node]]
+id = 94
+name = "heavy_feedback"
+type = "img.noise"
+pos = [220.0, 5400.0]
+params.monochrome = false
+params.scale = 3.0
+params.z = { value = 0.0, expr = "time * 0.2" }
+
+[[node]]
+id = 95
+name = "heavy_feedback_1"
+type = "img.feedback"
+pos = [440.0, 5400.0]
+inputs.in = { node = 94, output = "out" }
+inputs.loop = { node = 98, output = "out" }
+
+[[node]]
+id = 96
+name = "heavy_feedback_2"
+type = "img.transform"
+pos = [660.0, 5400.0]
+inputs.in = { node = 95, output = "out" }
+params.extend = "mirror"
+params.rotate = 1.5
+params.scale = [1.02, 1.02]
+
+[[node]]
+id = 97
+name = "heavy_feedback_3"
+type = "img.composite"
+pos = [880.0, 5400.0]
+inputs.a = { node = 94, output = "out" }
+inputs.b = { node = 96, output = "out" }
+params.opacity = 0.85
+
+[[node]]
+id = 98
+name = "heavy_feedback_4"
+type = "img.level"
+pos = [1100.0, 5400.0]
+inputs.in = { node = 97, output = "out" }
+params.brightness = 0.97
+
+[[node]]
+id = 99
+name = "heavy_reaction"
+type = "img.shape"
+pos = [220.0, 5530.0]
+params.size = [0.1, 0.1]
+
+[[node]]
+id = 100
+name = "heavy_reaction_1"
+type = "img.reaction_diffusion"
+pos = [440.0, 5530.0]
+inputs.seed = { node = 99, output = "out" }
+params.colour_a = [0.0, 0.0, 0.1, 1.0]
+params.colour_b = [1.0, 0.6, 0.2, 1.0]
+
+[[node]]
+id = 101
+name = "heavy_fluid"
+type = "img.fluid"
+pos = [220.0, 5660.0]
+params.emitter_colour = [0.2, 0.7, 1.0, 1.0]
+
+[[node]]
+id = 102
+name = "heavy_fluid_1"
+type = "img.hsv_adjust"
+pos = [440.0, 5660.0]
+inputs.in = { node = 101, output = "out" }
+params.hue = { value = 0.0, expr = "time * 20" }
+
+[[node]]
+id = 103
+name = "heavy_bloom"
+type = "img.shape"
+pos = [220.0, 5790.0]
+params.fill = [3.0, 2.5, 1.5, 1.0]
+params.rotate = { value = 0.0, expr = "time * 40" }
+params.shape = "polygon"
+params.sides = 5
+params.size = [0.5, 0.5]
+
+[[node]]
+id = 104
+name = "heavy_bloom_1"
+type = "img.bloom"
+pos = [440.0, 5790.0]
+inputs.in = { node = 103, output = "out" }
+params.intensity = 1.5
+params.size = 24.0
+params.threshold = 0.5
+
+[[node]]
+id = 105
+name = "heavy_particles"
+type = "pnt.particles"
+pos = [220.0, 5920.0]
+inputs.prev = { node = 106, output = "out" }
+params.attract = 0.6
+params.capacity = 200000
+params.curl_amplitude = 1.5
+params.curl_frequency = 1.2
+params.initial = 50000
+params.life = 5.0
+params.radius = 0.3
+params.rate = 30000.0
+params.spread = 0.2
+
+[[node]]
+id = 106
+name = "heavy_particles_1"
+type = "pnt.noise"
+pos = [440.0, 5920.0]
+inputs.in = { node = 105, output = "out" }
+params.amplitude = 1.0
+params.evolution = { value = 0.0, expr = "time * 0.2" }
+params.frequency = 0.8
+params.mode = "velocity"
+
+[[node]]
+id = 107
+name = "heavy_particles_2"
+type = "img.render_points"
+pos = [660.0, 5920.0]
+inputs.geo = { node = 106, output = "out" }
+params.height = 3.0
+params.intensity = 0.35
+
+[[node]]
+id = 108
+name = "heavy_particles_3"
+type = "img.bloom"
+pos = [880.0, 5920.0]
+inputs.in = { node = 107, output = "out" }
+params.intensity = 0.6
+params.threshold = 0.5
+
+[[node]]
+id = 109
+name = "heavy_timewarp"
+type = "img.noise"
+pos = [220.0, 6050.0]
+params.monochrome = false
+params.scale = 4.0
+params.z = { value = 0.0, expr = "time * 0.3" }
+
+[[node]]
+id = 110
+name = "heavy_timewarp_1"
+type = "img.transform"
+pos = [440.0, 6050.0]
+inputs.in = { node = 109, output = "out" }
+params.extend = "repeat"
+params.rotate = { value = 0.0, expr = "time * 5" }
+
+[[node]]
+id = 111
+name = "heavy_timewarp_2"
+type = "img.time_machine"
+pos = [660.0, 6050.0]
+inputs.in = { node = 110, output = "out" }
+params.frames = 12
+
+[[node]]
+id = 112
+name = "heavy_blurs"
+type = "img.shape"
+pos = [220.0, 6180.0]
+params.fill = [1.0, 0.4, 0.8, 1.0]
+params.rotate = { value = 0.0, expr = "time * 20" }
+params.shape = "polygon"
+params.sides = 7
+params.size = [0.6, 0.6]
+
+[[node]]
+id = 113
+name = "heavy_blurs_1"
+type = "img.blur"
+pos = [440.0, 6180.0]
+inputs.in = { node = 112, output = "out" }
+params.size = 20.0
+
+[[node]]
+id = 114
+name = "heavy_blurs_2"
+type = "img.blur"
+pos = [660.0, 6180.0]
+inputs.in = { node = 113, output = "out" }
+params.size = 20.0
+
+[[node]]
+id = 115
+name = "heavy_blurs_3"
+type = "img.level"
+pos = [880.0, 6180.0]
+inputs.in = { node = 114, output = "out" }
+params.brightness = 1.5
+
+[[node]]
+id = 116
+name = "heavy_ripple"
+type = "img.noise"
+pos = [220.0, 6310.0]
+params.scale = 2.0
+params.z = { value = 0.0, expr = "time * 0.5" }
+
+[[node]]
+id = 117
+name = "heavy_ripple_1"
+type = "img.ripple"
+pos = [440.0, 6310.0]
+inputs.drive = { node = 116, output = "out" }
+params.strength = 0.3
+
+[[node]]
+id = 118
+name = "titles_lasair"
+type = "img.text"
+pos = [220.0, 6480.0]
+params.size = 0.3
+params.text = "LASAIR"
+
+[[node]]
+id = 119
+name = "titles_lasair_1"
+type = "img.transform"
+pos = [440.0, 6480.0]
+inputs.in = { node = 118, output = "out" }
+params.rotate = { value = 0.0, expr = "sin(time) * 3" }
+
+[[node]]
+id = 120
+name = "titles_live"
+type = "img.text"
+pos = [220.0, 6610.0]
+params.colour = [1.0, 0.3, 0.3, 1.0]
+params.size = 0.4
+params.text = "LIVE"
+
+[[node]]
+id = 121
+name = "titles_live_1"
+type = "img.hsv_adjust"
+pos = [440.0, 6610.0]
+inputs.in = { node = 120, output = "out" }
+params.hue = { value = 0.0, expr = "time * 30" }
+
+[[node]]
+id = 122
+name = "titles_set"
+type = "img.text"
+pos = [220.0, 6740.0]
+params.colour = [0.4, 1.0, 0.7, 1.0]
+params.font = "mono"
+params.size = 0.35
+params.text = "SET"
+
+[[node]]
+id = 123
+name = "titles_set_1"
+type = "img.mirror"
+pos = [440.0, 6740.0]
+inputs.in = { node = 122, output = "out" }
+
+[[node]]
+id = 124
+name = "titles_one"
+type = "img.text"
+pos = [220.0, 6870.0]
+params.align = "left"
+params.position = [0.1, 0.5]
+params.size = 0.25
+params.text = "ONE"
+
+[[node]]
+id = 125
+name = "titles_one_1"
+type = "img.level"
+pos = [440.0, 6870.0]
+inputs.in = { node = 124, output = "out" }
+params.brightness = 1.2
+
+[[node]]
+id = 126
+name = "titles_two"
+type = "img.text"
+pos = [220.0, 7000.0]
+params.align = "right"
+params.colour = [1.0, 0.8, 0.2, 1.0]
+params.position = [0.9, 0.5]
+params.size = 0.25
+params.text = "TWO"
+
+[[node]]
+id = 127
+name = "titles_two_1"
+type = "img.edge"
+pos = [440.0, 7000.0]
+inputs.in = { node = 126, output = "out" }
+params.mode = "colour"
+
+[[node]]
+id = 128
+name = "titles_drop"
+type = "img.text"
+pos = [220.0, 7130.0]
+params.colour = [0.9, 0.2, 0.9, 1.0]
+params.size = 0.5
+params.text = "DROP"
+
+[[node]]
+id = 129
+name = "titles_drop_1"
+type = "img.tile"
+pos = [440.0, 7130.0]
+inputs.in = { node = 128, output = "out" }
+params.repeat = [2.0, 2.0]
+
+[[node]]
+id = 130
+name = "titles_build"
+type = "img.text"
+pos = [220.0, 7260.0]
+params.position = [0.5, 0.2]
+params.size = 0.2
+params.text = "BUILD"
+params.valign = "top"
+
+[[node]]
+id = 131
+name = "titles_build_1"
+type = "img.transform"
+pos = [440.0, 7260.0]
+inputs.in = { node = 130, output = "out" }
+params.rotate = { value = 0.0, expr = "time * 2" }
+
+[[node]]
+id = 132
+name = "titles_finale"
+type = "img.text"
+pos = [220.0, 7390.0]
+params.colour = [0.5, 0.7, 1.0, 1.0]
+params.font = "mono"
+params.size = 0.3
+params.text = "FINALE"
+
+[[node]]
+id = 133
+name = "titles_finale_1"
+type = "img.hsv_adjust"
+pos = [440.0, 7390.0]
+inputs.in = { node = 132, output = "out" }
+params.hue = { value = 0.0, expr = "time * 15" }
+params.saturation = 1.3
+
+[[node]]
+id = 134
+name = "accents_dots"
+type = "img.shape"
+pos = [220.0, 7560.0]
+params.size = [0.15, 0.15]
+
+[[node]]
+id = 135
+name = "accents_dots_1"
+type = "img.tile"
+pos = [440.0, 7560.0]
+inputs.in = { node = 134, output = "out" }
+params.repeat = [8.0, 5.0]
+
+[[node]]
+id = 136
+name = "accents_strobe"
+type = "img.constant"
+pos = [220.0, 7690.0]
+params.colour = [1.0, 1.0, 1.0, 1.0]
+
+[[node]]
+id = 137
+name = "accents_burst"
+type = "img.shape"
+pos = [220.0, 7820.0]
+params.fill = [1.0, 0.4, 0.1, 1.0]
+params.shape = "polygon"
+params.sides = 3
+params.size = [0.9, 0.9]
+
+[[node]]
+id = 138
+name = "accents_burst_1"
+type = "img.transform"
+pos = [440.0, 7820.0]
+inputs.in = { node = 137, output = "out" }
+params.rotate = { value = 0.0, expr = "time * 90" }
+
+[[node]]
+id = 139
+name = "accents_frame"
+type = "img.shape"
+pos = [220.0, 7950.0]
+params.background = [1.0, 1.0, 1.0, 1.0]
+params.fill = [0.0, 0.0, 0.0, 0.0]
+params.shape = "rectangle"
+params.size = [1.7, 0.9]
+
+[[node]]
+id = 140
+name = "accents_sparks"
+type = "img.shape"
+pos = [220.0, 8080.0]
+params.fill = [1.0, 0.9, 0.3, 1.0]
+params.shape = "polygon"
+params.sides = 4
+params.size = [0.1, 0.1]
+
+[[node]]
+id = 141
+name = "accents_sparks_1"
+type = "img.tile"
+pos = [440.0, 8080.0]
+inputs.in = { node = 140, output = "out" }
+params.repeat = [10.0, 6.0]
+
+[[node]]
+id = 142
+name = "accents_sparks_2"
+type = "img.hsv_adjust"
+pos = [660.0, 8080.0]
+inputs.in = { node = 141, output = "out" }
+params.hue = { value = 0.0, expr = "time * 50" }
+
+[[node]]
+id = 143
+name = "accents_flare"
+type = "img.shape"
+pos = [220.0, 8210.0]
+params.fill = [1.0, 0.6, 0.2, 1.0]
+params.size = [0.9, 0.9]
+params.softness = 0.4
+
+[[node]]
+id = 144
+name = "accents_flare_1"
+type = "img.level"
+pos = [440.0, 8210.0]
+inputs.in = { node = 143, output = "out" }
+params.brightness = 1.5
+
+[[node]]
+id = 145
+name = "accents_cross"
+type = "img.shape"
+pos = [220.0, 8340.0]
+params.fill = [0.5, 0.9, 1.0, 1.0]
+params.shape = "rectangle"
+params.size = [0.9, 0.05]
+
+[[node]]
+id = 146
+name = "accents_cross_1"
+type = "img.mirror"
+pos = [440.0, 8340.0]
+inputs.in = { node = 145, output = "out" }
+params.axis = "both"
+
+[[node]]
+id = 147
+name = "accents_cross_2"
+type = "img.transform"
+pos = [660.0, 8340.0]
+inputs.in = { node = 146, output = "out" }
+params.rotate = { value = 0.0, expr = "time * 20" }
+
+[[node]]
+id = 148
+name = "accents_sweep"
+type = "img.ramp"
+pos = [220.0, 8470.0]
+params.phase = { value = 0.0, expr = "time * 1.0" }
+
+[[node]]
+id = 149
+name = "accents_sweep_1"
+type = "img.threshold"
+pos = [440.0, 8470.0]
+inputs.in = { node = 148, output = "out" }
+params.softness = 0.05
+params.threshold = 0.9
+
+[[node]]
+id = 150
+name = "backs"
+type = "img.layer"
+pos = [1100.0, 0.0]
+inputs.clip0 = { node = 6, output = "out" }
+inputs.clip1 = { node = 7, output = "out" }
+inputs.clip2 = { node = 9, output = "out" }
+inputs.clip3 = { node = 11, output = "out" }
+inputs.clip4 = { node = 13, output = "out" }
+inputs.clip5 = { node = 15, output = "out" }
+inputs.clip6 = { node = 17, output = "out" }
+inputs.clip7 = { node = 19, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "bar"
+params.slots = '''
+0,trigger,8,Tunnel
+1,trigger,8,Sunset
+2,trigger,8,Grid
+3,trigger,8,Glow
+4,trigger,8,Horizon
+5,trigger,8,Aurora
+6,trigger,8,Dusk
+7,trigger,8,Haze'''
+params.target = 0
+params.transition = "fade"
+params.transition_length = 2.0
+
+[[node]]
+id = 151
+name = "textures"
+type = "img.layer"
+pos = [1100.0, 300.0]
+inputs.clip0 = { node = 21, output = "out" }
+inputs.clip1 = { node = 23, output = "out" }
+inputs.clip2 = { node = 26, output = "out" }
+inputs.clip3 = { node = 28, output = "out" }
+inputs.clip4 = { node = 30, output = "out" }
+inputs.clip5 = { node = 32, output = "out" }
+inputs.clip6 = { node = 35, output = "out" }
+inputs.clip7 = { node = 37, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "bar"
+params.slots = '''
+0,trigger,0,Grain
+1,trigger,0,Clouds
+2,trigger,0,Weave
+3,trigger,0,Marble
+4,trigger,0,Ridges
+5,trigger,0,Dust
+6,trigger,0,Ripples
+7,trigger,0,Mosaic'''
+params.target = 0
+params.transition = "fade"
+params.transition_length = 1.0
+
+[[node]]
+id = 152
+name = "shapes"
+type = "img.layer"
+pos = [1100.0, 600.0]
+inputs.clip0 = { node = 39, output = "out" }
+inputs.clip1 = { node = 40, output = "out" }
+inputs.clip2 = { node = 42, output = "out" }
+inputs.clip3 = { node = 44, output = "out" }
+inputs.clip4 = { node = 46, output = "out" }
+inputs.clip5 = { node = 48, output = "out" }
+inputs.clip6 = { node = 50, output = "out" }
+inputs.clip7 = { node = 52, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "beat"
+params.slots = '''
+0,trigger,0,Circle
+1,trigger,0,Star
+2,trigger,0,Triangle
+3,trigger,0,Hexagon
+4,trigger,0,Bars
+5,trigger,0,Diamond
+6,trigger,0,Ring
+7,trigger,0,Dots'''
+params.target = 0
+params.transition = "wipe"
+params.transition_length = 0.5
+
+[[node]]
+id = 153
+name = "lines"
+type = "img.layer"
+pos = [1100.0, 900.0]
+inputs.clip0 = { node = 54, output = "out" }
+inputs.clip1 = { node = 56, output = "out" }
+inputs.clip2 = { node = 59, output = "out" }
+inputs.clip3 = { node = 62, output = "out" }
+inputs.clip4 = { node = 65, output = "out" }
+inputs.clip5 = { node = 68, output = "out" }
+inputs.clip6 = { node = 71, output = "out" }
+inputs.clip7 = { node = 74, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "beat"
+params.slots = '''
+0,trigger,0,Scan
+1,trigger,0,Mesh
+2,trigger,0,Radial
+3,trigger,0,Rays
+4,trigger,0,Wire
+5,trigger,0,Scribble
+6,trigger,0,Outline
+7,trigger,0,Stripes'''
+params.target = 0
+params.transition = "cut"
+params.transition_length = 1.0
+
+[[node]]
+id = 154
+name = "motion"
+type = "img.layer"
+pos = [1100.0, 1200.0]
+inputs.clip0 = { node = 76, output = "out" }
+inputs.clip1 = { node = 78, output = "out" }
+inputs.clip2 = { node = 81, output = "out" }
+inputs.clip3 = { node = 84, output = "out" }
+inputs.clip4 = { node = 87, output = "out" }
+inputs.clip5 = { node = 89, output = "out" }
+inputs.clip6 = { node = 91, output = "out" }
+inputs.clip7 = { node = 93, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "off"
+params.slots = '''
+0,trigger,0,Spin
+1,trigger,0,Zoom
+2,trigger,0,Funnel
+3,trigger,0,Swirl
+4,trigger,0,Pulse
+5,trigger,0,Slide
+6,trigger,0,Warp
+7,trigger,0,Flow'''
+params.target = 0
+params.transition = "fade"
+params.transition_length = 1.0
+
+[[node]]
+id = 155
+name = "heavy"
+type = "img.layer"
+pos = [1100.0, 1500.0]
+inputs.clip0 = { node = 98, output = "out" }
+inputs.clip1 = { node = 100, output = "out" }
+inputs.clip2 = { node = 102, output = "out" }
+inputs.clip3 = { node = 104, output = "out" }
+inputs.clip4 = { node = 108, output = "out" }
+inputs.clip5 = { node = 111, output = "out" }
+inputs.clip6 = { node = 115, output = "out" }
+inputs.clip7 = { node = 117, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "bar"
+params.slots = '''
+0,trigger,8,Feedback
+1,trigger,8,Reaction
+2,trigger,8,Fluid
+3,trigger,8,Bloom
+4,trigger,8,Particles
+5,trigger,8,Timewarp
+6,trigger,8,Blurs
+7,trigger,8,Ripple'''
+params.target = 0
+params.transition = "fade"
+params.transition_length = 2.0
+
+[[node]]
+id = 156
+name = "titles"
+type = "img.layer"
+pos = [1100.0, 1800.0]
+inputs.clip0 = { node = 119, output = "out" }
+inputs.clip1 = { node = 121, output = "out" }
+inputs.clip2 = { node = 123, output = "out" }
+inputs.clip3 = { node = 125, output = "out" }
+inputs.clip4 = { node = 127, output = "out" }
+inputs.clip5 = { node = 129, output = "out" }
+inputs.clip6 = { node = 131, output = "out" }
+inputs.clip7 = { node = 133, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "beat"
+params.slots = '''
+0,trigger,0,Lasair
+1,trigger,0,Live
+2,trigger,0,Set
+3,trigger,0,One
+4,trigger,0,Two
+5,trigger,0,Drop
+6,trigger,0,Build
+7,trigger,0,Finale'''
+params.target = 0
+params.transition = "cut"
+params.transition_length = 1.0
+
+[[node]]
+id = 157
+name = "accents"
+type = "img.layer"
+pos = [1100.0, 2100.0]
+inputs.clip0 = { node = 135, output = "out" }
+inputs.clip1 = { node = 136, output = "out" }
+inputs.clip2 = { node = 138, output = "out" }
+inputs.clip3 = { node = 139, output = "out" }
+inputs.clip4 = { node = 142, output = "out" }
+inputs.clip5 = { node = 144, output = "out" }
+inputs.clip6 = { node = 147, output = "out" }
+inputs.clip7 = { node = 149, output = "out" }
+inputs.clock = { node = 0, output = "out" }
+params.quantise = "beat"
+params.slots = '''
+0,toggle,0,Dots
+1,flash,0,Strobe
+2,one_shot,2,Burst
+3,trigger,0,Frame
+4,trigger,0,Sparks
+5,trigger,0,Flare
+6,trigger,0,Cross
+7,trigger,0,Sweep'''
+params.target = 0
+params.transition = "cut"
+params.transition_length = 1.0
+
+[[node]]
+id = 158
+name = "shapes_fx"
+type = "img.level"
+pos = [1320.0, 600.0]
+inputs.in = { node = 152, output = "out" }
+params.brightness = { value = 1.0, bind = { node = 1, channel = "lfo" } }
+
+[[node]]
+id = 159
+name = "vignette1"
+type = "cmp.pack_vignette"
+pos = [1320.0, 900.0]
+inputs.in = { node = 153, output = "out" }
+params.amount = 0.8
+params.colour = [0.0, 0.0, 0.1, 1.0]
+
+[[node]]
+id = 160
+name = "motion_fx"
+type = "img.hsv_adjust"
+pos = [1320.0, 1200.0]
+inputs.in = { node = 154, output = "out" }
+params.hue = { value = 0.0, bind = { node = 2, channel = "lfo" } }
+
+[[node]]
+id = 161
+name = "deck"
+type = "img.mixer"
+pos = [1540.0, 1000.0]
+inputs.layer0 = { node = 150, output = "out" }
+inputs.layer1 = { node = 151, output = "out" }
+inputs.layer2 = { node = 158, output = "out" }
+inputs.layer3 = { node = 159, output = "out" }
+inputs.layer4 = { node = 160, output = "out" }
+inputs.layer5 = { node = 155, output = "out" }
+inputs.layer6 = { node = 156, output = "out" }
+inputs.layer7 = { node = 157, output = "out" }
+params.blend1 = "screen"
+params.blend3 = "add"
+params.blend4 = "screen"
+params.blend5 = "add"
+params.blend7 = "add"
+params.crossfader = 0.5
+params.group0 = "a"
+params.group1 = "a"
+params.group2 = "b"
+params.group3 = "b"
+params.master = 1.0
+params.opacity1 = 0.2
+params.opacity2 = 0.8
+params.opacity3 = 0.25
+params.opacity4 = 0.25
+params.opacity5 = 0.3
+params.opacity7 = 0.35
+params.stage = true
+
+[[node]]
+id = 162
+name = "master_pulse"
+type = "img.level"
+pos = [1760.0, 1000.0]
+inputs.in = { node = 161, output = "out" }
+params.brightness = { value = 1.0, bind = { node = 3, channel = "lfo" } }
+
+[[node]]
+id = 163
+name = "master_hue"
+type = "img.hsv_adjust"
+pos = [1980.0, 1000.0]
+inputs.in = { node = 162, output = "out" }
+params.hue = { value = 0.0, bind = { node = 4, channel = "lfo" } }
+
+[[node]]
+id = 164
+name = "master_glow"
+type = "img.bloom"
+pos = [2200.0, 1000.0]
+inputs.in = { node = 163, output = "out" }
+params.intensity = 0.3
+params.size = 16.0
+params.threshold = 0.8
+
+[[node]]
+id = 165
+name = "master_grade"
+type = "img.hsv_adjust"
+pos = [2420.0, 1000.0]
+inputs.in = { node = 164, output = "out" }
+params.saturation = 1.0
+
+[[node]]
+id = 166
+name = "master_drift"
+type = "img.transform"
+pos = [2640.0, 1000.0]
+inputs.in = { node = 165, output = "out" }
+params.extend = "mirror"
+
+[[node]]
+id = 167
+name = "left"
+type = "cmp.window"
+pos = [2420.0, 940.0]
+inputs.in = { node = 166, output = "out" }
+params.enabled = true
+params.height = 1080
+params.position = [40.0, 60.0]
+params.slices = '''
+[slice upper]
+source = 0 0 0.55 0.5
+warp = perspective
+points = 0 0 1 0
+points = 0.03 1 0.97 1
+dst = 0 0 1 0.5
+blend = 0 0.1818 0 0
+
+[slice lower]
+source = 0 0.5 0.55 0.5
+warp = catmull_rom
+grid = 3 3
+points = 0 0.5 0.5 0.5 1 0.5
+points = 0 0.75 0.5 0.77 1 0.75
+points = 0.02 1 0.5 0.98 1 1
+blend = 0 0.1818 0 0
+mask = 0 0.5 1 0.5 1 1 0 1
+'''
+params.title = "Left projector"
+params.width = 1920
+params.window_size = [640.0, 360.0]
+
+[[node]]
+id = 168
+name = "right"
+type = "cmp.window"
+pos = [2420.0, 1100.0]
+inputs.in = { node = 166, output = "out" }
+params.enabled = true
+params.height = 1080
+params.position = [700.0, 60.0]
+params.slices = '''
+[slice upper]
+source = 0.45 0 0.55 0.5
+warp = perspective
+points = 0 0 1 0
+points = 0.03 0.5 0.97 0.5
+dst = 0 0 1 0.5
+blend = 0.1818 0 0 0
+
+[slice lower]
+source = 0.45 0.5 0.55 0.5
+warp = bezier
+grid = 4 4
+points = 0 0.5 0.33 0.5 0.66 0.5 1 0.5
+points = 0 0.67 0.33 0.67 0.66 0.67 1 0.67
+points = 0 0.83 0.33 0.83 0.66 0.83 1 0.83
+points = 0 1 0.33 1 0.66 1 1 1
+blend = 0.1818 0 0 0
+mask = 0 0.5 1 0.5 1 0.85 0.85 1 0 1
+'''
+params.title = "Right projector"
+params.width = 1920
+params.window_size = [640.0, 360.0]
+
+[[node]]
+id = 169
+name = "lights"
+type = "img.pixel_map"
+pos = [2420.0, 1260.0]
+inputs.in = { node = 166, output = "out" }
+params.host = "127.0.0.1"
+params.patch = "patch.toml"
+params.port = 16454
+params.protocol = "artnet"

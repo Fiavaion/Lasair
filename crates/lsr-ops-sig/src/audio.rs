@@ -216,7 +216,8 @@ impl SigOp for AudioIn {
             .as_ref()
             .is_none_or(|(d, a)| d != device || *a != active);
         if changed {
-            // Opening never blocks: the device opens on its own thread.
+            // Opening never blocks: the device opens on its own thread,
+            // which also reopens it after an unplug.
             self.input = active.then(|| lsr_io::audio_in::AudioIn::open(device));
             self.opened = Some((device.to_owned(), active));
         }
@@ -226,12 +227,13 @@ impl SigOp for AudioIn {
         };
         if let Some(e) = input.error() {
             ctx.output.set_block(&[], 0.0, 0);
-            return Err(e.to_owned());
+            return Err(e);
         }
-        let (Some(format), Some(ring)) = (input.format(), input.ring()) else {
+        let Some(opened) = input.opened() else {
             ctx.output.set_block(&[], 0.0, 0);
             return Ok(());
         };
+        let (format, ring) = (&opened.format, &opened.ring);
         let stride = usize::from(format.channels.max(1));
         let names: &[&str] = match stride {
             1 => &["mono"],

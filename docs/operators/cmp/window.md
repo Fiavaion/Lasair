@@ -29,6 +29,7 @@ An output to a projector or screen: maps its input through slices (source rectan
 | `window_size` | Window Size | vec2 | `[960.0,540.0]` |  | Inner size of the window in points (windowed mode). The image is scaled to fill it. |
 | `width` | Width | int | `1920` | 0 – 8192 | Width of the mapped image in pixels; set it to the display's. 0 uses the project resolution. |
 | `height` | Height | int | `1080` | 0 – 8192 | Height of the mapped image in pixels; 0 uses the project resolution. |
+| `hdr` | HDR | toggle | `false` |  | In a 16-bit project (`depth = 16` in project.toml), the window shows values above 1 brighter than white on a display with headroom (an HDR or XDR display; macOS EDR). Off, a 16-bit project's window has 10 bits a channel, clamped to 0 to 1. No effect in an 8-bit project. The Outputs tab says what the window got. |
 | `pattern` | Test Pattern | menu | `"off"` | `off`, `grid`, `bars`, `gradient`, `circles` | Replaces the input in every slice to line projectors up: `grid` (shows the warp), `bars` (75% colour bars), `gradient` (shows edge blends), `circles` (each slice's colour and number). |
 | `slices` | Slices | string | `""` |  | The mapping, one `[slice name]` block per slice with `key = values` lines (x right, y down, fractions of the image): `source = x y w h`, `dst = x y w h`, `warp = bilinear\|perspective\|catmull_rom\|bezier`, `grid = cols rows`, `points = x y …` (one line per row of control points), `blend = left right top bottom`, `blend_power`, `blend_gamma`, `mask = x y …`, `mask_invert`, `subdiv`. Empty: the whole input over the whole output. See docs/outputs.md. |
 
@@ -38,4 +39,6 @@ All platforms.
 
 ## Examples
 
+- [Deep output](../../../examples/deep-output.lasair/) — `hdr_out`
+- [Test set](../../../examples/test-set.lasair/) — `left`, `right`
 - [Two outputs](../../../examples/two-outputs.lasair/) — `left`, `right`

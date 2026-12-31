@@ -407,6 +407,36 @@ fn the_trust_store_remembers_contents_not_folders() {
     assert!(!store.contains(PythonOps::open(&p.0).hash()));
 }
 
+/// Audit T13, settled as intended (FR-K4, `docs/python-ops.md` § Trust):
+/// edits saved while an allowed project is open hot-reload and keep
+/// running, but they do not become trusted. The hash now differs from the
+/// remembered one, nothing adds it, and the next open of those files asks.
+#[test]
+fn a_hot_reload_runs_this_session_but_asks_on_the_next_open() {
+    let p = TempProject::new("reload-trust", &[("counter.py", COUNTER)]);
+    let store = TrustStore::at(p.0.join("settings").join("allowed.txt"));
+    let mut ops = PythonOps::open(&p.0);
+    store.remember(ops.hash(), &p.0).unwrap();
+    assert!(store.contains(ops.hash()));
+    ops.allow();
+    let (mut reg, mut lib) = (Registry::default(), OpLibrary::default());
+    ops.register(&mut reg, &mut lib);
+    let allowed = ops.hash().to_owned();
+
+    p.write("counter.py", &COUNTER.replace("1.0", "2.0"));
+    let reload = ops.reload(&mut reg, &mut lib).expect("a change");
+    assert_eq!(reload.files, ["ops/counter.py"]);
+    // This session: still allowed, now for the edited files.
+    assert!(ops.is_allowed());
+    assert_ne!(ops.hash(), allowed);
+    // The store did not learn the edit, so the next open asks again.
+    assert!(!store.contains(ops.hash()));
+    let next = PythonOps::open(&p.0);
+    assert_eq!(next.hash(), ops.hash());
+    assert!(!store.contains(next.hash()));
+    assert!(!next.is_allowed());
+}
+
 /// After Remove app data… the trust store writes nothing more this session.
 #[test]
 fn the_trust_store_writes_nothing_after_app_data_is_removed() {
@@ -570,6 +600,91 @@ def floats(ctx):
     let px =
         lsr_interop::readback::read_rgba8(e.device(), e.queue(), e.result(f).unwrap()).unwrap();
     assert_eq!(px, [255, 0, 0, 255, 0, 128, 255, 255]);
+
+    // A 16-bit project (PRD A112): the 8-bit pixels are drawn into the
+    // half-float output and read back the same.
+    e.set_format(wgpu::TextureFormat::Rgba16Float);
+    e.cook(&[r, f], 0.0).unwrap();
+    assert_eq!(e.error(r), None);
+    let tex = e.result(r).unwrap();
+    assert_eq!(tex.format(), wgpu::TextureFormat::Rgba16Float);
+    let px = lsr_interop::readback::read_rgba8(e.device(), e.queue(), tex).unwrap();
+    assert_eq!(&px[..8], &[0, 0, 7, 255, 64, 0, 7, 255]);
+    assert_eq!(&px[16..20], &[0, 255, 7, 255]);
+}
+
+/// Floats (a list, or a buffer of any float type) keep their precision and
+/// what is above 1 in a 16-bit project, and round to 8 bits in another.
+#[test]
+fn img_operators_output_floats() {
+    let _gpu = GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let source = r#"import array
+import struct
+import lasair as lsr
+
+V = [0.5001, 2.0, 0.25, 1.0, -1.0, float("nan"), 0.2, 0.5]
+
+@lsr.op(family="IMG", size=(2, 1))
+def values(ctx):
+    return V
+
+@lsr.op(family="IMG", size=(2, 1))
+def singles(ctx):
+    return array.array("f", V)
+
+@lsr.op(family="IMG", size=(2, 1))
+def doubles(ctx):
+    return array.array("d", V)
+
+@lsr.op(family="IMG", size=(2, 1))
+def halves(ctx):
+    return memoryview(struct.pack("8e", *V)).cast("e")
+
+@lsr.op(family="IMG", size=(2, 1))
+def short(ctx):
+    return array.array("f", V[:4])
+"#;
+    let p = TempProject::new("imgf", &[("deep.py", source)]);
+    let mut ops = PythonOps::open(&p.0);
+    ops.allow();
+    let Some(mut e) = engine(&mut ops) else {
+        return;
+    };
+    e.set_mode(CookMode::Offline { fps: 60.0 });
+    let nodes = ["values", "singles", "doubles", "halves"]
+        .map(|n| add(&mut e, &format!("py.deep.{n}"), &format!("{n}1")));
+    let short = add(&mut e, "py.deep.short", "short1");
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Rgba16Float,
+        // And back: the pixels follow the project's depth.
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        e.set_format(format);
+        for node in nodes {
+            e.cook(&[node], 0.0).unwrap();
+            assert_eq!(e.error(node), None);
+            let tex = e.result(node).unwrap();
+            let raw = lsr_interop::readback::read_raw(e.device(), e.queue(), tex).unwrap();
+            if format == wgpu::TextureFormat::Rgba8Unorm {
+                assert_eq!(raw, [128, 255, 64, 255, 0, 0, 51, 128]);
+                continue;
+            }
+            let got: Vec<f32> = raw
+                .chunks(2)
+                .map(|b| lsr_interop::readback::half_to_f32(u16::from_le_bytes([b[0], b[1]])))
+                .collect();
+            for (v, want) in got
+                .iter()
+                .zip([0.5001, 2.0, 0.25, 1.0, -1.0, 0.0, 0.2, 0.5])
+            {
+                assert!((v - want).abs() < 5e-4, "{got:?}");
+            }
+        }
+        e.cook(&[short], 0.0).unwrap();
+        let msg = e.error(short).unwrap();
+        assert!(msg.contains("expected 8 values (2x1 RGBA), got 4"), "{msg}");
+    }
 }
 
 /// Exceptions and bad results show on the node with the file's line.

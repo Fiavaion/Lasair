@@ -49,12 +49,15 @@ impl SigOp for AudioOut {
         let Some(output) = &self.output else {
             return Ok(());
         };
+        // The device thread reopens the device after an unplug; until then
+        // this shows why nothing plays.
         if let Some(e) = output.error() {
-            return Err(e.to_owned());
+            return Err(e);
         }
-        let (Some(format), Some(ring)) = (output.format(), output.ring()) else {
+        let Some(opened) = output.opened() else {
             return Ok(());
         };
+        let (format, ring) = (&opened.format, &opened.ring);
         // Control-rate channels carry no audio.
         if input.rate() <= 0.0 || input.is_empty() || input.samples() == 0 {
             return Ok(());
@@ -191,14 +194,15 @@ mod tests {
         };
         // Open the device before pushing anything.
         cook(&mut op, 0);
-        while op.output.as_ref().unwrap().ring().is_none() {
+        while op.output.as_ref().unwrap().opened().is_none() {
             assert!(start.elapsed() < Duration::from_secs(5), "device opened");
             std::thread::sleep(Duration::from_millis(2));
         }
+        let ring = op.output.as_ref().unwrap().opened().unwrap().ring.clone();
         // Push each 10 ms block only once the device has played the last,
         // so the latency cap never drops audio however slow the machine.
         for f in 1..=20 {
-            while op.output.as_ref().unwrap().ring().unwrap().available() > 0 {
+            while ring.available() > 0 {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
                     "device keeps playing"
@@ -207,7 +211,7 @@ mod tests {
             }
             assert_eq!(cook(&mut op, f), Some(0.8), "passes the input through");
         }
-        while op.output.as_ref().unwrap().ring().unwrap().available() > 0 {
+        while ring.available() > 0 {
             assert!(start.elapsed() < Duration::from_secs(10));
             std::thread::sleep(Duration::from_millis(1));
         }

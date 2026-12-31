@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 lsr-core.workspace = true
 lsr-gpu.workspace = true
+lsr-io.workspace = true
 pyo3.workspace = true
 log.workspace = true
 wgpu.workspace = true

@@ -69,6 +69,12 @@ def test_listen_beyond_loopback_needs_a_token():
     assert p.returncode == 2 and "without --token" in err and out == ""
 
 
+def test_listen_beyond_loopback_needs_a_long_token():
+    p = spawn("--listen", "0.0.0.0:0", env={"LSR_AI_HOST_TOKEN": "short-token"})
+    out, err = p.communicate(timeout=30)
+    assert p.returncode == 2 and "at least 16" in err and "token_urlsafe" in err and out == ""
+
+
 def test_token_from_the_environment_is_enforced(listening):
     addr = listening(env={"LSR_AI_HOST_TOKEN": "env-token"})
     c = Client(addr)

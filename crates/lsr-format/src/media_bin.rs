@@ -251,7 +251,10 @@ pub fn bin_from_str(source: &str) -> Result<MediaBin, FormatError> {
     let root = doc.as_table();
     only_keys(root, &["format", "item"], "the file")?;
     check_format(root)?;
-    let mut bin = MediaBin::default();
+    // Sorted once at the end and checked for repeats by set, so a bin of a
+    // whole wedge's items loads in time proportional to its size.
+    let mut entries = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (i, t) in tables(root.get("item"), "item")?.into_iter().enumerate() {
         let at = format!("item {}", i + 1);
         only_keys(
@@ -329,15 +332,16 @@ pub fn bin_from_str(source: &str) -> Result<MediaBin, FormatError> {
             cook_ms,
             attributes,
         };
-        if bin.contains(&entry.wedge, &entry.hash) {
+        if !seen.insert((entry.wedge.clone(), entry.hash.clone())) {
             return Err(invalid(format!(
                 "{at}: `{}` is listed twice for wedge `{}`",
                 entry.hash, entry.wedge
             )));
         }
-        bin.insert(entry);
+        entries.push(entry);
     }
-    Ok(bin)
+    entries.sort_by(|a, b| key(a).cmp(&key(b)));
+    Ok(MediaBin { entries })
 }
 
 /// The bin folder of the project at `dir`.

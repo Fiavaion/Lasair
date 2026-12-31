@@ -9,11 +9,24 @@ rate, and the status line under each node says where it runs, its AI fps and lat
 Invert runs the built-in reference model, so it works with the plain AI Host and no downloads.
 Diffusion needs SD-Turbo from the model manager (Models window; non-commercial licence) and the
 host's `diffusion` extra; its route `local → lan:studio` prefers a Windows/NVIDIA machine named
-`studio` for real time and falls back to this machine at interactive rates. Control Prep draws
-the edges that condition it. The vision nodes need their ONNX models; Video Model routes to a
+`studio` for real time and falls back to this machine at interactive rates. The vision nodes need their ONNX models; Video Model routes to a
 cloud provider, which Sovereign mode blocks until you turn it off and set a spend cap.
 
 Try: drag Diffusion's Weight 2 to morph from the first prompt to the second; switch the
-Governor between hold, blend and flow and watch the motion between AI frames.
+Governor between hold, blend and flow and watch the motion between AI frames. View the Panel
+(or View > Perform Mode), type into a Field and press Enter: the Fields are wired into the first
+Diffusion's `prompt`, `prompt2` and `negative` inputs, and each text takes its parameter's place
+(Prompt 2 shows once Weight 2 is up). Clear a Field to get the parameter back.
+
+The noise is cut into shapes (Threshold), Control Prep draws their edges, and those are wired into
+the first Diffusion's `control`, with a ramp into its `style`.
+Its status line notes that no model uses them yet, and it runs without them. To use them, set
+Model to an SD 1.5 model from the model manager (`lcm-dreamshaper-v7`), ControlNet to
+`control-sd15-canny` and Style Model to `ip-adapter-sd15`: the result then keeps the edges and
+takes the ramp's colours.
+
+The second Diffusion follows the deck: two Prompt Clips play on the crossfader's sides, and it
+paints the blend of their prompts. View it and move the crossfader in the Stage tab. The Panel's
+Clip prompt is wired into the first clip and takes the place of that clip's Prompt.
 '''
 resolution = [1280, 720]

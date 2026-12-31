@@ -44,10 +44,31 @@ def listen(addr: str, ctx: HostContext) -> None:
         bound = server.getsockname()
         shown = f"[{bound[0]}]" if family == socket.AF_INET6 else bound[0]
         print(f"lsr-ai-host listening on {shown}:{bound[1]}", flush=True)
-        while True:
+        serve(server, ctx)
+
+
+def serve(server: socket.socket, ctx: HostContext) -> None:
+    """Accepts sessions on `server` until it is closed. When the cap on
+    connections whose session is not open yet is reached, the one that has
+    waited longest is dropped to make room."""
+    while True:
+        try:
             conn, peer = server.accept()
-            log.info("session from %s", peer)
-            threading.Thread(target=Session(conn, ctx).run, name=f"session:{peer}", daemon=True).start()
+        except OSError:
+            if server.fileno() == -1:
+                return  # closed
+            time.sleep(0.1)  # e.g. out of file descriptors: let sessions end
+            continue
+        log.info("session from %s", peer)
+        try:
+            session = Session(conn, ctx)
+        except OSError:
+            conn.close()
+            continue
+        evicted = ctx.admit(session)
+        if evicted is not None:
+            evicted.drop_unopened("too many connections waiting to open a session")
+        threading.Thread(target=session.run, name=f"session:{peer}", daemon=True).start()
 
 
 def pid_alive(pid: int) -> bool:

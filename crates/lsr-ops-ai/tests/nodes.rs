@@ -250,6 +250,76 @@ fn offline_with_no_host_errors_fast() {
     }
 }
 
+/// A node without a model asks no host for one: it says what to do.
+#[test]
+fn a_node_without_a_model_says_so() {
+    let mut e = engine_or_skip!();
+    let onnx = add(&mut e, "ai.onnx", &[]);
+    e.cook(&[onnx], 0.0).unwrap();
+    assert_eq!(e.error(onnx), None);
+    assert!(e.status(onnx).unwrap().starts_with("choose a model"));
+    e.set_mode(CookMode::Offline { fps: 30.0 });
+    e.cook(&[onnx], 0.1).unwrap();
+    assert!(e.error(onnx).unwrap().contains("Model is empty"));
+}
+
+/// Its model cleared, a node shows its input again; set again, the first
+/// new result shows, however many came before.
+#[test]
+fn a_model_cleared_and_set_again_starts_afresh() {
+    static SLOW: OnceLock<&'static Supervisor> = OnceLock::new();
+    let sup = *SLOW.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let opts = RefHostOptions {
+            delay: Duration::from_millis(50),
+            ..Default::default()
+        };
+        std::thread::spawn(move || serve(listener, opts));
+        let sup: &'static Supervisor = Box::leak(Box::new(Supervisor::new()));
+        sup.set(HostSpec {
+            name: "local".into(),
+            kind: HostKind::Remote { addr, token: None },
+        });
+        sup
+    });
+    let mut e = engine_or_skip!(engine_with(sup));
+    let ai = inverting(&mut e, "hold");
+    let model = |e: &mut Engine, name: &str| {
+        let edit = Edit::SetParam {
+            node: ai,
+            param: "model".into(),
+            value: Some(Param::constant(json!(name))),
+        };
+        e.edit("model", [edit]).unwrap();
+    };
+    let mut frame = 0;
+    let mut cook = |e: &mut Engine| {
+        frame += 1;
+        e.cook(&[ai], f64::from(frame) / 60.0).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        pixel(e, ai)[0]
+    };
+    let mut until_inverted = |e: &mut Engine| {
+        let t0 = Instant::now();
+        while cook(e) < 150 {
+            assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", e.status(ai));
+        }
+        t0.elapsed()
+    };
+    until_inverted(&mut e);
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(3) {
+        until_inverted(&mut e);
+    }
+    model(&mut e, "");
+    e.cook(&[ai], 90.0).unwrap();
+    near(pixel(&e, ai), [51, 102, 153, 255]);
+    model(&mut e, "builtin.invert");
+    let took = until_inverted(&mut e);
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+}
+
 #[test]
 fn control_prep_finds_edges_and_thresholds() {
     let mut e = engine_or_skip!();
@@ -276,4 +346,87 @@ fn control_prep_finds_edges_and_thresholds() {
     wire(&mut e, ramp, step, "image");
     e.cook(&[step], 0.0).unwrap();
     assert_eq!(e.error(step), None);
+}
+
+/// Cooks live until `done` holds for the node's error or status.
+fn cook_until(e: &mut Engine, node: NodeId, done: impl Fn(Option<&str>, Option<&str>) -> bool) {
+    let t0 = Instant::now();
+    loop {
+        let c = Instant::now();
+        e.cook(&[node], t0.elapsed().as_secs_f64()).unwrap();
+        assert!(c.elapsed() < Duration::from_millis(250), "a cook waited");
+        if done(e.error(node), e.status(node)) {
+            return;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "error {:?}, status {:?}",
+            e.error(node),
+            e.status(node)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A project naming a pickle-format checkpoint is refused before anything
+/// goes to a host, live and offline; a safetensors-only folder or an
+/// `.onnx` file is used and shown as outside the catalogue.
+#[test]
+fn a_pickle_model_path_is_refused_before_any_host_sees_it() {
+    let dir = std::env::temp_dir().join(format!("lsr-pickle-node-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sd/unet")).unwrap();
+    let ckpt = dir.join("model.ckpt");
+    std::fs::write(&ckpt, b"not really a pickle").unwrap();
+    std::fs::write(dir.join("sd/unet/diffusion_pytorch_model.bin"), b"x").unwrap();
+    let onnx = dir.join("tiny.onnx");
+    std::fs::write(&onnx, b"x").unwrap();
+
+    let mut e = engine_or_skip!();
+    // The engine's first cook sets up the GPU, which can be slow on a shared
+    // machine: a node without a model takes it, so only the checks are timed.
+    let idle = add(&mut e, "ai.diffusion", &[("model", json!(""))]);
+    e.cook(&[idle], 0.0).unwrap();
+    let ckpt_s = ckpt.to_string_lossy().into_owned();
+    let ai = add(&mut e, "ai.diffusion", &[("model", json!(ckpt_s))]);
+    cook_until(&mut e, ai, |err, _| {
+        err.is_some_and(|m| m.contains("model.ckpt") && m.contains("pickle-format"))
+    });
+    // A folder whose weights are pickle only.
+    let sd = dir.join("sd").to_string_lossy().into_owned();
+    e.edit(
+        "model",
+        [Edit::SetParam {
+            node: ai,
+            param: "model".into(),
+            value: Some(Param::constant(json!(sd))),
+        }],
+    )
+    .unwrap();
+    cook_until(&mut e, ai, |err, _| {
+        err.is_some_and(|m| m.contains("diffusion_pytorch_model.bin") && m.contains("safetensors"))
+    });
+    // Offline the check runs in the cook and the error comes at once.
+    let mut off = engine_or_skip!();
+    off.set_mode(CookMode::Offline { fps: 30.0 });
+    let ai = add(&mut off, "ai.diffusion", &[("model", json!(ckpt_s))]);
+    let _ = off.cook(&[ai], 0.0);
+    let err = off.error(ai).expect("a node error").to_owned();
+    assert!(
+        err.contains("model.ckpt") && err.contains("convert it to .safetensors"),
+        "{err}"
+    );
+
+    // An .onnx file is allowed; its status says it is outside the catalogue.
+    let onnx_s = onnx.to_string_lossy().into_owned();
+    let ai = add(
+        &mut e,
+        "ai.model",
+        &[("adapter", json!("onnx")), ("model", json!(onnx_s))],
+    );
+    cook_until(&mut e, ai, |err, status| {
+        err.is_none()
+            && status.is_some_and(|s| s.contains("outside the catalogue, no licence record"))
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

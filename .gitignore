@@ -23,6 +23,8 @@ __pycache__/
 # Installer output (packaging/)
 /dist/
 
+# Files set aside rather than deleted (never committed)
+_archive/
 # Local secrets (API keys); see .env.example
 .env
 
@@ -34,3 +36,6 @@ desktop.ini
 *.log
 .venv/
 .claude/settings.local.json
+
+# Ableton Link source for the optional plugin (packaging/link/fetch-link.sh)
+crates/lsr-plugin-link/link-src/

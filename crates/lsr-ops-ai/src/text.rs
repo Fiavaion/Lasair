@@ -9,8 +9,23 @@
 //! capacity, so publishing and reading a text no longer than the last one
 //! allocate nothing; both happen only when a new text arrives.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+use lsr_core::dat::Dat;
+
+/// The prompt a wired DAT gives, which takes the place of a prompt
+/// parameter: its text without the blanks around it. `None` (the parameter
+/// stays) when nothing is wired, the text is blank or it is a table.
+/// Allocates nothing.
+pub fn wired_prompt(dat: Option<&Dat>) -> Option<&str> {
+    let dat = dat.filter(|d| d.is_text())?;
+    match dat.as_text() {
+        Cow::Borrowed(text) => Some(text.trim()).filter(|t| !t.is_empty()),
+        Cow::Owned(_) => None,
+    }
+}
 
 #[derive(Debug, Default)]
 struct Entry {

@@ -122,7 +122,39 @@ pub fn run(project: &Path, out: &Path, opts: &RenderOptions, movie: &MovieOption
     let start = Instant::now();
     let mut size = (0, 0);
     let mut recorder: Option<Recorder> = None;
+    let mut blocks: Option<lsr_gpu::capture::Capture> = None;
     for i in opts.range.clone() {
+        // HAP: the image compressed on the GPU, as Record does.
+        if let Output::Movie(path, codec) = &output
+            && let Some(format) = block_format(*codec)
+        {
+            let (w, h, data) = r.frame_blocks(i, format, &mut blocks)?;
+            for w in r.take_warnings() {
+                eprintln!("warning: {w}");
+            }
+            size = (w, h);
+            let rec = match &mut recorder {
+                Some(rec) => rec,
+                None => {
+                    let mut rec = Recorder::start(Settings {
+                        path: path.clone(),
+                        width: w,
+                        height: h,
+                        fps: Settings::fps_fraction(opts.fps),
+                        codec: *codec,
+                        bitrate: None,
+                        half: false,
+                    })
+                    .map_err(|e| anyhow::anyhow!("--out {}: {e}", path.display()))?;
+                    rec.wait_open()
+                        .map_err(|e| anyhow::anyhow!("--out {}: {e}", path.display()))?;
+                    recorder.insert(rec)
+                }
+            };
+            rec.push_wait(&data)
+                .map_err(|e| anyhow::anyhow!("frame {i}: {e}"))?;
+            continue;
+        }
         let frame = r.frame(i)?;
         for w in r.take_warnings() {
             eprintln!("warning: {w}");
@@ -141,6 +173,7 @@ pub fn run(project: &Path, out: &Path, opts: &RenderOptions, movie: &MovieOption
                             fps: Settings::fps_fraction(opts.fps),
                             codec: *codec,
                             bitrate: movie.bitrate,
+                            half: frame.half.is_some(),
                         })
                         .map_err(|e| anyhow::anyhow!("--out {}: {e}", path.display()))?;
                         rec.wait_open()
@@ -149,7 +182,7 @@ pub fn run(project: &Path, out: &Path, opts: &RenderOptions, movie: &MovieOption
                     }
                 };
                 // Offline every frame is encoded: wait for the encoder.
-                rec.push_wait(&frame.rgba)
+                rec.push_wait(frame.half.as_deref().unwrap_or(&frame.rgba))
                     .map_err(|e| anyhow::anyhow!("frame {i}: {e}"))?;
             }
         }
@@ -229,25 +262,48 @@ fn output(out: &Path, movie: &MovieOptions) -> Result<Output> {
     Ok(Output::Movie(out.to_owned(), codec))
 }
 
+/// The GPU block format of a HAP codec.
+pub fn block_format(codec: Codec) -> Option<lsr_gpu::bc_encode::BlockFormat> {
+    lsr_gpu::bc_encode::BlockFormat::from_fourcc(codec.hap()?.fourcc()?)
+}
+
 /// One rendered frame, tightly packed RGBA8.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// In a 16-bit project (PRD A112) the image as the engine has it:
+    /// RGBA 16-bit floats, little-endian, 8 bytes a pixel. A PNG is then
+    /// written with 16 bits a channel and a movie gets these.
+    pub half: Option<Vec<u8>>,
 }
 
 impl Frame {
+    /// A 16-bit project's frame as a PNG's 16-bit samples (big-endian,
+    /// clamped to 0 to 1).
+    pub fn png16(&self) -> Option<Vec<u8>> {
+        let samples = lsr_interop::readback::halves_to_rgba16(self.half.as_deref()?);
+        Some(samples.iter().flat_map(|v| v.to_be_bytes()).collect())
+    }
+
+    /// The frame as a PNG: 8 bits a channel, or 16 with [`Self::half`]
+    /// (clamped to 0 to 1).
     pub fn write_png(&self, path: &Path) -> Result<()> {
         let file = std::io::BufWriter::new(
             std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?,
         );
         let mut encoder = png::Encoder::new(file, self.width, self.height);
         encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
+        let deep = self.png16();
+        encoder.set_depth(if deep.is_some() {
+            png::BitDepth::Sixteen
+        } else {
+            png::BitDepth::Eight
+        });
         encoder
             .write_header()?
-            .write_image_data(&self.rgba)
+            .write_image_data(deep.as_deref().unwrap_or(&self.rgba))
             .with_context(|| format!("writing {}", path.display()))?;
         Ok(())
     }
@@ -268,6 +324,10 @@ pub struct Renderer {
     python: Option<lsr_py::ops::PythonOps>,
     /// The project's timeline, evaluated at each frame's time.
     timeline: Option<lsr_timeline::Player>,
+    /// The project's decks, and what their Prompt Clips give the AI nodes
+    /// that follow them (FR-A5).
+    stage: lsr_stage::Stage,
+    clips: lsr_ops_ai::feed::ClipFeeds,
     /// The loaded project's kernel operators (their files' texts).
     kernels: Option<lsr_ops_pnt::project::ProjectKernels>,
     /// The hosts the project's AI nodes run on.
@@ -325,6 +385,8 @@ impl Renderer {
             warnings: Vec::new(),
             python: None,
             timeline: None,
+            stage: lsr_stage::Stage::default(),
+            clips: lsr_ops_ai::feed::ClipFeeds::default(),
             kernels: None,
             supervisor,
             source: None,
@@ -397,15 +459,27 @@ impl Renderer {
             self.warnings.push(format!("AI host tokens: {e}"));
             Default::default()
         });
-        lsr_ai::hosts::apply(&project.ai, &tokens, self.supervisor);
+        let (ai, held) = crate::project::ai_settings(&project.ai, dir);
+        self.warnings.extend(held);
+        lsr_ai::hosts::apply(&ai, &tokens, self.supervisor);
         lsr_ai::router::spend().reset();
+        // The timeline names the network as written: what plays names the
+        // flat one (a promoted parameter is the parameters it drives).
+        let mut unplayed = Vec::new();
+        let timeline = project
+            .timeline
+            .as_ref()
+            .map(|doc| lsr_format::cooked::timeline(doc, &net, &flat, &mut unplayed));
         self.source = Some(Source {
             net: net.clone(),
             packs: project.packs.clone(),
             registry: registry.clone(),
-            timeline: project.timeline.clone(),
+            timeline: project.timeline.take(),
             node: opts.node.clone(),
         });
+        // Before the load, so the operators are made once, for the depth.
+        self.engine
+            .set_format(lsr_gpu::engine::format_of_depth(project.depth.bits()));
         self.engine
             .load(flat.network)
             .map_err(|e| match e {
@@ -424,15 +498,14 @@ impl Renderer {
         self.python = Some(python);
         // Live values belong to the project they were set for.
         self.engine.clear_live();
-        self.timeline = project
-            .timeline
-            .take()
-            .map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
+        self.timeline = timeline.map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
+        self.stage = lsr_stage::Stage::read(self.engine.network(), self.engine.registry());
+        self.clips = lsr_ops_ai::feed::ClipFeeds::default();
         if let Some(p) = &self.timeline {
             self.warnings.extend(
-                p.timeline()
-                    .problems()
+                unplayed
                     .iter()
+                    .chain(p.timeline().problems())
                     .map(|e| format!("timeline.toml: {e}")),
             );
         }
@@ -487,9 +560,13 @@ impl Renderer {
             src.node.as_deref(),
             &[WireType::Img],
         )?;
+        // Problems were said when the project was loaded.
+        let timeline = src
+            .timeline
+            .as_ref()
+            .map(|doc| lsr_format::cooked::timeline(doc, &net, &flat, &mut Vec::new()));
         let mut cooked = flat.network;
         place(&mut cooked, &src.registry)?;
-        let timeline = src.timeline.clone();
         self.engine.load(cooked)?;
         // Network Python (Script DATs, Python expressions): the same flag
         // allows what the project holds as opened.
@@ -498,11 +575,34 @@ impl Renderer {
         }
         self.engine.clear_live();
         self.timeline = timeline.map(|doc| lsr_timeline::Player::offline(doc, &self.engine));
+        self.stage = lsr_stage::Stage::read(self.engine.network(), self.engine.registry());
+        self.clips = lsr_ops_ai::feed::ClipFeeds::default();
         self.output = output;
         self.output_label = label;
         self.output_kind = kind;
         self.unavailable.clear();
         Ok(())
+    }
+
+    /// Gives the AI nodes that follow a deck what its Prompt Clips play at
+    /// `time`, as the show does. What that reads (the texts wired into the
+    /// clips, the deck's clock) is added to `requested`.
+    fn feed_clips(&mut self, time: f64, requested: &mut Vec<NodeId>) {
+        let live = self.engine.live_values();
+        self.stage
+            .follow_live(|n| live.get(n, "target").and_then(lsr_stage::target_of));
+        let clock = self.stage.deck().and_then(lsr_stage::Deck::clock);
+        let channels = clock.and_then(|c| self.engine.channels(c));
+        let beat = lsr_stage::beat_position(
+            channels.and_then(|c| c.value("beat")),
+            channels.and_then(|c| c.value("beat_phase")),
+            time,
+        );
+        self.clips.frame(&mut self.engine, &self.stage, beat);
+        if self.clips.active() {
+            requested.extend(clock);
+            requested.extend(self.clips.texts());
+        }
     }
 
     /// Cooks frame `i` (at `i / fps` seconds) with the output node and what
@@ -515,6 +615,7 @@ impl Renderer {
             // Nodes the timeline's conditions read cook with the output.
             requested.extend_from_slice(p.watched());
         }
+        self.feed_clips(i as f64 / self.fps, &mut requested);
         self.engine
             .cook(&requested, i as f64 / self.fps)
             .with_context(|| format!("frame {i}"))?;
@@ -576,14 +677,55 @@ impl Renderer {
                 self.output_name()
             )
         })?;
-        let rgba =
-            lsr_interop::readback::read_rgba8(self.engine.device(), self.engine.queue(), texture)
+        let raw =
+            lsr_interop::readback::read_raw(self.engine.device(), self.engine.queue(), texture)
                 .with_context(|| format!("frame {i}: reading the image back"))?;
+        let (rgba, half) = if texture.format() == wgpu::TextureFormat::Rgba16Float {
+            (lsr_interop::readback::halves_to_rgba8(&raw), Some(raw))
+        } else {
+            (raw, None)
+        };
         Ok(Frame {
             width: texture.width(),
             height: texture.height(),
             rgba,
+            half,
         })
+    }
+
+    /// Cooks frame `i` and compresses the output into HAP's 4×4 blocks
+    /// of `format` on the GPU (`capture` is made for the image's size and
+    /// kept): the image's size and its blocks, rows of blocks top to bottom.
+    pub fn frame_blocks(
+        &mut self,
+        i: u64,
+        format: lsr_gpu::bc_encode::BlockFormat,
+        capture: &mut Option<lsr_gpu::capture::Capture>,
+    ) -> Result<(u32, u32, Vec<u8>)> {
+        self.cook(i)?;
+        let texture = self.engine.result(self.output).with_context(|| {
+            format!(
+                "frame {i}: {} has no image (is it an IMG node that cooked?)",
+                self.output_name()
+            )
+        })?;
+        let (w, h) = (texture.width(), texture.height());
+        let (device, queue) = (self.engine.device(), self.engine.queue());
+        let c = match capture {
+            Some(c) if c.size() == (w, h) => c,
+            _ => capture.insert(lsr_gpu::capture::Capture::blocks(
+                device, queue, w, h, 1, format,
+            )),
+        };
+        c.copy(device, queue, texture);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let mut data = Vec::with_capacity(format.bytes(w, h) as usize);
+        c.poll(device, |row, _| data.extend_from_slice(row));
+        anyhow::ensure!(
+            data.len() as u64 == format.bytes(w, h),
+            "frame {i}: the compressed image did not come back"
+        );
+        Ok((w, h, data))
     }
 
     /// Warnings since the last call.
@@ -830,6 +972,9 @@ pub fn classify(type_id: &str) -> Option<Class> {
         // Maps its input into the output image; the native window is the
         // app's, so a render (and `check`) produces the mapped image.
         "cmp.window" => Pure,
+        // A Panel and its widgets put out their stored values (and what a
+        // timeline track sets): nobody moves a widget in a render.
+        "cmp.panel" | "cmp.button" | "cmp.slider" | "cmp.xy" | "cmp.field" | "cmp.list" => Pure,
         "mat.line" | "mat.matcap" | "mat.pbr" | "mat.point_sprite" | "mat.splat" | "mat.toon"
         | "mat.unlit" => {
             Pure
@@ -853,9 +998,9 @@ pub fn classify(type_id: &str) -> Option<Class> {
         // Compile; persistent `state` images and buffers also make it stateful.
         "img.compute" => Waits,
         "img.analyze" => OneFrameLate,
-        "img.share_in" | "sig.audio_in" | "sig.input" | "sig.midi_in" | "sig.osc_in"
+        "img.share_in" | "img.ndi_in" | "sig.audio_in" | "sig.input" | "sig.midi_in" | "sig.osc_in"
         | "sig.timecode_in" => LiveInput,
-        "img.share_out" | "img.pixel_map" | "sig.audio_out" | "sig.dmx_out" | "sig.midi_out"
+        "img.share_out" | "img.ndi_out" | "img.pixel_map" | "sig.audio_out" | "sig.dmx_out" | "sig.midi_out"
         | "sig.osc_out" => Sink,
         _ => return None,
     })
@@ -1053,6 +1198,34 @@ mod tests {
         b.save("stateless")
     }
 
+    /// A 16-bit project's frame (PRD A112) is a 16-bit PNG: 0.5, 2.0 and
+    /// -1.0 clamp to 32768, 65535 and 0.
+    #[test]
+    fn a_sixteen_bit_frame_writes_a_sixteen_bit_png() {
+        let half = [0x00, 0x38, 0x00, 0x40, 0x00, 0xbc, 0x00, 0x3c].repeat(2);
+        let frame = Frame {
+            width: 2,
+            height: 1,
+            rgba: lsr_interop::readback::halves_to_rgba8(&half),
+            half: Some(half),
+        };
+        let path = std::env::temp_dir().join(format!("lsr-png16-{}.png", std::process::id()));
+        frame.write_png(&path).unwrap();
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                .read_info()
+                .unwrap();
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Sixteen);
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        reader.next_frame(&mut buf).unwrap();
+        let samples: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(samples[..4], [32768, 65535, 0, 65535]);
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[test]
     fn every_operator_is_classified() {
         let registry = crate::builtin_registry();
@@ -1158,6 +1331,49 @@ mod tests {
         assert!(level.is_some_and(|l| l > 0.0), "{level:?}");
     }
 
+    /// HAP (PRD A51): the GPU's blocks of a rendered frame decode, with the
+    /// decoder Movie In uses, to the frame within each format's loss; an
+    /// odd size (partial edge blocks) included.
+    #[test]
+    fn hap_blocks_decode_back_to_the_frame() {
+        use lsr_gpu::bc_encode::BlockFormat;
+        use lsr_io::video::hap::{HapFormat, HapFrame};
+        let Some(mut r) = renderer() else { return };
+        for size in [[160, 90], [101, 57]] {
+            let o = RenderOptions {
+                size: Some(size),
+                ..opts(0..40)
+            };
+            r.load(&example("kaleidoscope-tunnel"), &o).unwrap();
+            let frame = r.frame(30).unwrap();
+            for (format, hap, min_db) in [
+                (BlockFormat::Bc1, HapFormat::Bc1, 32.0),
+                (BlockFormat::Bc3, HapFormat::Bc3, 32.0),
+                (BlockFormat::YCoCgBc3, HapFormat::YCoCgBc3, 36.0),
+            ] {
+                let mut capture = None;
+                let (w, h, data) = r.frame_blocks(30, format, &mut capture).unwrap();
+                assert_eq!((w, h), (frame.width, frame.height));
+                assert_eq!(data.len() as u64, format.bytes(w, h));
+                let mut rgba = Vec::new();
+                lsr_io::video::bc::to_rgba(&HapFrame { format: hap, data }, w, h, &mut rgba)
+                    .unwrap();
+                let (mut se, mut n) = (0f64, 0f64);
+                for (a, b) in rgba.chunks(4).zip(frame.rgba.chunks(4)) {
+                    for c in 0..3 {
+                        se += (f64::from(a[c]) - f64::from(b[c])).powi(2);
+                        n += 1.0;
+                    }
+                    if hap == HapFormat::Bc3 {
+                        assert!(a[3].abs_diff(b[3]) <= 2, "alpha {} vs {}", a[3], b[3]);
+                    }
+                }
+                let psnr = 10.0 * (255.0f64.powi(2) / (se / n).max(1e-9)).log10();
+                assert!(psnr > min_db, "{hap:?} at {size:?}: {psnr:.1} dB");
+            }
+        }
+    }
+
     /// M3 Stage: the deck example (layers switching on the clock's beats,
     /// a wipe, a fade) renders to identical frames twice, and the layer
     /// driven by an LFO changes clip within the range.
@@ -1180,6 +1396,45 @@ mod tests {
             "{:?}",
             a.engine.status(shapes)
         );
+    }
+
+    /// AI clips offline (FR-A5): the node that follows a deck gets what the
+    /// deck's Prompt Clips play, a text wired into a clip included, as in
+    /// the show. The clip whose text it is need not play when the render
+    /// starts: its text is there on the frame that launches it.
+    #[test]
+    fn prompt_clips_feed_their_follower_offline() {
+        let Some(mut r) = renderer() else { return };
+        let mut b = Builder::new();
+        let typed = b.node("cmp.field", "typed", &[("value", json!("a red moon"))]);
+        let plain = b.node("ai.prompt", "plain", &[("prompt", json!("a forest"))]);
+        let wired = b.node("ai.prompt", "wired", &[("prompt", json!("a city"))]);
+        b.edit(Edit::Connect {
+            wire: Wire::new(Endpoint::new(typed, "text"), Endpoint::new(wired, "prompt")),
+        });
+        let layer = b.node("img.layer", "layer", &[("target", json!(0))]);
+        let mixer = b.node("img.mixer", "deck", &[]);
+        b.wire(plain, layer, "clip0");
+        b.wire(wired, layer, "clip1");
+        b.wire(layer, mixer, "layer0");
+        // Not cooked: what it is sent is what counts here.
+        let follower = b.node(
+            "ai.diffusion",
+            "follower",
+            &[("prompts_from", json!("deck"))],
+        );
+        let project = b.save("ai-clips");
+        let o = RenderOptions {
+            node: Some("deck".into()),
+            ..opts(0..4)
+        };
+        r.load(&project.0, &o).unwrap();
+        let prompt = |r: &Renderer| r.engine.live_values().get(follower, "prompt1").cloned();
+        render(&mut r, 0..2);
+        assert_eq!(prompt(&r), Some(json!("a forest")));
+        r.engine.set_live(layer, "target", Some(&json!(1)));
+        render(&mut r, 2..3);
+        assert_eq!(prompt(&r), Some(json!("a red moon")));
     }
 
     /// The kernel examples (project kernel operators from `kernels/*.atk`,
@@ -1648,6 +1903,64 @@ mod tests {
         assert_eq!(render(&mut c, [48])[0].1, fa[48].1);
         // And going back to frame 24 un-fires it.
         assert_eq!(render(&mut c, [24])[0].1, fa[24].1);
+    }
+
+    /// A track on a Pack's promoted parameter animates the parameters
+    /// inside that take it: Vignette's Amount held at 0 by the timeline
+    /// (it is stored as 0.9) leaves the image alone. One on a parameter
+    /// the Pack does not promote is said and left out.
+    #[test]
+    fn a_timeline_track_animates_a_promoted_parameter() {
+        use lsr_format::timeline::{Key, TimelineDoc};
+        let Some(mut r) = renderer() else { return };
+        let mut project = lsr_format::load(&example("pack-vignette")).unwrap();
+        let instance = project.networks[lsr_format::MAIN]
+            .node_by_name("vignette1")
+            .unwrap()
+            .id;
+        let dir = TempProject(std::env::temp_dir().join(format!(
+            "lsr-render-pack-track-{}.lasair",
+            std::process::id()
+        )));
+        lsr_format::save(&dir.0, &project).unwrap();
+        let frames = |r: &mut Renderer, node: &str| {
+            let o = RenderOptions {
+                node: Some(node.into()),
+                ..opts(0..3)
+            };
+            r.load(&dir.0, &o).unwrap();
+            let warnings = r.take_warnings();
+            (render(r, 0..3), warnings)
+        };
+        let worst = |a: &[(u64, Frame)], b: &[(u64, Frame)]| {
+            a.iter()
+                .zip(b)
+                .flat_map(|(a, b)| a.1.rgba.iter().zip(&b.1.rgba))
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap()
+        };
+        let (source, _) = frames(&mut r, "clouds");
+        let (stored, warnings) = frames(&mut r, "vignette1");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(worst(&stored, &source) > 40, "the vignette shows as stored");
+        let mut doc = TimelineDoc::default();
+        doc.track_mut(instance, "amount", None).keys = vec![Key::new(0.0, 0.0), Key::new(1.0, 0.0)];
+        doc.track_mut(instance, "nope", None).keys = vec![Key::new(0.0, 0.0)];
+        project.timeline = Some(doc);
+        lsr_format::save(&dir.0, &project).unwrap();
+        let (animated, warnings) = frames(&mut r, "vignette1");
+        assert_eq!(
+            warnings,
+            [
+                "timeline.toml: track node 1 `nope`: vignette1 (a Pack) has no promoted parameter `nope`"
+            ]
+        );
+        assert!(
+            worst(&animated, &source) <= 1,
+            "amount 0 from the track: {}",
+            worst(&animated, &source)
+        );
     }
 
     /// A cue's condition reads a SIG node nothing is wired to: the render

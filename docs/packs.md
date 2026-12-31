@@ -21,7 +21,7 @@ Code: `crates/lsr-core/src/pack.rs` (model, validation, flattening, lock, update
 | Output | A name and the inner output it shows. |
 | Version | `MAJOR.MINOR.PATCH`. Requests: `1.2.3` (exactly), `^1.2` (compatible, as in Cargo), `*`. |
 | Help | Markdown, shown in the app; `help.md` in the Pack folder. |
-| Locked | A locked Pack cannot be edited inside. Library Packs are locked. |
+| Locked | A locked Pack cannot be edited inside, nor can a Pack it contains, wherever that one is opened. Library Packs are locked. |
 | Derived from | For an unlocked copy: the Pack and version it was copied from. |
 
 **Checks** (`PackSet::register`, which turns each Pack into an operator schema, in dependency
@@ -68,9 +68,17 @@ inner node). Renaming an instance changes its inner flat names, which resets the
 - `PackSet::edit(name, edits)` applies edits inside an unlocked Pack as one undoable step; it is
   refused for a locked Pack, and rolled back if the Pack would become invalid (for example,
   removing a node a promoted parameter drives).
-- `PackSet::unlock(network, instance)` copies the locked Pack to `<name>_local<n>` (unlocked,
-  `derived_from = "name@version"`) and returns the edits that switch that one instance to the
-  copy. Other instances are unaffected.
+- `PackSet::unlock(network, path, registry)` copies the locked Pack to `<name>_local<n>`
+  (unlocked, `derived_from = "name@version"`) and switches that one instance to the copy. Other
+  instances are unaffected. `path` leads to the instance through the instances around it. The
+  instance is a node of the Pack around it, and a locked Pack must not change, so **the unlock
+  starts at the outermost locked Pack on the path**: that one and every Pack inside it on the
+  path get a copy. An unlocked Pack further out is changed where it is, like any edit inside it,
+  so every instance of that Pack has the copy inside. Node IDs do not change: the same nodes cook
+  under the same IDs and names, and mappings, timeline tracks and node state go on.
+- An unlocked Pack that a locked one contains is locked too, in every instance, for as long as
+  the project has the locked one, also when no instance of that is left. Unlock gives an
+  instance its own copy.
 - `PackSet::relock` returns an unlocked copy's instance to the Pack it came from, keeping its
   values by the update rule below.
 
@@ -117,6 +125,12 @@ new unlocked Pack (0.1.0) and the edits that replace them with one instance, as 
 - outside expressions that named a selected node are reported as warnings.
 
 Flattening the result gives the original graph back (a test checks this).
+
+`PackSet::make_pack_inside(holder, …)` does the same with nodes inside an unlocked Pack: the new
+Pack is nested in it. A socket or promoted parameter of `holder` that used a selected node uses
+the instance instead (the parameters it drives are promoted by the new Pack too), so `holder`
+looks the same from outside and every instance of it cooks as before. The limits on nesting and
+on nodes hold: if the result would pass them, nothing changes.
 
 ## Files
 
@@ -183,9 +197,66 @@ lasair render my.lasair --out frames --node glow1        # a Pack instance's out
 lasair render my.lasair --out frames --node glow1/blur1  # a node inside it
 ```
 
-## In the app (so far)
+## In the app
 
-Opening a project with Packs works: each instance is shown expanded (`glow1__blur1`) and cooks;
-saving it is refused, because saving the expanded patch would replace the Packs with their
-insides. Make Pack, the Palette, entering and leaving Packs, and update indicators are the next
-step (`docs/milestones/m2/packs.md`).
+Built 2026-11-27 (`docs/milestones/M2.md`, "Packs in the app"). The manual's chapter 6 is the
+user's view; this is how it works.
+
+- **One node.** The document keeps the network as written: a Pack instance is one node whose
+  parameters are the promoted ones. The show's engine cooks a flattened copy that follows the
+  document. After each change the document is flattened again and the show gets the edits
+  between the two flat networks (`crates/lsr-app/src/session.rs`). The engine never sees a
+  `cmp.pack_*` type.
+- **Reading back.** The viewer shows the first output the Pack declares, a binding follows its
+  first SIG output, and an error inside a Pack is reported on the instance, at any depth. A node
+  inside a Pack is read back under its ID in the flat network (`pack::cooked_id`,
+  `Session::cooked_id`).
+- **Palette.** The Palette tab lists the newest version of each Pack in the library (the
+  `packs` folder beside the program, and `packs` in the settings folder for your own) and the
+  project's own Packs. Add puts an instance in the patch; the first instance of a Pack copies
+  it into the project.
+- **Undo.** A change to the project's Packs is one undo step that puts back the network and
+  the Packs together (`Session::change_project`), in one order with the edit steps.
+- **Make Pack.** Edit, Make Pack from Selection makes a Pack of the selected nodes
+  (`make_pack`), with a window to name it and choose the parameters to promote. Inside an
+  unlocked Pack the new one is nested in it; inside a locked one the menu item is off and says
+  why.
+- **Inside.** Double-clicking an instance, or Enter with it selected, enters it: the canvas
+  shows and edits the Pack's network (`Session::canvas`, `edit_here`). U or Leave goes back
+  up. A locked Pack is read-only; Unlock (`PackSet::unlock`) gives the instance its own copy.
+  When Packs around it are copied too, the button says so and its tooltip names them. It is one
+  undo step, and the canvas stays inside the same instance through it, its undo and its redo.
+- **Unsaved changes.** A change inside a Pack is an unsaved change of the project, like a
+  change to the network.
+- **Python.** Python in a Pack, or in a promoted parameter, runs in the nodes inside each
+  instance. File, Allow Python lists it by those nodes (`flash1/clock`).
+- **Media paths.** A path inside a Pack is saved relative to the project folder and made
+  absolute by Save As to another folder, as in the project's network. A locked Pack is left
+  as it is; Save As names it if its paths are relative.
+- **Installed builds.** The macOS app and the AppImage carry the `packs` folder
+  (`Contents/Resources/packs`, `usr/share/lasair/packs`). The Windows installer does not yet:
+  that is part of the Windows port.
+- **Updates.** A Pack the library has a newer version of is marked on its nodes and in the
+  Palette, which shows the report of `PackSet::update` before applying it as one undo step.
+- **Controls.** A MIDI or OSC mapping, a timeline track and a cue action can name a promoted
+  parameter of an instance, as they name any parameter: right-click it for Learn, or select
+  the instance and key it in the Timeline. The project's files name the instance and the
+  promoted parameter. What cooks gets a copy that names the parameters inside that take its
+  value (`lsr_format::cooked`, `Flat::targets`); the app's `Session` makes it on the way to
+  the show and gives it again when a change to the project changes it (`Session::expansion`),
+  and `lasair render` makes it when it loads the project. Save stores a mapped value on the
+  instance. A cue's `launch` on an instance that promotes a layer's `target` launches on that
+  layer, and `op('instance')` in a cue's condition reads the Pack's first SIG output. A track
+  or action on a parameter the Pack does not promote is listed with the timeline's problems.
+  Changing what a promoted parameter drives (or renaming an instance) while the timeline
+  plays gives the show the timeline again, as an edit of the timeline does.
+- **Stage.** A Pack can be a clip, and can sit between a layer and its Mixer as an effect:
+  the deck finds the layer through it (`lsr_stage`), in the network as written and in the
+  one that cooks. The Pack must use the input the layer is wired to: if nothing inside leads
+  from it to the Pack's output, the tab shows the layer and a launch on it does nothing.
+
+Not yet: a deck or a layer inside a Pack shown in the Stage tab (a cue can launch on it; a deck
+inside a Pack is never the Stage's deck), Learn or a timeline key on a parameter inside a Pack
+that is not promoted (promote it), OSCQuery addresses for promoted parameters (the nodes inside
+are advertised under their own names, `glow1__blur1`), and a merge into an open project that uses
+Packs is refused (merge the folders with `lasair merge`).

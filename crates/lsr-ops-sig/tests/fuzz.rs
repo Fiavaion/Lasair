@@ -29,7 +29,10 @@ fn random_value(name: &str, kind: &ParamKind, rng: &mut Rng) -> Option<Value> {
     match name {
         "device" | "midi_device" | "out_device" => return Some(json!("virtual")),
         "audio_device" => return Some(json!("test-tone")),
-        "host" => return Some(json!("127.0.0.1")),
+        // A host name as well as an address: names resolve on the
+        // sender's thread, never in the cook. `localhost` resolves from
+        // the hosts file, so no network is needed.
+        "host" => return Some(json!(["127.0.0.1", "localhost"][rng.next(2) as usize])),
         "port" => return Some(json!(0)),
         "file" => return None,
         _ => {}

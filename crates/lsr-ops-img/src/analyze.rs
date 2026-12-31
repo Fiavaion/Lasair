@@ -42,6 +42,7 @@ pub fn schema() -> OperatorSchema {
         cook_budget_us: 60,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 
@@ -312,7 +313,14 @@ impl Analyze {
         };
         let _ = ctx.device.poll(poll);
         for slot in &mut self.slots {
-            if slot.state.load(Ordering::Acquire) != READY {
+            let state = slot.state.load(Ordering::Acquire);
+            if state == MAPPING && slot.since.elapsed() > lsr_gpu::MAP_LOST {
+                // The map's callback was lost (see `MAP_LOST`): the slot
+                // is taken back, and the next measurement uses it.
+                slot.buffer.unmap();
+                slot.state.store(IDLE, Ordering::Release);
+            }
+            if state != READY {
                 continue;
             }
             if self.measured.is_none_or(|m| slot.frame >= m)

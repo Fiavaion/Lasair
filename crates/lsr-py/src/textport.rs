@@ -26,7 +26,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel}
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lsr_core::graph::{Edit, Param};
+use lsr_core::expr::ExprValue;
+use lsr_core::graph::{Edit, Network, NodeId, Param};
+use lsr_core::registry::Registry;
 use lsr_gpu::engine::Engine;
 use pyo3::exceptions::{PyKeyboardInterrupt, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
@@ -342,7 +344,7 @@ impl Textport {
     /// every node with its type and parameter values (the value an
     /// expression produced last, for a parameter that follows one; a
     /// vector or colour as its node read it, with bindings and expressions).
-    pub fn publish(&self, engine: &Engine) {
+    pub fn publish(&self, engine: &impl Target) {
         let reg = engine.registry();
         let net = engine.network();
         let nodes: Vec<Value> = net
@@ -397,7 +399,7 @@ impl Textport {
     /// applies parameter changes the console asked for (each one undoable
     /// edit, labelled `Textport: node.param`) and, while an entry runs,
     /// publishes the project. Returns how many edits were applied.
-    pub fn sync(&mut self, engine: &mut Engine, time: f64) -> usize {
+    pub fn sync(&mut self, engine: &mut impl Target, time: f64) -> usize {
         self.set_clock(engine.frame(), time);
         let mut answers = Vec::new();
         while let Ok(req) = self.sets.try_recv() {
@@ -417,7 +419,7 @@ impl Textport {
 }
 
 /// One console parameter change as an undoable edit.
-fn apply_set(engine: &mut Engine, req: &SetRequest) -> Result<(), String> {
+fn apply_set(engine: &mut impl Target, req: &SetRequest) -> Result<(), String> {
     let node = engine
         .network()
         .node_by_name(&req.node)
@@ -434,16 +436,55 @@ fn apply_set(engine: &mut Engine, req: &SetRequest) -> Result<(), String> {
         ));
     }
     let label = format!("Textport: {}.{}", req.node, req.param);
-    engine
-        .edit(
-            &label,
-            [Edit::SetParam {
-                node: id,
-                param: req.param.clone(),
-                value: Some(Param::constant(req.value.clone())),
-            }],
-        )
-        .map_err(|e| e.to_string())
+    engine.edit(
+        &label,
+        Edit::SetParam {
+            node: id,
+            param: req.param.clone(),
+            value: Some(Param::constant(req.value.clone())),
+        },
+    )
+}
+
+/// What the console reads and edits: an engine, or the app's document
+/// with the engine that follows it (PRD A78).
+pub trait Target {
+    /// The frame cooked last.
+    fn frame(&self) -> u64;
+    fn network(&self) -> &Network;
+    fn registry(&self) -> &Registry;
+    /// See [`Engine::param_component`].
+    fn param_component(&self, node: NodeId, param: &str, i: usize, with_live: bool) -> Option<f64>;
+    /// See [`Engine::expression_value`].
+    fn expression_value(&self, node: NodeId, param: &str) -> Option<ExprValue>;
+    /// Applies `edit` as one undo step.
+    fn edit(&mut self, label: &str, edit: Edit) -> Result<(), String>;
+}
+
+impl Target for Engine {
+    fn frame(&self) -> u64 {
+        Engine::frame(self)
+    }
+
+    fn network(&self) -> &Network {
+        Engine::network(self)
+    }
+
+    fn registry(&self) -> &Registry {
+        Engine::registry(self)
+    }
+
+    fn param_component(&self, node: NodeId, param: &str, i: usize, with_live: bool) -> Option<f64> {
+        Engine::param_component(self, node, param, i, with_live)
+    }
+
+    fn expression_value(&self, node: NodeId, param: &str) -> Option<ExprValue> {
+        Engine::expression_value(self, node, param)
+    }
+
+    fn edit(&mut self, label: &str, edit: Edit) -> Result<(), String> {
+        Engine::edit(self, label, [edit]).map_err(|e| e.to_string())
+    }
 }
 
 fn run(

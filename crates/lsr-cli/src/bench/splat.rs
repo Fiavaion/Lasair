@@ -56,6 +56,7 @@ pub fn splats_1m(gpu: &GpuContext) -> anyhow::Result<Case> {
             cook_budget_us: 1,
             time_dependent: false,
             sink: false,
+            grows: false,
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut library = OpLibrary::default();

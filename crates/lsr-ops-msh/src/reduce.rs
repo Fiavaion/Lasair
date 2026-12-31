@@ -823,6 +823,9 @@ pub fn run(s: &Snap, inputs: &[Option<Mesh>], job: &Job) -> Result<Mesh, String>
     let Some(input) = inputs.first().and_then(Option::as_ref) else {
         return Ok(Mesh::new());
     };
+    // A position that is not a number makes an error of zero, so its edges
+    // would collapse first and carry it across the mesh.
+    input.finite("in")?;
     let m = triangulated(input, job)?;
     let had = m.point_attr(names::N).is_some();
     let n = m.points();

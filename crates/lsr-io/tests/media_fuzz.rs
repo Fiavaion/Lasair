@@ -30,13 +30,36 @@ fn corrupt(bytes: &[u8], rng: &mut Rng) -> Vec<u8> {
             break;
         }
         let i = rng.next(b.len());
-        match rng.next(5) {
+        match rng.next(6) {
             0 => b[i] = rng.next(256) as u8,
             // Big-endian size fields: make them huge or zero.
             1 => {
                 for k in i..(i + 4).min(b.len()) {
                     b[k] = if rng.next(2) == 0 { 0xFF } else { 0 };
                 }
+            }
+            // A real atom header switched to the 64-bit size form, with a
+            // size that overflows, moves backwards or overruns.
+            5 => {
+                let kinds: [&[u8]; 8] = [
+                    b"ftyp", b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"mdat",
+                ];
+                let heads: Vec<usize> = (4..b.len().saturating_sub(12))
+                    .filter(|&p| kinds.contains(&&b[p..p + 4]))
+                    .map(|p| p - 4)
+                    .collect();
+                let Some(&h) = heads.get(rng.next(heads.len())) else {
+                    continue;
+                };
+                let big = [
+                    u64::MAX,
+                    u64::MAX - 7,
+                    0xFFFF_FFFF_FFFF_FFF0,
+                    1 << 63,
+                    rng.next(usize::MAX) as u64,
+                ][rng.next(5)];
+                b[h..h + 4].copy_from_slice(&1u32.to_be_bytes());
+                b[h + 8..h + 16].copy_from_slice(&big.to_be_bytes());
             }
             2 => b.truncate(i),
             3 => {
@@ -118,7 +141,25 @@ fn corrupted_hap_frames_never_panic() {
     };
     let mut rgba = Vec::new();
     for _ in 0..5000 {
-        let bytes = corrupt(&raw, &mut rng);
+        let mut bytes = corrupt(&raw, &mut rng);
+        // Sometimes wrap it in multi-image (0x0D) sections, a few or very
+        // many deep.
+        if rng.next(8) == 0 {
+            let depth = if rng.next(4) == 0 {
+                20_000
+            } else {
+                rng.next(8)
+            };
+            let len = bytes.len();
+            let mut wrapped = Vec::with_capacity(depth * 8 + len);
+            // Outermost first; each long header's body is what follows it.
+            for k in (0..depth).rev() {
+                wrapped.extend([0, 0, 0, 0x0D]);
+                wrapped.extend(((len + 8 * k) as u32).to_le_bytes());
+            }
+            wrapped.extend(bytes);
+            bytes = wrapped;
+        }
         // Odd sizes too: decode must check, not trust, the frame size.
         let (w, h) = [(64, 32), (1, 1), (63, 31), (4096, 4096)][rng.next(4)];
         if hap::decode(&bytes, w, h, &mut frame).is_ok() {

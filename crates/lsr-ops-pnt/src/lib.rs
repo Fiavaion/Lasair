@@ -106,6 +106,7 @@ pub(crate) fn pnt(
         cook_budget_us,
         time_dependent: false,
         sink: false,
+        grows: false,
     }
 }
 

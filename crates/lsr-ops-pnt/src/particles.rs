@@ -203,10 +203,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 }
 "#;
 
-/// Buffers the compaction needs, sized to the capacity.
+/// The compaction's flags, sized to the capacity.
 struct Sized {
     capacity: u32,
-    compactor: Compactor,
     flags: wgpu::Buffer,
 }
 
@@ -218,6 +217,8 @@ pub struct Particles {
     flag_params: Uniforms,
     emit_params: Uniforms,
     integrate_params: Uniforms,
+    /// Compiled with the operator, sized with `sized`.
+    compactor: Compactor,
     sized: Option<Sized>,
     /// The frame's header as the kernels write and bind it (a fixed buffer,
     /// so their bind groups stay cached however the pool hands out headers);
@@ -268,6 +269,7 @@ pub fn create(device: &wgpu::Device) -> Box<dyn GeoOp> {
         flag_params: Uniforms::new(device, "pnt.particles.flag", 16),
         emit_params: Uniforms::new(device, "pnt.particles.emit", 64),
         integrate_params: Uniforms::new(device, "pnt.particles.integrate", 96),
+        compactor: Compactor::new(device, 1),
         sized: None,
         work: crate::kit::work_header(device),
         carry: 0.0,
@@ -322,9 +324,9 @@ impl GeoOp for Particles {
         }
         if self.sized.as_ref().is_none_or(|s| s.capacity != capacity) {
             // An edit, not a frame-critical path: buffers sized once here.
+            self.compactor.resize(ctx.device, capacity);
             self.sized = Some(Sized {
                 capacity,
-                compactor: Compactor::new(ctx.device, capacity),
                 flags: ctx.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("pnt.particles.flags"),
                     size: lsr_core::geo::align_up(u64::from(capacity) * 4),
@@ -443,14 +445,13 @@ impl GeoOp for Particles {
                 Work::Elements(capacity),
             );
         }
-        sized
-            .compactor
+        self.compactor
             .record(device, ctx.queue, &mut pass, flags, append, &hdr);
         // 3. Gather survivors into the new generation.
         if let Some((_, src)) = &prev {
             let map = GatherMap {
                 header: &hdr,
-                map: sized.compactor.map(),
+                map: self.compactor.map(),
             };
             for ((src, dst), (_, ty)) in src.iter().zip(&bufs).zip(CARRIED) {
                 self.gather

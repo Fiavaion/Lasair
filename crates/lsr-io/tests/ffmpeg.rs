@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use lsr_io::video::ffmpeg::{Decoder, avcodec_version};
-use lsr_io::video::{MoviePlayer, hap::HapFormat};
+use lsr_io::video::{MoviePlayer, Transfer, hap::HapFormat};
 
 fn data(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -47,7 +47,7 @@ fn frames_by_index_match_ffmpeg_in_any_order() {
     eprintln!("libavcodec {major}.{minor}");
     for hardware in [false, true] {
         for (file, stem) in CLIPS {
-            let mut d = Decoder::open(&data(file), hardware).unwrap();
+            let mut d = Decoder::open(&data(file), hardware, false).unwrap();
             eprintln!(
                 "{file}: {} via {}",
                 d.codec,
@@ -84,7 +84,7 @@ fn frames_by_index_match_ffmpeg_in_any_order() {
 
 #[test]
 fn movie_player_plays_other_codecs() {
-    let player = MoviePlayer::open(data("h264.mp4"));
+    let player = MoviePlayer::open(data("h264.mp4"), false);
     let start = Instant::now();
     let refs = reference("h264");
     for (i, want) in &refs {
@@ -108,6 +108,62 @@ fn movie_player_plays_other_codecs() {
     assert!((info.duration - 2.0).abs() < 1e-6, "{}", info.duration);
 }
 
+/// The red of every pixel of the middle row of a deep frame.
+fn middle_row(halves: &[u8], width: usize, height: usize) -> Vec<f32> {
+    let row = &halves[height / 2 * width * 8..][..width * 8];
+    row.chunks(8)
+        .map(|p| lsr_io::half::to_f32(u16::from_le_bytes([p[0], p[1]])))
+        .collect()
+}
+
+#[test]
+fn ten_bit_movies_keep_their_steps() {
+    for hardware in [false, true] {
+        let mut d = Decoder::open(&data("deep.mov"), hardware, true).unwrap();
+        assert!(d.deep && d.transfer == Transfer::Sdr);
+        let mut px = Vec::new();
+        d.frame(1, &mut px).unwrap();
+        assert_eq!(px.len(), 64 * 32 * 8);
+        let row = middle_row(&px, 64, 32);
+        for (x, v) in row.iter().enumerate() {
+            let want = x as f32 / 876.0;
+            assert!(
+                (v - want).abs() < 1.5 / 876.0,
+                "column {x}: {v}, not {want}"
+            );
+        }
+        let mut steps = row.clone();
+        steps.dedup();
+        assert!(steps.len() > 40, "{} levels in 64 columns", steps.len());
+        // Not asked for: 8 bits, as before.
+        let mut d = Decoder::open(&data("deep.mov"), hardware, false).unwrap();
+        assert!(!d.deep);
+        d.frame(1, &mut px).unwrap();
+        assert_eq!(px.len(), 64 * 32 * 4);
+    }
+    // 8-bit movies stay 8-bit, asked or not.
+    assert!(!Decoder::open(&data("h264.mp4"), true, true).unwrap().deep);
+}
+
+#[test]
+fn hdr_movies_say_their_curve_and_come_deep() {
+    for (file, transfer, patches) in [
+        ("hlg.mov", Transfer::Hlg, [0.0, 0.5, 0.75, 1.0]),
+        ("pq.mov", Transfer::Pq, [0.0, 0.3, 0.5807, 0.7518]),
+    ] {
+        let mut d = Decoder::open(&data(file), true, false).unwrap();
+        assert!(d.deep, "{file}");
+        assert_eq!(d.transfer, transfer);
+        let mut px = Vec::new();
+        d.frame(0, &mut px).unwrap();
+        let row = middle_row(&px, 64, 32);
+        for (i, want) in patches.iter().enumerate() {
+            let v = row[i * 16 + 8];
+            assert!((v - want).abs() < 0.002, "{file}: {v}, not {want}");
+        }
+    }
+}
+
 #[test]
 fn damaged_files_are_errors() {
     let dir = std::env::temp_dir().join(format!("lsr-ffmpeg-{}", std::process::id()));
@@ -129,7 +185,7 @@ fn damaged_files_are_errors() {
         }
         let path = dir.join(format!("damaged{round}.mp4"));
         std::fs::write(&path, &bytes).unwrap();
-        if let Ok(mut d) = Decoder::open(&path, false) {
+        if let Ok(mut d) = Decoder::open(&path, false, false) {
             let mut rgba = Vec::new();
             for i in 0..d.frames() {
                 let _ = d.frame(i, &mut rgba);
@@ -137,5 +193,28 @@ fn damaged_files_are_errors() {
         }
     }
     std::fs::remove_dir_all(&dir).ok();
-    assert!(Decoder::open(&data("missing.mp4"), true).is_err());
+    assert!(Decoder::open(&data("missing.mp4"), true, false).is_err());
+}
+
+/// A movie path from a project names a local file: FFmpeg must not fetch a
+/// URL or read through `concat:`/`subfile:` for it.
+#[test]
+fn urls_are_not_opened() {
+    let local = data("h264.mp4");
+    let local = local.to_str().unwrap();
+    for url in [
+        "http://127.0.0.1:9/clip.mp4".to_owned(),
+        "https://example.invalid/clip.mp4".to_owned(),
+        format!("file:{local}"),
+        format!("concat:{local}|{local}"),
+        format!("subfile:,,start,0,end,0,,:{local}"),
+        "tcp://127.0.0.1:9".to_owned(),
+        "pipe:0".to_owned(),
+        "data:video/mp4;base64,AAAA".to_owned(),
+    ] {
+        let e = Decoder::open(std::path::Path::new(&url), false, false).unwrap_err();
+        assert!(e.contains("not a file"), "{url}: {e}");
+    }
+    // A plain path still opens (the shim allows FFmpeg's `file` protocol).
+    Decoder::open(&data("h264.mp4"), false, false).unwrap();
 }

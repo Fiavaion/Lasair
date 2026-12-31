@@ -15,14 +15,16 @@ lasair render examples/audio-reactive-feedback.lasair --out renders/arf --range 
 | `<project>` | Project folder (`*.lasair`). |
 | `--out <dir>` | Folder for the frames, created if missing: `frame_000000.png`, `frame_000001.png`, ... numbered by frame (a render of `10-20` writes `frame_000010.png` to `frame_000019.png`). Existing frames are overwritten. |
 | `--out <file.mov\|file.mp4>` | A movie file instead (FFmpeg builds only; see [Movie files](#movie-files-fr-s10)). |
-| `--codec <name>` | Movie codec: `prores` (ProRes 422, default for `.mov`), `prores-hq`, `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`. |
+| `--codec <name>` | Movie codec: `prores` (ProRes 422, default for `.mov`), `prores-hq`, `prores-hq-hdr` (HDR), `prores4444` (with alpha), `h264` (default for `.mp4`), `h265`, `h265-hdr` (HDR), `hap`, `hap-alpha` (with alpha), `hap-q` (`.mov`). |
 | `--bitrate <bit/s>` | H.264/H.265 bit rate; default about 0.15 bit per pixel per frame (25 Mbit/s at 1080p60). |
 | `--range A-B` | Frames `A` (inclusive) to `B` (exclusive). Default `0-60`. |
 | `--fps N` | Frame `i` is at `i / N` seconds. Default 60 (project files have no frame rate yet). |
-| `--fixed-step` | Accepted for the PRD's command line; the step is always fixed. |
+| `--fixed-step` | Has no effect: every render uses a fixed step (frame `i` at `i / fps`; there is no variable-step mode). Accepted so the PRD's command line and existing scripts keep working; a test checks that frames with and without it are byte-identical. |
 | `--node <name>` | The IMG node to render. Default: the node the app's viewer shows first (the last IMG node nothing reads from, else the last IMG node). An unknown name or a non-IMG node is an error that lists the IMG nodes. |
 
-The resolution is the project's. Frames are 8-bit RGBA, as the engine renders them.
+The resolution is the project's. Frames are 8-bit RGBA PNGs, as the engine renders them; in
+a project with `depth = 16` (PRD A112) they are 16-bit RGBA PNGs, each channel clamped to 0
+to 1.
 
 Other file extensions (`.png`, `.gif`, `.webm`, ...) are refused with a message: pass a folder
 for frames.
@@ -41,9 +43,14 @@ lasair render examples/stage-deck.lasair --out renders/deck.mp4 --codec h265 --b
 |---|---|---|---|
 | `prores` | `prores_ks`, profile Standard | `.mov` | 10-bit 4:2:2. Every FFmpeg build has it. |
 | `prores-hq` | `prores_ks`, profile HQ | `.mov` | |
+| `prores-hq-hdr` | `prores_ks`, profile HQ | `.mov` | HDR (below), 10-bit. Needs a 16-bit project. |
 | `prores4444` | `prores_ks`, profile 4444, 16-bit alpha | `.mov` | Keeps the image's alpha. |
 | `h264` | `h264_videotoolbox` (macOS); `h264_nvenc`, then `h264_mf` (Windows) | `.mp4`, `.mov` | Hardware. One keyframe a second, no B-frames. |
 | `h265` | `hevc_videotoolbox` (macOS); `hevc_nvenc`, then `hevc_mf` (Windows) | `.mp4`, `.mov` | Hardware. Tagged `hvc1` for Apple players. |
+| `h265-hdr` | as `h265` | `.mp4`, `.mov` | HDR (below), 10-bit (Main 10). Needs a 16-bit project. |
+| `hap` | Lasair's own (below) | `.mov` | BC1 (`Hap1`). Cheap to play back: Movie In and VJ software decode it on the GPU. |
+| `hap-alpha` | Lasair's own | `.mov` | BC3 (`Hap5`), with alpha. |
+| `hap-q` | Lasair's own | `.mov` | Scaled YCoCg in BC3 (`HapY`): closer to the picture, about three times HAP's size. |
 
 **Only LGPL encoders.** A23/A51 and CLAUDE.md rule 3: Lasair never asks FFmpeg for
 `libx264` or `libx265` (GPL), so an LGPL FFmpeg build (no `--enable-gpl`) is enough, and a GPL
@@ -52,16 +59,33 @@ encoder: VideoToolbox on every Mac; NVENC on NVIDIA, Media Foundation on other W
 The Windows encoder names are compiled in and tried in order; a machine without them gets a
 message naming them. Linux tries NVENC only (best effort, A19).
 
-**No HAP encoder.** HAP (A15) would need FFmpeg's `hap` encoder, which needs Snappy
-(`--enable-libsnappy`, BSD) at FFmpeg build time; Homebrew's FFmpeg and the usual LGPL builds
-are configured without it (checked 2026-10-30: `ffmpeg -encoders` lists no `hap`). A native
-HAP encoder (DXT1/DXT5 + Snappy, both already used for decoding in `lsr-io`) is the way to add
-it without depending on how FFmpeg was built; PRD A51 leaves it for later.
+**HAP is Lasair's own** (PRD A113). FFmpeg's `hap` encoder needs Snappy compiled into FFmpeg,
+which Homebrew's FFmpeg and the LGPL build Lasair ships do not have. So the image is compressed
+into 4×4 blocks on the GPU (`lsr_gpu::bc_encode`: BC1 for `hap`, BC3 for `hap-alpha`, scaled
+YCoCg in BC3 for `hap-q`), the frame is made on the recording thread (Snappy, in chunks of
+about 256 KB from 1 MB up so players can decompress them on several threads), and FFmpeg's
+`.mov` muxer only writes the file. HAP is 8 bits: a 16-bit project's image is clamped to 0 to
+1 and rounded. Odd sizes are fine. Measured on an Apple M5 Pro: 240 frames of
+`kaleidoscope-tunnel` at 1920×1080 rendered in 0.9 s (ProRes 422: 1.2 s), 0.30 MB a frame
+(HAP Q 0.87, ProRes 422 0.60). Against the PNG render, FFmpeg's decoder reads a 1280×720 frame
+at 44.1 dB PSNR (HAP and HAP Alpha) and 48.8 dB (HAP Q).
 
-**Colour.** Frames are 8-bit RGBA, full range, treated as BT.709 (sRGB primaries). They are
+**Colour.** Frames are 8-bit RGBA (16-bit floats in a project with `depth = 16`, which
+ProRes keeps at its 10 bits; H.264 and H.265 are 8 bits either way), full range, clamped to 0
+to 1, treated as BT.709 (sRGB primaries). FFmpeg 9 converts 16-bit RGB about 0.35% brighter
+than 8-bit RGB; the recorder measures that when it starts and takes it out, so white is legal
+white (940 in 10 bits) from either depth. For ProRes, H.264 and H.265 they are
 converted to YUV with the BT.709 matrix at limited range, and the stream is tagged BT.709, so
-players and Lasair's Movie In convert back with the same matrix. Alpha is kept only by
-`prores4444`; the other codecs drop it (the colour is written as is, not over black).
+players and Lasair's Movie In convert back with the same matrix. HAP stores RGB as it is (HAP Q
+in its own YCoCg, which its decoders undo). Alpha is kept by `prores4444` and `hap-alpha`; the
+other codecs drop it (the colour is written as is, not over black).
+
+**HDR** (PRD A120). `prores-hq-hdr` and `h265-hdr` keep the values above 1 that a 16-bit project
+(`depth = 16`) can hold. The file is 10-bit PQ (SMPTE ST 2084) with BT.2020 primaries and says so
+in its tags: 1 is shown at 203 cd/m², HDR reference white, and light goes up to 10,000 cd/m². It
+carries no mastering display or light-level metadata, which some delivery specifications ask
+for. Movie In reads such a file back to the values recorded. In an 8-bit project the recording
+is refused with a message that says why.
 
 **Determinism.** The PNG path is unchanged and byte-identical across runs (below). Movies are
 encoded from the same frames in order (the renderer waits for the encoder, so no frame is
@@ -148,7 +172,8 @@ driver and build** give byte-identical frames. That is the promise; nothing more
   crossed; a range started part-way arms them rather than firing them.
 - **The Stage** plays what the layers' `target` parameters (and the timeline's launch cues) say.
   The autopilot, one-shot returns and flash releases are app behaviour and do not run in
-  `lasair render`.
+  `lasair render`. The Prompt Clips playing on a deck feed the AI nodes that follow it
+  (`prompts_from`) as in the show.
 - **Files** are read as they are when the render reaches them. A WGSL file is compiled once at the
   start; edits during a render are not picked up.
 
@@ -187,8 +212,9 @@ settings an operator cooks under (project folder, expressions), so every context
    (`device.poll(wait)`) for the previous frame's readback before reading it, so its channels are
    always the measurement of the frame before: exactly one frame late, as Python expressions.
 4. **Inputs idle, sinks silent.** Live inputs (audio, MIDI, OSC, input devices, timecode, Share
-   In) open nothing and output their idle value (no channels, zeros, black); sinks (OSC, DMX, MIDI
-   and audio out, Share Out) pass their input through and emit nothing. `render` warns about each.
+   In, NDI® In) open nothing and output their idle value (no channels, zeros, black); sinks (OSC, DMX, MIDI
+   and audio out, Share Out, NDI Out) pass their input through and emit nothing. `render` warns about each.
+   (NDI® is a registered trademark of Vizrt NDI AB, https://ndi.video.)
    `render` also cooks only what the rendered node needs; sinks elsewhere do not cook at all.
 5. **No pool history.** Pooled textures hold whatever they last held. Every operator writes its
    whole output, and offline the engine also clears each output before the operator cooks, so no
@@ -217,7 +243,7 @@ through and do not emit offline.
 
 | Class | Offline behaviour | Operators |
 |---|---|---|
-| Pure | A function of parameters, inputs and the frame's time. | IMG: Blend, Bloom, Blur, Channel Image, Channel Mix, Chroma Key, Composite, Constant, Crop, Displace, Edge, HSV Adjust, Kaleidoscope, Level, Lookup, Luma Key, Mirror, Mixer, Noise, Normal Map, Projection, Ramp, Remap, Render Points, Resolution, Shape, Slope, Switch, Threshold, Tile, Transform. SIG: Constant, LFO, Limit, Math, Merge, Noise, Pattern, Select. PNT: Age, Attract, Attribute, Attribute from Channels, Attribute from Image, Attribute Math, Attribute Noise, Attribute Promote, Attribute Transfer, Bend, Collide, Colour by Attribute, Connect, Copy to Points, Delete, Drag, Falloff Field, Flock, For-Each, For-Each End, Gravity, Group, Integrate, Lattice, Merge, Neighbours, Noise, Normals, Piece, Points, Points from Depth, Points from Image, Proximity, Randomize, Ray Intersect, Scatter, Smooth, Sort, Subset, Taper, Transform, Turbulence, Twist, Vortex, Wave, Wind. Render (`img.render`). MAT: Line, Matcap, PBR, Point Sprite, Splat, Toon, Unlit. MSH: Platonic Solid. DAT: Table, Text, JSON, Convert, Select, Prompt Template. CMP: Window (renders the mapped output image; the native window is the app's, `docs/outputs.md`). |
+| Pure | A function of parameters, inputs and the frame's time. | IMG: Blend, Bloom, Blur, Channel Image, Channel Mix, Chroma Key, Composite, Constant, Crop, Displace, Edge, HSV Adjust, Kaleidoscope, Level, Lookup, Luma Key, Mirror, Mixer, Noise, Normal Map, Projection, Ramp, Remap, Render Points, Resolution, Shape, Slope, Switch, Threshold, Tile, Transform. SIG: Constant, LFO, Limit, Math, Merge, Noise, Pattern, Select. PNT: Age, Attract, Attribute, Attribute from Channels, Attribute from Image, Attribute Math, Attribute Noise, Attribute Promote, Attribute Transfer, Bend, Collide, Colour by Attribute, Connect, Copy to Points, Delete, Drag, Falloff Field, Flock, For-Each, For-Each End, Gravity, Group, Integrate, Lattice, Merge, Neighbours, Noise, Normals, Piece, Points, Points from Depth, Points from Image, Proximity, Randomize, Ray Intersect, Scatter, Smooth, Sort, Subset, Taper, Transform, Turbulence, Twist, Vortex, Wave, Wind. Render (`img.render`). MAT: Line, Matcap, PBR, Point Sprite, Splat, Toon, Unlit. MSH: Platonic Solid. DAT: Table, Text, JSON, Convert, Select, Prompt Template. CMP: Window (renders the mapped output image; the native window is the app's, `docs/outputs.md`); Panel, Button, Slider, XY Pad, Field, List (the widgets' stored values, or what a timeline track sets on them: nobody moves a widget in a render, `docs/perform.md`). |
 | Stateful | State from frame to frame, starting with the render: identical across runs of the same range; a range started part-way differs from a longer render. | IMG: Cache, Feedback, Fluid, Layer (the clip playing, a transition, a launch waiting for its beat or bar), Neural CA (also waits for its pipelines and weights file), Reaction-Diffusion, Ripple, Time Machine. SIG: Beat, Count, Envelope, Filter, Lag, Onset, Spectrum, Speed, Timer, Trail, Trigger. PNT: Emitter, Particles, Solver (and any GEO loop through a feedback input), Trail (its history starts with the render). |
 | Waits | Work on a worker thread; offline the cook waits for it. | Kernel (`pnt.kernel` and `img.kernel`: compile; a file once; a Points kernel's state on the wire), project kernel operators (`kernel.*`, [`docs/kernel-dsl.md`](kernel-dsl.md): the same, every `kernels/` file read once when the render starts), Movie In (opening and every frame; playhead `cue + time * speed`), Audio File In (decode; playhead from time), Text (rasteriser), WGSL (compile; a file once), Compute (compile; a file once; persistent `state` images and buffers also make it stateful), ISF shaders (compile; persistent buffers also make one stateful), Python operators (`py.*`, [`docs/python-ops.md`](python-ops.md): each frame waits for its own result, at most the operator's timeout plus 3 s; those with `state` are also stateful; they run only with `--allow-python-ops`), ComfyUI workflow operators (`comfy.*`, [`docs/comfy.md`](comfy.md): a frame whose parameters or input images changed reads its inputs back and waits for its run on the node's server; other frames reuse the last result; no server is an error). Point File In (`pnt.file_in`: every file of a sequence read on a worker thread; offline frame *i* waits for its file), Sensor In (`pnt.sensor_in`: its recordings, as Point File In; the test scene is a function of time and frame; live capture outputs nothing offline). DAT: File In (reads its file on the cook before the first frame), Script (each run waits for its result, at most its Timeout plus 2 s, or 30 s with Timeout 0; it runs only with `--allow-python-ops`). MSH: every operator (`msh.*`, [`design/msh-operators.md`](design/msh-operators.md)): cooked on a worker thread; offline the cook reads GPU inputs back and waits for the result, so frame *i* uses the inputs of frame *i*. Resample (`pnt.resample`: cooked on a worker thread like the MSH operators, the same way). Splat In (`pnt.splat_in`: the file read and decoded once). To Channels (`pnt.to_channels`: a GPU readback of points, PRD A65; offline the cook submits the frame so far and waits for its copy, so frame *i* outputs frame *i*'s points, never a frame late). |
 | One frame late | Values are those of the previous frame, always exactly one. | Analyze (GPU readback). Also every Python expression. |

@@ -35,3 +35,4 @@ All platforms.
 ## Examples
 
 - [Simulations](../../../examples/simulations.lasair/) — `pond`
+- [Test set](../../../examples/test-set.lasair/) — `heavy_ripple_1`

@@ -1,0 +1,51 @@
+# Lasair network. Node IDs are stable: inputs and bindings refer to them.
+format = 1
+next_id = 6
+
+[[node]]
+id = 0
+name = "drift"
+type = "sig.lfo"
+pos = [0.0, 0.0]
+params.frequency = 0.1
+
+[[node]]
+id = 1
+name = "pattern"
+type = "img.noise"
+pos = [0.0, 140.0]
+params.monochrome = false
+params.scale = 6.0
+params.z = { value = 0.0, bind = { node = 0, channel = "lfo" } }
+
+[[node]]
+id = 2
+name = "ndi_out1"
+type = "img.ndi_out"
+pos = [220.0, 140.0]
+inputs.in = { node = 1, output = "out" }
+params.enabled = false
+params.name = "Lasair Example"
+
+[[node]]
+id = 3
+name = "ndi_in1"
+type = "img.ndi_in"
+pos = [0.0, 300.0]
+
+[[node]]
+id = 4
+name = "corner"
+type = "img.transform"
+pos = [220.0, 300.0]
+inputs.in = { node = 3, output = "out" }
+params.scale = [0.4, 0.4]
+params.translate = [0.27, 0.27]
+
+[[node]]
+id = 5
+name = "over"
+type = "img.composite"
+pos = [440.0, 200.0]
+inputs.a = { node = 4, output = "out" }
+inputs.b = { node = 2, output = "out" }

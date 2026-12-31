@@ -1364,6 +1364,7 @@ impl SizeExpr {
         let mut p = ExprParser {
             tokens: &self.tokens,
             pos: 0,
+            depth: 0,
             vars,
         };
         let v = p.expr()?;
@@ -1421,13 +1422,31 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
     Ok(out)
 }
 
+/// Deepest nesting of parentheses, calls and unary minus in a size
+/// expression. Headers are untrusted, and a stack overflow is not a panic
+/// that `translate`'s guard could catch.
+const MAX_SIZE_NESTING: usize = 64;
+
 struct ExprParser<'a> {
     tokens: &'a [Tok],
     pos: usize,
+    /// Current nesting, bounded by [`MAX_SIZE_NESTING`].
+    depth: usize,
     vars: &'a dyn Fn(&str) -> Option<f64>,
 }
 
 impl ExprParser<'_> {
+    /// Runs `f` one nesting level deeper, or fails past the limit.
+    fn nested(&mut self, f: impl FnOnce(&mut Self) -> Result<f64, String>) -> Result<f64, String> {
+        if self.depth >= MAX_SIZE_NESTING {
+            return Err("size expression is nested too deeply".into());
+        }
+        self.depth += 1;
+        let v = f(self);
+        self.depth -= 1;
+        v
+    }
+
     fn peek_op(&self) -> Option<char> {
         match self.tokens.get(self.pos) {
             Some(Tok::Op(c)) => Some(*c),
@@ -1458,9 +1477,9 @@ impl ExprParser<'_> {
     fn unary(&mut self) -> Result<f64, String> {
         if self.peek_op() == Some('-') {
             self.pos += 1;
-            return Ok(-self.unary()?);
+            return self.nested(|p| Ok(-p.unary()?));
         }
-        self.atom()
+        self.nested(Self::atom)
     }
 
     fn atom(&mut self) -> Result<f64, String> {

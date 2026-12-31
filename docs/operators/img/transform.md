@@ -34,8 +34,10 @@ All platforms.
 
 - [Audio-reactive feedback](../../../examples/audio-reactive-feedback.lasair/) — `transform1`
 - [Compute Shaders](../../../examples/compute-shaders.lasair/) — `orbit`
+- [NDI](../../../examples/ndi.lasair/) — `corner`
 - [Neural Growth](../../../examples/neural-growth.lasair/) — `eraser`
 - [Pack: Beat Flash](../../../examples/pack-beat-flash.lasair/) — `kick`
 - [Pack: Feedback Trails](../../../examples/pack-feedback-trails.lasair/) — `orbit`
 - [Simulations](../../../examples/simulations.lasair/) — `orbiting`
 - [Soak show](../../../examples/soak-show.lasair/) — `swirl`
+- [Test set](../../../examples/test-set.lasair/) — `backs_dusk_1`, `shapes_triangle_1`, `lines_radial_2`, `lines_outline_2`, `motion_spin_1`, `motion_zoom_1`, `motion_flow_1`, `heavy_feedback_2`, `heavy_timewarp_1`, `titles_lasair_1`, `titles_build_1`, `accents_burst_1`, `accents_cross_2`, `master_drift`

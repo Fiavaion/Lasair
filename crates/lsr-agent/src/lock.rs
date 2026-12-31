@@ -34,7 +34,8 @@ pub enum Scope {
     Edit,
     /// Accept staged changes without a person (headless `serve --auto-accept`).
     Accept,
-    /// Launch clips, move the crossfader.
+    /// Play the show, at once and without review: launch clips, move the
+    /// crossfader and the levels, set the widgets of a Panel (PRD A101).
     Stage,
     /// Write kernel files into the project.
     Files,
@@ -93,7 +94,8 @@ pub struct Allow {
 pub struct ShowLock {
     #[serde(default)]
     pub engaged: bool,
-    /// Stage launches and the crossfader are allowed while engaged.
+    /// Stage launches, the crossfader and the levels are allowed while
+    /// engaged. (A Panel widget needs its `value` in `allow`.)
     #[serde(default)]
     pub stage: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

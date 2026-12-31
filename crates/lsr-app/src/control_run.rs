@@ -668,6 +668,16 @@ mod tests {
         let mut c = local(&maps);
         c.run(e.engine_mut(), ControlCommand::Hub(hub.clone()));
         let mut report = ControlReport::default();
+        // The OSC port opens on its own thread, which a busy computer may
+        // run late: part of the warm-up, so wait for it before counting.
+        assert!(
+            wait_for(|| {
+                c.frame(e.engine_mut());
+                c.report(&mut report);
+                matches!(report.osc, Some(Some(_)))
+            }),
+            "the OSC port opens"
+        );
         let mut allocations = 0;
         for f in 0..150 {
             // Pushing logs a line for the monitor, which allocates: that

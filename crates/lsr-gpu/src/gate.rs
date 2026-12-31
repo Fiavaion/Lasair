@@ -499,18 +499,20 @@ mod tests {
         let section = gate.working(LONG);
         let patience = SHORT * 4;
         let configure = std::thread::spawn(move || gate.configuring(patience).is_none());
-        // Let it start waiting, then ask for a section beside it.
-        std::thread::sleep(SHORT);
+        // Let it start waiting, then ask for a section beside it. No times
+        // are compared: on a busy computer a sleep can outlast the patience.
+        while gate.lock().waiting == 0 && !configure.is_finished() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let (started, has_started) = mpsc::channel();
-        let asked = Instant::now();
         let other = std::thread::spawn(move || {
             let _section = gate.working(Duration::ZERO);
-            started.send(asked.elapsed()).unwrap();
+            started.send(gate.lock().waiting).unwrap();
         });
-        let waited = has_started
+        let configures = has_started
             .recv_timeout(LONG)
             .expect("the section never started");
-        assert!(waited >= SHORT, "it waited for the configure: {waited:?}");
+        assert_eq!(configures, 0, "it started beside a waiting configure");
         assert!(configure.join().unwrap(), "the first section never ended");
         other.join().unwrap();
         drop(section);
@@ -521,17 +523,20 @@ mod tests {
         let gate = gate();
         let section = gate.working(LONG);
         assert_eq!(turn(), Some(true));
+        let (asks, is_asking) = mpsc::channel();
         let other = std::thread::spawn(move || {
             let before = waited();
+            asks.send(()).unwrap();
             let _section = gate.working(LONG);
             (turn(), waited() - before)
         });
+        is_asking.recv().unwrap();
         std::thread::sleep(SHORT);
         assert!(!other.is_finished(), "the turn is taken");
         drop(section);
         let (turn, waited) = other.join().unwrap();
         assert_eq!(turn, Some(true));
-        assert!(waited >= SHORT, "the wait is counted: {waited:?}");
+        assert!(waited > Duration::ZERO, "the wait is counted");
     }
 
     /// After its patience a thread works beside the one that has the

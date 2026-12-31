@@ -3,7 +3,7 @@
 What changes in each release of Lasair, newest first. The release workflow takes a version's
 notes from its section here (`.github/workflows/release.yml`).
 
-## [Unreleased]
+## [0.1.0]
 
 The first release: Lasair for Macs with Apple silicon (macOS 13 or later). The Windows
 version follows (PRD A89).

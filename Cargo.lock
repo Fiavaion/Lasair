@@ -2406,7 +2406,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lsr-agent"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "log",
  "lsr-ai",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ai"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "getrandom 0.3.4",
  "log",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-app"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-cli"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-core"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "naga",
  "serde",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-format"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "lsr-core",
  "lsr-ops-img",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-gpu"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "log",
  "lsr-core",
@@ -2563,7 +2563,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-interop"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-io"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "cc",
  "cpal",
@@ -2605,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-kernel"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "lsr-core",
  "lsr-gpu",
@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-ai"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "log",
  "lsr-ai",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-cmp"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "lsr-core",
  "lsr-gpu",
@@ -2652,7 +2652,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-dat"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "lsr-ai",
@@ -2670,7 +2670,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-img"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "ab_glyph_rasterizer",
  "epaint_default_fonts",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-mat"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "lsr-core",
  "lsr-gpu",
@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-msh"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "epaint_default_fonts",
  "exr",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-pnt"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "flate2",
  "image-webp",
@@ -2751,7 +2751,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-ops-sig"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "hound",
  "lsr-core",
@@ -2763,21 +2763,21 @@ dependencies = [
 
 [[package]]
 name = "lsr-plugin-link"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "lsr-plugin-ndi"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libloading 0.8.9",
 ]
 
 [[package]]
 name = "lsr-py"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "log",
  "lsr-core",
@@ -2797,7 +2797,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-stage"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "lsr-core",
  "lsr-ops-img",
@@ -2807,7 +2807,7 @@ dependencies = [
 
 [[package]]
 name = "lsr-timeline"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "lsr-core",
  "lsr-format",

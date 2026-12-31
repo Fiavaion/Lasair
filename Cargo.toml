@@ -30,7 +30,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 # The pinned toolchain (rust-toolchain.toml, CI): the only version built
 # and tested.

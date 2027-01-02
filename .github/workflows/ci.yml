@@ -3,9 +3,9 @@ name: CI
 # PRD §9 M0: Windows and macOS (Apple Silicon) are required jobs; Linux is a
 # non-blocking build (A18). cargo-deny enforces the licence policy (rule 3).
 #
-# Until the Windows port (PRD A89: macOS first, Windows afterwards) the
-# Windows Rust, FFmpeg and App smoke jobs run but do not fail the workflow
-# (Mark, 2026-12-06). Set them back to optional: false when the port starts.
+# The Windows jobs, but the Link plugin's, are required again since the
+# Windows port (PRD A89). Their GPU is a software one (WARP), so the Rust
+# job takes an hour or two.
 #
 # Linux runs on ubuntu-24.04, not ubuntu-latest: on 26.04 (Mesa 26.2) the
 # GPU test programs crash at random (SIGSEGV) on lavapipe, a different test
@@ -54,7 +54,7 @@ jobs:
         # lavapipe: the software Vulkan driver is installed, so the test
         # suite has a device even where those heavier steps stay off.
         include:
-          - { name: windows, os: windows-latest, optional: true, python: python, gpu: "1", tests: "1" }
+          - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1" }
           - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4" }
           - { name: linux, os: ubuntu-24.04, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
     env:
@@ -166,7 +166,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: windows, os: windows-latest, optional: true, python: python, gpu: "1", tests: "1" }
+          - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1" }
           - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4" }
           - { name: linux, os: ubuntu-24.04, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
     env:
@@ -226,7 +226,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: windows, os: windows-latest, optional: true }
+          - { name: windows, os: windows-latest, optional: false }
           - { name: macos-arm64, os: macos-latest, optional: false }
           - { name: linux, os: ubuntu-24.04, optional: true }
     steps:
@@ -304,6 +304,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Not required: now and then a session never meets the others there
+          # (docs/milestones/M6.md, "The Windows port", Limits).
           - { name: windows, os: windows-latest, optional: true }
           - { name: macos-arm64, os: macos-latest, optional: false }
     steps:
@@ -357,8 +359,6 @@ jobs:
     name: AI Host (${{ matrix.os }})
     if: github.event_name != 'schedule'
     runs-on: ${{ matrix.os }}
-    # Like the other Windows jobs (top of this file): not required until the port.
-    continue-on-error: ${{ matrix.os == 'windows-latest' }}
     strategy:
       fail-fast: false
       matrix:

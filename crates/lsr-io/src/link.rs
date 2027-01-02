@@ -569,7 +569,25 @@ mod tests {
         };
         session_from(&lib).unwrap();
         assert!(!ready(), "joining is never in the caller's frame");
-        assert!(sees(before + 1, 10, true), "joined");
+        if !sees(before + 1, 10, true) {
+            // What each side knows, and whether one more app is heard.
+            let mine = SESSION.get().and_then(|s| s.as_ref().ok()).unwrap();
+            let third = Plugin::load(&lib).unwrap().session(100.0).unwrap();
+            third.enable(true);
+            let start = std::time::Instant::now();
+            for _ in 0..8 {
+                eprintln!(
+                    "{:?}: before {before}, {:?}\n  the app {:?}\n  other {:?}\n  third {:?}",
+                    start.elapsed(),
+                    session(),
+                    mine.state(4.0),
+                    other.state(4.0),
+                    third.state(4.0)
+                );
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            panic!("the app's session was not seen");
+        }
         assert!(ready());
         assert!(!sees(before, 1, false), "left too soon");
         // Link forgets an app that vanished after 5 s: sooner is a goodbye.

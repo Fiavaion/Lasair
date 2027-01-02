@@ -325,9 +325,9 @@ struct RingSlot {
     buffer: Option<wgpu::Buffer>,
     state: Arc<AtomicU8>,
     frame: u64,
+    /// When the values were copied, or last asked for: a GPU that is only
+    /// slow is not taken for stuck.
     since: Instant,
-    /// When the map was last asked for.
-    asked: Instant,
     elements: u32,
     ty: AttrType,
     counted: bool,
@@ -338,7 +338,7 @@ impl RingSlot {
     fn map(&mut self) {
         let Some(buffer) = &self.buffer else { return };
         self.state.store(MAPPING, Ordering::Release);
-        self.asked = Instant::now();
+        self.since = Instant::now();
         let state = self.state.clone();
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
@@ -386,7 +386,6 @@ impl Default for PointReadback {
             state: Arc::new(AtomicU8::new(IDLE)),
             frame: 0,
             since: Instant::now(),
-            asked: Instant::now(),
             elements: 0,
             ty: AttrType::F32,
             counted: false,
@@ -487,7 +486,7 @@ impl PointReadback {
             .map_err(|e| e.to_string())?;
         for slot in &mut self.slots {
             if slot.state.load(Ordering::Acquire) == MAPPING
-                && slot.asked.elapsed() > crate::MAP_LOST
+                && slot.since.elapsed() > crate::MAP_LOST
                 && let Some(buffer) = &slot.buffer
             {
                 // The map's callback was lost, or the GPU is slow (see
@@ -563,7 +562,7 @@ impl PointReadback {
             .any(|s| s.state.load(Ordering::Acquire) != IDLE)
     }
 
-    /// How long the oldest copy in flight has been waiting.
+    /// How long ago the oldest copy in flight was made, or last asked for.
     pub fn oldest(&self) -> Option<Duration> {
         self.slots
             .iter()
@@ -645,7 +644,7 @@ mod tests {
         rb.slots[0].state = Arc::new(AtomicU8::new(MAPPING));
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert_eq!(rb.receive(device), Ok(false));
-        rb.slots[0].asked -= crate::MAP_LOST * 2;
+        rb.slots[0].since -= crate::MAP_LOST * 2;
         let _ = rb.receive(device).unwrap();
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let _ = rb.receive(device).unwrap();

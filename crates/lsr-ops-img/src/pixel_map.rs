@@ -105,16 +105,16 @@ struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
     frame: u64,
+    /// When the values were copied, or last asked for: a GPU that is only
+    /// slow is not taken for stuck.
     since: std::time::Instant,
-    /// When the map was last asked for.
-    asked: std::time::Instant,
 }
 
 impl Slot {
     /// Asks for the values; the copy must have been submitted.
     fn map(&mut self) {
         self.state.store(MAPPING, Ordering::Release);
-        self.asked = std::time::Instant::now();
+        self.since = std::time::Instant::now();
         let state = self.state.clone();
         self.buffer
             .slice(..)
@@ -127,7 +127,7 @@ impl Slot {
     /// [`lsr_gpu::MAP_LOST`]): the values are in the buffer, and while the
     /// image stands still nobody samples it again.
     fn recover(&mut self) {
-        if self.state.load(Ordering::Acquire) == MAPPING && self.asked.elapsed() > lsr_gpu::MAP_LOST
+        if self.state.load(Ordering::Acquire) == MAPPING && self.since.elapsed() > lsr_gpu::MAP_LOST
         {
             // A callback of the earlier map that comes after all reaches
             // the old state, which nobody reads.
@@ -313,7 +313,6 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, mapping: Mapping) -> Patch
             state: Arc::new(AtomicU8::new(IDLE)),
             frame: 0,
             since: std::time::Instant::now(),
-            asked: std::time::Instant::now(),
         })
         .collect();
     let universes = mapping

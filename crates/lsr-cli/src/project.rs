@@ -462,6 +462,9 @@ fn cook(
         engine.cook(&ids, t)?;
         t += 1.0 / 60.0;
         std::thread::sleep(frame_time);
+        // What is read back comes when the GPU is done: a slow one gets no
+        // frames meanwhile, which it would have to draw too.
+        let _ = engine.device().poll(wgpu::PollType::wait_indefinitely());
     }
     let _ = engine.device().poll(wgpu::PollType::wait_indefinitely());
     // Operators this platform does not run (capability flags, PRD A19)

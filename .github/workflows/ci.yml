@@ -53,9 +53,10 @@ jobs:
         # gpu: the GPU-only steps below run (examples, Packs, renders, ISF).
         # lavapipe: the software Vulkan driver is installed, so the test
         # suite has a device even where those heavier steps stay off.
+        # frames: of each example; the largest take WARP some seconds each.
         include:
-          - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1" }
-          - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4" }
+          - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1", frames: "10" }
+          - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4", frames: "60" }
           - { name: linux, os: ubuntu-24.04, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
     env:
       LSR_PYTHON: ${{ matrix.python }}
@@ -104,18 +105,18 @@ jobs:
         # examples' own Python operators (ops/*.py) run too: they are ours
         # (docs/python-ops.md, the trust gate).
         shell: bash
-        run: cargo run -p lsr-cli --release -- check ${{ matrix.gpu == '1' && '--gpu' || '' }} --allow-python-ops examples/*.lasair
+        run: cargo run -p lsr-cli --release -- check ${{ matrix.gpu == '1' && format('--gpu --frames {0}', matrix.frames) || '' }} --allow-python-ops examples/*.lasair
       - name: Example projects at 16 bits (FR-S6, PRD A112)
         # The same examples cooked with 16-bit float images, as a project
         # with `depth = 16` runs: no operator may assume 8 bits.
         if: matrix.gpu == '1'
         shell: bash
-        run: cargo run -p lsr-cli --release -- check --gpu --depth 16 --allow-python-ops examples/*.lasair
+        run: cargo run -p lsr-cli --release -- check --gpu --frames ${{ matrix.frames }} --depth 16 --allow-python-ops examples/*.lasair
       - name: Shipped Packs (FR-P4)
         # Every Pack in packs/ is valid and canonical; with a GPU, one
         # instance of each cooks with nothing connected.
         shell: bash
-        run: cargo run -p lsr-cli --release -- check ${{ matrix.gpu == '1' && '--gpu' || '' }} packs/*/
+        run: cargo run -p lsr-cli --release -- check ${{ matrix.gpu == '1' && format('--gpu --frames {0}', matrix.frames) || '' }} packs/*/
       - name: Deterministic render (M2 AC4, FR-H1)
         # Two offline renders of the AC1 example (audio decoded on a worker
         # thread, spectrum, feedback) give byte-identical PNG frames.
@@ -166,8 +167,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1" }
-          - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4" }
+          - { name: windows, os: windows-latest, optional: false, python: python, gpu: "1", tests: "1", frames: "10" }
+          - { name: macos-arm64, os: macos-latest, optional: false, python: python3, gpu: "1", tests: "4", frames: "60" }
           - { name: linux, os: ubuntu-24.04, optional: true, python: python3, gpu: "", lavapipe: "1", tests: "4" }
     env:
       LSR_PYTHON: ${{ matrix.python }}

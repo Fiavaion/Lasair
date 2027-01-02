@@ -65,7 +65,8 @@ It fetches Ableton Link 4.1.1 and the asio version Link names (pinned with their
 `packaging/link/link.env`), builds `crates/lsr-plugin-link`, and puts the library in the
 folder with the GPL, Ableton's licence notice, asio's licence (Boost Software Licence) and
 the complete source in `source/`: the plugin crate, Link's and asio's archives as fetched, and
-the scripts. CI builds and tests it on macOS and keeps it as an artifact.
+the scripts. CI builds and tests it on macOS and Windows and keeps both as artifacts. On
+Windows, run the script in Git Bash, with Visual Studio's C++ build tools installed.
 
 The plugin is distributed on its own, never in one bundle with a plugin under other terms
 (such as one built on a proprietary SDK). Lasair's own licence (MIT or Apache-2.0) is
@@ -80,5 +81,5 @@ says Link is not in it, so the workspace builds anywhere.
   Lasair may find devices on the local network the first time.
 - The tests that join a Link session run only when asked (`cargo test -p lsr-plugin-link --
   --ignored`), since they would move the tempo of any Link app on your network; CI runs them.
-- Windows: the plugin's build has the Windows settings Link needs, but it has not been built
-  or tried there (PRD A89: the Windows port comes later).
+- Windows: CI builds the plugin and runs its tests; it has not been tried beside another Link
+  app there yet. Windows' firewall may ask whether Lasair may use the network.

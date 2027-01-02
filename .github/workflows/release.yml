@@ -191,9 +191,17 @@ jobs:
           path: dist/*.AppImage
 
   link-plugin:
-    name: Ableton Link plugin (macOS)
+    name: Ableton Link plugin (${{ matrix.name }})
     needs: ci
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
+    # Windows like its installer's job above.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest, optional: true }
+          - { name: macos, os: macos-latest, optional: false }
     env:
       LSR_LINK_REQUIRED: "1"
     steps:
@@ -202,17 +210,24 @@ jobs:
         with:
           toolchain: "1.97.0"
       - name: Build the plugin with its licences and source
+        shell: bash
         env:
           LSR_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
         run: |
           packaging/link/build-plugin.sh link-plugin
           mkdir -p dist
-          name="Lasair-Link-plugin-${LSR_VERSION#v}-macos-$(uname -m)"
-          mv link-plugin "$name"
-          ditto -c -k --keepParent "$name" "dist/$name.zip"
+          if [ "$RUNNER_OS" = Windows ]; then
+            name="Lasair-Link-plugin-${LSR_VERSION#v}-windows-x64"
+            mv link-plugin "$name"
+            7z a -bso0 "dist/$name.zip" "$name"
+          else
+            name="Lasair-Link-plugin-${LSR_VERSION#v}-macos-$(uname -m)"
+            mv link-plugin "$name"
+            ditto -c -k --keepParent "$name" "dist/$name.zip"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: installer-link-plugin
+          name: installer-link-plugin-${{ matrix.name }}
           path: dist/*.zip
 
   publish:

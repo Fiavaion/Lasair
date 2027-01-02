@@ -75,6 +75,8 @@ fn main() {
             build.define("LINK_PLATFORM_WINDOWS", "1");
             build.define("INCL_EXTRA_HTON_FUNCTIONS", "1");
             build.define("_WIN32_WINNT", "0x0601");
+            // C++ exceptions, which MSVC unwinds only when asked.
+            build.flag_if_supported("/EHsc");
         }
         _ => {
             build.define("LINK_PLATFORM_UNIX", "1");

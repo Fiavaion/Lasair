@@ -25,7 +25,11 @@ trap 'rm -rf "$work"' EXIT
 
 fetch() { # url sha256 file
     curl -fsSL --retry 3 -o "$work/$3" "$1"
-    got=$(shasum -a 256 "$work/$3" | cut -d' ' -f1)
+    if command -v sha256sum > /dev/null 2>&1; then
+        got=$(sha256sum "$work/$3" | cut -d' ' -f1)
+    else
+        got=$(shasum -a 256 "$work/$3" | cut -d' ' -f1)
+    fi
     if [ "$got" != "$2" ]; then
         echo "error: $3: SHA-256 $got, expected $2" >&2
         exit 1

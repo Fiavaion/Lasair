@@ -5,6 +5,9 @@
 *.vs text eol=lf
 *.wgsl text eol=lf
 *.md text eol=lf
+# The packaging scripts run in Windows' Git Bash too.
+*.sh text eol=lf
+*.env text eol=lf
 
 *.wav binary
 *.mov binary

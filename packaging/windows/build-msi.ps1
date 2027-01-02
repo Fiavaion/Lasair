@@ -1,6 +1,6 @@
 # Builds the Lasair installers (FR-H5, PRD A68) with WiX Toolset v5:
 #   dist\Lasair-<version>-windows-x64.msi        the app, the CLI, the
-#       examples, the bundled CPython (python-build-standalone, pinned in
+#       examples and Packs, the bundled CPython (python-build-standalone, pinned in
 #       packaging\python-runtime.env and checked by SHA-256) and the AI Host
 #   dist\Lasair-<version>-windows-x64-setup.exe  a Burn bundle: the
 #       Microsoft Visual C++ runtime, then that MSI (bundle.wxs)

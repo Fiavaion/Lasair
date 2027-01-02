@@ -4,7 +4,7 @@
   packaging/windows/build-msi.ps1, which passes:
     -d Version=1.2.3    numeric MSI version
     -d BinDir=...       folder with lasair-app.exe, lasair.exe and lsr_plugin_ndi.dll
-    -d Root=...         repository root (licences, the icon)
+    -d Root=...         repository root (licences, the icon, packs\)
     -d ExamplesDir=...  a copy of examples\ without .cache folders (WiX
                         cannot exclude a folder name at any depth)
     -d PythonDir=...    the bundled CPython runtime (python-build-standalone,
@@ -107,6 +107,7 @@
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Lasair">
         <Directory Id="EXAMPLESFOLDER" Name="examples" />
+        <Directory Id="PACKSFOLDER" Name="packs" />
         <Directory Id="PYTHONFOLDER" Name="python" />
         <Directory Id="AIHOSTFOLDER" Name="ai-host" />
       </Directory>
@@ -167,6 +168,12 @@
       <Files Include="$(ExamplesDir)\**" />
     </ComponentGroup>
 
+    <!-- The shipped Packs. The app also finds its examples by this folder
+         (lsr-app's palette::shipped). -->
+    <ComponentGroup Id="Packs" Directory="PACKSFOLDER">
+      <Files Include="$(Root)\packs\**" />
+    </ComponentGroup>
+
     <ComponentGroup Id="Python" Directory="PYTHONFOLDER">
       <Files Include="$(PythonDir)\**" />
     </ComponentGroup>
@@ -184,6 +191,7 @@
     <Feature Id="Main" Title="Lasair" Level="1">
       <ComponentGroupRef Id="Program" />
       <ComponentGroupRef Id="Examples" />
+      <ComponentGroupRef Id="Packs" />
       <ComponentGroupRef Id="Python" />
       <ComponentGroupRef Id="AiHost" />
 <?ifdef FfmpegDir ?>

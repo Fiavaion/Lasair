@@ -130,6 +130,33 @@ jobs:
         if: always()
         shell: pwsh
         run: Remove-Item -Force "$env:RUNNER_TEMP\sign.pfx" -ErrorAction SilentlyContinue
+      - name: Install it, use it, uninstall it
+        shell: pwsh
+        run: |
+          function Invoke-Setup([string[]]$Arguments) {
+            $setup = (Get-Item dist/*-setup.exe).FullName
+            $p = Start-Process $setup ($Arguments + '/quiet', '/norestart', '/log', "$env:RUNNER_TEMP\setup.log") -Wait -PassThru
+            if ($p.ExitCode -notin 0, 3010) {
+              Get-Content "$env:RUNNER_TEMP\setup*.log" | Select-Object -Last 80
+              throw "setup $Arguments ended with $($p.ExitCode)"
+            }
+          }
+          Invoke-Setup @()
+          $app = "$env:ProgramFiles\Lasair"
+          foreach ($f in 'lasair-app.exe', 'lasair.exe', 'lsr_plugin_ndi.dll', 'python313.dll', 'python\python.exe',
+                         'THIRD-PARTY-NOTICES.txt', 'ai-host\src\lsr_ai_host', 'examples\audio-reactive-feedback.lasair', 'packs') {
+            if (-not (Test-Path "$app\$f")) { throw "$f is not installed" }
+          }
+          # Only Windows' own folders on PATH: the program finds its Python
+          # beside itself, not the runner's.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          function Invoke-Lasair { & "$app\lasair.exe" @args; if ($LASTEXITCODE) { throw "lasair $args failed" } }
+          Invoke-Lasair --version
+          Invoke-Lasair check --allow-python-ops (Get-ChildItem "$app\examples" -Directory -Filter *.lasair).FullName
+          Invoke-Lasair check (Get-ChildItem "$app\packs" -Directory).FullName
+          Invoke-Lasair ai-host check
+          Invoke-Setup '/uninstall'
+          if (Test-Path "$app\lasair.exe") { throw 'the uninstall left lasair.exe behind' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-windows

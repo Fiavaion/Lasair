@@ -233,9 +233,9 @@ user's view; this is how it works.
 - **Media paths.** A path inside a Pack is saved relative to the project folder and made
   absolute by Save As to another folder, as in the project's network. A locked Pack is left
   as it is; Save As names it if its paths are relative.
-- **Installed builds.** The macOS app and the AppImage carry the `packs` folder
-  (`Contents/Resources/packs`, `usr/share/lasair/packs`). The Windows installer does not yet:
-  that is part of the Windows port.
+- **Installed builds.** Every installer carries the `packs` folder: in the macOS app
+  (`Contents/Resources/packs`), the AppImage (`usr/share/lasair/packs`) and beside the program
+  on Windows (`Lasair\packs`).
 - **Updates.** A Pack the library has a newer version of is marked on its nodes and in the
   Palette, which shows the report of `PackSet::update` before applying it as one undo step.
 - **Controls.** A MIDI or OSC mapping, a timeline track and a cue action can name a promoted

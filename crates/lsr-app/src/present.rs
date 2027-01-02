@@ -26,6 +26,14 @@
 //! 1 are brighter than white on a display with headroom (EDR). Each falls
 //! back to the nearest the surface offers ([`pick`]); the report says
 //! what a window got.
+//!
+//! **HDR on Windows** (PRD A123). DirectX 12 offers extended sRGB only
+//! with linear values (scRGB), and there 1 is a fixed 80 nits, not the
+//! display's white. The window's shader undoes the sRGB curve and scales
+//! by the white Windows uses for its other windows ([`white_of`]), so 1
+//! looks as in SDR there too. The white is asked for when the surface is
+//! configured and when the window is placed, not every frame: the system
+//! walks all displays to answer.
 
 use std::time::{Duration, Instant};
 
@@ -55,8 +63,8 @@ pub enum Picture {
     /// 10 bits a channel (16 where the surface has no 10-bit format),
     /// 0 to 1.
     Ten,
-    /// 16-bit float in extended sRGB: above 1 is brighter than white on a
-    /// display with headroom.
+    /// 16-bit float in extended sRGB (linear on Windows): above 1 is
+    /// brighter than white on a display with headroom.
     Hdr,
 }
 
@@ -94,6 +102,9 @@ fn pick(
     if want == Picture::Hdr && has(F::Rgba16Float, Spaces::EXTENDED_SRGB) {
         return Some((F::Rgba16Float, Space::ExtendedSrgb, Picture::Hdr));
     }
+    if want == Picture::Hdr && has(F::Rgba16Float, Spaces::EXTENDED_SRGB_LINEAR) {
+        return Some((F::Rgba16Float, Space::ExtendedSrgbLinear, Picture::Hdr));
+    }
     if want != Picture::Eight {
         for format in [F::Rgb10a2Unorm, F::Rgba16Float] {
             if has(format, Spaces::SRGB) {
@@ -102,6 +113,23 @@ fn pick(
         }
     }
     pick_format(&caps.formats).map(|f| (f, Space::Auto, Picture::Eight))
+}
+
+/// What a linear surface's values are multiplied by, so that 1 is the
+/// white of the display's other windows: 1 is 80 nits while the display is
+/// in HDR mode, and its white already while it is not (or when the system
+/// does not say).
+fn white_of(display: &wgpu::DisplayHdrInfo) -> f32 {
+    let hdr = display
+        .coarse
+        .as_ref()
+        .and_then(|c| c.high_dynamic_range)
+        .unwrap_or(false);
+    let nits = display.luminance.as_ref().and_then(|l| l.sdr_white_nits);
+    match nits {
+        Some(nits) if hdr => nits / 80.0,
+        _ => 1.0,
+    }
 }
 
 /// The output windows as of the last frame.
@@ -160,6 +188,8 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 
 @group(0) @binding(0) var samp: sampler;
 @group(0) @binding(1) var image: texture_2d<f32>;
+// x: see `white_of`. Only `fs_linear` reads it.
+@group(0) @binding(2) var<uniform> white: vec4f;
 
 // Projectors show colour only: alpha is ignored. Below 0 is black (an
 // HDR surface would show it as colours outside sRGB); above 1 is kept for
@@ -167,6 +197,15 @@ fn vs(@builtin(vertex_index) i: u32) -> VsOut {
 @fragment
 fn fs(v: VsOut) -> @location(0) vec4f {
     return vec4f(max(textureSample(image, samp, v.uv).rgb, vec3f(0.0)), 1.0);
+}
+
+// For a surface with linear values: the sRGB curve undone, going on above
+// 1 as extended sRGB does.
+@fragment
+fn fs_linear(v: VsOut) -> @location(0) vec4f {
+    let c = max(textureSample(image, samp, v.uv).rgb, vec3f(0.0));
+    let linear = select(pow((c + 0.055) / 1.055, vec3f(2.4)), c / 12.92, c <= vec3f(0.04045));
+    return vec4f(linear * white.x, 1.0);
 }
 ";
 
@@ -202,6 +241,16 @@ impl Blit {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -217,7 +266,53 @@ impl Blit {
         }
     }
 
-    fn pipeline(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    /// A window's [`white_of`] for the shader, not written yet.
+    fn white(&self, device: &wgpu::Device) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lsr-output"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn bind(
+        &self,
+        device: &wgpu::Device,
+        image: &wgpu::Texture,
+        white: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let view = image.create_view(&Default::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lsr-output"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: white.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn pipeline(
+        &self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        space: wgpu::SurfaceColorSpace,
+    ) -> wgpu::RenderPipeline {
+        let entry = match space {
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear => "fs_linear",
+            _ => "fs",
+        };
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lsr-output"),
             bind_group_layouts: &[Some(&self.layout)],
@@ -234,7 +329,7 @@ impl Blit {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &self.module,
-                entry_point: Some("fs"),
+                entry_point: Some(entry),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -317,6 +412,7 @@ struct Shown<'a> {
 struct Out {
     node: NodeId,
     surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
     caps: wgpu::SurfaceCapabilities,
     format: wgpu::TextureFormat,
     space: wgpu::SurfaceColorSpace,
@@ -334,6 +430,11 @@ struct Out {
     retry: Option<Instant>,
     /// The image drawn last and its bind group.
     bind: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    /// A linear surface's [`white_of`], as written to `white_buffer` (0:
+    /// not yet), and whether the display is to be asked again.
+    white: f32,
+    white_buffer: wgpu::Buffer,
+    ask_white: bool,
     /// The window has no picture of its present state (new, resized, or
     /// the last one could not be shown): present though nothing cooked.
     stale: bool,
@@ -359,6 +460,13 @@ impl std::fmt::Debug for Presenter {
             .field("windows", &self.outs.len())
             .finish_non_exhaustive()
     }
+}
+
+/// Writes what the shader multiplies linear values by.
+fn write_white(queue: &wgpu::Queue, buffer: &wgpu::Buffer, white: f32) {
+    let mut bytes = [0; 16];
+    bytes[..4].copy_from_slice(&white.to_ne_bytes());
+    queue.write_buffer(buffer, 0, &bytes);
 }
 
 /// Runs `f` and returns the GPU error it raised, if any: wgpu would
@@ -412,17 +520,21 @@ impl Presenter {
                     self.outs.push(Out {
                         node,
                         surface,
+                        adapter,
                         no_wait: no_wait_mode(&caps.present_modes),
                         caps,
                         format,
                         space,
                         want: Picture::Eight,
                         picture,
-                        pipeline: blit.pipeline(device, format),
+                        pipeline: blit.pipeline(device, format, space),
                         place,
                         configured: None,
                         retry: None,
                         bind: None,
+                        white: 0.0,
+                        white_buffer: blit.white(device),
+                        ask_white: true,
                         stale: true,
                         presents: 0,
                     });
@@ -430,6 +542,7 @@ impl Presenter {
                 ToShow::Placed { node, place } => {
                     if let Some(out) = self.outs.iter_mut().find(|o| o.node == node) {
                         out.place = place;
+                        out.ask_white = true;
                     }
                 }
                 ToShow::Close { node } => {
@@ -513,7 +626,7 @@ impl Out {
         if (format, space) != (self.format, self.space) {
             self.format = format;
             self.space = space;
-            self.pipeline = blit.pipeline(device, format);
+            self.pipeline = blit.pipeline(device, format, space);
             self.configured = None;
             self.stale = true;
         }
@@ -565,6 +678,7 @@ impl Out {
             None => {
                 self.configured = Some(want);
                 self.retry = None;
+                self.ask_white = true;
                 self.stale = true;
                 true
             }
@@ -574,6 +688,21 @@ impl Out {
                 self.retry = Some(Instant::now() + RETRY);
                 false
             }
+        }
+    }
+
+    /// Asks the display for its white after a change, if the surface needs
+    /// it.
+    fn follow_white(&mut self, queue: &wgpu::Queue) {
+        if !self.ask_white || self.space != wgpu::SurfaceColorSpace::ExtendedSrgbLinear {
+            return;
+        }
+        self.ask_white = false;
+        let white = white_of(&self.surface.display_hdr_info(&self.adapter));
+        if white != self.white {
+            self.white = white;
+            write_white(queue, &self.white_buffer, white);
+            self.stale = true;
         }
     }
 
@@ -604,6 +733,9 @@ impl Out {
             now
         };
         let fits = self.configure(device, mode);
+        if fits {
+            self.follow_white(queue);
+        }
         if !fits || !(cooked || self.stale) {
             acquired_at(spent);
             return false;
@@ -640,21 +772,7 @@ impl Out {
         if let Some(image) = image
             && self.bind.as_ref().is_none_or(|(of, _)| of != image)
         {
-            let view = image.create_view(&Default::default());
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lsr-output"),
-                layout: &blit.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Sampler(&blit.sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                ],
-            });
+            let bind = blit.bind(device, image, &self.white_buffer);
             self.bind = Some((image.clone(), bind));
         }
         let target = frame.texture.create_view(&Default::default());
@@ -786,6 +904,133 @@ mod tests {
             Picture::Hdr
         );
         assert_eq!(wanted(None, false, Picture::Hdr), Picture::Hdr);
+    }
+
+    /// As DirectX 12 offers it: extended sRGB with linear values only.
+    #[test]
+    fn hdr_on_windows_takes_the_linear_surface() {
+        use wgpu::{SurfaceColorSpace as Space, SurfaceColorSpaces as S, TextureFormat as F};
+        let mut caps = metal_caps(true);
+        for f in &mut caps.format_capabilities {
+            f.color_spaces = match f.format {
+                F::Rgba16Float => S::EXTENDED_SRGB_LINEAR,
+                F::Rgb10a2Unorm => S::SRGB | S::BT2100_PQ,
+                _ => S::SRGB,
+            };
+        }
+        assert_eq!(
+            pick(&caps, Picture::Hdr),
+            Some((F::Rgba16Float, Space::ExtendedSrgbLinear, Picture::Hdr))
+        );
+        assert_eq!(
+            pick(&caps, Picture::Ten),
+            Some((F::Rgb10a2Unorm, Space::Srgb, Picture::Ten))
+        );
+    }
+
+    #[test]
+    fn white_is_the_displays_white_in_hdr_mode_only() {
+        let display = |hdr, nits| wgpu::DisplayHdrInfo {
+            luminance: Some(wgpu::DisplayLuminance {
+                sdr_white_nits: nits,
+                ..Default::default()
+            }),
+            coarse: Some(wgpu::DisplayCoarseRange {
+                high_dynamic_range: Some(hdr),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(white_of(&display(true, Some(200.0))), 2.5);
+        assert_eq!(white_of(&display(false, Some(200.0))), 1.0);
+        assert_eq!(white_of(&display(true, None)), 1.0);
+        assert_eq!(white_of(&wgpu::DisplayHdrInfo::default()), 1.0);
+    }
+
+    /// The linear surface's picture on the GPU: the sRGB curve undone, 1
+    /// at the white given, values above 1 kept and those below 0 black.
+    #[test]
+    fn a_linear_surface_shows_one_as_white() {
+        let instance = lsr_gpu::primary_instance();
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            assert!(
+                !std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0"),
+                "LSR_REQUIRE_GPU is set but there is no GPU adapter"
+            );
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let texture = |usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage,
+                view_formats: &[],
+            })
+        };
+        use wgpu::TextureUsages as U;
+        let image = texture(U::TEXTURE_BINDING | U::COPY_DST);
+        // 0.5, 1, 2 and -1 as half floats, in all channels.
+        let pixels: Vec<u8> = [0x3800_u16, 0x3c00, 0x4000, 0xbc00]
+            .iter()
+            .flat_map(|h| [*h; 4])
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        queue.write_texture(
+            image.as_image_copy(),
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: None,
+            },
+            image.size(),
+        );
+        let target = texture(U::RENDER_ATTACHMENT | U::COPY_SRC);
+        let blit = Blit::new(&device);
+        let pipeline = blit.pipeline(
+            &device,
+            target.format(),
+            wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
+        );
+        let white = blit.white(&device);
+        write_white(&queue, &white, 2.5);
+        let bind = blit.bind(&device, &image, &white);
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations::default(),
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit([encoder.finish()]);
+        let raw = lsr_interop::readback::read_raw(&device, &queue, &target).unwrap();
+        let red: Vec<f32> = raw
+            .chunks(8)
+            .map(|p| lsr_interop::readback::half_to_f32(u16::from_le_bytes([p[0], p[1]])))
+            .collect();
+        // 2 in extended sRGB is 4.954 linear.
+        for (got, want) in red.iter().zip([0.2140 * 2.5, 2.5, 4.9538 * 2.5, 0.0]) {
+            assert!((got - want).abs() <= 0.01 * want.max(0.1), "{red:?}");
+        }
     }
 
     #[test]

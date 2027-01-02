@@ -64,16 +64,18 @@ pub struct Place {
     pub size: (u32, u32),
     /// The refresh rate of the display under it, in millihertz.
     pub display_mhz: Option<u32>,
+    /// Where that display is on the desktop, which tells displays apart.
+    pub display_at: Option<(i32, i32)>,
 }
 
 impl Place {
     fn of(window: &Window) -> Self {
         let size = window.inner_size();
+        let display = window.current_monitor();
         Self {
             size: (size.width, size.height),
-            display_mhz: window
-                .current_monitor()
-                .and_then(|m| m.refresh_rate_millihertz()),
+            display_mhz: display.as_ref().and_then(|m| m.refresh_rate_millihertz()),
+            display_at: display.map(|m| m.position().into()),
         }
     }
 }

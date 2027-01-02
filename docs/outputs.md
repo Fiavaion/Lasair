@@ -84,6 +84,10 @@ bits. With the window's **HDR** on, its surface is 16-bit float in extended sRGB
 up to 1 looks as in SDR, and above 1 is brighter than white on a display with headroom (an
 HDR or XDR display); on another display it clips to white. Below 0 is black.
 
+On Windows the same picture goes out as scRGB (16-bit float, linear), and the display needs
+**Use HDR** on in Windows' display settings. There, 1 is as bright as the white of other
+windows, which the **SDR content brightness** slider sets.
+
 Where a display or GPU does not offer a format, the window falls back: HDR to 10 bits, 10
 bits to 8. The Outputs tab says what each open window got (`8-bit`, `10-bit` or `HDR`).
 
@@ -129,9 +133,10 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 
 ## Limits
 
-- **HDR on Windows** waits for the port (PRD A89): the choice of surface is portable, but
-  it has been tried only on macOS (Metal). The editor's viewer shows a 16-bit image
-  clamped to 0 to 1.
+- **HDR on Windows** is built and its colours are tested, but nobody has looked at it on an
+  HDR display yet. The white is read when the window opens, is resized or changes display: after
+  moving Windows' SDR content brightness slider, close the window and open it again.
+- **The editor's viewer** shows a 16-bit image clamped to 0 to 1.
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).
 - **Frame rate.** The show cooks and presents on a thread of its own (PRD A78), so an

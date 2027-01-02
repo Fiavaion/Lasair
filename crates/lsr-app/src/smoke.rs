@@ -11,6 +11,10 @@
 //! the show presented to the output windows meanwhile. With output windows
 //! open, fewer than ten a second for each fails the run.
 //!
+//! `--pace <ms>` holds the editor's frames that far apart, for a computer
+//! with no display to do it: drawn as fast as they come they pile up on a
+//! software GPU by the thousand, and the app draws them all before it ends.
+//!
 //! A run also fails if the show's thread ends or makes no frame for
 //! [`STALL`], so a long run doubles as a soak of the show.
 
@@ -56,17 +60,20 @@ pub struct SmokeArgs {
     /// Block the editor's thread for this many milliseconds half way
     /// through.
     pub block: Option<u64>,
+    /// Hold frames this many milliseconds apart.
+    pub pace: Option<u64>,
 }
 
 impl SmokeArgs {
-    /// Parses `--smoke [frames]`, `--screenshot <path>`, `--tab <id>` and
-    /// `--block <ms>`; `None` when `--smoke` is absent.
+    /// Parses `--smoke [frames]`, `--screenshot <path>`, `--tab <id>`,
+    /// `--block <ms>` and `--pace <ms>`; `None` when `--smoke` is absent.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
         let mut args = args.into_iter().peekable();
         let mut smoke = None;
         let mut screenshot = None;
         let mut tab = None;
         let mut block = None;
+        let mut pace = None;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--smoke" => {
@@ -91,6 +98,10 @@ impl SmokeArgs {
                     let ms = args.next().and_then(|s| s.parse::<u64>().ok());
                     block = Some(ms.ok_or("--block needs a time in milliseconds")?);
                 }
+                "--pace" => {
+                    let ms = args.next().and_then(|s| s.parse::<u64>().ok());
+                    pace = Some(ms.ok_or("--pace needs a time in milliseconds")?);
+                }
                 other => return Err(format!("unknown argument `{other}`")),
             }
         }
@@ -103,11 +114,15 @@ impl SmokeArgs {
         if block.is_some() && smoke.is_none() {
             return Err("--block is only valid with --smoke".into());
         }
+        if pace.is_some() && smoke.is_none() {
+            return Err("--pace is only valid with --smoke".into());
+        }
         Ok(smoke.map(|frames| SmokeArgs {
             frames,
             screenshot,
             tab,
             block,
+            pace,
         }))
     }
 }
@@ -155,6 +170,9 @@ impl Smoke {
     pub fn tick(&mut self, ctx: &egui::Context, show: Option<ShowState>) {
         self.frame += 1;
         ctx.request_repaint();
+        if let Some(ms) = self.args.pace {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         let (windows, presents) = show.map_or((0, 0), |s| (s.windows, s.presents));
         if let Some(show) = show {
             if show.stopped {
@@ -277,6 +295,7 @@ mod tests {
                 screenshot: None,
                 tab: None,
                 block: None,
+                pace: None,
             }))
         );
         assert_eq!(
@@ -286,6 +305,7 @@ mod tests {
                 screenshot: Some("a.png".into()),
                 tab: None,
                 block: None,
+                pace: None,
             }))
         );
         assert_eq!(
@@ -295,6 +315,7 @@ mod tests {
                 screenshot: Some("a.png".into()),
                 tab: None,
                 block: None,
+                pace: None,
             }))
         );
         assert_eq!(
@@ -303,6 +324,8 @@ mod tests {
         );
         let blocked = parse(&["--smoke", "60", "--block", "2000"]);
         assert_eq!(blocked.unwrap().unwrap().block, Some(2000));
+        let paced = parse(&["--smoke", "60", "--pace", "50"]);
+        assert_eq!(paced.unwrap().unwrap().pace, Some(50));
     }
 
     #[test]
@@ -313,6 +336,7 @@ mod tests {
                 screenshot: None,
                 tab: None,
                 block,
+                pace: None,
             };
             Smoke::new(args, Instant::now()).timeout()
         };

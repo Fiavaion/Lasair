@@ -542,6 +542,10 @@ impl eframe::App for LasairApp {
     /// closed (`crate::quit_stop`); only a window gone without a close
     /// request makes a last, short attempt here.
     fn on_exit(&mut self) {
+        // The show ends next and is waited for: should this thread still
+        // hold the gate (a configure that came just before), the show
+        // would wait for it, and the two for each other.
+        lsr_gpu::gate::editor::done();
         self.autosave.finish();
         self.layout.finish(&self.settings);
         self.quit_stop.last_attempt(crate::quit_stop::EXIT_WAIT);

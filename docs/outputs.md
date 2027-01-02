@@ -135,7 +135,8 @@ same project and range are identical (`docs/render.md`: Window is *pure*).
 
 - **HDR on Windows** is built and its colours are tested, but nobody has looked at it on an
   HDR display yet. The white is read when the window opens, is resized or changes display: after
-  moving Windows' SDR content brightness slider, close the window and open it again.
+  moving Windows' SDR content brightness slider or switching Use HDR, close the window and
+  open it again.
 - **The editor's viewer** shows a 16-bit image clamped to 0 to 1.
 - **Displays** are chosen by index; the app cannot list their names yet. An index past the
   last display leaves the window where it is (a warning is logged).

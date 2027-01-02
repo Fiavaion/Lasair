@@ -342,8 +342,12 @@ fn apply(dir: &Path, staging: &Path, swap: &Swap) -> Result<(), FormatError> {
         let folder = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
         let empty = folder && std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none());
         if empty {
-            std::fs::remove_dir(&path).map_err(io(&path))?;
-            touch(&path);
+            // One that stays (Windows keeps the current folder of a
+            // program) is empty, which no load minds: no reason to stop a
+            // save that is otherwise done.
+            if std::fs::remove_dir(&path).is_ok() {
+                touch(&path);
+            }
         }
     }
     // New folders (`packs/glow`) are durable once their parents are.
@@ -447,6 +451,12 @@ fn changeable(path: &Path) -> Result<(), FormatError> {
 /// A folder the swap renames into or removes from can be written: a file
 /// is made in it and removed.
 fn writable(folder: &Path) -> Result<(), FormatError> {
+    let probe = probe(folder)?;
+    std::fs::remove_file(&probe).map_err(io(&probe))
+}
+
+/// Makes an empty file in `folder`, for the caller to remove.
+fn probe(folder: &Path) -> Result<PathBuf, FormatError> {
     // A name of its own, since two saves may probe one folder at once.
     static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -459,14 +469,14 @@ fn writable(folder: &Path) -> Result<(), FormatError> {
             path: folder.to_owned(),
             source: std::io::Error::new(e.kind(), format!("cannot be written: {e}")),
         })?;
-    std::fs::remove_file(&probe).map_err(io(&probe))
+    Ok(probe)
 }
 
 /// A rename works only on one disk: a target folder on another one from
 /// the staging folder (a linked `.cache/`, `networks/` or Pack folder) is
 /// found before anything changes.
 fn same_disk(staging: &Path, target: &Path) -> Result<(), FormatError> {
-    if disk(staging)? == disk(target)? {
+    if one_disk(staging, target)? {
         return Ok(());
     }
     Err(FormatError::Io {
@@ -480,21 +490,29 @@ fn same_disk(staging: &Path, target: &Path) -> Result<(), FormatError> {
 }
 
 #[cfg(unix)]
-fn disk(path: &Path) -> Result<u64, FormatError> {
+fn one_disk(a: &Path, b: &Path) -> Result<bool, FormatError> {
     use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(path).map(|m| m.dev()).map_err(io(path))
+    let disk = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).map_err(io(path));
+    Ok(disk(a)? == disk(b)?)
 }
 
-/// The drive or network share the path leads to, with links and junctions
-/// followed. (Volume serial numbers are unstable in std today; a disk
-/// mounted in a folder, with no letter, is not told apart.)
+/// Renames an empty file from `a` to `b`, as the swap will: std has no
+/// stable way to ask for a folder's disk, and its path does not tell (a
+/// disk can be mounted in a folder, a drive letter stand for one).
 #[cfg(not(unix))]
-fn disk(path: &Path) -> Result<std::ffi::OsString, FormatError> {
-    let real = path.canonicalize().map_err(io(path))?;
-    Ok(match real.components().next() {
-        Some(std::path::Component::Prefix(p)) => p.as_os_str().to_ascii_uppercase(),
-        _ => std::ffi::OsString::new(),
-    })
+fn one_disk(a: &Path, b: &Path) -> Result<bool, FormatError> {
+    if a == b {
+        return Ok(true);
+    }
+    let from = probe(a)?;
+    let to = b.join(from.file_name().unwrap_or_default());
+    let renamed = std::fs::rename(&from, &to);
+    std::fs::remove_file(if renamed.is_ok() { &to } else { &from }).map_err(io(&from))?;
+    match renamed {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => Ok(false),
+        Err(e) => Err(io(b)(e)),
+    }
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), FormatError> {
@@ -693,8 +711,7 @@ mod tests {
             "../../target/lsr-swap-other-disk-{}",
             std::process::id()
         ));
-        if std::fs::create_dir_all(&other).is_err() || disk(&other).unwrap() == disk(&dir).unwrap()
-        {
+        if std::fs::create_dir_all(&other).is_err() || one_disk(&dir, &other).unwrap() {
             eprintln!("skipped: the temporary folder and the build are on one disk");
             return;
         }
@@ -872,6 +889,37 @@ mod tests {
         }
         save(&dir, &new).unwrap();
         assert_eq!(load(&dir).unwrap(), new);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A terminal whose current folder is a removed Pack's keeps the
+    /// folder, and the save is done all the same.
+    #[cfg(windows)]
+    #[test]
+    fn a_pack_folder_in_use_does_not_stop_the_save() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const SHARE_READ_WRITE: u32 = 3;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let dir = temp("folder-in-use");
+        let (old, _) = old_and_new(&dir);
+        let pack = dir.join("packs/old");
+        std::fs::create_dir_all(&pack).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&pack)
+            .unwrap();
+        let swap = Swap {
+            folders: vec!["packs/old".into()],
+            ..Swap::default()
+        };
+        apply(&dir, &dir.join(STAGING), &swap).unwrap();
+        assert!(pack.exists(), "held, so it stays");
+        assert_eq!(load(&dir).unwrap(), old, "an empty Pack folder is no Pack");
+        drop(held);
+        apply(&dir, &dir.join(STAGING), &swap).unwrap();
+        assert!(!pack.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

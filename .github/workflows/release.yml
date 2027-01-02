@@ -110,6 +110,19 @@ jobs:
         run: cargo install cargo-about --locked --features cli --version 0.9.3
       - name: WiX Toolset
         run: dotnet tool install --global wix --version 5.0.2
+      - name: FFmpeg's build tools
+        # MSYS2 is on the runner; build-msi.ps1 uses its bash and MSVC.
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --needed --noconfirm make diffutils pkgconf nasm'
+          if ($LASTEXITCODE) { throw 'pacman failed' }
+      # Before the certificate is there: this runs FFmpeg's own configure and
+      # make. build-msi.ps1 then finds the build in target/ffmpeg.
+      - name: Build FFmpeg (LGPL, bundled in the MSI)
+        shell: pwsh
+        env:
+          LSR_BUNDLE_FFMPEG: "1"
+        run: ./packaging/windows/build-msi.ps1 -FfmpegOnly
       - name: Write the signing certificate
         if: github.event_name == 'push' && env.HAS_CERT == 'true'
         shell: pwsh
@@ -118,19 +131,13 @@ jobs:
         run: |
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\sign.pfx", [Convert]::FromBase64String($env:PFX))
           "LSR_WIN_SIGN_PFX=$env:RUNNER_TEMP\sign.pfx" >> $env:GITHUB_ENV
-      - name: FFmpeg's build tools
-        # MSYS2 is on the runner; build-msi.ps1 uses its bash and MSVC.
-        shell: pwsh
-        run: |
-          C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --needed --noconfirm make diffutils pkgconf nasm'
-          if ($LASTEXITCODE) { throw 'pacman failed' }
       - name: Build the MSI
         shell: pwsh
         env:
           # The LGPL FFmpeg, as in the DMG (PRD A23).
           LSR_BUNDLE_FFMPEG: "1"
           LSR_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          LSR_WIN_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          LSR_WIN_SIGN_PFX_PASSWORD: ${{ github.event_name == 'push' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
         run: |
           if ($env:LSR_VERSION) { $env:LSR_VERSION = $env:LSR_VERSION.TrimStart('v') }
           ./packaging/windows/build-msi.ps1

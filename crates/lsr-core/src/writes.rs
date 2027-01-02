@@ -144,6 +144,7 @@ pub fn check(project: Option<&Path>, path: &Path) -> Result<PathBuf, String> {
     if let Some(dir) = project.and_then(resolve)
         && target != dir
         && target.starts_with(&dir)
+        && !names_a_stream(&target, &dir)
     {
         return Ok(target);
     }
@@ -169,6 +170,16 @@ pub fn check(project: Option<&Path>, path: &Path) -> Result<PathBuf, String> {
         ASKING.fetch_add(1, Ordering::AcqRel);
     }
     Err(message)
+}
+
+/// Whether `target` in `dir` names a stream beside a file's content
+/// (`notes.txt:x`, Windows): [`resolve`] cannot tell whether the file
+/// before the colon is a link, which the write would follow.
+fn names_a_stream(target: &Path, dir: &Path) -> bool {
+    cfg!(windows)
+        && target
+            .strip_prefix(dir)
+            .is_ok_and(|rel| rel.to_string_lossy().contains(':'))
 }
 
 /// `path` made absolute with `.` and `..` folded, without touching the
@@ -445,6 +456,8 @@ mod tests {
                 lands(&verbatim(&outside.join("x.txt"))),
                 real_outside.join("x.txt")
             );
+            // A stream of a file in the project: it may be a link's.
+            lands(&project.join("out.csv:x"));
             // Relative to a drive's current folder (`C:foo`), not to the
             // project; and the root of the drive.
             let drive = &project.to_str().unwrap()[..2];

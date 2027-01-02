@@ -384,7 +384,12 @@ fn a_capture_of_half_floats_hands_over_eight_bits() {
     let mut rows = 0;
     half.poll(&device, |row, _| {
         assert_eq!(row.len(), 64 * 8);
-        assert_eq!(&row[..8], &[0xcd, 0x34, 0x00, 0x38, 0x00, 0x00, 0x00, 0x3c]);
+        let half = |i: usize| {
+            lsr_interop::readback::half_to_f32(u16::from_le_bytes([row[2 * i], row[2 * i + 1]]))
+        };
+        // 0.3 is between two halves, and GPUs differ on it.
+        assert!((half(0) - 0.3).abs() < 1e-3, "{}", half(0));
+        assert_eq!([half(1), half(2), half(3)], [0.5, 0.0, 1.0]);
         rows += 1;
     });
     assert_eq!(rows, 4);

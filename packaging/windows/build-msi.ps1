@@ -7,7 +7,11 @@
 # Unsigned by default; signs the executables, the MSI and the bundle when a
 # certificate is configured. See docs/install.md.
 #
-#   pwsh packaging/windows/build-msi.ps1 [-SkipBuild]
+#   pwsh packaging/windows/build-msi.ps1 [-SkipBuild] [-FfmpegOnly]
+#
+# -FfmpegOnly (with LSR_BUNDLE_FFMPEG=1) builds FFmpeg and stops: a later run
+# finds it in target\ffmpeg. The release workflow runs FFmpeg's own configure
+# and make this way before the signing certificate is there.
 #
 # Needs: Rust (MSVC), the .NET SDK and WiX v5 with two extensions:
 #   dotnet tool install --global wix --version 5.0.2
@@ -46,7 +50,7 @@
 # packaging\tools.env (about.toml), rendered by packaging\third-party-notices.py
 # with packaging\notices-copyright.toml, and installed beside the executables:
 #   cargo install cargo-about --locked --features cli --version <that version>
-param([switch]$SkipBuild)
+param([switch]$SkipBuild, [switch]$FfmpegOnly)
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
@@ -149,6 +153,7 @@ if ($bundleFfmpeg) {
     $ffNotice = "$ffHome\share\lasair\FFmpeg-NOTICE.txt"
     $ffVersion = (Select-String -Path "$root\packaging\ffmpeg\ffmpeg.env" -Pattern '^FFMPEG_VERSION=(.*)$').Matches[0].Groups[1].Value
 }
+if ($FfmpegOnly) { return }
 
 if (-not $SkipBuild) {
     # Link against the bundled runtime (python313.lib in its libs\ folder).

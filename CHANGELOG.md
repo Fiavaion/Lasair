@@ -18,6 +18,8 @@ The first work on the Windows version (Windows 10 and 11, DirectX 12). It is not
 ### Everywhere
 - A show without an output window no longer runs ahead of a graphics card that cannot keep up.
   The editor stayed behind, memory grew and quitting took long.
+- When an AI Host stops, its picture is back in a moment every time. Now and then it took five
+  seconds, or two minutes when a model was being loaded.
 
 ## [0.1.0]
 

@@ -835,11 +835,16 @@ mod tests {
             "{error}"
         );
         // Retries wait for the back-off (1 s first), not the next frame.
-        for _ in 0..50 {
+        let failed = Instant::now();
+        while failed.elapsed() < Duration::from_millis(100) {
             let _ = h.cook(&mut tx, id, &mut out, 0.01);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+        let calls = CALLS.load(Ordering::SeqCst);
+        // A busy test machine can sleep through the back-off.
+        if failed.elapsed() < Duration::from_millis(900) {
+            assert_eq!(calls, 1);
+        }
         assert_eq!(ON_COOK.load(Ordering::SeqCst), 0);
     }
 

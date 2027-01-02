@@ -16,7 +16,8 @@
 //!
 //! The show's frames are paced by the first output window's display
 //! (`present.rs`), or without one by a timer at the main display's rate
-//! ([`Show::period`]). A show with nothing to do
+//! ([`Show::period`]), and then by the GPU when that is slower
+//! ([`Show::behind`]). A show with nothing to do
 //! ([`Show::animating`]) sleeps until it is woken: by a command, by an
 //! editor frame (the pointer and keys it publishes are input), by a
 //! control that arrives ([`Remote::waker`]), or after [`IDLE`] to look at
@@ -32,6 +33,11 @@ use crate::show::{Command, Event, Show, ShowReport};
 
 /// How long an idle show sleeps when nothing wakes it.
 pub const IDLE: Duration = Duration::from_millis(250);
+
+/// How long a show no window paces waits for a GPU that is behind
+/// ([`Show::behind`]) before it makes its next frame all the same: its
+/// signals and its clock must not stand still.
+const BEHIND: Duration = Duration::from_secs(1);
 
 /// The buffer in the middle.
 #[derive(Default)]
@@ -268,6 +274,10 @@ fn run(mut show: Show, link: &Link, start: Instant, wake: &dyn Fn()) {
                 // A frame took longer than its period: the next starts
                 // now, and the lost time is not made up with a burst.
                 None => next = now,
+            }
+            let waits = Instant::now();
+            while show.behind() && waits.elapsed() < BEHIND {
+                std::thread::sleep(Duration::from_millis(1));
             }
         } else {
             // Nothing to do. A wake that came during the frame is not

@@ -7,6 +7,7 @@ mod ai_hosts;
 mod app;
 mod assistant;
 mod autosave;
+mod backlog;
 mod canvas;
 mod channels;
 mod clip_pictures;

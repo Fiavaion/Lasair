@@ -22,6 +22,7 @@ use lsr_timeline::{
     Fader, MoveRecorder, Moves, PlayState, Player, Reading, Recorder, Take, Transport,
 };
 
+use crate::backlog::Backlog;
 use crate::clip_pictures::ClipPictures;
 use crate::control_run::{ControlCommand, ControlReport, ControlRun};
 use crate::output_windows::OutputHub;
@@ -39,7 +40,7 @@ use crate::viewer::Mode;
 /// about a millisecond each. A frame that waited this long still makes
 /// its refresh at 120 Hz, and an editor that takes longer must not hold
 /// the show (PRD A78).
-const TURN: std::time::Duration = std::time::Duration::from_millis(4);
+pub const TURN: std::time::Duration = std::time::Duration::from_millis(4);
 
 /// What the editor tells the show. Commands take effect in the order
 /// sent, at the start of the show's next frame.
@@ -294,6 +295,8 @@ pub struct Show {
     presenter: Presenter,
     /// The first output window paced the last frame by its display.
     paced: bool,
+    /// The frames no window paced that the GPU has not finished.
+    backlog: Backlog,
     /// Nodes cooked this frame besides the viewed one (reused).
     extra: Vec<NodeId>,
     /// The pad grid's presses this frame (keeps its capacity).
@@ -425,6 +428,7 @@ impl Show {
             record: RecordRun::default(),
             presenter: Presenter::default(),
             paced: false,
+            backlog: Backlog::default(),
             extra: Vec::new(),
             pad_commands: Vec::with_capacity(64),
             animating: true,
@@ -765,6 +769,9 @@ impl Show {
         self.record.report(&mut report.record);
         // Last: the first window waits here for its display.
         self.paced = self.presenter.frame(&self.engine, any, &mut report.outputs);
+        if any && !self.paced {
+            self.backlog.add(self.engine.queue());
+        }
         self.animating = any
             || report.stage.busy
             || self.clip_pictures.waiting()
@@ -800,6 +807,12 @@ impl Show {
     /// may start at once (`present.rs`).
     pub fn paced(&self) -> bool {
         self.paced
+    }
+
+    /// The GPU is frames behind (`backlog.rs`): a show no window paces
+    /// waits before it makes another.
+    pub fn behind(&self) -> bool {
+        self.backlog.full(self.engine.device())
     }
 
     /// The time between two frames when no window paces them.

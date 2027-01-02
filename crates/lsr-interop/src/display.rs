@@ -66,7 +66,9 @@ pub fn wait_for_picture(_surface: &wgpu::Surface<'_>) -> bool {
 /// Asks the system to run the calling thread before other work when it
 /// wakes: for the thread that draws for a display and must not miss its
 /// refresh. On macOS the user-interactive class, which the main thread of
-/// an app has. Elsewhere nothing yet.
+/// an app has; on Windows the highest priority short of time-critical,
+/// two steps up, as far as Windows lifts a window's thread for its input.
+/// On Linux nothing yet.
 pub fn draws_for_a_display() {
     #[cfg(target_os = "macos")]
     {
@@ -77,5 +79,30 @@ pub fn draws_for_a_display() {
         // SAFETY: a call of the system's with plain arguments; it changes
         // the calling thread only. A refusal leaves the thread as it was.
         let _ = unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        // SAFETY: as above: the calling thread's own pseudo handle.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    #[test]
+    fn the_thread_that_draws_for_a_display_goes_first() {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_HIGHEST,
+        };
+        // On a thread of its own: the setting stays with it.
+        let priority = std::thread::spawn(|| {
+            super::draws_for_a_display();
+            // SAFETY: reads the calling thread's own priority.
+            unsafe { GetThreadPriority(GetCurrentThread()) }
+        });
+        assert_eq!(priority.join().unwrap(), THREAD_PRIORITY_HIGHEST.0);
     }
 }

@@ -371,7 +371,12 @@ midi = {{ note = 60, velocity = 90 }}
             Ok(true) => break,
             Ok(false) => assert!(asked.elapsed() < Duration::from_secs(20), "never ready"),
             Err(why) => {
-                assert!(why.contains("could not be made"), "{why}");
+                let no_port = if cfg!(windows) {
+                    "is not there"
+                } else {
+                    "could not be made"
+                };
+                assert!(why.contains(no_port), "{why}");
                 eprintln!("no MIDI service here ({why}): not tested");
                 return;
             }

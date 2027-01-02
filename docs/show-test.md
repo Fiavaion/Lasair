@@ -155,8 +155,13 @@ script for a beat or longer. The launch modes of the clips (flash, one-shot) are
 and do not apply.
 
 While the test runs, other programs on this computer see the port and receive what the
-script sends. Windows has no ports of this kind: there a script with `midi` steps stops
-with exit status 2 and says so.
+script sends.
+
+**On Windows** a program cannot make such a port, so the test uses one that is there. Install a
+loopback MIDI driver once (loopMIDI by Tobias Erichsen is a free one), add a port named
+`Lasair show test` or what `midi_port` says, and leave the driver running during the test. The
+script is the same on both systems. Without the port, a script with `midi` steps stops with exit
+status 2 and says what is missing.
 
 ### The test fixture
 

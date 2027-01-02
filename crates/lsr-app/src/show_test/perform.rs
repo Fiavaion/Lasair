@@ -125,7 +125,8 @@ impl Control {
     }
 }
 
-/// The MIDI port the test makes, and how far the show is with it.
+/// The MIDI port the test makes (on Windows: finds), and how far the show
+/// is with it.
 #[derive(Debug)]
 struct Port {
     name: String,
@@ -439,7 +440,14 @@ impl Performer {
         };
         let port = (!controls.is_empty()).then(|| Port {
             name: doc.midi_port.clone(),
-            out: MidiOut::virtual_port(&doc.midi_port),
+            // A Windows program cannot make a MIDI port; a loopback driver
+            // can, and what is sent to its output arrives at the input of
+            // the same name.
+            out: if cfg!(windows) {
+                MidiOut::open(&doc.midi_port)
+            } else {
+                MidiOut::virtual_port(&doc.midi_port)
+            },
             asked: None,
             open: None,
         });
@@ -476,7 +484,7 @@ impl Performer {
         }
     }
 
-    /// The test's MIDI port: made (on its own thread), then opened by the
+    /// The test's MIDI port: made or found (on its own thread), then opened by the
     /// show, which is asked to look for new inputs as the Mappings
     /// window's Rescan does (again every second until it has the port),
     /// and open for [`MIDI_SETTLE`]. The system may list the port under a
@@ -487,6 +495,14 @@ impl Performer {
             return Ok(true);
         };
         if let Some(why) = port.out.error() {
+            if cfg!(windows) {
+                return Err(format!(
+                    "the test's MIDI port `{}` is not there ({why}). Windows programs cannot \
+                     make one: add a port of that name with a loopback MIDI driver \
+                     (docs/show-test.md), then start the test again",
+                    port.name
+                ));
+            }
             return Err(format!(
                 "the test's MIDI port `{}` could not be made: {why}",
                 port.name

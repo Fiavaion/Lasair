@@ -322,7 +322,16 @@ impl HostClient {
         let mut bytes = serde_json::to_vec(&request).map_err(proto)?;
         bytes.push(b'\n');
         let (tx, rx) = channel();
-        self.shared.pending.lock().expect("pending").insert(id, tx);
+        {
+            let mut pending = self.shared.pending.lock().expect("pending");
+            // The reader marks the connection dead and then answers what is
+            // pending: a request added after that would wait out its whole
+            // timeout.
+            if !self.alive() {
+                return Err(ClientError::Disconnected);
+            }
+            pending.insert(id, tx);
+        }
         let written = {
             let mut w = self.writer.lock().expect("writer");
             w.write_all(&bytes)
@@ -555,6 +564,28 @@ fn unauthorized(message: String) -> ClientError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A host that dies while a session is being opened: the engine knows
+    /// at once, and does not wait for an answer until the call times out.
+    /// (Which comes first, the request or the end, differs each time.)
+    #[test]
+    fn a_host_that_hangs_up_is_noticed_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        const TIMES: usize = 300;
+        let host = std::thread::spawn(move || {
+            for _ in 0..TIMES {
+                drop(listener.accept().unwrap());
+            }
+        });
+        for i in 0..TIMES {
+            let began = std::time::Instant::now();
+            assert!(HostClient::connect(&addr, None, FramePath::Inline).is_err());
+            let took = began.elapsed();
+            assert!(took < CALL_TIMEOUT / 2, "noticed after {took:?} (time {i})");
+        }
+        host.join().unwrap();
+    }
 
     #[test]
     fn addresses_split() {

@@ -148,7 +148,7 @@ fn points_from_image_lay_a_coloured_grid_over_the_image() {
 fn points_from_depth_back_project_and_mark_missing_depth() {
     let Some(mut e) = engine(8, 8) else { return };
     let mut b = Build::new(&mut e);
-    let grey = b.node("img.constant", &[("colour", json!([0.5, 0.5, 0.5, 1.0]))]);
+    let grey = b.node("img.constant", &[("colour", json!([0.6, 0.6, 0.6, 1.0]))]);
     let black = b.node("img.constant", &[]);
     let pts = b.node(
         "pnt.points_from_depth",
@@ -169,8 +169,8 @@ fn points_from_depth_back_project_and_mark_missing_depth() {
     let p = floats(&e, pts, "P");
     let d = floats(&e, pts, "depth");
     let ok = floats(&e, pts, "valid");
-    // 0.5 of 8 bits is 128 / 255.
-    let depth = 1.0 + 2.0 * (128.0 / 255.0);
+    // 0.6 is 153 of 255 exactly (GPUs differ on how they round 0.5).
+    let depth = 1.0 + 2.0 * 0.6;
     for i in 0..64 {
         assert!(close(d[i][0], depth, 1e-4), "{}", d[i][0]);
         assert_eq!(ok[i][0], 1.0);

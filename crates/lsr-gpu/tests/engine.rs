@@ -324,9 +324,10 @@ fn the_format_can_change_under_a_network() {
     assert!(e.history().can_undo(), "the edits are kept");
 
     // Values above 1 stay above 1 at 16 bits; read back as 8 they clamp.
-    set_colour(&mut e, fill, [2.0, 0.5, 0.0, 1.0]);
+    // 0.6 is 153 exactly: 0.5 is between two steps, and GPUs differ on it.
+    set_colour(&mut e, fill, [2.0, 0.6, 0.0, 1.0]);
     e.cook(&[fill], 2.0).unwrap();
-    assert_eq!(pixel(&e, fill), [255, 128, 0, 255]);
+    assert_eq!(pixel(&e, fill), [255, 153, 0, 255]);
 
     e.set_format(wgpu::TextureFormat::Rgba8Unorm);
     e.cook(&[inv], 3.0).unwrap();
@@ -334,7 +335,7 @@ fn the_format_can_change_under_a_network() {
         e.result(inv).unwrap().format(),
         wgpu::TextureFormat::Rgba8Unorm
     );
-    assert_eq!(pixel(&e, inv), [0, 127, 255, 255]);
+    assert_eq!(pixel(&e, inv), [0, 102, 255, 255]);
 }
 
 /// A capture of 16-bit float images hands over 8-bit RGBA (Record and
@@ -347,7 +348,8 @@ fn a_capture_of_half_floats_hands_over_eight_bits() {
     e.set_format(wgpu::TextureFormat::Rgba16Float);
     e.set_resolution(64, 4);
     let fill = add(&mut e, "img.fill", "fill1");
-    set_colour(&mut e, fill, [0.5, 2.0, -1.0, 1.0]);
+    // 0.6 is 153 exactly: 0.5 is between two steps, and GPUs differ on it.
+    set_colour(&mut e, fill, [0.6, 2.0, -1.0, 1.0]);
     e.cook(&[fill], 0.0).unwrap();
     let tex = e.result(fill).unwrap().clone();
     let (device, queue) = (e.device().clone(), e.queue().clone());
@@ -365,7 +367,7 @@ fn a_capture_of_half_floats_hands_over_eight_bits() {
     capture.poll(&device, |row, _| {
         assert_eq!(row.len(), 64 * 4);
         assert!(
-            row.chunks(4).all(|p| p == [128, 255, 0, 255]),
+            row.chunks(4).all(|p| p == [153, 255, 0, 255]),
             "{:?}",
             &row[..4]
         );

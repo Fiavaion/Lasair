@@ -977,7 +977,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lsr-export-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Temp(std::fs::canonicalize(&dir).unwrap())
+        // Without Windows' `\\?\`: in such a path `/` is no separator, and
+        // the tests put paths together with it.
+        let real = std::fs::canonicalize(&dir).unwrap();
+        Temp(real.to_string_lossy().trim_start_matches(r"\\?\").into())
     }
 
     fn data(name: &str) -> PathBuf {

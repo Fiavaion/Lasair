@@ -178,7 +178,7 @@ vec3 s = chv(\"shift\", {0, 0, 0});
 f@k = float(n);
 ";
 
-const TINT: &str = "@Cd = vec4(chv(\"rgb\", {0.5, 0.25, 1}), 1);\n";
+const TINT: &str = "@Cd = vec4(chv(\"rgb\", {0.6, 0.25, 1}), 1);\n";
 
 /// Each file is an operator `kernel.<name>` with its `ch()` declarations
 /// as parameters; bad names and duplicates are errors that name the file.
@@ -252,7 +252,7 @@ fn kernel_files_register_operators() {
             .iter()
             .all(|s| s.wire == WireType::Img && s.optional)
     );
-    assert_eq!(tint.params[0].default, json!([0.5, 0.25, 1.0]));
+    assert_eq!(tint.params[0].default, json!([0.6, 0.25, 1.0]));
     assert!(lib.contains("kernel.tint"));
 
     let errors: Vec<String> = kernels.errors().iter().map(|e| e.to_string()).collect();
@@ -304,7 +304,8 @@ fn editing_a_ch_value_changes_the_gpu_result() {
     let at = |e: &Engine, attr: &str, i: usize| floats(e, lift, attr)[i];
     assert_eq!(at(&e, "P", 1), 1.0);
     assert_eq!(at(&e, "k", 0), 2.0);
-    assert_eq!(pixel(&e, tint), [128, 64, 255, 255]);
+    // 0.6 is 153 exactly: 0.5 is between two steps, and GPUs differ on it.
+    assert_eq!(pixel(&e, tint), [153, 64, 255, 255]);
 
     set(&mut e, lift, "height", Param::constant(json!(3.5)));
     set(&mut e, lift, "count", Param::constant(json!(7)));

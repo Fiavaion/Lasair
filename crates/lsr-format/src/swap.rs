@@ -427,14 +427,21 @@ fn changeable(path: &Path) -> Result<(), FormatError> {
     if meta.is_symlink() || (cfg!(unix) && meta.permissions().readonly()) {
         return Ok(());
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)
-        .map(drop)
-        .map_err(|e| FormatError::Io {
-            path: path.to_owned(),
-            source: std::io::Error::new(e.kind(), format!("cannot be replaced: {e}")),
-        })
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true);
+    // A program that holds the file open there may let others write it and
+    // not replace it, which is a right of its own (DELETE).
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        open.access_mode(GENERIC_WRITE | DELETE);
+    }
+    open.open(path).map(drop).map_err(|e| FormatError::Io {
+        path: path.to_owned(),
+        source: std::io::Error::new(e.kind(), format!("cannot be replaced: {e}")),
+    })
 }
 
 /// A folder the swap renames into or removes from can be written: a file
@@ -458,11 +465,8 @@ fn writable(folder: &Path) -> Result<(), FormatError> {
 /// A rename works only on one disk: a target folder on another one from
 /// the staging folder (a linked `.cache/`, `networks/` or Pack folder) is
 /// found before anything changes.
-#[cfg(unix)]
 fn same_disk(staging: &Path, target: &Path) -> Result<(), FormatError> {
-    use std::os::unix::fs::MetadataExt as _;
-    let dev = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).map_err(io(p));
-    if dev(staging)? == dev(target)? {
+    if disk(staging)? == disk(target)? {
         return Ok(());
     }
     Err(FormatError::Io {
@@ -475,10 +479,22 @@ fn same_disk(staging: &Path, target: &Path) -> Result<(), FormatError> {
     })
 }
 
-// The Windows port: compare volume serial numbers (unstable in std today).
+#[cfg(unix)]
+fn disk(path: &Path) -> Result<u64, FormatError> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).map(|m| m.dev()).map_err(io(path))
+}
+
+/// The drive or network share the path leads to, with links and junctions
+/// followed. (Volume serial numbers are unstable in std today; a disk
+/// mounted in a folder, with no letter, is not told apart.)
 #[cfg(not(unix))]
-fn same_disk(_: &Path, _: &Path) -> Result<(), FormatError> {
-    Ok(())
+fn disk(path: &Path) -> Result<std::ffi::OsString, FormatError> {
+    let real = path.canonicalize().map_err(io(path))?;
+    Ok(match real.components().next() {
+        Some(std::path::Component::Prefix(p)) => p.as_os_str().to_ascii_uppercase(),
+        _ => std::ffi::OsString::new(),
+    })
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), FormatError> {
@@ -654,6 +670,51 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A junction, which Windows lets anyone make.
+    #[cfg(windows)]
+    fn junction(link: &Path, target: &Path) {
+        let native = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &native(link), &native(target)])
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "mklink /J {}", link.display());
+    }
+
+    /// Needs a second disk: the temporary folder's and the build's.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_on_another_disk_fails_the_save_before_anything_changes() {
+        let dir = temp("disks");
+        let (old, new) = old_and_new(&dir);
+        let other = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/lsr-swap-other-disk-{}",
+            std::process::id()
+        ));
+        if std::fs::create_dir_all(&other).is_err() || disk(&other).unwrap() == disk(&dir).unwrap()
+        {
+            eprintln!("skipped: the temporary folder and the build are on one disk");
+            return;
+        }
+        let other = other.canonicalize().unwrap();
+        let other = PathBuf::from(other.to_string_lossy().trim_start_matches(r"\\?\"));
+        let networks = dir.join("networks");
+        for f in std::fs::read_dir(&networks).unwrap() {
+            let f = f.unwrap();
+            std::fs::copy(f.path(), other.join(f.file_name())).unwrap();
+        }
+        std::fs::remove_dir_all(&networks).unwrap();
+        junction(&networks, &other);
+        let e = save(&dir, &new).unwrap_err();
+        assert!(e.to_string().contains("on another disk"), "{e}");
+        assert_eq!(load(&dir).unwrap(), old, "nothing was swapped");
+        std::fs::remove_dir(&networks).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(other).unwrap();
+    }
+
     #[test]
     fn a_list_shipped_in_a_project_touches_nothing_outside_it() {
         let root = temp("shipped");
@@ -676,6 +737,18 @@ mod tests {
             std::fs::write(outside.join("pack.toml"), "mine").unwrap();
             std::fs::create_dir_all(dir.join("packs")).unwrap();
             std::os::unix::fs::symlink(&outside, dir.join("packs/glow")).unwrap();
+            std::fs::write(&ready, format!("{HEADER}\nremove packs/glow/pack.toml\n")).unwrap();
+            let e = load(&dir).unwrap_err();
+            assert!(e.to_string().contains("outside the project"), "{e}");
+            assert!(outside.join("pack.toml").exists());
+        }
+        #[cfg(windows)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("pack.toml"), "mine").unwrap();
+            std::fs::create_dir_all(dir.join("packs")).unwrap();
+            junction(&dir.join("packs/glow"), &outside);
             std::fs::write(&ready, format!("{HEADER}\nremove packs/glow/pack.toml\n")).unwrap();
             let e = load(&dir).unwrap_err();
             assert!(e.to_string().contains("outside the project"), "{e}");
@@ -777,6 +850,25 @@ mod tests {
             flags("nouchg");
             assert!(e.to_string().contains("extra.toml"), "{e}");
             assert_eq!(load(&dir).unwrap(), old, "nothing was swapped");
+        }
+        // A file another program holds open. Most let others read and write
+        // it meanwhile, but not replace it.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const SHARE_READ: u32 = 1;
+            const SHARE_WRITE: u32 = 2;
+            for share in [SHARE_READ, SHARE_READ | SHARE_WRITE] {
+                let held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(share)
+                    .open(dir.join("networks/extra.toml"))
+                    .unwrap();
+                let e = save(&dir, &new).unwrap_err();
+                drop(held);
+                assert!(e.to_string().contains("cannot be replaced"), "{e}");
+                assert_eq!(load(&dir).unwrap(), old, "nothing was swapped");
+            }
         }
         save(&dir, &new).unwrap();
         assert_eq!(load(&dir).unwrap(), new);

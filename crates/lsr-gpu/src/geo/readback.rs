@@ -326,9 +326,24 @@ struct RingSlot {
     state: Arc<AtomicU8>,
     frame: u64,
     since: Instant,
+    /// When the map was last asked for.
+    asked: Instant,
     elements: u32,
     ty: AttrType,
     counted: bool,
+}
+
+impl RingSlot {
+    /// Asks for the values; the copy must have been submitted.
+    fn map(&mut self) {
+        let Some(buffer) = &self.buffer else { return };
+        self.state.store(MAPPING, Ordering::Release);
+        self.asked = Instant::now();
+        let state = self.state.clone();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
+        });
+    }
 }
 
 /// What [`PointReadback::record`] did.
@@ -371,6 +386,7 @@ impl Default for PointReadback {
             state: Arc::new(AtomicU8::new(IDLE)),
             frame: 0,
             since: Instant::now(),
+            asked: Instant::now(),
             elements: 0,
             ty: AttrType::F32,
             counted: false,
@@ -456,16 +472,10 @@ impl PointReadback {
     /// Maps the recorded staging buffers; call once the encoder holding the
     /// copies has been submitted (`after_submit`).
     pub fn start(&mut self) {
-        for slot in &self.slots {
-            if slot.state.load(Ordering::Acquire) != RECORDED {
-                continue;
+        for slot in &mut self.slots {
+            if slot.state.load(Ordering::Acquire) == RECORDED {
+                slot.map();
             }
-            let Some(buffer) = &slot.buffer else { continue };
-            slot.state.store(MAPPING, Ordering::Release);
-            let state = slot.state.clone();
-            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-                state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
-            });
         }
     }
 
@@ -477,14 +487,16 @@ impl PointReadback {
             .map_err(|e| e.to_string())?;
         for slot in &mut self.slots {
             if slot.state.load(Ordering::Acquire) == MAPPING
-                && slot.since.elapsed() > crate::MAP_LOST
+                && slot.asked.elapsed() > crate::MAP_LOST
                 && let Some(buffer) = &slot.buffer
             {
-                // The map's callback was lost (see `MAP_LOST`): the slot
-                // is taken back, and the next copy uses it. A callback
+                // The map's callback was lost, or the GPU is slow (see
+                // `MAP_LOST`): ask again. The values are in the buffer, and
+                // points that stand still are not copied again. A callback
                 // that comes after all reaches the old state.
-                slot.state = Arc::new(AtomicU8::new(IDLE));
+                slot.state = Arc::new(AtomicU8::new(MAPPING));
                 buffer.unmap();
+                slot.map();
             }
         }
         self.take_ready()
@@ -604,6 +616,42 @@ impl PointReadback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same for the ring of a GPU→SIG operator: the values of points
+    /// that stand still arrive although they are copied once.
+    #[test]
+    fn a_lost_map_of_the_ring_is_asked_for_again() {
+        let gpu = crate::GpuContext::headless().ok();
+        let required = std::env::var("LSR_REQUIRE_GPU").is_ok_and(|v| !v.is_empty() && v != "0");
+        assert!(gpu.is_some() || !required, "LSR_REQUIRE_GPU is set");
+        let Some(gpu) = gpu else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let pool = BufferPool::new(device.clone());
+        let values = Attribute::from_f32("v", &[3.0; 64]);
+        let attr = Attribute::gpu("v", values.ty(), 64, pool.attr(values.bytes()));
+        queue.write_buffer(attr.gpu_buffer().unwrap(), 0, values.cpu_bytes().unwrap());
+        let mut geo = Geometry::new();
+        geo.set_points(64, None);
+        geo.set_point(attr);
+        let mut rb = PointReadback::new();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        assert_eq!(
+            rb.record(device, &mut encoder, &geo, "v", 64, 1),
+            Recorded::Copy
+        );
+        queue.submit([encoder.finish()]);
+        rb.start();
+        // The callback writes where nobody reads: it is lost.
+        rb.slots[0].state = Arc::new(AtomicU8::new(MAPPING));
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(rb.receive(device), Ok(false));
+        rb.slots[0].asked -= crate::MAP_LOST * 2;
+        let _ = rb.receive(device).unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let _ = rb.receive(device).unwrap();
+        assert!(!rb.busy());
+        assert_eq!(rb.bytes, values.cpu_bytes().unwrap());
+    }
 
     /// Maps whose callbacks never come are asked for again, live and
     /// offline, and the values arrive.

@@ -123,6 +123,36 @@ struct Slot {
     /// Engine frame the measurement was recorded in, and when.
     frame: u64,
     since: std::time::Instant,
+    /// When the map was last asked for.
+    asked: std::time::Instant,
+}
+
+impl Slot {
+    /// Asks for the values; the copy must have been submitted.
+    fn map(&mut self) {
+        self.state.store(MAPPING, Ordering::Release);
+        self.asked = std::time::Instant::now();
+        let state = self.state.clone();
+        self.buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |r| {
+                state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
+            });
+    }
+
+    /// Asks again when the map's callback was lost, or the GPU is slow (see
+    /// [`lsr_gpu::MAP_LOST`]): the values are in the buffer, and while the
+    /// image stands still nobody measures it again.
+    fn recover(&mut self) {
+        if self.state.load(Ordering::Acquire) == MAPPING && self.asked.elapsed() > lsr_gpu::MAP_LOST
+        {
+            // A callback of the earlier map that comes after all reaches
+            // the old state, which nobody reads.
+            self.state = Arc::new(AtomicU8::new(MAPPING));
+            self.buffer.unmap();
+            self.map();
+        }
+    }
 }
 
 /// A readback taking longer than this is reported as an error.
@@ -282,6 +312,7 @@ fn build(device: &wgpu::Device) -> Analyze {
             state: Arc::new(AtomicU8::new(IDLE)),
             frame: 0,
             since: std::time::Instant::now(),
+            asked: std::time::Instant::now(),
         })
         .collect();
     Analyze {
@@ -313,14 +344,8 @@ impl Analyze {
         };
         let _ = ctx.device.poll(poll);
         for slot in &mut self.slots {
-            let state = slot.state.load(Ordering::Acquire);
-            if state == MAPPING && slot.since.elapsed() > lsr_gpu::MAP_LOST {
-                // The map's callback was lost (see `MAP_LOST`): the slot
-                // is taken back, and the next measurement uses it.
-                slot.buffer.unmap();
-                slot.state.store(IDLE, Ordering::Release);
-            }
-            if state != READY {
+            slot.recover();
+            if slot.state.load(Ordering::Acquire) != READY {
                 continue;
             }
             if self.measured.is_none_or(|m| slot.frame >= m)
@@ -416,15 +441,9 @@ impl Analyze {
     }
 
     fn after_submit(&mut self) {
-        for slot in &self.slots {
+        for slot in &mut self.slots {
             if slot.state.load(Ordering::Acquire) == RECORDED {
-                slot.state.store(MAPPING, Ordering::Release);
-                let state = slot.state.clone();
-                slot.buffer
-                    .slice(..)
-                    .map_async(wgpu::MapMode::Read, move |r| {
-                        state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
-                    });
+                slot.map();
             }
         }
     }

@@ -164,8 +164,9 @@ pub fn optional_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::TEXTURE_COMPRESSION_BC
 }
 
-/// A buffer map that has not reported for this long is taken as lost: the
-/// buffer is unmapped and used again.
+/// A buffer map that has not reported for this long is taken as lost: it is
+/// unmapped and asked for again. The values stay in the buffer, so a GPU
+/// that is only slow (a software one) loses nothing by it.
 ///
 /// The app renders from two threads on one device (the editor and the
 /// show, PRD A78). `Surface::configure` waits for the device to be idle

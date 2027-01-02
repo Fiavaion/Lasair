@@ -118,9 +118,17 @@ jobs:
         run: |
           [IO.File]::WriteAllBytes("$env:RUNNER_TEMP\sign.pfx", [Convert]::FromBase64String($env:PFX))
           "LSR_WIN_SIGN_PFX=$env:RUNNER_TEMP\sign.pfx" >> $env:GITHUB_ENV
+      - name: FFmpeg's build tools
+        # MSYS2 is on the runner; build-msi.ps1 uses its bash and MSVC.
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --needed --noconfirm make diffutils pkgconf nasm'
+          if ($LASTEXITCODE) { throw 'pacman failed' }
       - name: Build the MSI
         shell: pwsh
         env:
+          # The LGPL FFmpeg, as in the DMG (PRD A23).
+          LSR_BUNDLE_FFMPEG: "1"
           LSR_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
           LSR_WIN_SIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
@@ -143,7 +151,7 @@ jobs:
           }
           Invoke-Setup @()
           $app = "$env:ProgramFiles\Lasair"
-          foreach ($f in 'lasair-app.exe', 'lasair.exe', 'lsr_plugin_ndi.dll', 'python313.dll', 'python\python.exe',
+          foreach ($f in 'lasair-app.exe', 'lasair.exe', 'lsr_plugin_ndi.dll', 'python313.dll', 'python\python.exe', 'avcodec-63.dll',
                          'THIRD-PARTY-NOTICES.txt', 'ai-host\src\lsr_ai_host', 'examples\audio-reactive-feedback.lasair', 'packs') {
             if (-not (Test-Path "$app\$f")) { throw "$f is not installed" }
           }
@@ -155,6 +163,10 @@ jobs:
           Invoke-Lasair check --allow-python-ops (Get-ChildItem "$app\examples" -Directory -Filter *.lasair).FullName
           Invoke-Lasair check (Get-ChildItem "$app\packs" -Directory).FullName
           Invoke-Lasair ai-host check
+          # A ProRes movie, which only FFmpeg writes.
+          $clip = "$env:RUNNER_TEMP\clip.mov"
+          Invoke-Lasair render "$app\examples\audio-reactive-feedback.lasair" --out $clip --range 0-10 --fixed-step
+          if (-not (Test-Path $clip)) { throw 'no movie was rendered' }
           Invoke-Setup '/uninstall'
           if (Test-Path "$app\lasair.exe") { throw 'the uninstall left lasair.exe behind' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

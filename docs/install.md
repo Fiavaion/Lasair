@@ -41,7 +41,7 @@ in `.mov`, `.mp4`, `.m4v`, `.mkv`, `.webm`, `.avi` and `.gif`) and recording to 
 | Installer | FFmpeg |
 |---|---|
 | macOS DMG | Bundled (default): `Lasair.app/Contents/Frameworks/libavcodec.63.dylib`, `libavformat.63.dylib`, `libavutil.61.dylib`, `libswscale.10.dylib` |
-| Windows | Only when built with `LSR_BUNDLE_FFMPEG=1` (off until a dry run is checked): `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swscale-10.dll` beside `lasair.exe` |
+| Windows | When built with `LSR_BUNDLE_FFMPEG=1`, as the release workflow does: `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swscale-10.dll` beside `lasair.exe` |
 | Linux AppImage | Only when built with `LSR_BUNDLE_FFMPEG=1`: `usr/lib/lasair/ffmpeg/libavcodec.so.63`, ... |
 
 The bundled FFmpeg is an **LGPL build** (LGPL 2.1 or later): configured without `--enable-gpl`,

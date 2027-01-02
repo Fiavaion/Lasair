@@ -208,7 +208,7 @@ fn up(path: &mut PathBuf) {
 /// `\\?\C:\show` as `C:\show` and `\\?\UNC\pc\share` as `\\pc\share`:
 /// Windows has two spellings of one folder, and only one may be compared.
 /// Other paths, and every path elsewhere, stay as they are.
-fn without_verbatim(path: PathBuf) -> PathBuf {
+pub fn without_verbatim(path: PathBuf) -> PathBuf {
     use std::path::Prefix;
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {

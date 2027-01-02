@@ -3,6 +3,22 @@
 What changes in each release of Lasair, newest first. The release workflow takes a version's
 notes from its section here (`.github/workflows/release.yml`).
 
+## [Unreleased]
+
+### Windows
+The first work on the Windows version (Windows 10 and 11, DirectX 12). It is not released yet.
+- **The installer** brings the example Packs and FFmpeg, as the Mac app does.
+- **HDR output windows** on an HDR display, as bright as the rest of the screen.
+- **The Ableton Link plugin** is built for Windows too.
+- The show's thread goes before the computer's other work, for steadier frames.
+- **Saving** stops before it changes anything when another program holds one of the project's
+  files, or a folder is on another disk, and says so. A Pack's folder that is only open somewhere
+  does not stop it.
+
+### Everywhere
+- A show without an output window no longer runs ahead of a graphics card that cannot keep up.
+  The editor stayed behind, memory grew and quitting took long.
+
 ## [0.1.0]
 
 The first release: Lasair for Macs with Apple silicon (macOS 13 or later). The Windows

@@ -57,8 +57,8 @@ macOS, `Program Files\NDI\NDI 6 Runtime` on Windows).
   wired gigabit network for a show.
 - Discovery uses Bonjour. Networks that block it (many venue and guest networks) hide the sources.
   macOS asks once whether Lasair may find devices on the local network.
-- Tried on macOS with NDI 6.4. The code is the same on Windows and Linux and has not been run there
-  (PRD A89: the Windows port comes later).
+- Tried on macOS with NDI 6.4. On Windows the plugin is built and loaded in Lasair's automatic
+  tests, but has not been tried with NDI's runtime yet. On Linux it has not been run.
 
 ## How it is built
 

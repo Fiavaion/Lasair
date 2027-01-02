@@ -699,9 +699,11 @@ pub fn export(project: &Path, out: &Path, opts: ExportOptions) -> Result<Exporte
     } else {
         None
     };
+    // As a person writes them, not with Windows' `\\?\`.
+    let plain = lsr_core::writes::without_verbatim;
     Ok(Exported {
-        bundle,
-        zip,
+        bundle: plain(bundle),
+        zip: zip.map(plain),
         files,
         external: external.len(),
         sequences,

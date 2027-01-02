@@ -450,46 +450,53 @@ mod tests {
         }
     }
 
-    /// A session still hears a new one after others came and went, some in
-    /// the middle of meeting it. On Windows a message sent to an app that
-    /// has just closed comes back as an error of the sender's socket.
+    /// A session still meets a new one after another ended just as the two
+    /// were meeting. On Windows a message sent to an app that has closed
+    /// comes back as an error of the sender's socket.
     #[test]
     #[ignore = "joins the local network's Link session: run with --ignored"]
-    fn sessions_that_come_and_go_leave_the_others_hearing() {
+    fn a_session_that_ends_leaves_the_others_hearing() {
         use super::*;
         let _turn = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
         let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-        let stays = lsr_link_new(120.0);
-        if stays.is_null() {
-            return;
-        }
-        // SAFETY: live handles from lsr_link_new, freed at the end.
-        unsafe {
-            lsr_link_enable(stays, 1);
-            wait(300);
-            for i in 0..24 {
-                let goes = lsr_link_new(100.0);
-                lsr_link_enable(goes, 1);
-                wait(i % 12 * 25);
-                lsr_link_free(goes);
-            }
-            // Link forgets an app whose goodbye was lost after 6 s.
-            wait(7000);
-            let peers = || {
-                let mut st = LsrLinkState::default();
-                lsr_link_state(stays, 4.0, &mut st);
-                st.peers
+        let start = |bpm| {
+            let s = lsr_link_new(bpm);
+            // SAFETY: a live handle, or null, which is ignored.
+            unsafe { lsr_link_enable(s, 1) };
+            s
+        };
+        let mut deaf = Vec::new();
+        for round in 0..30_u64 {
+            // Either may be there first, and it ends after 0 to 90 ms.
+            let (stays, goes) = if round % 2 == 0 {
+                let goes = start(97.0);
+                (start(120.0), goes)
+            } else {
+                (start(120.0), start(97.0))
             };
-            let before = peers();
-            let comes = lsr_link_new(90.0);
-            lsr_link_enable(comes, 1);
-            let start = std::time::Instant::now();
-            while peers() != before + 1 {
-                assert!(start.elapsed().as_secs() < 10, "the new one is not heard");
-                wait(20);
+            if stays.is_null() {
+                return;
             }
-            lsr_link_free(comes);
-            lsr_link_free(stays);
+            wait(round / 2 % 10 * 10);
+            // SAFETY: live handles from lsr_link_new, each freed once.
+            unsafe {
+                lsr_link_free(goes);
+                wait(200);
+                let comes = start(90.0);
+                let mut st = LsrLinkState::default();
+                let began = std::time::Instant::now();
+                // The one that comes finds no other than the one that stays.
+                while st.peers == 0 && began.elapsed().as_secs() < 4 {
+                    wait(20);
+                    lsr_link_state(comes, 4.0, &mut st);
+                }
+                if st.peers == 0 {
+                    deaf.push(round);
+                }
+                lsr_link_free(comes);
+                lsr_link_free(stays);
+            }
         }
+        assert!(deaf.is_empty(), "not met in rounds {deaf:?} of 30");
     }
 }

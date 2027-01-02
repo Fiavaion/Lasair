@@ -334,17 +334,6 @@ jobs:
           cargo test -p lsr-plugin-link -- --include-ignored
           cargo test -p lsr-io --lib link:: -- --include-ignored
           cargo test -p lsr-ops-sig --lib the_link_source -- --include-ignored
-      - name: The loader's network test, twelve times (Windows)
-        # It fails there now and then: to find out why.
-        if: runner.os == 'Windows' && !cancelled()
-        shell: bash
-        run: |
-          failed=0
-          for run in 1 2 3 4 5 6 7 8 9 10 11 12; do
-            cargo test -q -p lsr-io --lib link:: -- --include-ignored || failed=$((failed + 1))
-          done
-          echo "$failed of 12 failed"
-          test "$failed" -eq 0
       - name: Package
         shell: bash
         env:

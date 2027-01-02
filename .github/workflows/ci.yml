@@ -202,7 +202,8 @@ jobs:
         shell: bash
         run: |
           curl -fsSL -o ffmpeg.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
-          unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
+          # The runner has no unzip.
+          7z x -bso0 "-o$RUNNER_TEMP/ffmpeg" ffmpeg.zip
           dir=$(cygpath -w "$(ls -d "$RUNNER_TEMP"/ffmpeg/*/)")
           echo "FFMPEG_DIR=$dir" >> "$GITHUB_ENV"
           echo "$dir\bin" >> "$GITHUB_PATH"
@@ -245,6 +246,11 @@ jobs:
         run: cargo build -p lsr-app --release
       - name: Smoke run
         shell: bash
+        env:
+          # The Windows runner has no display that takes pictures, so each
+          # frame waited its full second for one and was then not drawn
+          # (wgpu's FRAME_TIMEOUT_MS): no wait there.
+          WGPU_DX12_USE_FRAME_LATENCY_WAITABLE_OBJECT: "None"
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then RUN="xvfb-run -a -s '-screen 0 1440x900x24'"; else RUN=""; fi
           # Opens the AC1 example project, so the shell is shown with a real patch.

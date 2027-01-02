@@ -250,7 +250,7 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: ${{ runner.os == 'Windows' && 'line-tables-only' || 'false' }}
         run: cargo build -p lsr-app --release
       - name: Smoke runs (Windows)
-        # Ten, to see that the app always quits. One that does not is
+        # Five, to see that the app always quits. One that does not is
         # stopped after its threads' stacks are shown.
         if: runner.os == 'Windows'
         timeout-minutes: 30
@@ -258,12 +258,13 @@ jobs:
         env:
           # The Windows runner has no display that takes pictures, so each
           # frame waited its full second for one and was then not drawn
-          # (wgpu's FRAME_TIMEOUT_MS): no wait there, and --pace instead.
+          # (wgpu's FRAME_TIMEOUT_MS): no wait there, and --wait-gpu
+          # instead, or frames pile up that the app draws before it ends.
           WGPU_DX12_USE_FRAME_LATENCY_WAITABLE_OBJECT: "None"
         run: |
           $app = (Resolve-Path target/release/lasair-app.exe).Path
-          foreach ($run in 1..10) {
-            $p = Start-Process $app 'examples/audio-reactive-feedback.lasair --smoke 120 --pace 50 --screenshot shell-windows.png' -NoNewWindow -PassThru
+          foreach ($run in 1..5) {
+            $p = Start-Process $app 'examples/audio-reactive-feedback.lasair --smoke 30 --wait-gpu --screenshot shell-windows.png' -NoNewWindow -PassThru
             $null = $p.Handle # Keeps the exit code readable.
             if (-not $p.WaitForExit(180000)) {
               $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"

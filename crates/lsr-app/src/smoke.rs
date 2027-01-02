@@ -11,9 +11,10 @@
 //! the show presented to the output windows meanwhile. With output windows
 //! open, fewer than ten a second for each fails the run.
 //!
-//! `--pace <ms>` holds the editor's frames that far apart, for a computer
-//! with no display to do it: drawn as fast as they come they pile up on a
-//! software GPU by the thousand, and the app draws them all before it ends.
+//! `--wait-gpu` starts a frame of the editor's when the GPU has finished all
+//! it was given, for a computer with no display to hold the editor back:
+//! made as fast as they come, frames pile up on a software GPU by the
+//! hundred, and the app draws them all before it ends.
 //!
 //! A run also fails if the show's thread ends or makes no frame for
 //! [`STALL`], so a long run doubles as a soak of the show.
@@ -60,20 +61,20 @@ pub struct SmokeArgs {
     /// Block the editor's thread for this many milliseconds half way
     /// through.
     pub block: Option<u64>,
-    /// Hold frames this many milliseconds apart.
-    pub pace: Option<u64>,
+    /// Wait for the GPU before each frame.
+    pub wait_gpu: bool,
 }
 
 impl SmokeArgs {
     /// Parses `--smoke [frames]`, `--screenshot <path>`, `--tab <id>`,
-    /// `--block <ms>` and `--pace <ms>`; `None` when `--smoke` is absent.
+    /// `--block <ms>` and `--wait-gpu`; `None` when `--smoke` is absent.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
         let mut args = args.into_iter().peekable();
         let mut smoke = None;
         let mut screenshot = None;
         let mut tab = None;
         let mut block = None;
-        let mut pace = None;
+        let mut wait_gpu = false;
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--smoke" => {
@@ -98,10 +99,7 @@ impl SmokeArgs {
                     let ms = args.next().and_then(|s| s.parse::<u64>().ok());
                     block = Some(ms.ok_or("--block needs a time in milliseconds")?);
                 }
-                "--pace" => {
-                    let ms = args.next().and_then(|s| s.parse::<u64>().ok());
-                    pace = Some(ms.ok_or("--pace needs a time in milliseconds")?);
-                }
+                "--wait-gpu" => wait_gpu = true,
                 other => return Err(format!("unknown argument `{other}`")),
             }
         }
@@ -114,15 +112,15 @@ impl SmokeArgs {
         if block.is_some() && smoke.is_none() {
             return Err("--block is only valid with --smoke".into());
         }
-        if pace.is_some() && smoke.is_none() {
-            return Err("--pace is only valid with --smoke".into());
+        if wait_gpu && smoke.is_none() {
+            return Err("--wait-gpu is only valid with --smoke".into());
         }
         Ok(smoke.map(|frames| SmokeArgs {
             frames,
             screenshot,
             tab,
             block,
-            pace,
+            wait_gpu,
         }))
     }
 }
@@ -167,11 +165,25 @@ impl Smoke {
 
     /// Called once per frame, with the show as it is now (`None` without a
     /// GPU: there is no show).
-    pub fn tick(&mut self, ctx: &egui::Context, show: Option<ShowState>) {
+    pub fn tick(
+        &mut self,
+        ctx: &egui::Context,
+        device: Option<&wgpu::Device>,
+        show: Option<ShowState>,
+    ) {
         self.frame += 1;
         ctx.request_repaint();
-        if let Some(ms) = self.args.pace {
-            std::thread::sleep(Duration::from_millis(ms));
+        if self.args.wait_gpu
+            && let Some(device) = device
+        {
+            let _aside = lsr_gpu::gate::aside();
+            let all = wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(STALL),
+            };
+            if let Err(e) = device.poll(all) {
+                fail(&format!("waiting for the GPU: {e}"));
+            }
         }
         let (windows, presents) = show.map_or((0, 0), |s| (s.windows, s.presents));
         if let Some(show) = show {
@@ -295,7 +307,7 @@ mod tests {
                 screenshot: None,
                 tab: None,
                 block: None,
-                pace: None,
+                wait_gpu: false,
             }))
         );
         assert_eq!(
@@ -305,7 +317,7 @@ mod tests {
                 screenshot: Some("a.png".into()),
                 tab: None,
                 block: None,
-                pace: None,
+                wait_gpu: false,
             }))
         );
         assert_eq!(
@@ -315,7 +327,7 @@ mod tests {
                 screenshot: Some("a.png".into()),
                 tab: None,
                 block: None,
-                pace: None,
+                wait_gpu: false,
             }))
         );
         assert_eq!(
@@ -324,8 +336,8 @@ mod tests {
         );
         let blocked = parse(&["--smoke", "60", "--block", "2000"]);
         assert_eq!(blocked.unwrap().unwrap().block, Some(2000));
-        let paced = parse(&["--smoke", "60", "--pace", "50"]);
-        assert_eq!(paced.unwrap().unwrap().pace, Some(50));
+        let waits = parse(&["--smoke", "60", "--wait-gpu"]);
+        assert!(waits.unwrap().unwrap().wait_gpu);
     }
 
     #[test]
@@ -336,7 +348,7 @@ mod tests {
                 screenshot: None,
                 tab: None,
                 block,
-                pace: None,
+                wait_gpu: false,
             };
             Smoke::new(args, Instant::now()).timeout()
         };
@@ -354,6 +366,7 @@ mod tests {
         assert!(parse(&["--tab", "stage"]).is_err());
         assert!(parse(&["--smoke", "--tab"]).is_err());
         assert!(parse(&["--block", "100"]).is_err());
+        assert!(parse(&["--wait-gpu"]).is_err());
         assert!(parse(&["--smoke", "--block", "soon"]).is_err());
     }
 }

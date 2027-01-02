@@ -946,7 +946,8 @@ impl eframe::App for LasairApp {
                     presents: outputs.presents(),
                 }
             });
-            smoke.tick(ui.ctx(), show);
+            let device = frame.wgpu_render_state().map(|rs| &rs.device);
+            smoke.tick(ui.ctx(), device, show);
         }
         if let Some(test) = &mut self.show_test {
             let engine = self.panels.engine.as_ref();

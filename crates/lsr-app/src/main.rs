@@ -124,7 +124,7 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--perform] [--panel-window] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--pace ms] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
+    const USAGE: &str = "usage: lasair-app [project.lasair] [--oscquery] [--kiosk] [--perform] [--panel-window] [--allow-python-ops] [--allow-file-writes] [--heartbeat file] [--smoke [frames]] [--screenshot out.png] [--tab id] [--block ms] [--wait-gpu] [--show-test [script.toml]] [--minutes m] [--seconds s] [--warmup s] [--out dir]";
     // A show test (docs/show-test.md) takes its options out first.
     let show_test = match show_test::ShowTestArgs::take(&mut args) {
         Ok(test) if test.is_some() && open.is_none() => {

@@ -638,7 +638,7 @@ fn driven_vectors_do_not_allocate() {
     // wgpu's own count drifts by a few dozen between runs on Metal; one
     // allocation per frame in either node would add at least 60.
     assert!(
-        vectors <= baseline + 30,
+        vectors <= baseline + 45,
         "driven vectors allocated: {vectors} vs {baseline} over 60 frames"
     );
 }

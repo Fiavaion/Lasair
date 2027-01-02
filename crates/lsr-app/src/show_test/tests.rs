@@ -40,13 +40,13 @@ fn play(run: &mut Run, e: &mut Session) {
     e.run_frame(None, &[], 0.0);
 }
 
-/// Two UDP ports of this computer that are free now. Both are held while
-/// they are picked, so that they differ.
+/// Two UDP ports of this computer that are free now. They are below the
+/// ones a system hands out itself (from 32768 on Linux, 49152 elsewhere),
+/// or a test beside this one could be given them before they are used.
 fn free_ports() -> (u16, u16) {
-    let hold = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let (a, b) = (hold(), hold());
-    let port = |s: &UdpSocket| s.local_addr().unwrap().port();
-    (port(&a), port(&b))
+    let first = 20_000 + (std::process::id() % 10_000) as u16;
+    let mut free = (first..32_000).filter(|p| UdpSocket::bind((Ipv4Addr::LOCALHOST, *p)).is_ok());
+    (free.next().unwrap(), free.next().unwrap())
 }
 
 /// Whether this computer can make a MIDI port (its MIDI service runs).

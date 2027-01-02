@@ -84,9 +84,11 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --keep-going -- -D warnings
       - name: Test
-        # Every test program runs, so one failure does not hide the next.
+        # Every test program runs, also after a complaint of Clippy's, so
+        # one failure does not hide the next.
+        if: ${{ !cancelled() }}
         run: cargo test --workspace --no-fail-fast
       - name: Operator docs are current
         run: cargo run -p lsr-cli -- docs --check

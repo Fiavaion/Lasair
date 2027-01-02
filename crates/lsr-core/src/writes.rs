@@ -456,8 +456,9 @@ mod tests {
                     resolve(&here).unwrap().join("foo.txt")
                 );
             }
+            let rooted = Path::new(r"\foo.txt");
             assert_eq!(
-                lands(&project.join(r"\foo.txt")),
+                lands(&project.join(rooted)),
                 PathBuf::from(format!(r"{drive}\foo.txt"))
             );
         }

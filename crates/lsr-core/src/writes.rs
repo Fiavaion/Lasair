@@ -194,13 +194,39 @@ fn up(path: &mut PathBuf) {
     }
 }
 
+/// `\\?\C:\show` as `C:\show` and `\\?\UNC\pc\share` as `\\pc\share`:
+/// Windows has two spellings of one folder, and only one may be compared.
+/// Other paths, and every path elsewhere, stay as they are.
+fn without_verbatim(path: PathBuf) -> PathBuf {
+    use std::path::Prefix;
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path;
+    };
+    let plain = match prefix.kind() {
+        Prefix::VerbatimDisk(letter) => format!("{}:", char::from(letter)).into(),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut p = std::ffi::OsString::from(r"\\");
+            p.push(server);
+            p.push(r"\");
+            p.push(share);
+            p
+        }
+        _ => return path,
+    };
+    let mut out = PathBuf::from(plain);
+    out.push(parts.as_path());
+    out
+}
+
 /// Where a write to `path` would land: the absolute path with every link
 /// followed, each `..` taken after the links before it (as the system
 /// does), and a link whose target does not exist yet followed to that
 /// target. Parts that do not exist stay as written. `None` when the links
 /// loop. Makes file system calls.
 pub fn resolve(path: &Path) -> Option<PathBuf> {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = without_verbatim(path.to_path_buf());
+    let absolute = std::path::absolute(&path).unwrap_or(path);
     // The parts still to walk, the next one last.
     let mut todo: Vec<std::ffi::OsString> = absolute
         .components()
@@ -259,6 +285,21 @@ mod tests {
             normalise(&std::env::temp_dir().join("x"))
         );
         assert!(normalise(Path::new("relative.txt")).is_absolute());
+    }
+
+    /// Only the text: no such computer is asked for.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_paths_are_spelled_plainly() {
+        for (verbatim, plain) in [
+            (r"\\?\C:\show\a.txt", r"C:\show\a.txt"),
+            (r"\\?\UNC\pc\share\show\a.txt", r"\\pc\share\show\a.txt"),
+            (r"\\pc\share\a.txt", r"\\pc\share\a.txt"),
+            (r"\\.\COM1", r"\\.\COM1"),
+            (r"C:foo", r"C:foo"),
+        ] {
+            assert_eq!(without_verbatim(verbatim.into()), PathBuf::from(plain));
+        }
     }
 
     // One test: the list is process-wide, so these steps must not run
@@ -352,6 +393,73 @@ mod tests {
             symlink("loop-a", project.join("loop-b")).unwrap();
             let e = check(Some(&project), &project.join("loop-a/x.txt")).unwrap_err();
             assert!(!e.starts_with(NEEDS_APPROVAL), "{e}");
+        }
+
+        #[cfg(windows)]
+        {
+            let junction = |link: &Path, target: &Path| {
+                let ok = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .args([link, target])
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok, "mklink /J {}", link.display());
+            };
+            let lands = |path: &Path| {
+                let e = check(Some(&project), path).unwrap_err();
+                assert!(e.starts_with(NEEDS_APPROVAL), "{e}");
+                resolve(path).unwrap()
+            };
+            // A junction out of the project, and `..` after it. Windows
+            // folds `..` before it follows links, so this one is inside.
+            let link = project.join("exports");
+            junction(&link, &outside);
+            assert_eq!(
+                lands(&link.join("via-link.txt")),
+                real_outside.join("via-link.txt")
+            );
+            assert_eq!(
+                check(Some(&project), &link.join(r"..\up.txt")),
+                Ok(real_project.join("up.txt"))
+            );
+            // One that stays inside is free.
+            std::fs::create_dir_all(project.join("out")).unwrap();
+            junction(&project.join("alias"), &project.join("out"));
+            assert_eq!(
+                check(Some(&project), &project.join(r"alias\a.csv")),
+                Ok(real_project.join(r"out\a.csv"))
+            );
+            // The verbatim spelling is the same folder, either way round.
+            let verbatim = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
+            assert_eq!(
+                check(Some(&verbatim(&project)), &project.join("out.csv")),
+                Ok(real_project.join("out.csv"))
+            );
+            assert_eq!(
+                check(Some(&project), &verbatim(&project.join("out.csv"))),
+                Ok(real_project.join("out.csv"))
+            );
+            assert_eq!(
+                lands(&verbatim(&outside.join("x.txt"))),
+                real_outside.join("x.txt")
+            );
+            // Relative to a drive's current folder (`C:foo`), not to the
+            // project; and the root of the drive.
+            let drive = &project.to_str().unwrap()[..2];
+            let here = std::env::current_dir().unwrap();
+            if here.starts_with(format!(r"{drive}\")) {
+                let drive_relative = project.join(format!("{drive}foo.txt"));
+                assert_eq!(
+                    lands(&drive_relative),
+                    resolve(&here).unwrap().join("foo.txt")
+                );
+            }
+            assert_eq!(
+                lands(&project.join(r"\foo.txt")),
+                PathBuf::from(format!(r"{drive}\foo.txt"))
+            );
         }
 
         // Approval is for that file only, and moves the generation.

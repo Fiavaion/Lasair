@@ -385,6 +385,10 @@ mod tests {
         s.split('"').skip(1).step_by(2).map(str::to_owned).collect()
     }
 
+    /// The tests that join the network's session take turns: each would
+    /// count the other's sessions.
+    static NETWORK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Two sessions in one process find each other over the loopback
     /// network, and a tempo one proposes reaches the other; beats move at
     /// that tempo. Without Link's source the library says so.
@@ -392,6 +396,7 @@ mod tests {
     #[ignore = "joins the local network's Link session and moves its tempo: run with --ignored"]
     fn two_sessions_share_a_tempo() {
         use super::*;
+        let _turn = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(lsr_link_abi(), ABI);
         // SAFETY: a static NUL-terminated string.
         let about = unsafe { std::ffi::CStr::from_ptr(lsr_link_about()) };
@@ -442,6 +447,49 @@ mod tests {
             assert!((0.8..1.3).contains(&beats), "{beats} beats in 0.45 s");
             lsr_link_free(a);
             lsr_link_free(b);
+        }
+    }
+
+    /// A session still hears a new one after others came and went, some in
+    /// the middle of meeting it. On Windows a message sent to an app that
+    /// has just closed comes back as an error of the sender's socket.
+    #[test]
+    #[ignore = "joins the local network's Link session: run with --ignored"]
+    fn sessions_that_come_and_go_leave_the_others_hearing() {
+        use super::*;
+        let _turn = NETWORK.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let stays = lsr_link_new(120.0);
+        if stays.is_null() {
+            return;
+        }
+        // SAFETY: live handles from lsr_link_new, freed at the end.
+        unsafe {
+            lsr_link_enable(stays, 1);
+            wait(300);
+            for i in 0..24 {
+                let goes = lsr_link_new(100.0);
+                lsr_link_enable(goes, 1);
+                wait(i % 12 * 25);
+                lsr_link_free(goes);
+            }
+            // Link forgets an app whose goodbye was lost after 6 s.
+            wait(7000);
+            let peers = || {
+                let mut st = LsrLinkState::default();
+                lsr_link_state(stays, 4.0, &mut st);
+                st.peers
+            };
+            let before = peers();
+            let comes = lsr_link_new(90.0);
+            lsr_link_enable(comes, 1);
+            let start = std::time::Instant::now();
+            while peers() != before + 1 {
+                assert!(start.elapsed().as_secs() < 10, "the new one is not heard");
+                wait(20);
+            }
+            lsr_link_free(comes);
+            lsr_link_free(stays);
         }
     }
 }

@@ -547,7 +547,9 @@ mod tests {
             .join(FILE);
         let other = Plugin::load(&lib).unwrap().session(120.0).unwrap();
         other.enable(true);
-        std::thread::sleep(Duration::from_secs(2));
+        // Another test's session may just have ended, and Link forgets an
+        // app whose goodbye was lost after 5 s only.
+        std::thread::sleep(Duration::from_secs(7));
         let before = other.state(4.0).peers;
         let ready = || matches!(session(), Joining::Ready { .. });
         // Whether `other` sees `peers` within `secs`; the session is used
